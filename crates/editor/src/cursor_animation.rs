@@ -159,19 +159,16 @@ impl DeviceRect {
     fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
     }
-}
 
-#[derive(Clone, Copy)]
-enum BandCoverage {
-    Full,
-    MoreThanHalf,
+    fn area(self) -> f32 {
+        (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Occluders {
     visible_device: DeviceRect,
-    by_top: SmallVec<[DeviceRect; 8]>,
-    by_left: SmallVec<[DeviceRect; 8]>,
+    rects: SmallVec<[DeviceRect; 8]>,
 }
 
 impl Occluders {
@@ -187,58 +184,155 @@ impl Occluders {
         if visible_device.is_empty() {
             return Self::default();
         }
-        let mut by_top: SmallVec<[DeviceRect; 8]> = occluders
+        let rects: SmallVec<[DeviceRect; 8]> = occluders
             .iter()
             .filter_map(|bounds| {
                 let rect = DeviceRect::from_bounds(*bounds, scale_factor).intersect(visible_device);
                 (!rect.is_empty()).then_some(rect)
             })
             .collect();
-        if by_top.is_empty() {
+        if rects.is_empty() {
             return Self::default();
-        }
-        by_top.sort_by(|left, right| left.top.total_cmp(&right.top));
-        let mut by_left = by_top.clone();
-        if by_left.len() > 1 {
-            by_left.sort_by(|left, right| left.left.total_cmp(&right.left));
         }
         Self {
             visible_device,
-            by_top,
-            by_left,
+            rects,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.by_top.is_empty()
+        self.rects.is_empty()
     }
 
-    fn covering_band(
-        &self,
-        rect: DeviceRect,
-        vertical: bool,
-        coverage: BandCoverage,
-    ) -> Option<(f32, f32)> {
-        if vertical {
-            covering_band_sorted(
-                &self.by_top,
-                rect.top,
-                rect.bottom,
-                coverage,
-                |occluder| occluder.left <= rect.left && occluder.right >= rect.right,
-                |occluder| (occluder.top, occluder.bottom),
-            )
-        } else {
-            covering_band_sorted(
-                &self.by_left,
-                rect.left,
-                rect.right,
-                coverage,
-                |occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom,
-                |occluder| (occluder.left, occluder.right),
-            )
+    fn covered_area(&self, rect: DeviceRect) -> f32 {
+        let mut overlaps: SmallVec<[DeviceRect; 4]> = SmallVec::new();
+        for &occluder in &self.rects {
+            let overlap = occluder.intersect(rect);
+            if !overlap.is_empty() {
+                overlaps.push(overlap);
+            }
+        }
+        match overlaps.as_slice() {
+            [] => 0.0,
+            [only] => only.area(),
+            _ => union_area(&overlaps),
         }
     }
+
+    fn is_more_than_half_covered(&self, rect: DeviceRect) -> bool {
+        self.covered_area(rect) * 2.0 > rect.area()
+    }
+
+    fn is_fully_covered(&self, rect: DeviceRect) -> bool {
+        self.covered_area(rect) >= rect.area()
+    }
+
+    fn exit_edge(
+        &self,
+        rect: DeviceRect,
+        target: DeviceRect,
+        vertical: bool,
+        moving_forward: bool,
+        require_full_clear: bool,
+    ) -> Option<f32> {
+        let (target_start, target_end, visible_start, visible_end) = if vertical {
+            (
+                target.top,
+                target.bottom,
+                self.visible_device.top,
+                self.visible_device.bottom,
+            )
+        } else {
+            (
+                target.left,
+                target.right,
+                self.visible_device.left,
+                self.visible_device.right,
+            )
+        };
+        let mut exit_edge: Option<f32> = None;
+        for &occluder in &self.rects {
+            if occluder.intersect(rect).is_empty() {
+                continue;
+            }
+            let (start, end) = if vertical {
+                (occluder.top, occluder.bottom)
+            } else {
+                (occluder.left, occluder.right)
+            };
+            if moving_forward {
+                if end >= visible_end {
+                    continue;
+                }
+                let clears = if require_full_clear {
+                    target_start >= end
+                } else {
+                    target_end > end
+                };
+                if clears {
+                    exit_edge = Some(exit_edge.map_or(end, |best| best.min(end)));
+                }
+            } else {
+                if start <= visible_start {
+                    continue;
+                }
+                let clears = if require_full_clear {
+                    target_end <= start
+                } else {
+                    target_start < start
+                };
+                if clears {
+                    exit_edge = Some(exit_edge.map_or(start, |best| best.max(start)));
+                }
+            }
+        }
+        exit_edge
+    }
+}
+
+fn union_area(rects: &[DeviceRect]) -> f32 {
+    let mut x_edges: SmallVec<[f32; 8]> = SmallVec::with_capacity(rects.len() * 2);
+    for rect in rects {
+        x_edges.push(rect.left);
+        x_edges.push(rect.right);
+    }
+    x_edges.sort_by(f32::total_cmp);
+    x_edges.dedup();
+
+    let mut vertical_spans: SmallVec<[(f32, f32); 4]> = SmallVec::new();
+    let mut total_area = 0.0;
+    for pair in x_edges.windows(2) {
+        let (strip_left, strip_right) = (pair[0], pair[1]);
+        let strip_width = strip_right - strip_left;
+        if strip_width <= 0.0 {
+            continue;
+        }
+        vertical_spans.clear();
+        for rect in rects {
+            if rect.left <= strip_left && rect.right >= strip_right {
+                vertical_spans.push((rect.top, rect.bottom));
+            }
+        }
+        if vertical_spans.is_empty() {
+            continue;
+        }
+        vertical_spans.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let mut merged_top = vertical_spans[0].0;
+        let mut merged_bottom = vertical_spans[0].1;
+        let mut covered_height = 0.0;
+        for &(top, bottom) in &vertical_spans[1..] {
+            if top <= merged_bottom {
+                merged_bottom = merged_bottom.max(bottom);
+            } else {
+                covered_height += merged_bottom - merged_top;
+                merged_top = top;
+                merged_bottom = bottom;
+            }
+        }
+        covered_height += merged_bottom - merged_top;
+        total_area += strip_width * covered_height;
+    }
+    total_area
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -666,100 +760,76 @@ impl RectangleAnimation {
         let visible_device = occluders.visible_device;
         let mut target_visible: Option<DeviceRect> = None;
 
-        for _ in 0..=occluders.by_top.len() {
-            let mut moved = false;
-
-            for vertical in [true, false] {
-                let current_device =
-                    DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-                let current_visible = current_device.intersect(visible_device);
-                if current_visible.is_empty() {
-                    return;
-                }
-                let Some(band) =
-                    occluders.covering_band(current_visible, vertical, BandCoverage::MoreThanHalf)
-                else {
-                    continue;
-                };
-                let target = match target_visible {
-                    Some(target) => target,
-                    None => {
-                        let target =
-                            DeviceRect::from_geometry(self.target_geometry(), scale_factor)
-                                .intersect(visible_device);
-                        if target.is_empty()
-                            || occluders
-                                .covering_band(target, true, BandCoverage::Full)
-                                .is_some()
-                            || occluders
-                                .covering_band(target, false, BandCoverage::Full)
-                                .is_some()
-                        {
-                            return;
-                        }
-                        *target_visible.insert(target)
+        for _ in 0..=occluders.rects.len() {
+            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+            let current_visible = current_device.intersect(visible_device);
+            if current_visible.is_empty() || !occluders.is_more_than_half_covered(current_visible) {
+                return;
+            }
+            let target = match target_visible {
+                Some(target) => target,
+                None => {
+                    let target = DeviceRect::from_geometry(self.target_geometry(), scale_factor)
+                        .intersect(visible_device);
+                    if target.is_empty() || occluders.is_fully_covered(target) {
+                        return;
                     }
-                };
-                moved |= if vertical {
-                    exit_covering_band(
-                        &mut self.center_y,
-                        self.height.current,
-                        (current_device.bottom - current_device.top).max(1.0),
-                        (target.top, target.bottom),
-                        (visible_device.top, visible_device.bottom),
-                        band,
-                        scale_factor,
-                    )
-                } else {
-                    exit_covering_band(
-                        &mut self.center_x,
-                        self.width.current,
-                        (current_device.right - current_device.left).max(1.0),
-                        (target.left, target.right),
-                        (visible_device.left, visible_device.right),
-                        band,
-                        scale_factor,
-                    )
-                };
+                    *target_visible.insert(target)
+                }
+            };
+
+            let mut moved = false;
+            // Prefer an axis whose destination completely clears the intersecting occluder so
+            // diagonal moves don't prematurely snap an axis whose target still overlaps it.
+            for require_full_clear in [true, false] {
+                for vertical in [true, false] {
+                    let (axis, current_size, current_size_device) = if vertical {
+                        (
+                            &mut self.center_y,
+                            self.height.current,
+                            (current_device.bottom - current_device.top).max(1.0),
+                        )
+                    } else {
+                        (
+                            &mut self.center_x,
+                            self.width.current,
+                            (current_device.right - current_device.left).max(1.0),
+                        )
+                    };
+                    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
+                        continue;
+                    }
+                    let moving_forward = axis.target > axis.current;
+                    let Some(edge) = occluders.exit_edge(
+                        current_visible,
+                        target,
+                        vertical,
+                        moving_forward,
+                        require_full_clear,
+                    ) else {
+                        continue;
+                    };
+                    let new_center = if moving_forward {
+                        (edge / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
+                    } else {
+                        ((edge - current_size_device) / scale_factor + current_size / 2.0)
+                            .clamp(axis.target, axis.current)
+                    };
+                    if (new_center - axis.current).abs() > f32::EPSILON {
+                        axis.set_current(new_center);
+                        moved = true;
+                        break;
+                    }
+                }
+                if moved {
+                    break;
+                }
             }
 
             if !moved {
                 break;
             }
         }
-    }
-}
-
-fn exit_covering_band(
-    axis: &mut AxisSpring,
-    current_size: f32,
-    current_size_device: f32,
-    target_visible: (f32, f32),
-    visible_span: (f32, f32),
-    band: (f32, f32),
-    scale_factor: f32,
-) -> bool {
-    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
-        return false;
-    }
-    let new_center = if axis.target > axis.current {
-        if target_visible.1 <= band.1 || band.1 >= visible_span.1 {
-            return false;
-        }
-        let exit_origin_device = band.1;
-        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
-    } else {
-        if target_visible.0 >= band.0 || band.0 <= visible_span.0 {
-            return false;
-        }
-        let exit_origin_device = band.0 - current_size_device;
-        (exit_origin_device / scale_factor + current_size / 2.0).clamp(axis.target, axis.current)
-    };
-    if (new_center - axis.current).abs() > f32::EPSILON {
-        axis.set_current(new_center);
-        true
-    } else {
-        false
     }
 }
 
@@ -823,58 +893,6 @@ fn constrain_axis_to_viewport(
     if (new_center - axis.current).abs() > f32::EPSILON {
         axis.set_current(new_center);
     }
-}
-
-fn covering_band_sorted(
-    rects: &[DeviceRect],
-    target_start: f32,
-    target_end: f32,
-    coverage: BandCoverage,
-    cross_contains: impl Fn(DeviceRect) -> bool,
-    span: impl Fn(DeviceRect) -> (f32, f32),
-) -> Option<(f32, f32)> {
-    let target_length = target_end - target_start;
-    let band_matches = |band_start: f32, band_end: f32| match coverage {
-        BandCoverage::Full => band_start <= target_start && band_end >= target_end,
-        BandCoverage::MoreThanHalf => {
-            let covered = band_end.min(target_end) - band_start.max(target_start);
-            covered * 2.0 > target_length
-        }
-    };
-    let can_start_matching_band = |start: f32| match coverage {
-        BandCoverage::Full => start <= target_start,
-        BandCoverage::MoreThanHalf => (target_end - start) * 2.0 > target_length,
-    };
-
-    let mut band: Option<(f32, f32)> = None;
-    for &occluder in rects {
-        if !cross_contains(occluder) {
-            continue;
-        }
-        let (start, end) = span(occluder);
-        match &mut band {
-            Some((band_start, band_end)) if start <= *band_end => {
-                *band_end = (*band_end).max(end);
-            }
-            Some((band_start, band_end)) => {
-                if band_matches(*band_start, *band_end) {
-                    return Some((*band_start, *band_end));
-                }
-                if !can_start_matching_band(start) {
-                    return None;
-                }
-                *band_start = start;
-                *band_end = end;
-            }
-            None => {
-                if !can_start_matching_band(start) {
-                    return None;
-                }
-                band = Some((start, end));
-            }
-        }
-    }
-    band.filter(|&(start, end)| band_matches(start, end))
 }
 
 #[derive(Clone)]
@@ -2139,13 +2157,7 @@ mod tests {
 
         fn assert_not_covered(&self, bounds: Bounds<Pixels>, context: &str) {
             let scale_factor = self.viewport.scale_factor;
-            let device_bounds = DeviceRect::from_bounds(bounds, scale_factor);
             let visible_device = DeviceRect::from_edges(self.viewport.visible_bounds, scale_factor);
-            let clipped = device_bounds.intersect(visible_device);
-            assert!(
-                !clipped.is_empty(),
-                "{context}: cursor {device_bounds:?} outside visible bounds {visible_device:?}"
-            );
             let occluder_rects: Vec<DeviceRect> = self
                 .occluders
                 .iter()
@@ -2154,22 +2166,50 @@ mod tests {
                 })
                 .filter(|rect| !rect.is_empty())
                 .collect();
-            let has_visible_pixel = (clipped.top as i32..clipped.bottom as i32).any(|pixel_y| {
-                (clipped.left as i32..clipped.right as i32).any(|pixel_x| {
-                    let sample_x = pixel_x as f32 + 0.5;
+            let count_exposed = |rect: DeviceRect| -> (usize, usize) {
+                let clipped = rect.intersect(visible_device);
+                if clipped.is_empty() {
+                    return (0, 0);
+                }
+                let total = ((clipped.right - clipped.left) * (clipped.bottom - clipped.top))
+                    .round() as usize;
+                let mut exposed = 0;
+                for pixel_y in clipped.top as i32..clipped.bottom as i32 {
                     let sample_y = pixel_y as f32 + 0.5;
-                    !occluder_rects.iter().any(|occluder| {
-                        sample_x >= occluder.left
-                            && sample_x <= occluder.right
-                            && sample_y >= occluder.top
-                            && sample_y <= occluder.bottom
-                    })
-                })
-            });
+                    for pixel_x in clipped.left as i32..clipped.right as i32 {
+                        let sample_x = pixel_x as f32 + 0.5;
+                        if !occluder_rects.iter().any(|occluder| {
+                            sample_x >= occluder.left
+                                && sample_x <= occluder.right
+                                && sample_y >= occluder.top
+                                && sample_y <= occluder.bottom
+                        }) {
+                            exposed += 1;
+                        }
+                    }
+                }
+                (exposed, total)
+            };
+
+            let device_bounds = DeviceRect::from_bounds(bounds, scale_factor);
+            let (exposed, total) = count_exposed(device_bounds);
             assert!(
-                has_visible_pixel,
-                "{context}: visible cursor {clipped:?} (from {device_bounds:?}) covered by {occluder_rects:?}"
+                total > 0,
+                "{context}: cursor {device_bounds:?} outside visible bounds {visible_device:?}"
             );
+            let (target_exposed, target_total) =
+                count_exposed(DeviceRect::from_bounds(self.target, scale_factor));
+            if target_total > 0 && target_exposed * 2 >= target_total {
+                assert!(
+                    exposed * 2 >= total,
+                    "{context}: cursor {device_bounds:?} mostly hidden ({exposed}/{total} px exposed) behind {occluder_rects:?}"
+                );
+            } else {
+                assert!(
+                    exposed > 0,
+                    "{context}: visible cursor {device_bounds:?} covered by {occluder_rects:?}"
+                );
+            }
         }
     }
 
@@ -2594,27 +2634,145 @@ mod tests {
             .expect("should animate");
         bottom_clipped.assert_not_covered(first_frame, "bottom clipped frame 0");
 
-        // Diagonal move across a partial-width occluder exits horizontally without snapping Y.
-        let mut diagonal = NoTrailHarness::new(
-            (400.0, 300.0),
+        // Diagonal move across a partial-width occluder exits horizontally without snapping Y,
+        // including when the target's bottom edge extends past the occluder's bottom edge.
+        for (target_y, max_intermediate_y) in [(150.0_f32, 149.0_f32), (185.0, 180.0)] {
+            let mut diagonal = NoTrailHarness::new(
+                (400.0, 300.0),
+                23.0,
+                1.0,
+                logical_position(6, 6),
+                rectangle(50.0, 140.0, 8.0, 23.0),
+            );
+            diagonal.occluders = vec![rectangle(100.0, 100.0, 100.0, 100.0)];
+            diagonal
+                .move_to(
+                    logical_position(6, 30),
+                    rectangle(250.0, target_y, 8.0, 23.0),
+                    0,
+                )
+                .expect("should animate");
+            let next_frame = diagonal.tick(33).expect("should animate");
+            diagonal.assert_not_covered(next_frame, "diagonal partial occluder");
+            assert!(
+                next_frame.origin.y < px(max_intermediate_y),
+                "vertical axis should not snap to target y={target_y}, got {:?}",
+                next_frame.origin.y
+            );
+        }
+
+        // Diagonal move across a 1-row inline Near block escapes horizontally instead of staying
+        // >50% hidden while Y approaches the block's top edge asymptotically.
+        let mut inline_near = NoTrailHarness::new(
+            (800.0, 600.0),
             23.0,
             1.0,
-            logical_position(6, 6),
-            rectangle(50.0, 140.0, 8.0, 23.0),
+            logical_position(0, 45),
+            rectangle(380.0, 0.0, 2.0, 23.0),
         );
-        diagonal.occluders = vec![rectangle(100.0, 100.0, 100.0, 100.0)];
-        diagonal.move_to(
-            logical_position(6, 30),
-            rectangle(250.0, 150.0, 8.0, 23.0),
-            0,
+        inline_near.occluders = vec![rectangle(100.0, 23.0, 300.0, 23.0)];
+        inline_near
+            .move_to(logical_position(1, 10), rectangle(80.0, 23.0, 2.0, 23.0), 0)
+            .expect("should animate");
+        let mut saw_tick = false;
+        for step in 1..15 {
+            if let Some(frame) = inline_near.tick(16) {
+                saw_tick = true;
+                inline_near.assert_not_covered(frame, &format!("inline near step {step}"));
+            }
+        }
+        assert!(saw_tick);
+
+        // A block cursor protruding 1px past an occluder's right edge still exits vertically.
+        let mut partial_cross = NoTrailHarness::new(
+            (985.0, 600.0),
+            23.0,
+            1.0,
+            logical_position(0, 120),
+            rectangle(974.0, 46.0, 8.0, 23.0),
         );
-        let next_frame = diagonal.tick(33).expect("should animate");
-        diagonal.assert_not_covered(next_frame, "diagonal partial occluder");
-        assert!(
-            next_frame.origin.y < px(149.0),
-            "vertical axis should not snap to target y=150, got {:?}",
-            next_frame.origin.y
+        partial_cross.occluders = (0..8)
+            .map(|index| rectangle(4.0, (index * 3) as f32 * 23.0 + 4.0, 977.0, 38.0))
+            .collect();
+        for step in 1..8 {
+            let frame = partial_cross
+                .move_to(
+                    logical_position(step * 3 + 2, 120),
+                    rectangle(974.0, (step * 3 + 2) as f32 * 23.0, 8.0, 23.0),
+                    33,
+                )
+                .expect("should animate");
+            partial_cross.assert_not_covered(frame, &format!("partial cross step {step}"));
+        }
+
+        // Split coverage across two disjoint occluders separated by a small gap (4px header +
+        // custom block gap, or 8px gap between adjacent folded headers) exits past the gap.
+        let mut header_and_block = NoTrailHarness::new(
+            (800.0, 600.0),
+            23.0,
+            1.0,
+            logical_position(1, 0),
+            rectangle(50.0, 23.0, 2.0, 23.0),
         );
+        header_and_block.occluders = vec![
+            rectangle(4.0, 50.0, 792.0, 38.0),
+            rectangle(0.0, 92.0, 800.0, 115.0),
+        ];
+        header_and_block
+            .move_to(
+                logical_position(11, 0),
+                rectangle(50.0, 253.0, 2.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        let mut saw_tick = false;
+        for step in 1..15 {
+            if let Some(frame) = header_and_block.tick(30) {
+                saw_tick = true;
+                header_and_block
+                    .assert_not_covered(frame, &format!("header + block gap step {step}"));
+            }
+        }
+        assert!(saw_tick);
+
+        for scale in [1.0_f32, 1.25, 1.75, 2.0] {
+            let mut folded_gap = NoTrailHarness::new(
+                (1000.0, 120.0 * 23.0),
+                23.0,
+                scale,
+                logical_position(2, 0),
+                rectangle(50.0, 46.0, 2.0, 23.0),
+            );
+            let mut text_rows = Vec::new();
+            let mut row = 0_u32;
+            for _ in 0..10 {
+                folded_gap
+                    .occluders
+                    .push(rectangle(4.0, row as f32 * 23.0 + 4.0, 992.0, 38.0));
+                text_rows.push(row + 2);
+                for folded in 0..3 {
+                    let folded_row = row + 3 + folded * 2;
+                    folded_gap.occluders.push(rectangle(
+                        4.0,
+                        folded_row as f32 * 23.0 + 4.0,
+                        992.0,
+                        38.0,
+                    ));
+                }
+                row += 9;
+            }
+            for (step, &target_row) in text_rows.iter().enumerate().skip(1) {
+                let frame = folded_gap
+                    .move_to(
+                        logical_position(target_row, 0),
+                        rectangle(50.0, target_row as f32 * 23.0, 2.0, 23.0),
+                        33,
+                    )
+                    .expect("should animate");
+                folded_gap
+                    .assert_not_covered(frame, &format!("folded gap scale={scale} step={step}"));
+            }
+        }
 
         // Exiting a covering band moves the full cursor past the band in all 4 directions
         // when more than half of the moving cursor is covered, without moving at <= 50% coverage.
