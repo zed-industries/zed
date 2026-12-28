@@ -2995,6 +2995,10 @@ impl Terminal {
         })
     }
 
+    pub fn is_local_pty(&self) -> bool {
+        !self.is_remote_terminal && matches!(self.terminal_type, TerminalType::Pty { .. })
+    }
+
     pub fn working_directory(&self) -> Option<PathBuf> {
         if self.is_remote_terminal {
             // We can't yet reliably detect the working directory of a shell on the

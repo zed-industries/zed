@@ -788,14 +788,14 @@ pub fn init(cx: &mut App) {
                                 if let Some(terminal_id) = panel.active_terminal_id()
                                     && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
                                 {
-                                    // Resolve mentions against the cwd: live cwd, else spawn dir.
-                                    let working_directory = agent_terminal
-                                        .view
-                                        .read(cx)
-                                        .terminal()
-                                        .read(cx)
-                                        .working_directory()
-                                        .or_else(|| agent_terminal.working_directory.clone());
+                                    let terminal = agent_terminal.view.read(cx).terminal().read(cx);
+                                    // A local shell may have left the last known directory,
+                                    // so an unknown cwd there means using absolute paths.
+                                    let working_directory = if terminal.is_local_pty() {
+                                        terminal.working_directory()
+                                    } else {
+                                        agent_terminal.working_directory.clone()
+                                    };
                                     let text = format_selection_for_terminal(
                                         &selection,
                                         &panel.project,
@@ -9906,6 +9906,39 @@ mod tests {
         // Lines are 1-based and inclusive; the path is presented as
         // `<rel-path>:<start>-<end>`, with a trailing space.
         assert_eq!(pasted, "file.rs:2-3 ");
+
+        // A local shell with a known cwd still gets a relative path. Once that
+        // cwd becomes unreadable (say after `cd sub` inside a PTY wrapper), the
+        // spawn directory can't be trusted, so the path must be absolute.
+        for (process_cwd, expected) in [
+            (PathBuf::from("/project"), "file.rs:2-3 "),
+            (PathBuf::new(), "/project/file.rs:2-3 "),
+        ] {
+            terminal.update(&mut cx, |terminal, _| {
+                terminal.set_process_cwd_for_test(process_cwd);
+            });
+            workspace.update_in(&mut cx, |_, window, cx| {
+                window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+            });
+            cx.run_until_parked();
+            let pasted: String = terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .into_iter()
+                .map(|bytes| String::from_utf8(bytes).expect("pasted bytes should be valid UTF-8"))
+                .collect();
+            assert_eq!(pasted, expected);
+        }
+
+        // Restoring the thread still uses the last known directory.
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(
+                panel
+                    .terminals
+                    .get(&terminal_id)
+                    .and_then(|terminal| terminal.working_directory.as_deref()),
+                Some(Path::new("/project"))
+            );
+        });
     }
 
     async fn setup_panel(cx: &mut TestAppContext) -> (Entity<AgentPanel>, VisualTestContext) {
