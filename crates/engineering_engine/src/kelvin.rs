@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, ensure};
 use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde::Deserialize;
@@ -9,7 +9,7 @@ use util::command::new_command;
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
-    Recovery, SaveMode, SaveOutcome,
+    Recovery, SaveMode, SaveOutcome, mcp,
 };
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
@@ -44,21 +44,6 @@ struct Tool {
 #[serde(default, rename_all = "camelCase")]
 struct ToolAnnotations {
     read_only_hint: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ToolReply {
-    #[serde(default)]
-    content: Vec<ToolContent>,
-    #[serde(default)]
-    is_error: bool,
-}
-
-#[derive(Deserialize)]
-struct ToolContent {
-    #[serde(default)]
-    text: String,
 }
 
 #[derive(Deserialize)]
@@ -158,7 +143,7 @@ impl Kelvin {
         ensure!(!folder.exists(), "{} already exists.", folder.display());
         // Only this process may write outside a project, and it ends here.
         let connection = self.start(&["--level", "all"], executor)?;
-        Self::handshake(&connection).await?;
+        mcp::handshake(&connection).await?;
         let created = self
             .run(
                 &connection,
@@ -181,20 +166,6 @@ impl Kelvin {
         Connection::spawn(command, executor)
     }
 
-    async fn handshake(connection: &Connection) -> Result<()> {
-        connection
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": { "name": "zee", "version": env!("CARGO_PKG_VERSION") },
-                }),
-            )
-            .await?;
-        connection.notify("notifications/initialized", json!({}))
-    }
-
     async fn commands(connection: &Connection) -> Result<Vec<CommandDefinition>> {
         let mut commands = Vec::new();
         let mut cursor = None;
@@ -209,6 +180,7 @@ impl Kelvin {
                 name: tool.name.into(),
                 title: tool.title.into(),
                 description: tool.description.into(),
+                group: SharedString::default(),
                 arguments: tool.input_schema,
                 read_only: tool.annotations.read_only_hint,
             }));
@@ -239,7 +211,7 @@ impl EngineAdapter for Kelvin {
         project: &'a Path,
     ) -> BoxFuture<'a, Result<OpenedProject>> {
         async move {
-            Self::handshake(connection).await?;
+            mcp::handshake(connection).await?;
             self.run(connection, "open", json!({ "path": project }))
                 .await?;
             Ok(OpenedProject {
@@ -298,6 +270,7 @@ impl EngineAdapter for Kelvin {
                         problem => problem.to_string().into(),
                     })
                     .collect(),
+                ..DesignState::default()
             })
         }
         .boxed()
@@ -362,22 +335,18 @@ impl EngineAdapter for Kelvin {
         command: &str,
         arguments: Value,
     ) -> BoxFuture<'static, Result<String>> {
-        let reply = connection.request(
-            "tools/call",
-            json!({ "name": command, "arguments": arguments }),
-        );
+        let reply = mcp::call(connection.requests(), command, arguments);
+        async move { reply.await?.into_text() }.boxed()
+    }
+
+    fn scene<'a>(
+        &'a self,
+        connection: &'a Connection,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
         async move {
-            let reply: ToolReply = serde_json::from_str(reply.await?.get())?;
-            let text = reply
-                .content
-                .into_iter()
-                .next()
-                .map(|content| content.text)
-                .unwrap_or_default();
-            if reply.is_error {
-                return Err(anyhow!(text));
-            }
-            Ok(text)
+            let scene = self.run_raw(connection, "scene", arguments).await?;
+            Ok(scene.into_bytes())
         }
         .boxed()
     }

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+
+# Downloads the pinned SolidCraft release and checks it. Zee needs no patch, so
+# nothing is compiled. Does nothing when the release is already there.
+
+set -euo pipefail
+
+version=0.75.0
+checksum=372a757c1820ee5f25e62ba7edc26ddb6beaa82222386211b4da08a6ac3c3d0a
+name="solidcraft-cli-$version-macos-aarch64"
+
+root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
+output="$root/bin/solidcraft-cli-$version"
+
+if [[ "${1:-}" == "--path" ]]; then
+    echo "$output"
+    exit 0
+fi
+
+if [[ -x "$output" ]]; then
+    echo "SolidCraft is current: $output"
+    exit 0
+fi
+
+if [[ "$(uname -sm)" != "Darwin arm64" ]]; then
+    echo "error: only the release for Macs with Apple silicon is pinned." >&2
+    exit 1
+fi
+
+mkdir -p "$root/bin"
+download="$(mktemp -d)"
+trap 'rm -rf "$download"' EXIT
+curl --fail --location --silent --show-error --output "$download/$name.zip" \
+    "https://github.com/tangency-labs/solidcraft/releases/download/v$version/$name.zip"
+echo "$checksum  $download/$name.zip" | shasum -a 256 --check --quiet
+unzip -q "$download/$name.zip" "$name/solidcraft-cli" -d "$download"
+
+mv "$download/$name/solidcraft-cli" "$output.partial"
+mv "$output.partial" "$output"
+echo "Downloaded $output"

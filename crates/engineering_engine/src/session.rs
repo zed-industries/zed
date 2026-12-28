@@ -2,7 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use collections::HashMap;
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::{FutureExt as _, channel::oneshot, future::BoxFuture};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
     WeakEntity,
@@ -239,6 +239,74 @@ impl EngineSession {
         let command = command.to_owned();
         self.change(Reread::No, cx, move |adapter, connection, _| {
             adapter.run(connection, &command, arguments)
+        })
+    }
+
+    /// Reads what a canvas draws.
+    pub fn scene<T: Send + 'static>(
+        &self,
+        arguments: Value,
+        read: impl FnOnce(&[u8]) -> Result<T> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let (adapter, connection) = (self.adapter.clone(), self.connection());
+        cx.background_spawn(async move { read(&adapter.scene(&*connection?, arguments).await?) })
+    }
+
+    /// Reads what a canvas would draw after a command, without keeping it.
+    pub fn preview<T: Send + 'static>(
+        &self,
+        command: &str,
+        arguments: Value,
+        read: impl FnOnce(&[u8]) -> Result<T> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let command = command.to_owned();
+        let (adapter, connection) = (self.adapter.clone(), self.connection());
+        Self::finish_always(
+            async move {
+                let connection = connection?;
+                read(&adapter.preview(&connection, &command, arguments).await?)
+            },
+            cx,
+        )
+    }
+
+    /// Reads what a canvas draws after each step of the history.
+    pub fn history_scenes<T: Send + 'static>(
+        &self,
+        read: impl Fn(&[u8]) -> Result<T> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<T>>> {
+        let (adapter, connection) = (self.adapter.clone(), self.connection());
+        Self::finish_always(
+            async move {
+                let scenes = adapter.history_scenes(&*connection?).await?;
+                scenes.iter().map(|scene| read(scene)).collect()
+            },
+            cx,
+        )
+    }
+
+    /// Runs to the end even when the caller loses interest: an engine that
+    /// tries a change out has to take it back.
+    fn finish_always<T: Send + 'static>(
+        work: impl Future<Output = Result<T>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        let (sender, receiver) = oneshot::channel();
+        cx.background_spawn(async move {
+            if sender.send(work.await).is_err() {
+                log::trace!("nobody waits for this preview any more");
+            }
+        })
+        .detach();
+        cx.background_spawn(async move { receiver.await? })
+    }
+
+    pub fn roll_history(&self, position: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.change(Reread::No, cx, move |adapter, connection, _| {
+            adapter.roll_history(connection, position)
         })
     }
 

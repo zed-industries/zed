@@ -1,0 +1,492 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::SystemTime,
+};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use futures::{FutureExt as _, future::BoxFuture, lock::Mutex as TurnLock};
+use gpui::{BackgroundExecutor, SharedString};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use util::command::new_command;
+
+use crate::{
+    CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, History,
+    HistoryStep, OpenedProject, Recovery, SaveMode, SaveOutcome, connection::Requests, mcp,
+};
+
+const EXECUTABLE_VARIABLE: &str = "ZEE_SOLIDCRAFT";
+/// The tools that are not commands of the design, which `execute` runs.
+const TOOLS: [&str; 6] = [
+    "undo",
+    "redo",
+    "inspect_design",
+    "describe_command",
+    "list_commands",
+    "measure",
+];
+/// Marks the design that a preview or playback goes back to.
+const CHECKPOINT: &str = "zee";
+
+/// SolidCraft models solid parts. See `tooling/solidcraft` for the pinned
+/// release.
+pub struct SolidCraft {
+    executable: PathBuf,
+    /// The one design of a process, in a folder that it may write to.
+    design: PathBuf,
+    /// Holds the shapes on their way to a canvas.
+    exchange: OnceLock<TempDir>,
+    /// What the file was like when the engine last read or wrote it.
+    known_file: Mutex<Option<FileStamp>>,
+    /// Going back to a checkpoint would undo a change made in the meantime, so
+    /// only one request that takes several steps runs at a time.
+    turn: Arc<TurnLock<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FileStamp {
+    modified: SystemTime,
+    size: u64,
+}
+
+impl FileStamp {
+    fn of(file: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(file).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            size: metadata.len(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct Design {
+    revision: u64,
+    undo: usize,
+    redo: usize,
+    dirty: bool,
+    marker: usize,
+    timeline: Vec<Feature>,
+}
+
+#[derive(Deserialize)]
+struct Feature {
+    id: u64,
+    name: SharedString,
+    #[serde(rename = "type")]
+    kind: SharedString,
+    #[serde(default)]
+    suppressed: bool,
+    error: Option<SharedString>,
+}
+
+#[derive(Deserialize)]
+struct Command {
+    id: SharedString,
+    #[serde(default)]
+    label: SharedString,
+    #[serde(default)]
+    panel: SharedString,
+    #[serde(default)]
+    params: SharedString,
+    enabled: bool,
+    disabled_reason: Option<SharedString>,
+}
+
+#[derive(Deserialize)]
+struct Commands {
+    commands: Vec<Command>,
+}
+
+#[derive(Deserialize)]
+struct BatchReply {
+    ok: bool,
+    failed: Option<FailedStep>,
+}
+
+#[derive(Deserialize)]
+struct FailedStep {
+    error: String,
+}
+
+impl SolidCraft {
+    pub fn new(executable: PathBuf, design: PathBuf) -> Self {
+        Self {
+            executable,
+            design,
+            exchange: OnceLock::new(),
+            known_file: Mutex::default(),
+            turn: Arc::default(),
+        }
+    }
+
+    /// Uses the executable named by `ZEE_SOLIDCRAFT`, or else the installed one.
+    pub fn locate(design: PathBuf) -> Self {
+        let executable = match std::env::var_os(EXECUTABLE_VARIABLE) {
+            Some(executable) => executable.into(),
+            None => paths::data_dir().join("engines").join("solidcraft-cli"),
+        };
+        Self::new(executable, design)
+    }
+
+    /// Writes an empty design to the file of this adapter, which must not exist.
+    pub async fn create_design(&self, executor: &BackgroundExecutor) -> Result<()> {
+        ensure!(
+            !self.design.exists(),
+            "{} already exists.",
+            self.design.display()
+        );
+        let connection = self.connect(executor)?;
+        mcp::handshake(&connection).await?;
+        let name = self.design.file_stem().unwrap_or_default();
+        let name = name.to_string_lossy();
+        self.tool(&connection, "new_design", json!({ "name": name }))
+            .await?;
+        self.tool(&connection, "save", json!({ "path": self.design }))
+            .await?;
+        Ok(())
+    }
+
+    fn tool(
+        &self,
+        connection: &Connection,
+        tool: &str,
+        arguments: Value,
+    ) -> BoxFuture<'static, Result<String>> {
+        let reply = mcp::call(connection.requests(), tool, arguments);
+        async move { reply.await?.into_result() }.boxed()
+    }
+
+    fn exchange(&self) -> Result<&Path> {
+        if let Some(folder) = self.exchange.get() {
+            return Ok(folder.path());
+        }
+        let folder = tempfile::Builder::new().prefix("zee-shapes-").tempdir()?;
+        Ok(self.exchange.get_or_init(|| folder).path())
+    }
+
+    async fn list_commands(&self, connection: &Connection, fields: Value) -> Result<Vec<Command>> {
+        let arguments = json!({ "fields": fields, "limit": 100_000 });
+        let reply = self.tool(connection, "list_commands", arguments).await?;
+        Ok(serde_json::from_str::<Commands>(&reply)?.commands)
+    }
+
+    async fn design(&self, connection: &Connection) -> Result<Design> {
+        let arguments = json!({ "measure": false, "bodies": false, "sketches": false });
+        let reply = self.tool(connection, "inspect_design", arguments).await?;
+        Ok(serde_json::from_str(&reply)?)
+    }
+
+    async fn has_visible_body(&self, connection: &Connection) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Bodies {
+            bodies: Vec<Body>,
+        }
+        #[derive(Deserialize)]
+        struct Body {
+            visible: bool,
+        }
+        let arguments = json!({ "measure": false, "timeline": false, "sketches": false });
+        let reply = self.tool(connection, "inspect_design", arguments).await?;
+        let bodies = serde_json::from_str::<Bodies>(&reply)?.bodies;
+        Ok(bodies.iter().any(|body| body.visible))
+    }
+
+    /// Reads the visible bodies. The caller has the turn.
+    async fn visible_bodies(&self, connection: &Connection) -> Result<Vec<u8>> {
+        if !self.has_visible_body(connection).await? {
+            return Ok(Vec::new());
+        }
+        let file = self.exchange()?.join("scene.glb");
+        let parameters = json!({ "path": file, "overwrite": true, "visible_only": true });
+        self.execute(connection, "file.export", parameters).await?;
+        std::fs::read(&file).context("could not read the exported shapes")
+    }
+
+    fn execute(
+        &self,
+        connection: &Connection,
+        command: &str,
+        parameters: Value,
+    ) -> BoxFuture<'static, Result<String>> {
+        let reply = execute(connection.requests(), command, parameters);
+        async move { reply.await?.into_result() }.boxed()
+    }
+
+    /// Changes the design, reads from it, and puts it back with its history of
+    /// undo steps. The caller has the turn.
+    async fn visit<T>(
+        &self,
+        connection: &Connection,
+        visit: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let checkpoint = json!({ "name": CHECKPOINT });
+        self.tool(connection, "checkpoint", checkpoint).await?;
+        let visited = visit.await;
+        let restore = json!({ "name": CHECKPOINT, "keep": false });
+        self.tool(connection, "restore_checkpoint", restore)
+            .await
+            .context("could not go back to the design")?;
+        visited
+    }
+
+    fn note_file(&self) {
+        *self.known_file.lock() = FileStamp::of(&self.design);
+    }
+
+    async fn load(&self, connection: &Connection) -> Result<()> {
+        // Read first, so that a change during the loading shows afterwards.
+        let stamp = FileStamp::of(&self.design);
+        self.tool(connection, "open", json!({ "path": self.design }))
+            .await?;
+        *self.known_file.lock() = stamp;
+        Ok(())
+    }
+}
+
+impl EngineAdapter for SolidCraft {
+    fn name(&self) -> SharedString {
+        "SolidCraft".into()
+    }
+
+    fn connect(&self, executor: &BackgroundExecutor) -> Result<Connection> {
+        ensure!(
+            self.executable.is_file(),
+            "SolidCraft is not installed at {}. Get it with tooling/solidcraft/fetch.",
+            self.executable.display()
+        );
+        let folder = self.design.parent().context("the design has no folder")?;
+        let mut command = new_command(&self.executable);
+        // Without `--headless` it would join a SolidCraft window that is open.
+        command.args(["mcp", "--headless", "--all-tools", "--structured"]);
+        command.arg("--allow-path").arg(folder);
+        command.arg("--allow-path").arg(self.exchange()?);
+        Connection::spawn(command, executor)
+    }
+
+    fn open<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _project: &'a Path,
+    ) -> BoxFuture<'a, Result<OpenedProject>> {
+        async move {
+            mcp::handshake(connection).await?;
+            self.load(connection).await?;
+            let fields = json!(["id", "label", "panel", "params", "enabled"]);
+            let commands = self.list_commands(connection, fields).await?;
+            Ok(OpenedProject {
+                commands: commands
+                    .into_iter()
+                    .map(|command| CommandDefinition {
+                        name: command.id,
+                        title: command.label,
+                        description: command.params,
+                        group: command.panel,
+                        // `describe_command` has the schema of one command.
+                        // All of them together are too large to load ahead.
+                        arguments: Value::Null,
+                        read_only: false,
+                    })
+                    .collect(),
+                state: self.state(connection).await?,
+            })
+        }
+        .boxed()
+    }
+
+    fn state<'a>(&'a self, connection: &'a Connection) -> BoxFuture<'a, Result<DesignState>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            let design = self.design(connection).await?;
+            let fields = json!(["id", "enabled", "disabled_reason"]);
+            let commands = self.list_commands(connection, fields).await?;
+            let file = self.design.file_name().unwrap_or_default();
+            let file = SharedString::new(file.to_string_lossy());
+            let is_changed_on_disk = *self.known_file.lock() != FileStamp::of(&self.design);
+            Ok(DesignState {
+                revision: design.revision,
+                undo_depth: design.undo,
+                redo_depth: design.redo,
+                changed_on_disk: is_changed_on_disk
+                    .then(|| file.clone())
+                    .into_iter()
+                    .collect(),
+                documents: vec![DesignDocument {
+                    path: file,
+                    kind: "part".into(),
+                    item_count: design.timeline.len(),
+                    is_modified: design.dirty,
+                    pages: Vec::new(),
+                }],
+                unavailable: commands
+                    .into_iter()
+                    .filter(|command| !command.enabled)
+                    .map(|command| (command.id, command.disabled_reason.unwrap_or_default()))
+                    .collect(),
+                history: Some(History {
+                    position: design.marker,
+                    steps: design
+                        .timeline
+                        .into_iter()
+                        .map(|feature| HistoryStep {
+                            id: feature.id.to_string().into(),
+                            name: feature.name,
+                            kind: feature.kind,
+                            is_suppressed: feature.suppressed,
+                            problem: feature.error,
+                        })
+                        .collect(),
+                }),
+                ..DesignState::default()
+            })
+        }
+        .boxed()
+    }
+
+    fn reopen<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _project: &'a Path,
+        discard_changes: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            if !discard_changes {
+                let design = self.design(connection).await?;
+                ensure!(!design.dirty, "The design has unsaved changes.");
+            }
+            self.load(connection).await
+        }
+        .boxed()
+    }
+
+    fn save<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _mode: SaveMode,
+    ) -> BoxFuture<'a, Result<SaveOutcome>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            // It refuses by itself to replace a file that something else changed.
+            self.tool(connection, "save", json!({})).await?;
+            self.note_file();
+            Ok(SaveOutcome::default())
+        }
+        .boxed()
+    }
+
+    fn recover<'a>(
+        &'a self,
+        _connection: &'a Connection,
+        _recovery: Recovery,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move { bail!("SolidCraft keeps no recovery copies without its window") }.boxed()
+    }
+
+    fn scene<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            self.visible_bodies(connection).await
+        }
+        .boxed()
+    }
+
+    fn preview<'a>(
+        &'a self,
+        connection: &'a Connection,
+        command: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            self.visit(connection, async {
+                self.execute(connection, command, arguments).await?;
+                self.visible_bodies(connection).await
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn history_scenes<'a>(
+        &'a self,
+        connection: &'a Connection,
+    ) -> BoxFuture<'a, Result<Vec<Vec<u8>>>> {
+        async move {
+            let _turn = self.turn.lock().await;
+            let steps = self.design(connection).await?.timeline.len();
+            self.visit(connection, async {
+                let mut scenes = Vec::with_capacity(steps + 1);
+                for position in 0..=steps {
+                    let to = json!({ "position": position });
+                    self.execute(connection, "timeline.rollback", to).await?;
+                    scenes.push(self.visible_bodies(connection).await?);
+                }
+                Ok(scenes)
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn roll_history<'a>(
+        &'a self,
+        connection: &'a Connection,
+        position: usize,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            let to = json!({ "position": position });
+            self.run_raw(connection, "timeline.rollback", to).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    /// `batch` takes commands that become one undo step or fail together.
+    fn run_raw(
+        &self,
+        connection: &Connection,
+        command: &str,
+        arguments: Value,
+    ) -> BoxFuture<'static, Result<String>> {
+        let turn = self.turn.clone();
+        let requests = connection.requests().clone();
+        let command = command.to_owned();
+        async move {
+            // A request is under way as soon as it is made, so not before.
+            let _turn = turn.lock().await;
+            let is_batch = command == "batch";
+            let reply = if is_batch || TOOLS.contains(&command.as_str()) {
+                mcp::call(&requests, &command, arguments)
+            } else {
+                execute(&requests, &command, arguments)
+            };
+            let reply = reply.await?.into_result()?;
+            if is_batch {
+                let batch: BatchReply = serde_json::from_str(&reply)?;
+                if !batch.ok {
+                    let error = batch.failed.map(|failed| failed.error);
+                    return Err(anyhow!(error.unwrap_or_else(|| "nothing was run".into())));
+                }
+            }
+            Ok(reply)
+        }
+        .boxed()
+    }
+}
+
+fn execute(
+    requests: &Requests,
+    command: &str,
+    parameters: Value,
+) -> BoxFuture<'static, Result<mcp::ToolReply>> {
+    let arguments = json!({ "command": command, "params": parameters });
+    mcp::call(requests, "execute", arguments)
+}

@@ -82,6 +82,7 @@ impl EngineAdapter for FakeEngine {
                     name: "edit".into(),
                     title: "Edit".into(),
                     description: "Raises the revision.".into(),
+                    group: SharedString::default(),
                     arguments: json!({ "type": "object" }),
                     read_only: false,
                 }],
@@ -121,6 +122,10 @@ impl EngineAdapter for FakeEngine {
 
     fn recover<'a>(&'a self, _: &'a Connection, _: Recovery) -> BoxFuture<'a, Result<()>> {
         futures::future::ready(Ok(())).boxed()
+    }
+
+    fn scene<'a>(&'a self, _: &'a Connection, _: Value) -> BoxFuture<'a, Result<Vec<u8>>> {
+        futures::future::ready(Ok(Vec::new())).boxed()
     }
 
     fn run_raw(

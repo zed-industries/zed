@@ -27,10 +27,10 @@ parking_lot.workspace = true
 paths.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+tempfile.workspace = true
 util.workspace = true
 
 [dev-dependencies]
 async-pipe.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 smol.workspace = true
-tempfile.workspace = true

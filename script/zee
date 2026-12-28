@@ -27,10 +27,13 @@ build() {
     cargo build --locked -p zed --bin zed "${features[@]}"
 }
 
-use_kelvin() {
+use_engines() {
     tooling/kelvin/build
     ZEE_KELVIN="${ZEE_KELVIN:-$(tooling/kelvin/build --path)}"
     export ZEE_KELVIN
+    tooling/solidcraft/fetch
+    ZEE_SOLIDCRAFT="${ZEE_SOLIDCRAFT:-$(tooling/solidcraft/fetch --path)}"
+    export ZEE_SOLIDCRAFT
 }
 
 command="${1:-}"
@@ -43,11 +46,11 @@ case "$command" in
         ;;
     run)
         build
-        use_kelvin
+        use_engines
         exec ./target/debug/zed --user-data-dir target/zee-profile "$@"
         ;;
     test)
-        use_kelvin
+        use_engines
         # The shader feature only applies when a selected package depends on
         # gpui_platform. This one is small and has no tests of its own.
         cargo test --locked -p fs_benchmarks "${features[@]}" "$@"

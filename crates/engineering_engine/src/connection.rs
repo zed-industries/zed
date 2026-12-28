@@ -27,11 +27,18 @@ type Reply = oneshot::Sender<Result<Box<RawValue>>>;
 /// writes to it. An engine returns whole designs, and a person needs to know
 /// right away when it stops.
 pub struct Connection {
-    outgoing: async_channel::Sender<String>,
-    pending: Arc<Mutex<Option<HashMap<u64, Reply>>>>,
-    next_id: AtomicU64,
+    requests: Requests,
     stopped: Mutex<Option<oneshot::Receiver<String>>>,
     process_id: Option<u32>,
+}
+
+/// Sends requests to an engine, also from work that outlives a borrow of its
+/// [`Connection`].
+#[derive(Clone)]
+pub struct Requests {
+    outgoing: async_channel::Sender<String>,
+    pending: Arc<Mutex<Option<HashMap<u64, Reply>>>>,
+    next_id: Arc<AtomicU64>,
 }
 
 #[derive(Serialize)]
@@ -151,9 +158,11 @@ impl Connection {
             .detach();
 
         Self {
-            outgoing,
-            pending,
-            next_id: AtomicU64::new(1),
+            requests: Requests {
+                outgoing,
+                pending,
+                next_id: Arc::new(AtomicU64::new(1)),
+            },
             stopped: Mutex::new(Some(stopped)),
             process_id: None,
         }
@@ -165,10 +174,25 @@ impl Connection {
         self.stopped.lock().take()
     }
 
-    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.send(None, method, params)
+    pub fn requests(&self) -> &Requests {
+        &self.requests
     }
 
+    pub fn notify(&self, method: &str, params: Value) -> Result<()> {
+        self.requests.send(None, method, params)
+    }
+
+    /// See [`Requests::request`].
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<Box<RawValue>>> + Send + 'static {
+        self.requests.request(method, params)
+    }
+}
+
+impl Requests {
     /// Sends a request. The request is queued before this returns, so requests
     /// reach the engine in the order of the calls.
     pub fn request(

@@ -4,11 +4,13 @@ mod connection;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod kelvin;
+mod mcp;
 mod session;
+pub mod solidcraft;
 
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde_json::Value;
@@ -17,6 +19,10 @@ pub use connection::Connection;
 pub use session::{EngineSession, EngineStatus, SessionEvent};
 
 /// Connects one engine to the shared interface.
+///
+/// The commands `undo` and `redo` take no arguments and work with every engine.
+/// What an engine lacks keeps its default here, and the interface leaves out the
+/// controls for it.
 pub trait EngineAdapter: Send + Sync + 'static {
     fn name(&self) -> SharedString;
 
@@ -54,6 +60,45 @@ pub trait EngineAdapter: Send + Sync + 'static {
         connection: &'a Connection,
         recovery: Recovery,
     ) -> BoxFuture<'a, Result<()>>;
+
+    /// What a canvas draws, in a format that the canvas of this engine reads.
+    /// It is empty when there is nothing to draw.
+    fn scene<'a>(
+        &'a self,
+        connection: &'a Connection,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>>;
+
+    /// The scene as it would be after a command, which is not kept.
+    fn preview<'a>(
+        &'a self,
+        _connection: &'a Connection,
+        _command: &'a str,
+        _arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        let name = self.name();
+        async move { bail!("{name} has no previews") }.boxed()
+    }
+
+    /// The scene after each step of the history, from an empty design to all
+    /// steps. The design stays as it is.
+    fn history_scenes<'a>(
+        &'a self,
+        _connection: &'a Connection,
+    ) -> BoxFuture<'a, Result<Vec<Vec<u8>>>> {
+        let name = self.name();
+        async move { bail!("{name} has no history to play") }.boxed()
+    }
+
+    /// Keeps only the first steps of the history active.
+    fn roll_history<'a>(
+        &'a self,
+        _connection: &'a Connection,
+        _position: usize,
+    ) -> BoxFuture<'a, Result<()>> {
+        let name = self.name();
+        async move { bail!("{name} has no history to roll back") }.boxed()
+    }
 
     /// Runs a command and returns its reply as the engine wrote it. Large
     /// replies are parsed straight into their own type from this.
@@ -110,6 +155,8 @@ pub struct CommandDefinition {
     pub name: SharedString,
     pub title: SharedString,
     pub description: SharedString,
+    /// The toolbar group of the engine, or nothing when it names none.
+    pub group: SharedString,
     pub arguments: Value,
     pub read_only: bool,
 }
@@ -126,6 +173,27 @@ pub struct DesignState {
     pub changed_on_disk: Vec<SharedString>,
     /// Files with unsaved work that an earlier session left.
     pub recoverable: Vec<SharedString>,
+    /// Commands that cannot run now, each with the reason. Engines that do not
+    /// tell leave this empty.
+    pub unavailable: BTreeMap<SharedString, SharedString>,
+    /// The steps that built the design, for engines that keep them.
+    pub history: Option<History>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct History {
+    pub steps: Vec<HistoryStep>,
+    /// How many steps are active. Those after them are rolled back.
+    pub position: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryStep {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub kind: SharedString,
+    pub is_suppressed: bool,
+    pub problem: Option<SharedString>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
