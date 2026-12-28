@@ -47,13 +47,13 @@ impl ImageView {
         let gpui_image_data = RenderImage::new(vec![image::Frame::new(data)]);
 
         let format = match format {
-            image::ImageFormat::Png => ImageFormat::Png,
-            image::ImageFormat::Jpeg => ImageFormat::Jpeg,
-            image::ImageFormat::Gif => ImageFormat::Gif,
-            image::ImageFormat::WebP => ImageFormat::Webp,
-            image::ImageFormat::Tiff => ImageFormat::Tiff,
-            image::ImageFormat::Bmp => ImageFormat::Bmp,
-            image::ImageFormat::Ico => ImageFormat::Ico,
+            image::ImageFormat::Png => ImageFormat::PNG,
+            image::ImageFormat::Jpeg => ImageFormat::JPEG,
+            image::ImageFormat::Gif => ImageFormat::GIF,
+            image::ImageFormat::WebP => ImageFormat::WEBP,
+            image::ImageFormat::Tiff => ImageFormat::TIFF,
+            image::ImageFormat::Bmp => ImageFormat::BMP,
+            image::ImageFormat::Ico => ImageFormat::ICO,
             format => {
                 anyhow::bail!("unsupported image format {format:?}");
             }

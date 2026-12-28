@@ -36,3 +36,7 @@ tokio = { workspace = true, features = ["fs", "macros", "parking_lot", "process"
 toml.workspace = true
 tree-sitter = { workspace = true, features = ["wasm"] }
 wasmtime.workspace = true
+
+[dev-dependencies]
+fs = { workspace = true, features = ["test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

@@ -308,7 +308,6 @@ mod conflict_set_tests {
 
     #[gpui::test]
     async fn test_conflict_updates(executor: BackgroundExecutor, cx: &mut TestAppContext) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -408,7 +407,6 @@ mod conflict_set_tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -509,7 +507,6 @@ mod conflict_set_tests {
         executor: BackgroundExecutor,
         cx: &mut TestAppContext,
     ) {
-        zlog::init_test();
         cx.update(|cx| {
             settings::init(cx);
         });
@@ -1115,8 +1112,6 @@ mod git_traversal {
     }
 
     fn init_test(cx: &mut gpui::TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1234,8 +1229,6 @@ mod git_worktrees {
     use util::{path, paths::PathStyle};
 
     fn init_test(cx: &mut gpui::TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1622,8 +1615,6 @@ mod trust_tests {
     use crate::Project;
 
     fn init_test(cx: &mut TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2731,8 +2722,6 @@ mod repository_activation_tests {
     }
 
     fn init_test(cx: &mut TestAppContext) {
-        zlog::init_test();
-
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);

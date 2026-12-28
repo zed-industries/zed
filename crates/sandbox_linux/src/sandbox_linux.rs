@@ -22,7 +22,6 @@
 
 #![cfg(target_os = "linux")]
 
-mod broker;
 mod dns;
 mod helper;
 mod net;
@@ -30,9 +29,9 @@ mod policy;
 mod process;
 mod protocol;
 mod resolve;
-mod seccomp;
 mod supervisor;
 mod sys;
+mod syscall_classifier;
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
@@ -239,7 +238,7 @@ pub fn run_supervisor() -> ! {
 }
 
 /// Owns the supervisor process. Dropping it stops the supervisor; commands
-/// still running then fail every trapped syscall with `ENOSYS`.
+/// still running then fail every supervised syscall with `ENOSYS`.
 pub struct SandboxContext {
     inner: Arc<ContextInner>,
 }
@@ -264,11 +263,22 @@ impl SandboxContext {
 
     /// Start a supervisor using `executable`, which must call
     /// [`run_hidden_entrypoint_if_invoked`].
+    ///
+    /// Refuses to run as root: the sandbox enforces its policy on the
+    /// command, but the supervisor that enforces it would act with root's
+    /// unrestricted reach, so the policy would be the only boundary left.
     #[allow(
         clippy::disallowed_methods,
         reason = "PoC: blocking spawn; callers must stay off the UI thread"
     )]
     pub fn with_executable(executable: PathBuf) -> Result<Self> {
+        // SAFETY: geteuid cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            bail!(
+                "the Linux sandbox refuses to run as root: it would enforce its policy \
+                 with processes that keep root's unrestricted reach"
+            );
+        }
         let (ours, theirs) = seqpacket_pair()?;
         let mut command = Command::new(&executable);
         command
@@ -452,8 +462,11 @@ impl Drop for ContextInner {
 ///
 /// Each sandbox has a private temporary directory, passed to commands as
 /// `TMPDIR` and usable (read, write, connect) regardless of the policy.
-/// Device files commands commonly need (`/dev/null`, terminals, ...) are readable and writable
-/// unless the policy says otherwise.
+/// Device files commands commonly need (`/dev/null`, `/dev/ptmx`, ...) are
+/// readable and writable unless the policy says otherwise. So is the
+/// terminal a command was given on standard input, and the ptys it creates
+/// through `/dev/ptmx`; every other terminal stays behind the policy, which
+/// grants none.
 pub struct Sandbox {
     context: Arc<ContextInner>,
     id: SandboxId,
@@ -462,8 +475,11 @@ pub struct Sandbox {
     created: bool,
 }
 
-/// Device files a sandbox may use unless its policy overrides them.
-const DEFAULT_DEVICES: [&str; 8] = [
+/// Device files a sandbox may use unless its policy overrides them. Terminals
+/// are granted per execution instead of by path: the one the command was
+/// given, and the ptys it creates through `/dev/ptmx`, are always usable, and
+/// no other terminal is.
+const DEFAULT_DEVICES: [&str; 7] = [
     "/dev/null",
     "/dev/zero",
     "/dev/full",
@@ -471,7 +487,6 @@ const DEFAULT_DEVICES: [&str; 8] = [
     "/dev/urandom",
     "/dev/tty",
     "/dev/ptmx",
-    "/dev/pts",
 ];
 
 impl Sandbox {

@@ -23,17 +23,18 @@ struct ResolvedDiffHunks {
 }
 
 pub trait DiffHunkRenderer {
+    /// Returns the buttons for a hunk, or `None` to show no controls. The editor
+    /// draws the container around them, since it decides where they go.
     fn render_hunk_controls(
         &self,
         row: u32,
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement;
+    ) -> Option<AnyElement>;
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, _cx: &App) -> bool {
         !status.has_secondary_hunk()
@@ -49,21 +50,11 @@ impl DiffHunkRenderer for DefaultDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        render_diff_hunk_controls(
-            row,
-            status,
-            hunk_range,
-            is_created_file,
-            line_height,
-            editor,
-            window,
-            cx,
-        )
+    ) -> Option<AnyElement> {
+        render_diff_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
     }
 }
 
@@ -76,12 +67,11 @@ impl DiffHunkRenderer for HiddenDiffHunkRenderer {
         _status: &DiffHunkStatus,
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
-        _line_height: Pixels,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
-    ) -> AnyElement {
-        gpui::Empty.into_any_element()
+    ) -> Option<AnyElement> {
+        None
     }
 }
 
@@ -94,12 +84,11 @@ impl DiffHunkRenderer for HiddenUnstagedDiffHunkRenderer {
         _status: &DiffHunkStatus,
         _hunk_range: Range<Anchor>,
         _is_created_file: bool,
-        _line_height: Pixels,
         _editor: &Entity<Editor>,
         _window: &mut Window,
         _cx: &mut App,
-    ) -> AnyElement {
-        gpui::Empty.into_any_element()
+    ) -> Option<AnyElement> {
+        None
     }
 
     fn render_hunk_as_staged(&self, _status: &DiffHunkStatus, _cx: &App) -> bool {
@@ -120,6 +109,26 @@ pub(super) enum DisplayDiffHunk {
         status: DiffHunkStatus,
         word_diffs: Vec<Range<MultiBufferOffset>>,
     },
+}
+
+impl DisplayDiffHunk {
+    pub(super) fn start_row(&self) -> DisplayRow {
+        match self {
+            Self::Folded { display_row } => *display_row,
+            Self::Unfolded {
+                display_row_range, ..
+            } => display_row_range.start,
+        }
+    }
+
+    pub(super) fn end_row(&self) -> DisplayRow {
+        match self {
+            Self::Folded { display_row } => display_row.next_row(),
+            Self::Unfolded {
+                display_row_range, ..
+            } => display_row_range.end,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -3018,11 +3027,10 @@ pub fn render_diff_hunk_controls(
     status: &DiffHunkStatus,
     hunk_range: Range<Anchor>,
     is_created_file: bool,
-    line_height: Pixels,
     editor: &Entity<Editor>,
     _window: &mut Window,
     cx: &mut App,
-) -> AnyElement {
+) -> Option<AnyElement> {
     let operations = hunk_range
         .start
         .buffer_id()
@@ -3047,26 +3055,15 @@ pub fn render_diff_hunk_controls(
     let show_hunk_navigation = !editor.read(cx).buffer().read(cx).all_diff_hunks_expanded();
 
     if !show_stage_or_unstage && !show_restore && !show_hunk_navigation {
-        return gpui::Empty.into_any_element();
+        return None;
     }
 
-    h_flex()
-        .h(line_height)
-        .mr_1()
-        .gap_1()
-        .px_0p5()
-        .pb_1()
-        .border_x_1()
-        .border_b_1()
-        .border_color(cx.theme().colors().border_variant)
-        .rounded_b_lg()
-        .bg(cx.theme().colors().editor_background)
-        .gap_1()
-        .block_mouse_except_scroll()
-        .shadow_md()
+    let controls = h_flex()
+        .gap_0p5()
         .when(show_stage_or_unstage, |el| {
             el.child(if status.has_secondary_hunk() {
                 Button::new(("stage", row as u64), "Stage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
@@ -3094,6 +3091,7 @@ pub fn render_diff_hunk_controls(
                     })
             } else {
                 Button::new(("unstage", row as u64), "Unstage")
+                    .size(ButtonSize::Compact)
                     .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
@@ -3124,6 +3122,7 @@ pub fn render_diff_hunk_controls(
         .when(show_restore, |el| {
             el.child(
                 Button::new(("restore", row as u64), "Restore")
+                    .size(ButtonSize::Compact)
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {
@@ -3151,6 +3150,7 @@ pub fn render_diff_hunk_controls(
         .when(show_hunk_navigation, |el| {
             el.child(
                 IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
+                    .size(ButtonSize::Compact)
                     .shape(IconButtonShape::Square)
                     .icon_size(IconSize::Small)
                     // .disabled(!has_multiple_hunks)
@@ -3181,6 +3181,7 @@ pub fn render_diff_hunk_controls(
             )
             .child(
                 IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
+                    .size(ButtonSize::Compact)
                     .shape(IconButtonShape::Square)
                     .icon_size(IconSize::Small)
                     // .disabled(!has_multiple_hunks)
@@ -3215,7 +3216,8 @@ pub fn render_diff_hunk_controls(
                     }),
             )
         })
-        .into_any_element()
+        .into_any_element();
+    Some(controls)
 }
 
 impl Editor {

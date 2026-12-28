@@ -7,7 +7,7 @@ use gpui::{App, Entity, SharedString, Task};
 use language::{OffsetRangeExt, ParseStatus, Point};
 use project::{
     Project, ProjectPath, SearchResults, WorktreeSettings,
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub const fn default_context_lines() -> u32 {
 ///
 /// - Prefer this tool to path search when searching for symbols in the project, because you won't need to guess what path it's in.
 /// - Supports full regex syntax (eg. "log.*Error", "function\\s+\\w+", etc.)
-/// - Pass an `include_pattern` if you know how to narrow your search on the files system
+/// - Use `include_pattern` to narrow the search. Below each project root, `grep` skips paths that Zed's latest scan identified as symlinks, even if they match the pattern.
 /// - Never use this tool to search for paths. Only search file contents with this tool.
 /// - Use this tool when you need to find files containing specific patterns
 /// - Results are paginated with 20 matches per page. Use the optional 'offset' parameter to request subsequent pages.
@@ -44,7 +44,8 @@ pub struct GrepToolInput {
     pub regex: String,
     /// A glob pattern for the paths of files to include in the search.
     /// Supports standard glob patterns like "**/*.rs" or "frontend/src/**/*.ts".
-    /// If omitted, all files in the project will be searched.
+    /// If omitted, the search spans all project roots.
+    /// To search a symlink target in the project, use its original path.
     ///
     /// The glob pattern is matched against the full path including the project root directory.
     ///
@@ -181,7 +182,7 @@ impl AgentTool for GrepTool {
                     include_matcher,
                     exclude_matcher,
                     true, // Always match file include pattern against *full project paths* that start with a project root.
-                    None,
+                    SearchScope::Project { skip_symlinks: true },
                 )
                 .map_err(|error| error.to_string())?;
 
@@ -202,6 +203,7 @@ impl AgentTool for GrepTool {
             let mut skips_remaining = input.offset;
             let mut matches_found = 0;
             let mut has_more_matches = false;
+            let mut limit_reached = false;
 
             'outer: loop {
                 let search_result = futures::select! {
@@ -214,7 +216,7 @@ impl AgentTool for GrepTool {
                 let (buffer, ranges) = match search_result {
                     Some(SearchResult::Buffer { buffer, ranges }) => (buffer, ranges),
                     Some(SearchResult::LimitReached) => {
-                        has_more_matches = true;
+                        limit_reached = true;
                         break;
                     }
                     Some(SearchResult::WaitingForScan | SearchResult::Searching) => continue,
@@ -394,7 +396,11 @@ impl AgentTool for GrepTool {
                 );
             }
 
-            if matches_found == 0 {
+            if limit_reached {
+                Ok(format!(
+                    "Found {matches_found} matches, but the search limit was reached and later matches may be missing. Use a narrower regex or include_pattern to find them:\n{output}"
+                ))
+            } else if matches_found == 0 {
                 Ok("No matches found".into())
             } else if has_more_matches {
                 Ok(format!(
@@ -1147,6 +1153,37 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_grep_reports_truncated_search(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.executor().allow_parking();
+
+        let fs = FakeFs::new(cx.executor());
+        let text = "x".repeat(10_001) + &"\n".repeat(6) + "TAIL x";
+        fs.insert_tree(path!("/root"), json!({ "file.txt": text }))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+
+        for (offset, expected_matches) in [(0, 1), (10_001, 0)] {
+            let input = GrepToolInput {
+                regex: "x".to_string(),
+                include_pattern: None,
+                offset,
+                case_sensitive: false,
+                max_ancestor_lines: default_max_ancestor_lines(),
+                context_lines: default_context_lines(),
+            };
+            let result = run_grep_tool(input, project.clone(), cx).await;
+            assert!(
+                result.starts_with(&format!(
+                    "Found {expected_matches} matches, but the search limit was reached"
+                )),
+                "offset {offset}: {}",
+                result.lines().next().unwrap_or_default()
+            );
+        }
+    }
+
     async fn run_grep_tool(
         input: GrepToolInput,
         project: Entity<Project>,
@@ -1178,6 +1215,143 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    async fn setup_symlink_test(cx: &mut TestAppContext) -> Arc<GrepTool> {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.scan_symlinks =
+                    Some(settings::ScanSymlinksSetting::Always);
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "shared": {
+                    "other.txt": "local needle in another worktree"
+                },
+                "project": { "docs": { "guide.txt": "local needle" } },
+                "outside.txt": "needle\n".repeat(project::Search::MAX_SEARCH_RESULT_RANGES + 1)
+            }),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/project/internal.txt"), "docs/guide.txt".into())
+            .await;
+        fs.insert_symlink(path!("/root/project/docs-link"), "docs".into())
+            .await;
+        fs.insert_symlink(path!("/root/project/shared-link"), "../shared".into())
+            .await;
+        fs.insert_symlink(
+            path!("/root/project/cross.txt"),
+            "../shared/other.txt".into(),
+        )
+        .await;
+        fs.insert_symlink(path!("/root/project/external.txt"), "../outside.txt".into())
+            .await;
+
+        let project = Project::test(
+            fs,
+            [
+                path!("/root/shared").as_ref(),
+                path!("/root/project").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        cx.run_until_parked();
+        Arc::new(GrepTool::new(project))
+    }
+
+    #[gpui::test]
+    async fn test_grep_searches_unsaved_edits_except_through_symlinks(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        let mut buffers = Vec::new();
+        for path in [
+            path!("/root/project/docs/guide.txt"),
+            path!("/root/project/docs/new.txt"),
+            path!("/root/project/docs-link/draft.txt"),
+        ] {
+            let buffer = tool
+                .project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .expect("open file");
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "edited")], None, cx);
+            });
+            buffers.push(buffer);
+        }
+
+        let input = ToolInput::ready(json!({ "regex": "edited" }));
+        let result = cx
+            .update(|cx| tool.run(input, ToolCallEventStream::test().0, cx))
+            .await
+            .expect("search unsaved edits");
+        assert_eq!(
+            extract_paths_from_results(&result),
+            [
+                path!("project/docs/guide.txt"),
+                path!("project/docs/new.txt")
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_grep_include_pattern_skips_symlinks(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        for pattern in [
+            "project/missing.txt",
+            "project/internal.txt",
+            "project/docs-link/**",
+            "project/shared-link/**",
+            "project/cross.txt",
+            "project/external.txt",
+        ] {
+            let (stream, mut events) = ToolCallEventStream::test();
+            let input = ToolInput::ready(json!({
+                "regex": "needle",
+                "include_pattern": pattern
+            }));
+            let task = cx.update(|cx| tool.clone().run(input, stream, cx));
+
+            assert!(
+                events.next().await.is_none(),
+                "unexpected event for {pattern}"
+            );
+            assert_eq!(task.await, Ok("No matches found".to_string()), "{pattern}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_grep_symlinks_do_not_consume_search_limits(cx: &mut TestAppContext) {
+        let tool = setup_symlink_test(cx).await;
+        for offset in [0, 1] {
+            let search = |regex: &str| {
+                ToolInput::ready(json!({
+                    "regex": regex,
+                    "offset": offset,
+                }))
+            };
+            // Only "needle" also matches the external file, which exceeds the search limit.
+            let (stream, mut events) = ToolCallEventStream::test();
+            let expected = cx
+                .update(|cx| tool.clone().run(search("local"), stream, cx))
+                .await
+                .expect("local search");
+            let expected_update = events.expect_update_fields().await;
+            assert!(expected.starts_with(&format!("Found {} matches:", 2 - offset)));
+
+            let (stream, mut events) = ToolCallEventStream::test();
+            let output = cx
+                .update(|cx| tool.clone().run(search("needle"), stream, cx))
+                .await
+                .expect("project search");
+            assert_eq!(output, expected);
+            assert_eq!(events.expect_update_fields().await, expected_update);
+            assert!(events.next().await.is_none());
+        }
     }
 
     #[gpui::test]

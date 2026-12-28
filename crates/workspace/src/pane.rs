@@ -3103,13 +3103,8 @@ impl Pane {
             .flatten();
 
         let total_items = self.items.len();
-        let has_multibuffer_items = self
-            .items
-            .iter()
-            .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
         let has_items_to_left = ix > 0;
         let has_items_to_right = ix < total_items - 1;
-        let has_clean_items = self.items.iter().any(|item| !item.is_dirty(cx));
         let is_pinned = self.is_tab_pinned(ix);
 
         let pane = cx.entity().downgrade();
@@ -3149,6 +3144,11 @@ impl Pane {
                         close_pinned: false,
                     };
                     if let Some(pane) = pane.upgrade() {
+                        let items = &pane.read(cx).items;
+                        let has_multibuffer_items = items
+                            .iter()
+                            .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
+                        let has_clean_items = items.iter().any(|item| !item.is_dirty(cx));
                         menu = menu
                             .entry(
                                 "Close",
@@ -4063,6 +4063,14 @@ impl Pane {
                         .read(cx)
                         .path_for_entry(project_entry_id, cx)
                     {
+                        let is_directory = workspace
+                            .project()
+                            .read(cx)
+                            .entry_for_path(&project_path, cx)
+                            .is_some_and(|entry| entry.is_dir());
+                        if is_directory {
+                            return;
+                        }
                         let load_path_task = workspace.load_path(project_path.clone(), window, cx);
                         cx.spawn_in(window, async move |workspace, mut cx| {
                             if let Some((project_entry_id, build_item)) = load_path_task
@@ -9958,6 +9966,52 @@ mod tests {
                 harness.apply(operation).await;
                 harness.check_invariants(&oracle.current);
             }
+        }
+
+        #[gpui::test]
+        async fn test_dropping_worktree_root_onto_pane_opens_nothing(cx: &mut TestAppContext) {
+            let mut harness = PaneHarness::new(cx).await;
+
+            let root_entry_id = harness.workspace.read_with(&harness.cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .root_entry()
+                    .unwrap()
+                    .id
+            });
+
+            let initial_item_count = harness
+                .pane
+                .read_with(&harness.cx, |pane, _| pane.items_len());
+            let initial_notifications = harness.workspace.read_with(&harness.cx, |workspace, _| {
+                workspace.notification_ids().len()
+            });
+
+            harness
+                .pane
+                .clone()
+                .update_in(&mut harness.cx, |pane, window, cx| {
+                    pane.handle_project_entry_drop(&root_entry_id, None, window, cx);
+                });
+            harness.cx.run_until_parked();
+
+            assert_eq!(
+                harness
+                    .pane
+                    .read_with(&harness.cx, |pane, _| pane.items_len()),
+                initial_item_count
+            );
+            assert_eq!(
+                harness.workspace.read_with(&harness.cx, |workspace, _| {
+                    workspace.notification_ids().len()
+                }),
+                initial_notifications
+            );
         }
     }
 }

@@ -925,6 +925,83 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
 }
 
 #[gpui::test]
+async fn test_parent_session_can_survive_last_child_terminating(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"index.html": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let dap_store = project.read_with(cx, |project, _| project.dap_store());
+    let workspace = init_test_workspace(&project, cx).await;
+    let parent_session = start_debug_session_with(
+        &workspace,
+        cx,
+        DebugTaskDefinition {
+            adapter: "fake-adapter".into(),
+            label: "Parent".into(),
+            config: json!({"request": "launch", "keepSessionOnLastChildExit": true}),
+            tcp_connection: None,
+        },
+        |_| {},
+    )
+    .unwrap();
+    let parent_client = parent_session.update(cx, |session, _| session.adapter_client().unwrap());
+    parent_client.on_response::<StartDebugging, _>(|_| {}).await;
+
+    let _subscription = project::debugger::test::intercept_debug_sessions(cx, |_| {});
+    let target_request = StartDebuggingRequestArguments {
+        configuration: json!({}),
+        request: StartDebuggingRequestArgumentsRequest::Launch,
+    };
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request.clone())
+        .await;
+    cx.run_until_parked();
+
+    let child_session =
+        dap_store.read_with(cx, |store, _| store.session_by_id(SessionId(1)).unwrap());
+    let child_client = child_session.update(cx, |session, _| session.adapter_client().unwrap());
+    let child_disconnected = Arc::new(AtomicBool::new(false));
+    child_client.on_request::<Disconnect, _>({
+        let child_disconnected = child_disconnected.clone();
+        move |_, arguments| {
+            assert_eq!(arguments.terminate_debuggee, Some(false));
+            child_disconnected.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    child_client
+        .fake_event(dap::messages::Events::Terminated(Some(
+            dap::TerminatedEvent { restart: None },
+        )))
+        .await;
+    cx.run_until_parked();
+
+    assert!(child_disconnected.load(Ordering::SeqCst));
+    dap_store.read_with(cx, |store, cx| {
+        assert!(store.session_by_id(SessionId(1)).is_none());
+        assert!(!parent_session.read(cx).is_terminated());
+        assert!(
+            store
+                .session_by_id(parent_session.read(cx).session_id())
+                .is_some()
+        );
+    });
+
+    parent_client
+        .fake_reverse_request::<StartDebugging>(target_request)
+        .await;
+    cx.run_until_parked();
+    dap_store.read_with(cx, |store, cx| {
+        let replacement = store.session_by_id(SessionId(2)).unwrap();
+        assert_eq!(
+            replacement.read(cx).parent_id(cx),
+            Some(parent_session.read(cx).session_id())
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_continue_response_updates_thread_statuses(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,
@@ -1058,6 +1135,119 @@ async fn test_continue_thread_action_only_resumes_selected_thread(
         assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Running);
         assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
     });
+}
+
+#[gpui::test]
+async fn test_step_requests_resume_all_threads(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let step_requests = Arc::new(AtomicUsize::new(0));
+
+    let configure = {
+        let step_requests = step_requests.clone();
+        move |client: &Arc<dap::client::DebugAdapterClient>| {
+            client.on_request::<dap::requests::Initialize, _>(move |_, _| {
+                Ok(dap::Capabilities {
+                    supports_single_thread_execution_requests: Some(true),
+                    supports_step_back: Some(true),
+                    ..Default::default()
+                })
+            });
+            client.on_request::<Next, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepIn, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepOut, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            client.on_request::<StepBack, _>({
+                let step_requests = step_requests.clone();
+                move |_, args| {
+                    assert_eq!(args.single_thread, None);
+                    step_requests.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+        }
+    };
+
+    let session = start_debug_session(&workspace, cx, configure).unwrap();
+    let client = session.read_with(cx, |session, _| session.adapter_client().unwrap());
+
+    let stopped_event = dap::messages::Events::Stopped(dap::StoppedEvent {
+        reason: dap::StoppedEventReason::Breakpoint,
+        description: None,
+        thread_id: Some(1),
+        preserve_focus_hint: None,
+        text: None,
+        all_threads_stopped: Some(true),
+        hit_breakpoint_ids: None,
+    });
+
+    client.fake_event(stopped_event.clone()).await;
+    cx.run_until_parked();
+
+    let running_state = active_debug_session_panel(workspace, cx)
+        .read_with(cx, |debug_session_panel, _| {
+            debug_session_panel.running_state().clone()
+        });
+
+    #[derive(Debug)]
+    enum Op {
+        StepOver,
+        StepIn,
+        StepOut,
+        StepBack,
+    }
+
+    for (index, operation) in [Op::StepOver, Op::StepIn, Op::StepOut, Op::StepBack]
+        .into_iter()
+        .enumerate()
+    {
+        running_state.update(cx, |running_state, cx| match operation {
+            Op::StepOver => running_state.step_over(cx),
+            Op::StepIn => running_state.step_in(cx),
+            Op::StepOut => running_state.step_out(cx),
+            Op::StepBack => running_state.step_back(cx),
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            step_requests.load(Ordering::SeqCst),
+            index + 1,
+            "{operation:?} request was not sent"
+        );
+
+        client.fake_event(stopped_event.clone()).await;
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]

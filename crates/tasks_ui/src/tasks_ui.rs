@@ -544,9 +544,9 @@ mod tests {
     };
 
     use editor::{Editor, MultiBufferOffset, SelectionEffects};
-    use gpui::{Entity, TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{AppContext as _, Entity, TestAppContext, UpdateGlobal, VisualTestContext};
     use language::{Language, LanguageConfig};
-    use node_runtime::NodeRuntime;
+    use managed_resources::ManagedResourceStore;
     use project::{
         BasicContextProvider, FakeFs, Inventory, Project, TaskContexts, TaskSourceKind, WorktreeId,
         task_store::{TaskSettingsLocation, TaskStore},
@@ -831,7 +831,12 @@ mod tests {
             });
             let languages = project.read(cx).languages().clone();
             let fs = project.read(cx).fs().clone();
-            languages::init(languages, fs, NodeRuntime::unavailable(), cx);
+            languages::init(
+                languages,
+                fs,
+                cx.new(|_| ManagedResourceStore::default()),
+                cx,
+            );
         });
 
         task_inventory(&workspace, cx)

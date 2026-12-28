@@ -5,12 +5,10 @@ use cpal::DeviceId;
 use cpal::traits::{DeviceTrait, StreamTrait as _};
 use futures::channel::mpsc::Sender;
 use futures::{Stream, StreamExt as _};
-use gpui::{
-    AsyncApp, BackgroundExecutor, Priority, ScreenCaptureFrame, ScreenCaptureSource,
-    ScreenCaptureStream, Task,
-};
+use gpui::{AsyncApp, BackgroundExecutor, Priority, Task};
 use libwebrtc::native::{apm, audio_mixer, audio_resampler};
 use livekit::track;
+use screen_capture::{ScreenCaptureFrame, ScreenCaptureSource, ScreenCaptureStream};
 
 use livekit::webrtc::{
     audio_frame::AudioFrame,
@@ -571,12 +569,13 @@ pub fn play_remote_video_track(
     {
         _ = executor;
         let mut pool = None;
-        let most_recent_frame_size = (0, 0);
+        let mut most_recent_frame_size = (0, 0);
         NativeVideoStream::new(track.0.rtc_track()).filter_map(move |frame| {
             if pool == None
                 || most_recent_frame_size != (frame.buffer.width(), frame.buffer.height())
             {
                 pool = create_buffer_pool(frame.buffer.width(), frame.buffer.height()).log_err();
+                most_recent_frame_size = (frame.buffer.width(), frame.buffer.height());
             }
             let pool = pool.clone();
             async move {

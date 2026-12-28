@@ -38,21 +38,11 @@ if (!hasReleaseNotes) {
       "",
       "- N/A",
       "```",
-      "",
-      "If your change touches a `gpui`-related crate, you must also add an entry for the GPUI release notes:",
-      "```",
-      "Release Notes:",
-      "",
-      "- Added/Fixed/Improved ...",
-      "- [GPUI] Added/Fixed/Improved ...",
-      "```",
-      "",
-      'If the change is not user-facing for GPUI users, use "- [GPUI] N/A" for that entry.',
     ].join("\n"),
   );
 } else if (
   entries.some((entry) => {
-    const description = entry.replace(/^-\s*(?:\[GPUI\]\s*)?/i, "").trim();
+    const description = entry.replace(/^-\s*/, "").trim();
     return description === "" || /^(?:N\/A\s+or\s+)?Added\/Fixed\/Improved\s*(?:\.{3}|…)$/i.test(description);
   })
 ) {
@@ -63,35 +53,6 @@ if (!hasReleaseNotes) {
       'Please replace them with "N/A" or a description of the changes.',
     ].join("\n"),
   );
-}
-
-const GPUI_RELEASE_NOTES_PATTERN = /^- \[GPUI\]/im;
-
-const gpuiCrates = danger.git.fileMatch("crates/gpui*/**");
-
-if (gpuiCrates.edited || gpuiCrates.deleted) {
-  if (!entries.some((entry) => GPUI_RELEASE_NOTES_PATTERN.test(entry))) {
-    const { edited, deleted } = gpuiCrates.getKeyedPaths();
-    const touchedGpuiCratesStr = [...edited, ...deleted]
-      .map((file) => "`" + file.split("/")[1] + "`")
-      .filter((crate, index, self) => self.indexOf(crate) === index)
-      .join(", ");
-    fail(
-      [
-        `This PR modifies GPUI crates (${touchedGpuiCratesStr}), which requires a GPUI release notes entry.`,
-        "",
-        'Please add at least one entry prefixed with `[GPUI]` to the "Release Notes" section:',
-        "```",
-        "Release Notes:",
-        "",
-        "- Added/Fixed/Improved ...",
-        "- [GPUI] Added/Fixed/Improved ...",
-        "```",
-        "",
-        'If the change is not user-facing for GPUI users, use "- [GPUI] N/A" for that entry.',
-      ].join("\n"),
-    );
-  }
 }
 
 const ISSUE_LINK_PATTERN =

@@ -148,6 +148,7 @@ mod tests {
             (1, true, true),
             (2, true, true),
             (1, false, true),
+            (1, false, false),
             (2, true, false),
         ] {
             cx.update(|cx| set_acp_beta(beta, cx));
@@ -180,7 +181,7 @@ done
 "#.into()],
                 env: Some(HashMap::from_iter([
                     ("INIT".into(), init.to_string()),
-                    ("EXPECTED_QUERIES".into(), usize::from(beta && advertised).to_string()),
+                    ("EXPECTED_QUERIES".into(), usize::from(advertised).to_string()),
                 ])),
             };
             let connection = cx
@@ -202,7 +203,7 @@ done
                 .await
                 .expect("connect");
             let mut reports = connection.auth_status();
-            assert_eq!(reports.is_some(), beta && advertised);
+            assert_eq!(reports.is_some(), advertised);
             if let Some(reports) = &mut reports {
                 if reports.borrow().is_none() {
                     reports

@@ -1,8 +1,12 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Dev')]
 Param(
     [Parameter()][Alias('i')][switch]$Install,
     [Parameter()][Alias('h')][switch]$Help,
     [Parameter()][Alias('a')][string]$Architecture,
+    [Parameter(ParameterSetName='Dev')][switch]$PrebuiltDev,
+    [Parameter(ParameterSetName='Release', Mandatory)][switch]$PrebuiltRelease,
+    [Parameter(ParameterSetName='Release')][switch]$Shadow,
+    [Parameter(ParameterSetName='Rehearsal', Mandatory)][switch]$Rehearsal,
     [Parameter()][string]$Name
 )
 
@@ -14,6 +18,11 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 $buildSuccess = $false
 $canCodeSign = $false
+$prebuilt = $PrebuiltDev -or $PrebuiltRelease -or $Rehearsal
+if ($Rehearsal -and ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:AZURE_CLIENT_SECRET -or $env:SENTRY_AUTH_TOKEN)) {
+    throw 'Rehearsals require a disposable hosted runner without release credentials'
+}
 
 $OSArchitecture = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
     "X64" { "x86_64" }
@@ -40,9 +49,11 @@ function Get-VSArch {
     }
 }
 
-Push-Location
-& "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
-Pop-Location
+if (-not $prebuilt) {
+    Push-Location
+    & "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Launch-VsDevShell.ps1" -Arch (Get-VSArch -Arch $Architecture) -HostArch (Get-VSArch -Arch $OSArchitecture)
+    Pop-Location
+}
 
 $target = "$Architecture-pc-windows-msvc"
 
@@ -52,6 +63,10 @@ if ($Help) {
     Write-Output "Options:"
     Write-Output "  -Architecture, -a Which architecture to build (x86_64 or aarch64)"
     Write-Output "  -Install, -i      Run the installer after building."
+    Write-Output "  -PrebuiltDev      Package unsigned, prebuilt Zed Dev binaries."
+    Write-Output "  -PrebuiltRelease  Package trusted release binaries with Azure signing and Sentry."
+    Write-Output "  -Shadow           Use the separate opt-in Nightly installer name."
+    Write-Output "  -Rehearsal        Test-sign only the Explorer package; never publish symbols."
     Write-Output "  -Help, -h         Show this help message."
     exit 0
 }
@@ -61,6 +76,52 @@ $channel = Get-Content "RELEASE_CHANNEL"
 $env:ZED_RELEASE_CHANNEL = $channel
 $env:RELEASE_CHANNEL = $channel
 Pop-Location
+
+$appExeName = "Zed"
+$appSetupName = if ($Shadow) { "Zed-cross-$Architecture" } else { "Zed-$Architecture" }
+switch ($channel) {
+    "stable" {
+        $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
+        $appIconName = "app-icon"
+        $appName = "Zed"
+        $appMutex = "Zed-Stable-Instance-Mutex"
+        $regValueName = "Zed"
+        $appUserId = "ZedIndustries.Zed"
+        $appShellNameShort = "&Zed"
+        $explorerCommandClsid = "6a1f6b13-3b82-48a1-9e06-7bb0a6d0bffd"
+    }
+    "preview" {
+        $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
+        $appIconName = "app-icon-preview"
+        $appName = "Zed Preview"
+        $appMutex = "Zed-Preview-Instance-Mutex"
+        $regValueName = "ZedPreview"
+        $appUserId = "ZedIndustries.Zed.Preview"
+        $appShellNameShort = "&Zed Preview"
+        $explorerCommandClsid = "af8e85ea-fb20-4db2-93cf-56513c1ec697"
+    }
+    "nightly" {
+        $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
+        $appIconName = "app-icon-nightly"
+        $appName = "Zed Nightly"
+        $appMutex = "Zed-Nightly-Instance-Mutex"
+        $regValueName = "ZedNightly"
+        $appUserId = "ZedIndustries.Zed.Nightly"
+        $appShellNameShort = "&Zed Nightly"
+        $explorerCommandClsid = "266f2cfe-1653-42af-b55c-fe3590c83871"
+    }
+    "dev" {
+        $appId = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
+        $appIconName = "app-icon-dev"
+        $appName = "Zed Dev"
+        $appMutex = "Zed-Dev-Instance-Mutex"
+        $regValueName = "ZedDev"
+        $appUserId = "ZedIndustries.Zed.Dev"
+        $appShellNameShort = "&Zed Dev"
+        $explorerCommandClsid = $null
+    }
+    default { throw "Can't bundle installer for $channel." }
+}
 
 function CheckEnvironmentVariables {
     if(-not $env:CI) {
@@ -101,12 +162,12 @@ function PrepareForBundle {
     }
     New-Item -Path "$innoDir" -ItemType Directory -Force
     Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\windows\*" -Destination "$innoDir" -Recurse -Force
-    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
-    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
     New-Item -Path "$innoDir\bin" -ItemType Directory -Force
     New-Item -Path "$innoDir\tools" -ItemType Directory -Force
 
-    rustup target add $target
+    if (-not $prebuilt) {
+        rustup target add $target
+    }
 }
 
 function GenerateLicenses {
@@ -116,28 +177,27 @@ function GenerateLicenses {
 function BuildZedAndItsFriends {
     Write-Output "Building Zed and its friends, for channel: $channel"
     # Build zed.exe, cli.exe and auto-update-helper.exe
-    cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --package zed --package cli --package auto_update_helper --target $target
+    }
     Copy-Item -Path ".\$CargoOutDir\zed.exe" -Destination "$innoDir\Zed.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto-update-helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
-    # Build explorer_command_injector.dll
-    switch ($channel) {
-        "stable" {
-            cargo --config .cargo/bundle-config.toml build --release --features stable --no-default-features --package explorer_command_injector --target $target
-        }
-        "preview" {
-            cargo --config .cargo/bundle-config.toml build --release --features preview --no-default-features --package explorer_command_injector --target $target
-        }
-        default {
-            cargo --config .cargo/bundle-config.toml build --release --package explorer_command_injector --target $target
-        }
+}
+
+function Assert-ReleaseSignature([string]$Path) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Zed Industries Inc(,|$)') {
+        throw "Missing or invalid timestamped Zed signature on $Path ($($signature.Status))"
     }
-    Copy-Item -Path ".\$CargoOutDir\explorer_command_injector.dll" -Destination "$innoDir\zed_explorer_command_injector.dll" -Force
 }
 
 function BuildRemoteServer {
     Write-Output "Building remote_server for $target"
-    cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
+    }
 
     # SSH clients expect remote_server.exe inside the archive.
     Copy-Item -Path ".\$CargoOutDir\remote-server.exe" -Destination "$innoDir\remote_server.exe" -Force
@@ -146,6 +206,7 @@ function BuildRemoteServer {
     if ($canCodeSign) {
         Write-Output "Code signing remote_server.exe"
         & "$innoDir\sign.ps1" $remoteServerSrc
+        if ($PrebuiltRelease) { Assert-ReleaseSignature $remoteServerSrc }
     }
 
     $remoteServerDst = "$env:ZED_WORKSPACE\target\zed-remote-server-windows-$Architecture.zip"
@@ -161,9 +222,11 @@ function ZipZedAndItsFriendsDebug {
         ".\$CargoOutDir\zed.pdb",
         ".\$CargoOutDir\cli.pdb",
         ".\$CargoOutDir\auto_update_helper.pdb",
-        ".\$CargoOutDir\explorer_command_injector.pdb",
         ".\$CargoOutDir\remote_server.pdb"
     )
+    if ($explorerCommandClsid) {
+        $items += ".\$CargoOutDir\explorer_command.pdb"
+    }
 
     Compress-Archive -Path $items -DestinationPath ".\$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip" -Force
 }
@@ -197,22 +260,36 @@ function UploadToSentry {
 }
 
 function MakeAppx {
-    switch ($channel) {
-        "stable" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest.xml"
-        }
-        "preview" {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Preview.xml"
-        }
-        default {
-            $manifestFile = "$env:ZED_WORKSPACE\crates\explorer_command_injector\AppxManifest-Nightly.xml"
+    New-Item -Path "$innoDir\make_appx" -ItemType Directory -Force
+    New-Item -Path "$innoDir\appx" -ItemType Directory -Force
+    Copy-Item -Path "$env:ZED_WORKSPACE\crates\zed\resources\$appIconName.png" -Destination "$innoDir\appx\Logo.png"
+
+    $values = @{
+        PackageName = $appUserId
+        ApplicationId = $regValueName
+        DisplayName = $appName
+        ExplorerCommandClsid = $explorerCommandClsid
+    }
+    $manifest = Get-Content -Raw -LiteralPath "$innoDir\AppxManifest.xml.in"
+    foreach ($key in $values.Keys) {
+        $manifest = $manifest.Replace("@$key@", $values[$key])
+    }
+    Set-Content -LiteralPath "$innoDir\make_appx\AppxManifest.xml" -Value $manifest -Encoding utf8
+
+    # Sparse package files resolve against the external install directory, not the archive.
+    $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
+    & "$sdk\makeappx.exe" pack /d "$innoDir\make_appx" /p "$innoDir\appx\Zed.appx" /nv
+    if ($Rehearsal) {
+        # Windows requires the certificate subject to match the sparse package publisher.
+        $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject ([xml]$manifest).Package.Identity.Publisher `
+            -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddDays(1)
+        try {
+            & "$sdk\signtool.exe" sign /fd SHA256 /sha1 $certificate.Thumbprint "$innoDir\appx\Zed.appx"
+            Export-Certificate -Cert $certificate -FilePath "$env:ZED_WORKSPACE\target\test-appx.cer" | Out-Null
+        } finally {
+            Remove-Item "Cert:\CurrentUser\My\$($certificate.Thumbprint)" -DeleteKey
         }
     }
-    Copy-Item -Path "$manifestFile" -Destination "$innoDir\make_appx\AppxManifest.xml"
-    # Add makeAppx.exe to Path
-    $sdk = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64"
-    $env:Path += ';' + $sdk
-    makeAppx.exe pack /d "$innoDir\make_appx" /p "$innoDir\zed_explorer_command_injector.appx" /nv
 }
 
 function SignZedAndItsFriends {
@@ -220,21 +297,27 @@ function SignZedAndItsFriends {
         return
     }
 
-    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe,$innoDir\zed_explorer_command_injector.dll,$innoDir\zed_explorer_command_injector.appx"
+    $files = "$innoDir\Zed.exe,$innoDir\cli.exe,$innoDir\auto_update_helper.exe"
+    if ($explorerCommandClsid) {
+        $files += ",$innoDir\appx\explorer_command.dll,$innoDir\appx\Zed.appx"
+    }
     & "$innoDir\sign.ps1" $files
+    if ($PrebuiltRelease) {
+        foreach ($file in $files.Split(',')) { Assert-ReleaseSignature $file }
+    }
 }
 
 function DownloadConpty {
-    # TODO: Switch back to the stable channel once Microsoft finally decides to publish v1.26
-    $url = "https://github.com/microsoft/terminal/releases/download/v1.25.1912.0/Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
-    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.260710002-preview.nupkg"
+    $url = "https://github.com/microsoft/terminal/releases/download/v1.25.3131.0/Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
+    $zipPath = ".\Microsoft.Windows.Console.ConPTY.1.25.261109001.nupkg"
     Invoke-WebRequest -Uri $url -OutFile $zipPath
+    if ((Get-FileHash $zipPath).Hash -ne '2d4f846e9b59ab85977d4d15022c696b36e5400f6320608be1c75d3d0195fee7') {
+        throw 'ConPTY package checksum mismatch'
+    }
     Expand-Archive -Path $zipPath -DestinationPath ".\conpty" -Force
 }
 
 function CollectFiles {
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.appx" -Destination "$innoDir\appx\zed_explorer_command_injector.appx" -Force
-    Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
     Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\zed.exe" -Force
     Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\zed" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
@@ -254,68 +337,6 @@ function CollectFiles {
 
 function BuildInstaller {
     $issFilePath = "$innoDir\zed.iss"
-    switch ($channel) {
-        "stable" {
-            $appId = "{{2DB0DA96-CA55-49BB-AF4F-64AF36A86712}"
-            $appIconName = "app-icon"
-            $appName = "Zed"
-            $appDisplayName = "Zed"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Stable-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "Zed"
-            $appUserId = "ZedIndustries.Zed"
-            $appShellNameShort = "Z&ed"
-            $appAppxFullName = "ZedIndustries.Zed_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "preview" {
-            $appId = "{{F70E4811-D0E2-4D88-AC99-D63752799F95}"
-            $appIconName = "app-icon-preview"
-            $appName = "Zed Preview"
-            $appDisplayName = "Zed Preview"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Preview-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedPreview"
-            $appUserId = "ZedIndustries.Zed.Preview"
-            $appShellNameShort = "Z&ed Preview"
-            $appAppxFullName = "ZedIndustries.Zed.Preview_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "nightly" {
-            $appId = "{{1BDB21D3-14E7-433C-843C-9C97382B2FE0}"
-            $appIconName = "app-icon-nightly"
-            $appName = "Zed Nightly"
-            $appDisplayName = "Zed Nightly"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Nightly-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedNightly"
-            $appUserId = "ZedIndustries.Zed.Nightly"
-            $appShellNameShort = "Z&ed Editor Nightly"
-            $appAppxFullName = "ZedIndustries.Zed.Nightly_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        "dev" {
-            $appId = "{{8357632E-24A4-4F32-BA97-E575B4D1FE5D}"
-            $appIconName = "app-icon-dev"
-            $appName = "Zed Dev"
-            $appDisplayName = "Zed Dev"
-            $appSetupName = "Zed-$Architecture"
-            # The mutex name here should match the mutex name in crates\zed\src\zed\windows_only_instance.rs
-            $appMutex = "Zed-Dev-Instance-Mutex"
-            $appExeName = "Zed"
-            $regValueName = "ZedDev"
-            $appUserId = "ZedIndustries.Zed.Dev"
-            $appShellNameShort = "Z&ed Dev"
-            $appAppxFullName = "ZedIndustries.Zed.Dev_1.0.0.0_neutral__japxn1gcva8rg"
-        }
-        default {
-            Write-Error "can't bundle installer for $channel."
-            exit 1
-        }
-    }
 
     # Windows runner 2022 default has iscc in PATH, https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md
     # Currently, we are using Windows 2022 runner.
@@ -328,7 +349,7 @@ function BuildInstaller {
         "OutputDir"      = "$env:ZED_WORKSPACE\target"
         "AppSetupName"   = $appSetupName
         "AppName"        = $appName
-        "AppDisplayName" = $appDisplayName
+        "AppDisplayName" = $appName
         "RegValueName"   = $regValueName
         "AppMutex"       = $appMutex
         "AppExeName"     = $appExeName
@@ -337,10 +358,12 @@ function BuildInstaller {
         "AppUserId"      = $appUserId
         "Version"        = "$env:RELEASE_VERSION"
         "SourceDir"      = "$env:ZED_WORKSPACE"
-        "AppxFullName"   = $appAppxFullName
     }
 
     $defs = @()
+    if ($explorerCommandClsid) {
+        $defs += "/dWithExplorerExtension"
+    }
     foreach ($key in $definitions.Keys) {
         $defs += "/d$key=`"$($definitions[$key])`""
     }
@@ -368,24 +391,86 @@ function BuildInstaller {
     }
 }
 
-ParseZedWorkspace
+function Assert-ReleaseSource {
+    if ($channel -eq 'nightly') {
+        $ref = 'refs/heads/main'
+        $workflow = 'release_nightly.yml'
+        if ($env:GITHUB_EVENT_NAME -notin @('workflow_dispatch', 'schedule')) {
+            throw 'Expected a scheduled or manual Nightly run'
+        }
+    } else {
+        if ($Shadow -or $env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF_PROTECTED -ne 'true') {
+            throw 'Expected a protected release tag push'
+        }
+        $ref = "refs/tags/v$env:RELEASE_VERSION"
+        if ($channel -eq 'preview') { $ref += '-pre' }
+        $workflow = 'release.yml'
+    }
+    if ($env:GITHUB_REF -cne $ref -or
+        $env:GITHUB_WORKFLOW_REF -cne "zed-industries/zed/.github/workflows/$workflow@$ref" -or
+        $env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_RUN_NUMBER -notmatch '^\d+$' -or
+        (git rev-parse HEAD) -cne $env:GITHUB_SHA) {
+        throw "Expected a trusted $channel build from $ref"
+    }
+}
+
+if ($prebuilt) {
+    if ($PrebuiltDev -ne ($channel -eq 'dev') -or $env:ZED_SIGN_BUNDLE) {
+        throw "Unexpected prebuilt packaging environment for $channel"
+    }
+    $env:ZED_WORKSPACE = (Resolve-Path "$PSScriptRoot/..").Path
+    $env:RELEASE_VERSION = (Get-Content "$CargoOutDir/version.txt" -Raw).Trim()
+    if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$' -or
+        !(Select-String -Quiet -Path crates/zed/Cargo.toml -Pattern ('^version = "' + [regex]::Escape($env:RELEASE_VERSION) + '"$'))) {
+        throw 'Prebuilt version does not match the Zed checkout'
+    }
+} else {
+    ParseZedWorkspace
+}
 $innoDir = "$env:ZED_WORKSPACE\inno\$Architecture"
 $debugArchive = "$CargoOutDir\zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 $debugStoreKey = "$env:ZED_RELEASE_CHANNEL/zed-$env:RELEASE_VERSION-$env:ZED_RELEASE_CHANNEL.dbg.zip"
 
-CheckEnvironmentVariables
+if (-not $PrebuiltDev -and -not $Rehearsal) {
+    CheckEnvironmentVariables
+    if ($PrebuiltRelease -and (!$canCodeSign -or [string]::IsNullOrWhiteSpace($env:SENTRY_AUTH_TOKEN) -or
+        !(Get-Command sentry-cli -ErrorAction SilentlyContinue) -or !(Get-Command Invoke-TrustedSigning -ErrorAction SilentlyContinue))) {
+        throw 'Prebuilt releases require Azure signing and Sentry credentials and tools'
+    }
+    if ($PrebuiltRelease) {
+        Assert-ReleaseSource
+        $expected = "$env:RELEASE_VERSION+$channel.$env:GITHUB_RUN_NUMBER.$env:GITHUB_SHA"
+        if ((Get-Item "$CargoOutDir/zed.exe").VersionInfo.ProductVersion -ne $expected) {
+            throw "Expected a $channel build of $expected"
+        }
+    }
+}
 PrepareForBundle
-GenerateLicenses
+if (-not $prebuilt) {
+    GenerateLicenses
+}
 BuildZedAndItsFriends
 BuildRemoteServer
-MakeAppx
+if ($explorerCommandClsid) {
+    if (-not $prebuilt) {
+        cargo --config .cargo/bundle-config.toml build --release --features $channel --no-default-features --package explorer_command --target $target
+    }
+    MakeAppx
+    Copy-Item -Path ".\$CargoOutDir\explorer_command.dll" -Destination "$innoDir\appx\explorer_command.dll" -Force
+}
 SignZedAndItsFriends
-ZipZedAndItsFriendsDebug
+if (-not $PrebuiltDev) {
+    ZipZedAndItsFriendsDebug
+}
 DownloadConpty
 CollectFiles
 BuildInstaller
 
-if($env:CI) {
+if ($PrebuiltRelease) {
+    if (!$buildSuccess) { throw 'Release installer assembly failed' }
+    Assert-ReleaseSignature "$env:ZED_WORKSPACE\target\$appSetupName.exe"
+}
+if($env:CI -and -not $PrebuiltDev -and -not $Rehearsal) {
     UploadToSentry
 }
 

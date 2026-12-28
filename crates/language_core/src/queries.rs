@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use strum::IntoEnumIterator;
+use tree_sitter::{Query, QueryError};
 
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, strum::EnumIter, strum::EnumString, strum::IntoStaticStr,
@@ -130,7 +131,56 @@ pub struct LanguageQueries {
     pub debugger: Option<Cow<'static, str>>,
 }
 
+pub struct PendingQuery {
+    pub(crate) query_file: QueryFile,
+    pub(crate) source: Cow<'static, str>,
+    pub(crate) query: Option<Result<Query, QueryError>>,
+}
+
+impl PendingQuery {
+    pub fn compile(&mut self, language: &tree_sitter::Language) {
+        self.query = Some(Query::new(language, &self.source));
+    }
+}
+
 impl LanguageQueries {
+    /// Move the query sources into pending queries in grammar loading order.
+    pub fn into_pending(self) -> Vec<PendingQuery> {
+        let Self {
+            highlights,
+            brackets,
+            indents,
+            outline,
+            injections,
+            overrides,
+            redactions,
+            runnables,
+            text_objects,
+            debugger,
+        } = self;
+        [
+            (QueryFile::Highlights, highlights),
+            (QueryFile::Brackets, brackets),
+            (QueryFile::Indents, indents),
+            (QueryFile::Outline, outline),
+            (QueryFile::Injections, injections),
+            (QueryFile::Overrides, overrides),
+            (QueryFile::Redactions, redactions),
+            (QueryFile::Runnables, runnables),
+            (QueryFile::TextObjects, text_objects),
+            (QueryFile::Debugger, debugger),
+        ]
+        .into_iter()
+        .filter_map(|(query_file, source)| {
+            Some(PendingQuery {
+                query_file,
+                source: source?,
+                query: None,
+            })
+        })
+        .collect()
+    }
+
     pub fn from_files(files: impl IntoIterator<Item = QueryFileContents>) -> Self {
         let mut queries = Self::default();
         for QueryFileContents {

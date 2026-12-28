@@ -68,7 +68,9 @@ If you require historical Stripe invoices, email [billing-support@zed.dev](mailt
 
 ## Updating billing information {#updating-billing-info}
 
-From the _Billing_ page, owners, admins, and Billing Managers can update billing name, address, tax ID information, and payment method.
+From the **Billing** page in the [Zed dashboard](https://dashboard.zed.dev), you can update your billing email, name, address, tax ID information, and payment method. For organization plans, owners, admins, and Billing Managers can make these updates.
+
+To send invoices and receipts to a different address than your Zed account email, enter a **Billing Email** during checkout or open **Billing > Billing Details > Edit** in the dashboard. Leave the **Billing Email** field blank when updating other details to keep your current billing email. Changing your billing email does not change your Zed account sign-in email.
 
 Changes to billing information will **only** affect future invoices. We cannot modify historical invoices. Email [billing-support@zed.dev](mailto:billing-support@zed.dev) with any questions.
 

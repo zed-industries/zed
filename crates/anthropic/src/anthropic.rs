@@ -943,8 +943,19 @@ pub enum ToolResultContent {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ToolResultPart {
-    Text { text: String },
-    Image { source: ImageSource },
+    Text {
+        text: String,
+    },
+    Image {
+        source: ImageSource,
+    },
+    /// Loads a deferred tool, which must be in the request's `tools`.
+    ///
+    /// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+    #[serde(rename = "tool_reference")]
+    ToolReference {
+        tool_name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -989,6 +1000,10 @@ pub struct Tool {
     pub input_schema: serde_json::Value,
     #[serde(default, skip_serializing_if = "is_false")]
     pub eager_input_streaming: bool,
+    /// Keeps the tool out of the prompt until a `tool_reference` loads it.
+    /// Anthropic rejects `cache_control` on a deferred tool.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defer_loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 }

@@ -22,7 +22,7 @@ use language::{
     point_to_lsp, range_from_lsp,
 };
 use lsp::{LanguageServer, LanguageServerBinary, LanguageServerId, LanguageServerName};
-use node_runtime::{NodeRuntime, VersionStrategy};
+use managed_resources::ManagedResourceStore;
 use parking_lot::Mutex;
 use project::project_settings::ProjectSettings;
 use project::{DisableAiSettings, Project};
@@ -139,7 +139,7 @@ struct RegisteredBuffer {
     uri: lsp::Uri,
     language_id: String,
     snapshot: BufferSnapshot,
-    snapshot_version: i32,
+    lsp_version: i32,
     _subscriptions: [gpui::Subscription; 2],
     pending_buffer_change: Task<Option<()>>,
 }
@@ -153,7 +153,7 @@ impl RegisteredBuffer {
         let (done_tx, done_rx) = oneshot::channel();
 
         if buffer.read(cx).version() == self.snapshot.version {
-            let _ = done_tx.send((self.snapshot_version, self.snapshot.clone()));
+            let _ = done_tx.send((self.lsp_version, self.snapshot.clone()));
         } else {
             let buffer = buffer.downgrade();
             let id = buffer.entity_id();
@@ -201,23 +201,25 @@ impl RegisteredBuffer {
                     .update(cx, |copilot, _| {
                         let server = copilot.server.as_authenticated().log_err()?;
                         let buffer = server.registered_buffers.get_mut(&id)?;
+                        // An insertion followed by a deletion can introduce new anchors
+                        // without changing the text at the current LSP version.
+                        buffer.snapshot = new_snapshot;
                         if !content_changes.is_empty() {
-                            buffer.snapshot_version += 1;
-                            buffer.snapshot = new_snapshot;
+                            buffer.lsp_version += 1;
                             server
                                 .lsp
                                 .notify::<lsp::notification::DidChangeTextDocument>(
                                     lsp::DidChangeTextDocumentParams {
                                         text_document: lsp::VersionedTextDocumentIdentifier::new(
                                             buffer.uri.clone(),
-                                            buffer.snapshot_version,
+                                            buffer.lsp_version,
                                         ),
                                         content_changes,
                                     },
                                 )
                                 .ok();
                         }
-                        let _ = done_tx.send((buffer.snapshot_version, buffer.snapshot.clone()));
+                        let _ = done_tx.send((buffer.lsp_version, buffer.snapshot.clone()));
                         Some(())
                     })
                     .ok()?;
@@ -239,7 +241,7 @@ pub struct Completion {
 
 pub struct Copilot {
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
     server: CopilotServer,
     buffers: HashSet<WeakEntity<Buffer>>,
     server_id: LanguageServerId,
@@ -260,7 +262,7 @@ impl GlobalCopilotAuth {
     pub fn set_global(
         server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         cx: &mut App,
     ) -> GlobalCopilotAuth {
         let auth =
@@ -286,7 +288,7 @@ impl GlobalCopilotAuth {
             Some(Self::set_global(
                 app_state.languages.next_language_server_id(),
                 app_state.fs.clone(),
-                app_state.node_runtime.clone(),
+                app_state.managed_resources.clone(),
                 cx,
             ))
         } else {
@@ -318,7 +320,7 @@ impl Copilot {
         project: Option<Entity<Project>>,
         new_server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let send_focus_notification = project.map(|project| {
@@ -531,7 +533,6 @@ impl Copilot {
         use fs::FakeFs;
         use gpui::Subscription;
         use lsp::FakeLanguageServer;
-        use node_runtime::NodeRuntime;
 
         let (server, mut fake_server) = FakeLanguageServer::new(
             LanguageServerId(0),
@@ -545,7 +546,7 @@ impl Copilot {
             &mut cx.to_async(),
         );
         initializer(&mut fake_server);
-        let node_runtime = NodeRuntime::unavailable();
+        let node_runtime = cx.new(|_| ManagedResourceStore::default());
         let send_focus_notification = Subscription::new(|| {});
         let this = cx.new(|cx| Self {
             server_id: LanguageServerId(0),
@@ -568,14 +569,14 @@ impl Copilot {
     async fn start_language_server(
         new_server_id: LanguageServerId,
         fs: Arc<dyn Fs>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         env: Option<HashMap<String, String>>,
         this: WeakEntity<Self>,
         awaiting_sign_in_after_start: bool,
         cx: &mut AsyncApp,
     ) {
         let start_language_server = async {
-            let server_path = get_copilot_lsp(fs, node_runtime).await?;
+            let server_path = get_copilot_lsp(fs, node_runtime, cx).await?;
 
             let arguments: Vec<OsString> = vec!["--stdio".into()];
             let binary = LanguageServerBinary {
@@ -922,7 +923,7 @@ impl Copilot {
                     uri,
                     language_id,
                     snapshot,
-                    snapshot_version: 0,
+                    lsp_version: 0,
                     pending_buffer_change: Task::ready(Some(())),
                     _subscriptions: [
                         cx.subscribe(buffer, |this, buffer, event, cx| {
@@ -990,7 +991,7 @@ impl Copilot {
                                     text_document: lsp::TextDocumentItem::new(
                                         registered_buffer.uri.clone(),
                                         registered_buffer.language_id.clone(),
-                                        registered_buffer.snapshot_version,
+                                        registered_buffer.lsp_version,
                                         registered_buffer.snapshot.text(),
                                     ),
                                 },
@@ -1058,6 +1059,10 @@ impl Copilot {
 
         cx.background_spawn(async move {
             let (version, snapshot) = pending_snapshot.await?;
+            anyhow::ensure!(
+                snapshot.can_resolve(&position),
+                "cannot resolve Copilot completion position in the reported snapshot"
+            );
             let lsp_position = point_to_lsp(position.to_point_utf16(&snapshot));
 
             let nes_fut = if nes_enabled {
@@ -1331,32 +1336,73 @@ async fn clear_copilot_dir() {
     remove_matching(paths::copilot_dir(), |_| true).await
 }
 
-async fn get_copilot_lsp(fs: Arc<dyn Fs>, node_runtime: NodeRuntime) -> anyhow::Result<PathBuf> {
+async fn get_copilot_lsp(
+    fs: Arc<dyn Fs>,
+    node_runtime: Entity<ManagedResourceStore>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<PathBuf> {
     const PACKAGE_NAME: &str = "@github/copilot-language-server";
     const SERVER_PATH: &str =
         "node_modules/@github/copilot-language-server/dist/language-server.js";
 
-    let latest_version = node_runtime
-        .npm_package_latest_version(PACKAGE_NAME)
-        .await?;
+    let bill = managed_resources::ResourceExecutionBill {
+        root: managed_resources::ExecutionBillRoot::LanguageServer {
+            name: "GitHub Copilot".into(),
+        },
+        reasoning: vec!["Set up the Copilot language server".into()],
+        source: None,
+    };
+    let latest_version = ManagedResourceStore::execute::<node_runtime::Npm, _>(
+        &node_runtime,
+        "node".into(),
+        node_runtime::LatestNpmPackageVersion {
+            package: PACKAGE_NAME.into(),
+            requirement: None,
+        },
+        bill.clone(),
+        cx,
+    )
+    .await??;
     let server_path = paths::copilot_dir().join(SERVER_PATH);
     let binary_path = copilot_lsp_native_binary_path()?;
 
     fs.create_dir(paths::copilot_dir()).await?;
 
-    let should_install = !fs.is_file(&binary_path).await
-        || node_runtime
-            .should_install_npm_package(
-                PACKAGE_NAME,
-                &server_path,
-                paths::copilot_dir(),
-                VersionStrategy::Latest(&latest_version),
-            )
-            .await;
+    let should_install = if !fs.is_file(&binary_path).await
+        || fs
+            .metadata(&server_path)
+            .await
+            .log_err()
+            .flatten()
+            .is_none()
+    {
+        true
+    } else {
+        ManagedResourceStore::acquire::<node_runtime::Npm>(
+            &node_runtime,
+            "node".into(),
+            bill.clone(),
+            cx,
+        )
+        .await?
+        .installed_package_version(paths::copilot_dir(), PACKAGE_NAME)
+        .await
+        .log_err()
+        .flatten()
+        .is_none_or(|installed| installed < latest_version)
+    };
     if should_install {
-        node_runtime
-            .npm_install_latest_packages(paths::copilot_dir(), &[PACKAGE_NAME])
-            .await?;
+        ManagedResourceStore::execute::<node_runtime::Npm, _>(
+            &node_runtime,
+            "node".into(),
+            node_runtime::InstallNpmPackages {
+                directory: paths::copilot_dir().clone(),
+                packages: vec![(PACKAGE_NAME.into(), "latest".into())],
+            },
+            bill,
+            cx,
+        )
+        .await??;
     }
 
     if fs.is_file(&binary_path).await {
@@ -1401,13 +1447,134 @@ mod tests {
     use fs::FakeFs;
     use gpui::TestAppContext;
     use language::language_settings::AllLanguageSettings;
-    use node_runtime::NodeRuntime;
     use settings::{Settings, SettingsStore};
     use util::{
         path,
         paths::PathStyle,
         rel_path::{RelPath, rel_path},
     };
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    #[gpui::test]
+    async fn up_to_date_copilot_uses_native_binary_without_installing(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        use managed_resources::{NpmCommandKind, ResourcePermission, ResourcePermissionRequest};
+        use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
+
+        // Copilot and Node acquisition both use the process-global data directory.
+        cx.executor().allow_parking();
+        if env::var_os("ZED_COPILOT_INSTALL_TEST_CHILD").is_none() {
+            let output = util::command::new_command(env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "tests::up_to_date_copilot_uses_native_binary_without_installing",
+                    "--nocapture",
+                ])
+                .env("ZED_COPILOT_INSTALL_TEST_CHILD", "1")
+                .env("ITERATIONS", "1")
+                .output()
+                .await
+                .expect("isolated test process");
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let directory = util::test::TempTree::new(json!({}));
+        paths::set_custom_data_dir(&directory.path().join("data").to_string_lossy());
+        let node = directory.path().join("node");
+        let npm = directory.path().join("npm");
+        std::fs::write(&node, "#!/bin/sh\necho v22.0.0\n").expect("node fixture");
+        std::fs::write(
+            &npm,
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> "$0.args"
+case " $* " in
+  *" info "*) echo '{"dist-tags":{"latest":"1.27.0"},"versions":["1.27.0"]}' ;;
+  *" install "*) exit 1 ;;
+  *) echo null ;;
+esac
+"#,
+        )
+        .expect("npm fixture");
+        for binary in [&node, &npm] {
+            std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))
+                .expect("executable fixture");
+        }
+        let package = paths::copilot_dir().join("node_modules/@github/copilot-language-server");
+        std::fs::create_dir_all(package.join("dist")).expect("cached package directory");
+        std::fs::write(package.join("package.json"), r#"{"version":"1.27.0"}"#)
+            .expect("installed version");
+        std::fs::write(package.join("dist/language-server.js"), "cached server")
+            .expect("cached server script");
+        let platform = if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        };
+        let architecture = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
+        let native_binary = paths::copilot_dir()
+            .join(format!(
+                "node_modules/@github/copilot-language-server-{platform}-{architecture}"
+            ))
+            .join("copilot-language-server");
+        std::fs::create_dir_all(native_binary.parent().expect("native package directory"))
+            .expect("native package");
+        std::fs::write(&native_binary, "#!/bin/sh\nexit 0\n").expect("native executable");
+        std::fs::set_permissions(&native_binary, std::fs::Permissions::from_mode(0o755))
+            .expect("native executable permissions");
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.node = Some(settings::NodeBinarySettings {
+                        path: Some(node.to_string_lossy().into_owned()),
+                        npm_path: Some(npm.to_string_lossy().into_owned()),
+                        ..Default::default()
+                    });
+                });
+            });
+        });
+        let requested = Rc::new(RefCell::new(Vec::new()));
+        let store = cx.new(|_| {
+            let requested = requested.clone();
+            ManagedResourceStore::new(Default::default(), move |request, _| {
+                let ResourcePermissionRequest::ExecuteCommand { command, .. } = request else {
+                    panic!("configured runtime must not need management");
+                };
+                let kind = command.kind();
+                requested.borrow_mut().push(kind);
+                Task::ready(if kind == NpmCommandKind::LatestVersion {
+                    ResourcePermission::Allowed
+                } else {
+                    ResourcePermission::Denied
+                })
+            })
+        });
+        let binary = get_copilot_lsp(
+            fs::RealFs::new(None, cx.executor()),
+            store,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("up-to-date Copilot installation");
+        assert_eq!(binary, native_binary);
+        assert_eq!(*requested.borrow(), vec![NpmCommandKind::LatestVersion]);
+        let arguments = std::fs::read_to_string(npm.with_extension("args")).expect("npm ran");
+        assert!(arguments.lines().any(|argument| argument == "info"));
+        assert!(
+            arguments
+                .lines()
+                .any(|argument| argument == "@github/copilot-language-server")
+        );
+        assert!(!arguments.lines().any(|argument| argument == "install"));
+    }
 
     #[gpui::test]
     async fn test_copilot_does_not_start_when_ai_disabled(cx: &mut TestAppContext) {
@@ -1424,7 +1591,7 @@ mod tests {
         let copilot = cx.new(|cx| Copilot {
             server_id: LanguageServerId(0),
             fs: FakeFs::new(cx.background_executor().clone()),
-            node_runtime: NodeRuntime::unavailable(),
+            node_runtime: cx.new(|_| ManagedResourceStore::default()),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
             _subscriptions: vec![],
@@ -1770,7 +1937,7 @@ mod tests {
         let copilot = cx.new(|cx| Copilot {
             server_id: LanguageServerId(0),
             fs: FakeFs::new(cx.background_executor().clone()),
-            node_runtime: NodeRuntime::unavailable(),
+            node_runtime: cx.new(|_| ManagedResourceStore::default()),
             server: CopilotServer::Disabled,
             buffers: Default::default(),
             _subscriptions: vec![],
@@ -1815,30 +1982,122 @@ mod tests {
         });
     }
 
+    fn record_completion_positions(
+        server: &lsp::FakeLanguageServer,
+    ) -> Arc<Mutex<Vec<(i32, lsp::Position)>>> {
+        let positions = Arc::new(Mutex::new(Vec::new()));
+        server.set_request_handler::<NextEditSuggestions, _, _>({
+            let positions = positions.clone();
+            move |params, _| {
+                positions
+                    .lock()
+                    .push((params.text_document.version, params.position));
+                async { Ok(request::NextEditSuggestionsResult { edits: Vec::new() }) }
+            }
+        });
+        server.set_request_handler::<InlineCompletions, _, _>({
+            let positions = positions.clone();
+            move |params, _| {
+                positions
+                    .lock()
+                    .push((params.text_document.version, params.position));
+                async { Ok(request::InlineCompletionsResult { items: Vec::new() }) }
+            }
+        });
+        positions
+    }
+
+    #[gpui::test]
+    async fn test_completion_after_insert_then_delete(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, mut server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
+        let buffer = cx.new(|cx| Buffer::local("😀x", cx));
+        copilot.update(cx, |copilot, cx| copilot.register_buffer(&buffer, cx));
+        let opened = server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await;
+
+        // Both edits happen in one update so no pending report can sample the insertion.
+        let offset = "😀".len();
+        let position = buffer.update(cx, |buffer, cx| {
+            buffer.edit([(offset..offset, "a")], None, cx);
+            let position = buffer.anchor_before(offset + 1);
+            buffer.edit([(offset..offset + 1, "")], None, cx);
+            assert!(buffer.can_resolve(&position));
+            assert!(!position.is_valid(buffer));
+            position
+        });
+        cx.run_until_parked();
+
+        copilot
+            .update(cx, |copilot, cx| copilot.completions(&buffer, position, cx))
+            .await
+            .expect("completions");
+        let point = lsp::Position::new(0, 2);
+        assert_eq!(*positions.lock(), vec![(0, point); 2]);
+        copilot.update(cx, |copilot, cx| {
+            let registered = copilot
+                .server
+                .as_authenticated()
+                .expect("authenticated server")
+                .registered_buffers
+                .get(&buffer.entity_id())
+                .expect("registered buffer");
+            assert_eq!(registered.snapshot.version, buffer.read(cx).version());
+        });
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(offset..offset + 1, "b")], None, cx)
+        });
+        assert_eq!(
+            server
+                .receive_notification::<lsp::notification::DidChangeTextDocument>()
+                .await,
+            lsp::DidChangeTextDocumentParams {
+                text_document: lsp::VersionedTextDocumentIdentifier::new(
+                    opened.text_document.uri,
+                    1
+                ),
+                content_changes: vec![lsp::TextDocumentContentChangeEvent {
+                    range: Some(lsp::Range::new(point, lsp::Position::new(0, 3))),
+                    range_length: None,
+                    text: "b".into(),
+                }],
+            }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_completions_reject_unresolvable_positions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
+        let buffer = cx.new(|cx| Buffer::local("x", cx));
+        let other = cx.new(|cx| Buffer::local("x", cx));
+        let foreign = other.read_with(cx, |buffer, _| buffer.anchor_before(1));
+
+        // A branch shares the buffer ID, but its edits haven't been observed by the base.
+        let branch = buffer.update(cx, |buffer, cx| buffer.branch(cx));
+        let unobserved = branch.update(cx, |branch, cx| {
+            branch.edit([(0..0, "a")], None, cx);
+            branch.anchor_before(1)
+        });
+
+        for position in [foreign, unobserved] {
+            let result = copilot
+                .update(cx, |copilot, cx| copilot.completions(&buffer, position, cx))
+                .await;
+            assert!(result.is_err());
+        }
+        assert!(positions.lock().is_empty());
+    }
+
     #[gpui::test]
     async fn test_completion_position_tracks_reported_snapshot(cx: &mut TestAppContext) {
         init_test(cx);
-        let positions = Arc::new(Mutex::new(Vec::new()));
-        let (copilot, _server) = Copilot::fake_with_initializer(cx, |server| {
-            server.set_request_handler::<NextEditSuggestions, _, _>({
-                let positions = positions.clone();
-                move |params, _| {
-                    positions
-                        .lock()
-                        .push((params.text_document.version, params.position));
-                    async { Ok(request::NextEditSuggestionsResult { edits: Vec::new() }) }
-                }
-            });
-            server.set_request_handler::<InlineCompletions, _, _>({
-                let positions = positions.clone();
-                move |params, _| {
-                    positions
-                        .lock()
-                        .push((params.text_document.version, params.position));
-                    async { Ok(request::InlineCompletionsResult { items: Vec::new() }) }
-                }
-            });
-        });
+        let (copilot, server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
 
         for (replacement, expected_position) in [
             ("new\né\t", lsp::Position::new(1, 4)),
@@ -1879,9 +2138,12 @@ mod tests {
         }
     }
 
-    fn init_test(cx: &mut TestAppContext) {
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
         zlog::init_test();
+    }
 
+    fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);

@@ -122,7 +122,7 @@ fn expected_values(options: &[OptionValue], query: &str) -> Vec<SharedString> {
         case: Case::Ignore,
         ..Default::default()
     };
-    let mut names = fuzzy_nucleo::match_strings(&names, query, match_options);
+    let mut names = fuzzy_nucleo::match_strings(&names, query, match_options.clone());
     let mut metadata = fuzzy_nucleo::match_strings(&metadata, query, match_options);
     let sorting_key =
         |matched: &StringMatch| (Reverse(OrderedFloat(matched.score)), matched.candidate_id);

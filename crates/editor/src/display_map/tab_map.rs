@@ -260,8 +260,10 @@ impl TabSnapshot {
         } else {
             self.max_point()
         };
-        let first_line_chars = self
-            .chunks(
+        let first_line_chars = if range.start == range.end {
+            0
+        } else {
+            self.chunks(
                 range.start..line_end,
                 LanguageAwareStyling {
                     tree_sitter: false,
@@ -271,10 +273,13 @@ impl TabSnapshot {
             )
             .flat_map(|chunk| chunk.text.chars())
             .take_while(|&c| c != '\n')
-            .count() as u32;
+            .count() as u32
+        };
 
         let last_line_chars = if range.start.row() == range.end.row() {
             first_line_chars
+        } else if range.end.column() == 0 {
+            0
         } else {
             self.chunks(
                 TabPoint::new(range.end.row(), 0)..range.end,
@@ -397,6 +402,9 @@ impl TabSnapshot {
 
     #[ztracing::instrument(skip_all)]
     pub fn tab_point_to_fold_point(&self, output: TabPoint, bias: Bias) -> (FoldPoint, u32, u32) {
+        if output.column() == 0 {
+            return (FoldPoint::new(output.row(), 0), 0, 0);
+        }
         let chunks = self
             .fold_snapshot
             .chunks_at(FoldPoint::new(output.row(), 0));
@@ -1174,6 +1182,58 @@ mod tests {
                 expanded_char_column,
                 to_next_stop,
             )
+        }
+    }
+
+    #[gpui::test]
+    fn test_zero_column_mapping_and_empty_summaries(cx: &mut gpui::App) {
+        let buffer = MultiBuffer::build_simple("\té😀\n\nx\tz\n", cx);
+        let buffer_snapshot = buffer.read(cx).snapshot(cx);
+        let (_, inlay_snapshot) = InlayMap::new(buffer_snapshot);
+        let (_, fold_snapshot) = FoldMap::new(inlay_snapshot);
+        let (_, snapshot) =
+            TabMap::new(fold_snapshot, NonZeroU32::new(4).expect("nonzero tab size"));
+
+        for row in 0..=snapshot.max_point().row() {
+            for bias in [Bias::Left, Bias::Right] {
+                let point = TabPoint::new(row, 0);
+                assert_eq!(
+                    snapshot.tab_point_to_fold_point(point, bias),
+                    snapshot.expected_to_fold_point(point, bias)
+                );
+                assert_eq!(
+                    snapshot.tab_point_to_fold_point(point, bias),
+                    (FoldPoint::new(row, 0), 0, 0)
+                );
+            }
+        }
+
+        let expanded = text::Rope::from("    é😀\n\nx   z\n");
+        for (start, end) in [
+            ((0, 0), (0, 0)),
+            ((0, 1), (0, 1)),
+            ((0, 1), (0, 2)),
+            ((0, 4), (0, 6)),
+            ((0, 0), (1, 0)),
+            ((0, 4), (2, 0)),
+            ((1, 0), (1, 0)),
+            ((2, 2), (3, 0)),
+            ((3, 0), (3, 0)),
+        ] {
+            let start = TabPoint::new(start.0, start.1);
+            let end = TabPoint::new(end.0, end.1);
+            let expected_text = expanded
+                .chunks_in_range(expanded.point_to_offset(start.0)..expanded.point_to_offset(end.0))
+                .collect::<String>();
+            let mut expected = TextSummary::from(expected_text.as_str());
+            let input_start = snapshot.expected_to_fold_point(start, Bias::Left).0;
+            let input_end = snapshot.expected_to_fold_point(end, Bias::Right).0;
+            let input = snapshot
+                .fold_snapshot
+                .text_summary_for_range(input_start..input_end);
+            expected.longest_row = input.longest_row;
+            expected.longest_row_chars = input.longest_row_chars;
+            assert_eq!(snapshot.text_summary_for_range(start..end), expected);
         }
     }
 

@@ -35,7 +35,9 @@ use util::{ResultExt as _, paths::PathStyle, truncate_and_trailoff};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::{
+    any::Any,
     borrow::Cow,
+    cell::OnceCell,
     cmp::{self, min},
     fmt::{self, Display, Formatter},
     ops::{BitOr, BitOrAssign, Deref, Range as StdRange},
@@ -494,7 +496,7 @@ pub struct Content {
     pub display_offset: usize,
     pub columns: usize,
     pub screen_lines: usize,
-    pub selection_text: Option<String>,
+    selection_text: OnceCell<Option<String>>,
     pub selection: Option<SelectionRange>,
     pub cursor: Cursor,
     pub cursor_char: char,
@@ -1063,6 +1065,7 @@ impl TerminalBuilder {
                 window_id,
             },
             child_exited: None,
+            exit_guard: None,
             keyboard_input_sent: false,
             init_command_startup_marker: None,
             init_command_startup_tx: None,
@@ -1353,6 +1356,7 @@ impl TerminalBuilder {
                     window_id,
                 },
                 child_exited: None,
+                exit_guard: None,
                 keyboard_input_sent: false,
                 init_command_startup_marker: None,
                 init_command_startup_tx: None,
@@ -1550,6 +1554,7 @@ pub struct Terminal {
     template: CopyTemplate,
     activation_script: Vec<String>,
     child_exited: Option<ExitStatus>,
+    exit_guard: Option<Box<dyn Any + Send>>,
     keyboard_input_sent: bool,
     init_command_startup_marker: Option<String>,
     init_command_startup_tx: Option<Sender<()>>,
@@ -1971,6 +1976,15 @@ impl Terminal {
 
     pub fn last_content(&self) -> &Content {
         &self.last_content
+    }
+
+    /// The selected text as of the first call after the latest sync, which locks the terminal.
+    /// Sync doesn't build it, since copying a large selection on every frame is slow.
+    pub fn selection_text(&self) -> Option<&str> {
+        self.last_content
+            .selection_text
+            .get_or_init(|| selection_text(&self.term.lock_unfair()))
+            .as_deref()
     }
 
     pub fn set_cursor_shape(&mut self, cursor_shape: SettingsCursorShape) {
@@ -2513,11 +2527,6 @@ impl Terminal {
     pub fn get_content(&self) -> String {
         let term = self.term.lock_unfair();
         content_text(&term)
-    }
-
-    pub fn last_n_non_empty_lines(&self, n: usize) -> Vec<String> {
-        let terminal = self.term.lock_unfair();
-        last_non_empty_lines(&terminal, n)
     }
 
     pub fn focus_in(&self) {
@@ -3201,6 +3210,12 @@ impl Terminal {
         self.task.as_ref()
     }
 
+    pub fn hold_until_exit(&mut self, guard: Box<dyn Any + Send>) {
+        if self.child_exited.is_none() {
+            self.exit_guard = Some(guard);
+        }
+    }
+
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
         if let Some(task) = self.task() {
             if task.status == TaskStatus::Running {
@@ -3218,6 +3233,7 @@ impl Terminal {
         exit_status: Option<ExitStatus>,
         cx: &mut Context<Terminal>,
     ) {
+        self.exit_guard.take();
         if let Some(tx) = &self.completion_tx {
             tx.try_send(exit_status).ok();
         }
@@ -3293,20 +3309,63 @@ impl Terminal {
 
     pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
         let working_directory = self.working_directory().or_else(|| cwd);
+        self.clone_template().build(
+            working_directory,
+            self.template.shell.clone(),
+            self.template.env.clone(),
+            cx,
+        )
+    }
+
+    pub fn clone_template(&self) -> TerminalCloneTemplate {
+        TerminalCloneTemplate {
+            cursor_shape: self.template.cursor_shape,
+            alternate_scroll: self.template.alternate_scroll,
+            max_scroll_history_lines: self.template.max_scroll_history_lines,
+            path_hyperlink_regexes: self.template.path_hyperlink_regexes.clone(),
+            path_hyperlink_timeout: self.template.path_hyperlink_timeout,
+            is_remote_terminal: self.is_remote_terminal,
+            window_id: self.template.window_id,
+            activation_script: self.activation_script.clone(),
+            path_style: self.path_style,
+        }
+    }
+}
+
+pub struct TerminalCloneTemplate {
+    cursor_shape: SettingsCursorShape,
+    alternate_scroll: AlternateScroll,
+    max_scroll_history_lines: Option<usize>,
+    path_hyperlink_regexes: Vec<String>,
+    path_hyperlink_timeout: Duration,
+    is_remote_terminal: bool,
+    window_id: u64,
+    activation_script: Vec<String>,
+    path_style: PathStyle,
+}
+
+impl TerminalCloneTemplate {
+    pub fn build(
+        self,
+        working_directory: Option<PathBuf>,
+        shell: Shell,
+        env: HashMap<String, String>,
+        cx: &App,
+    ) -> Task<Result<TerminalBuilder>> {
         TerminalBuilder::new(
             working_directory,
             TerminalMode::interactive(),
-            self.template.shell.clone(),
-            self.template.env.clone(),
-            self.template.cursor_shape,
-            self.template.alternate_scroll,
-            self.template.max_scroll_history_lines,
-            self.template.path_hyperlink_regexes.clone(),
-            self.template.path_hyperlink_timeout,
+            shell,
+            env,
+            self.cursor_shape,
+            self.alternate_scroll,
+            self.max_scroll_history_lines,
+            self.path_hyperlink_regexes,
+            self.path_hyperlink_timeout,
             self.is_remote_terminal,
-            self.template.window_id,
+            self.window_id,
             cx,
-            self.activation_script.clone(),
+            self.activation_script,
             self.path_style,
         )
     }
@@ -4835,6 +4894,28 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn exit_guard_is_dropped_when_the_child_exits(cx: &mut TestAppContext) {
+        let terminal = cx.new(|cx| {
+            TerminalBuilder::new_display_only(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        });
+        let guard = Arc::new(());
+        terminal.update(cx, |terminal, _| {
+            terminal.hold_until_exit(Box::new(guard.clone()))
+        });
+        assert_eq!(Arc::strong_count(&guard), 2);
+        terminal.update(cx, |terminal, cx| terminal.register_task_finished(None, cx));
+        assert_eq!(Arc::strong_count(&guard), 1);
+    }
+
+    #[gpui::test]
     async fn test_write_output_converts_lf_to_crlf(cx: &mut TestAppContext) {
         let terminal = cx.new(|cx| {
             TerminalBuilder::new_display_only(
@@ -5024,7 +5105,7 @@ mod tests {
                 );
                 terminal.last_content = make_content(&term, &terminal.last_content);
             }
-            assert_eq!(terminal.last_content.selection_text.as_deref(), Some("old"));
+            assert_eq!(terminal.selection_text(), Some("old"));
             terminal.events.push_back(InternalEvent::Copy(None));
             terminal
                 .events
@@ -5042,7 +5123,7 @@ mod tests {
             assert_eq!(terminal.last_content.terminal_bounds, bounds);
             assert_eq!(terminal.viewport_lines(), bounds.num_lines());
             assert!(terminal.matches.is_empty());
-            assert!(terminal.last_content.selection_text.is_none());
+            assert!(terminal.selection_text().is_none());
             assert!(terminal.events.is_empty());
             assert!(
                 !terminal
@@ -5053,6 +5134,24 @@ mod tests {
             );
         });
         assert_eq!(terminal.entity_id(), entity_id);
+    }
+
+    #[gpui::test]
+    async fn test_selection_text_is_built_on_demand(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"one two");
+        terminal.update_in(cx, |terminal, window, cx| {
+            assert_eq!(terminal.selection_text(), None);
+            let range = Range::new(Point::new(0, 0), Point::new(0, 2));
+            terminal.set_selection(Some(Selection::simple_range(range)));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert!(terminal.last_content.selection_text.get().is_none());
+            terminal.write_output(b"\rten", cx);
+            assert_eq!(terminal.selection_text(), Some("ten"));
+            terminal.write_output(b"\rsix", cx);
+            assert_eq!(terminal.selection_text(), Some("ten"));
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+            assert_eq!(terminal.selection_text(), Some("six"));
+        });
     }
 
     #[gpui::test]
@@ -6363,7 +6462,8 @@ mod tests {
 
     fn make_display_only_terminal() -> Terminal {
         let dispatcher = gpui::TestDispatcher::new(rand::random());
-        let executor = gpui::BackgroundExecutor::new(std::sync::Arc::new(dispatcher));
+        let executor =
+            gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher)).background_executor();
         TerminalBuilder::new_display_only(
             SettingsCursorShape::default(),
             AlternateScroll::On,

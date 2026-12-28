@@ -263,10 +263,60 @@ where
     }
 }
 
+/// The sessions that the agent keeps active on this connection, whether or not they have a
+/// thread. Those whose last resume failed have a value.
+type ActiveSessions = HashMap<acp_v2::SessionId, Option<InterruptedSession>>;
+
+/// The agent keeps working in a session that it failed to resume, so requests from the session
+/// wait for the next attempt.
+#[derive(Default)]
+struct InterruptedSession {
+    subagents: Vec<acp_v2::SessionId>,
+    waiting: Vec<futures::channel::oneshot::Sender<mpsc::UnboundedSender<ForegroundWork>>>,
+}
+
+/// Returns the request unless its session has to be resumed first.
+fn hold_until_resumed<Req, Res>(
+    session_id: &acp_v2::SessionId,
+    request: Req,
+    responder: V2Responder<Res>,
+    handler: fn(Req, V2Responder<Res>, &mut AsyncApp, &ClientContext),
+    cx: &mut AsyncApp,
+    context: &ClientContext,
+) -> Option<(Req, V2Responder<Res>)>
+where
+    Req: Send + 'static,
+    Res: JsonRpcResponse + Send + 'static,
+{
+    let mut active_sessions = context.active_sessions.borrow_mut();
+    let Some(session) = active_sessions.iter_mut().find_map(|(id, session)| {
+        session
+            .as_mut()
+            .filter(|session| id == session_id || session.subagents.contains(session_id))
+    }) else {
+        return Some((request, responder));
+    };
+    let (sender, resumed) = futures::channel::oneshot::channel();
+    session.waiting.push(sender);
+    cx.spawn(async move |_| {
+        let resumed = responder
+            .cancellation()
+            .run_until_cancelled(async { resumed.await.map_err(|_| dispatch_queue_closed_error()) })
+            .await;
+        match resumed {
+            Ok(dispatch_tx) => enqueue_request(&dispatch_tx, request, responder, handler),
+            Err(error) => respond_err(responder, error),
+        }
+    })
+    .detach();
+    None
+}
+
 /// Holds state needed by foreground work dispatched from background handler closures.
 struct ClientContext {
     auth_status: std::rc::Weak<auth_status::ConnectionAuthStatus>,
     sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
+    active_sessions: Rc<RefCell<ActiveSessions>>,
     pending_session_updates: Option<Rc<RefCell<PendingSessionUpdates>>>,
     session_list: Rc<RefCell<Option<Rc<AcpSessionList>>>>,
     request_elicitations: Entity<ElicitationStore>,
@@ -555,6 +605,34 @@ pub fn v2_terminal_client_builder(
     with_v2_terminal_notifications(Client.v2(), false, move |notification, _| {
         dispatch(notification)
     })
+}
+
+/// The config options in the order the agent last listed them. Saved defaults sent with
+/// `session/new` follow that order, because one option, such as the model, can decide which
+/// values another accepts.
+#[derive(Default)]
+struct ListedConfigOptions(RefCell<Vec<acp_v2::SessionConfigId>>);
+
+impl ListedConfigOptions {
+    fn record(&self, options: &[acp_v2::SessionConfigOption]) {
+        *self.0.borrow_mut() = options
+            .iter()
+            .map(|option| option.config_id.clone())
+            .collect();
+    }
+
+    /// Sorts options that the agent hasn't listed by ID, after those it has.
+    fn sort<'a, Value>(&self, values: &'a HashMap<String, Value>) -> Vec<(&'a String, &'a Value)> {
+        let listed = self.0.borrow();
+        let mut entries = values.iter().collect::<Vec<_>>();
+        entries.sort_by_key(|(config_id, _)| {
+            let position = listed
+                .iter()
+                .position(|listed| *listed.0 == *config_id.as_str());
+            (position.unwrap_or(usize::MAX), *config_id)
+        });
+        entries
+    }
 }
 
 struct NotificationByteCounter(usize);
@@ -1115,6 +1193,17 @@ fn handle_v2_request_permission(
         responder.respond(cancelled()).log_err();
         return;
     }
+    let session_id = request.session_id.clone();
+    let Some((request, responder)) = hold_until_resumed(
+        &session_id,
+        request,
+        responder,
+        handle_v2_request_permission,
+        cx,
+        context,
+    ) else {
+        return;
+    };
     let thread = match session_thread(context, &request.session_id) {
         Ok(thread) => thread,
         Err(error) => return respond_err(responder, error),
@@ -1163,6 +1252,16 @@ fn handle_v2_create_elicitation(
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
+    if let acp_v2::ElicitationScope::Session(scope) = args.scope() {
+        let session_id = scope.session_id.clone();
+        let handler = handle_v2_create_elicitation;
+        if let Some((args, responder)) =
+            hold_until_resumed(&session_id, args, responder, handler, cx, ctx)
+        {
+            handle_elicitation(args.into(), responder, true, cx, ctx);
+        }
+        return;
+    }
     handle_elicitation(args.into(), responder, true, cx, ctx);
 }
 

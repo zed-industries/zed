@@ -276,17 +276,6 @@ impl ProjectDiff {
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
     }
 
-    pub fn move_to_project_path(
-        &mut self,
-        project_path: &ProjectPath,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.diff.update(cx, |diff, cx| {
-            diff.move_to_project_path(project_path, window, cx)
-        });
-    }
-
     fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.diff
             .update(cx, |diff, cx| diff.move_to_beginning(window, cx));
@@ -1183,6 +1172,95 @@ mod tests {
                     .is_none()
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_project_search_uses_focused_diff_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            search::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "bug.txt": "new text\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("bug.txt", "old text\n".into())],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(git_actions::ViewUncommittedChanges.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        let project_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("uncommitted changes should open a ProjectDiff")
+        });
+
+        for (style, select_left, selection, expected_query) in [
+            (DiffViewStyle::Split, true, "«old textˇ»\n", "old text"),
+            (DiffViewStyle::Split, false, "«new textˇ»\n", "new text"),
+            (
+                DiffViewStyle::Unified,
+                false,
+                "«old textˇ»\nnew text\n",
+                "old text",
+            ),
+        ] {
+            cx.update(|window, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_style = Some(style);
+                    });
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_item(&project_diff, true, true, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let editor = project_diff.read_with(cx, |diff, cx| {
+                let editor = diff.editor(cx);
+                let editor = editor.read(cx);
+                if select_left {
+                    editor
+                        .lhs_editor()
+                        .expect("split diff should have a left editor")
+                        .clone()
+                } else {
+                    editor.rhs_editor().clone()
+                }
+            });
+            let mut editor_cx = EditorTestContext::for_editor_in(editor, cx).await;
+            editor_cx.set_selections_state(selection);
+            editor_cx.cx.run_until_parked();
+            editor_cx.dispatch_action(workspace::DeploySearch::default());
+            workspace.read_with(&editor_cx.cx, |workspace, cx| {
+                let search = workspace
+                    .active_item_as::<search::ProjectSearchView>(cx)
+                    .expect("DeploySearch should activate project search");
+                assert_eq!(search.read(cx).search_query_text(cx), expected_query);
+            });
+        }
     }
 
     #[gpui::test]
