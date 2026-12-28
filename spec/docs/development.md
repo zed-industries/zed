@@ -80,7 +80,7 @@ Mechanism Simulation runs `zee-mechanism`, a program in `tooling/mechanism` arou
 
 What the two simulators share on the side of Zee is in `engineering_workbench`: `live.rs` asks for frames and shows values and sliders, `scope.rs` draws the plots, and `apply.rs` is the card that turns a design into one for another workbench.
 
-**Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link and puts the links in layers, so that no link hits another link or pin in any position of the turn. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
+**Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link, as thick as the link says, and puts the links in layers, so that no link hits another link or pin in any position of the turn. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
 
 ## Drive the interface from a script
 

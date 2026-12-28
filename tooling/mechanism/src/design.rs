@@ -12,8 +12,11 @@ pub type Result<T> = std::result::Result<T, String>;
 pub type Position = [f64; 2];
 
 const VERSION: u32 = 1;
-/// The mass of a link for each millimetre: aluminium, 14 mm by 4 mm.
-const GRAMS_PER_MILLIMETRE: f64 = 0.1512;
+/// The mass of a link for each square millimetre of its side: aluminium, 14 mm
+/// wide.
+const GRAMS_PER_SQUARE_MILLIMETRE: f64 = 0.0378;
+/// How thick a link is unless a person says otherwise, in millimetres.
+const THICKNESS: f64 = 4.;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +87,15 @@ pub struct Link {
     /// Follows from the size if it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+    /// How far it reaches out of the plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness: Option<f64>,
+}
+
+impl Link {
+    pub fn thickness(&self) -> f64 {
+        self.thickness.unwrap_or(THICKNESS)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -230,6 +242,12 @@ impl Design {
             if link.mass.is_some_and(|mass| !is_positive(mass)) {
                 return Err(format!("The mass of {} is wrong.", link.name));
             }
+            if link
+                .thickness
+                .is_some_and(|thickness| !is_positive(thickness))
+            {
+                return Err(format!("The thickness of {} is wrong.", link.name));
+            }
         }
         for spring in &self.springs {
             self.check_joints(&spring.name, &spring.joints)?;
@@ -368,7 +386,7 @@ impl Design {
                 .iter()
                 .map(|[one, other]| distance(*one, *other))
                 .sum();
-            length.max(1.) * GRAMS_PER_MILLIMETRE
+            length.max(1.) * link.thickness() * GRAMS_PER_SQUARE_MILLIMETRE
         })
     }
 

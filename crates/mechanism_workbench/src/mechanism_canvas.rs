@@ -21,6 +21,7 @@ use workspace::WorkbenchKind;
 use crate::{
     apply::Preview,
     frame::{Frame, flipped},
+    labels::TypedLength,
 };
 
 const ZOOM_STEP: f32 = 1.25;
@@ -65,6 +66,10 @@ actions!(
         Delete,
         /// Selects all items.
         SelectAll,
+        /// Shows or hides the lengths of the links.
+        ToggleLengths,
+        /// Shows or hides the angles at the joints.
+        ToggleAngles,
         /// Shows the solid parts that the mechanism can become.
         ApplyTo3D,
     ]
@@ -101,7 +106,7 @@ fn queue(inputs: &mut Vec<Input>, input: Input) {
 }
 
 pub struct MechanismCanvas {
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     live: Live<Frame>,
     /// Set when the first frame tells how large the mechanism is.
     viewport: Option<Viewport>,
@@ -110,6 +115,11 @@ pub struct MechanismCanvas {
     /// Where the mouse was last while the middle button moves the view.
     panned_from: Option<Point<Pixels>>,
     pub(crate) preview: Option<Preview>,
+    pub(crate) shows_lengths: bool,
+    pub(crate) shows_angles: bool,
+    pub(crate) typed_length: Option<TypedLength>,
+    /// Set when the field for a length closes, so that the keys work again.
+    pub(crate) wants_focus: bool,
     _design_events: Subscription,
 }
 
@@ -158,6 +168,7 @@ impl MechanismCanvas {
             self.is_dragging = false;
             self.panned_from = None;
             self.inputs.clear();
+            self.typed_length = None;
         }
     }
 
@@ -270,6 +281,8 @@ impl MechanismCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The press may start another link, which the length is not for.
+        self.commit_length(cx);
         window.focus(&self.focus_handle, cx);
         if event.button == MouseButton::Middle {
             self.panned_from = Some(event.position);
@@ -326,7 +339,7 @@ impl MechanismCanvas {
             return Some((stopped.clone(), Color::Error));
         }
         let hint = match frame.tool.as_deref() {
-            Some("link") => "Drag from one joint to another, or to an empty place. Escape stops.",
+            Some("link") => "Drag to draw a link. Type its length and press Enter. Escape stops.",
             Some("joint") => "Click a link to add a joint to it. Escape stops.",
             Some("ground") => "Click a joint to fix it to the ground, or to free it.",
             Some("slider") => "Click a joint to let it slide along a line, or to free it.",
@@ -393,6 +406,10 @@ impl WorkbenchCanvas for MechanismCanvas {
             is_dragging: false,
             panned_from: None,
             preview: None,
+            shows_lengths: true,
+            shows_angles: true,
+            typed_length: None,
+            wants_focus: false,
             _design_events: design_events,
         }
     }
@@ -407,6 +424,7 @@ impl WorkbenchCanvas for MechanismCanvas {
 
     fn show_scene(&mut self, _: Arc<()>, cx: &mut Context<Self>) {
         self.refresh_frame(cx);
+        self.refresh_preview(cx);
         cx.notify();
     }
 
@@ -448,7 +466,20 @@ impl WorkbenchCanvas for MechanismCanvas {
             this.viewport = None;
             cx.notify();
         }))
+        .on_action(
+            window.listener_for(canvas, |this, _: &ToggleLengths, _, cx| {
+                this.shows_lengths = !this.shows_lengths;
+                cx.notify();
+            }),
+        )
+        .on_action(
+            window.listener_for(canvas, |this, _: &ToggleAngles, _, cx| {
+                this.shows_angles = !this.shows_angles;
+                cx.notify();
+            }),
+        )
         .on_action(window.listener_for(canvas, Self::cancel))
+        .on_key_down(window.listener_for(canvas, Self::handle_key))
     }
 
     fn tools(&self, _: &Context<Self>) -> Vec<Tool> {
@@ -500,12 +531,30 @@ impl WorkbenchCanvas for MechanismCanvas {
 
     fn is_typing(&self, _: &App) -> bool {
         let preview = self.preview.as_ref();
-        self.live.editing.is_some() || preview.is_some_and(Preview::is_typing)
+        self.live.editing.is_some()
+            || self.typed_length.is_some()
+            || preview.is_some_and(Preview::is_typing)
     }
 }
 
 impl Render for MechanismCanvas {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.wants_focus) {
+            window.focus(&self.focus_handle, cx);
+        }
+        let canvas_size = self.live.bounds.size;
+        let frame = self
+            .live
+            .frame
+            .clone()
+            .filter(|_| canvas_size.width > px(0.) && canvas_size.height > px(0.));
+        let labels = frame.map_or_else(Vec::new, |frame| {
+            let viewport = *self
+                .viewport
+                .get_or_insert_with(|| fitted(frame.extent(), canvas_size));
+            self.render_labels(&frame, viewport, cx)
+        });
+        let shows_angles = self.shows_angles;
         let this = cx.entity();
         let mut input = div()
             .id("mechanism-canvas")
@@ -531,7 +580,7 @@ impl Render for MechanismCanvas {
                     Some((frame, viewport))
                 });
                 if let Some((frame, viewport)) = shown {
-                    frame.paint(bounds, viewport, window, cx);
+                    frame.paint(bounds, viewport, shows_angles, window, cx);
                 }
             },
         );
@@ -548,6 +597,7 @@ impl Render for MechanismCanvas {
                     .min_h_0()
                     .overflow_hidden()
                     .child(input.child(mechanism.size_full()))
+                    .children(labels)
                     .children(self.render_hint(cx))
                     .children(preview),
             )
@@ -784,6 +834,27 @@ mod tests {
                     .eq(start.iter().copied())
         });
 
+        mechanism.act(menu::Cancel);
+        mechanism.wait_until("nothing is selected", |frame| frame.selected.is_empty());
+        let crank = mechanism.canvas.read_with(mechanism.cx, |canvas, _| {
+            canvas.live.frame.as_ref().unwrap().links[0].id
+        });
+        let label: &'static str = Box::leak(format!("length-{crank}-10").into_boxed_str());
+        let at = mechanism.cx.debug_bounds(label).unwrap().center();
+        mechanism.cx.simulate_click(at, Modifiers::default());
+        mechanism.cx.simulate_input("28");
+        mechanism.cx.dispatch_action(menu::Confirm);
+        mechanism.wait_until("the crank has the typed length", |frame| {
+            frame.links[0].lengths[0].text == "28 mm"
+        });
+        mechanism.act(Undo);
+        mechanism.wait_until("the crank is as before", |frame| {
+            frame.links[0].lengths[0].text == "30 mm"
+        });
+        mechanism.act(ToggleLengths);
+        mechanism.cx.run_until_parked();
+        assert!(mechanism.cx.debug_bounds(label).is_none());
+
         // The middle of the crank.
         mechanism.drag([-50., 15.], [-50., 15.]);
         mechanism.wait_until("the crank is selected", |frame| frame.part.is_some());
@@ -827,6 +898,58 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_typed_lengths_define_links(cx: &mut TestAppContext) {
+        let Some(mut mechanism) = open_mechanism(cx).await else {
+            return;
+        };
+        let is_long = |index: usize, text: &'static str| {
+            move |frame: &Frame| {
+                let link = frame.links.get(index);
+                link.is_some_and(|link| link.lengths[0].text == text)
+            }
+        };
+        mechanism.take(DrawLink, "link");
+        mechanism.drag([-50., 0.], [-50., 30.]);
+        mechanism.wait_until("the link is drawn", is_long(0, "30 mm"));
+        mechanism.cx.simulate_input("42.5");
+        mechanism.cx.dispatch_action(menu::Confirm);
+        mechanism.wait_until("the link has the typed length", is_long(0, "42.5 mm"));
+        // The keys go to the canvas again without a click.
+        mechanism.cx.simulate_input("40");
+        mechanism.cx.dispatch_action(menu::Confirm);
+        mechanism.wait_until("it changes once more", is_long(0, "40 mm"));
+
+        // The button is still pressed while the length is typed.
+        let (from, to) = (
+            mechanism.on_screen([-50., 40.]),
+            mechanism.on_screen([0., 40.]),
+        );
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        mechanism.cx.simulate_mouse_move(from, None, none);
+        mechanism.cx.simulate_mouse_down(from, left, none);
+        mechanism.cx.simulate_mouse_move(to, left, none);
+        mechanism.wait_until("a link is being drawn", |frame| {
+            frame.drawn.is_some_and(|[from, to]| from != to)
+        });
+        mechanism.cx.simulate_input("70");
+        mechanism.cx.dispatch_action(menu::Confirm);
+        mechanism.wait_until("the link ends there", is_long(1, "70 mm"));
+        mechanism.cx.simulate_mouse_up(to, left, none);
+        mechanism.wait_until("they share a joint", |frame| {
+            frame.links.len() == 2 && frame.joints.len() == 3 && frame.drawn.is_none()
+        });
+
+        mechanism.cx.simulate_input("9");
+        mechanism.cx.dispatch_action(menu::Cancel);
+        mechanism.cx.run_until_parked();
+        mechanism.canvas.read_with(mechanism.cx, |canvas, _| {
+            assert!(canvas.typed_length.is_none());
+        });
+        mechanism.wait_until("Escape leaves it", is_long(1, "70 mm"));
+        mechanism.save().await;
+    }
+
+    #[gpui::test]
     async fn test_solid_parts_are_created_only_when_accepted(cx: &mut TestAppContext) {
         if std::env::var_os("ZEE_SOLIDCRAFT").is_none() {
             eprintln!("skipped: ZEE_SOLIDCRAFT is not set");
@@ -856,7 +979,7 @@ mod tests {
         assert!(!file.exists());
 
         let created = mechanism.canvas.update(mechanism.cx, |canvas, cx| {
-            assert_eq!(canvas.preview.as_ref().unwrap().sizes.thickness, 6.);
+            assert_eq!(canvas.preview.as_ref().unwrap().sizes.frame_thickness, 6.);
             canvas.create_at(file.with_extension(""), cx)
         });
         assert_eq!(created.await.unwrap(), std::slice::from_ref(&file));

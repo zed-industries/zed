@@ -3,7 +3,7 @@
 use engineering_workbench::{Extent, LiveFrame, Part, Scope, ValueSlider, Viewport, grid_step};
 use gpui::{
     App, Bounds, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, SharedString,
-    StrokeOptions, Window, fill, point, px, size,
+    Size, StrokeOptions, Window, fill, point, px, size,
 };
 use serde::Deserialize;
 use ui::ActiveTheme as _;
@@ -20,6 +20,11 @@ const MOTOR_RADIUS: f32 = 15.;
 const SPRING_WIDTH: f32 = 7.;
 const SPRING_TURNS: usize = 8;
 const ARC_PIECES: usize = 24;
+const ANGLE_RADIUS: f32 = 26.;
+/// How far a text is from the line or the arc that it belongs to.
+const LABEL_DISTANCE: f32 = 18.;
+/// Links that are shorter on the canvas have no room for texts.
+const SHORTEST_LABELED: f32 = 36.;
 /// Every fifth line of the grid is stronger.
 const STRONG_LINE: i64 = 5;
 
@@ -66,6 +71,34 @@ pub struct Link {
     pub id: u32,
     /// The places of its joints in the list of joints.
     pub joints: Vec<usize>,
+    pub lengths: Vec<Length>,
+}
+
+/// The distance between two joints of a link.
+#[derive(Debug, Deserialize)]
+pub struct Length {
+    pub joints: [usize; 2],
+    pub text: SharedString,
+    /// The row of the value that changes it.
+    pub row: usize,
+}
+
+/// A length with its place on the canvas.
+pub struct LengthLabel {
+    pub link: u32,
+    pub row: usize,
+    pub text: SharedString,
+    pub at: Point<Pixels>,
+}
+
+/// An angle at a joint, in degrees and counterclockwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Angle {
+    pub at: [f32; 2],
+    start: f32,
+    sweep: f32,
+    /// Whether it starts at a level line instead of a link.
+    is_from_level: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,7 +149,160 @@ pub fn flipped([x, y]: [f32; 2]) -> [f32; 2] {
     [x, 0. - y]
 }
 
+/// Where a position is on the canvas, from its upper left corner.
+fn place(at: [f32; 2], viewport: Viewport, canvas: Size<Pixels>) -> Point<Pixels> {
+    let [x, y] = flipped(at);
+    let [left, top] = viewport.origin(canvas);
+    let scale = viewport.scale();
+    point(px((x - left) * scale), px((y - top) * scale))
+}
+
+/// The place for a text next to the middle of a line, on the side that looks
+/// away from `inside`. Without one it is above the line, or right of it.
+fn beside([from, to]: [Point<Pixels>; 2], inside: Option<Point<Pixels>>) -> Option<Point<Pixels>> {
+    let along = to - from;
+    let length = along.magnitude() as f32;
+    if length < SHORTEST_LABELED {
+        return None;
+    }
+    let middle = from + along * 0.5;
+    let across = point(-along.y / length, along.x / length);
+    let is_outward = match inside {
+        Some(inside) => {
+            let offset = middle - inside;
+            (across.x * offset.x.as_f32() + across.y * offset.y.as_f32()).as_f32() > 0.
+        }
+        None if across.y.abs() < px(0.1) => across.x > px(0.),
+        None => across.y < px(0.),
+    };
+    let side = if is_outward { 1. } else { -1. };
+    Some(middle + across * (side * LABEL_DISTANCE))
+}
+
+impl Angle {
+    pub fn text(&self) -> SharedString {
+        let text = format!("{:.1}", self.sweep);
+        format!("{}°", text.strip_suffix(".0").unwrap_or(&text)).into()
+    }
+
+    pub fn label_at(&self, viewport: Viewport, canvas: Size<Pixels>) -> Point<Pixels> {
+        let (sine, cosine) = (self.start + self.sweep / 2.).to_radians().sin_cos();
+        let distance = ANGLE_RADIUS + LABEL_DISTANCE;
+        moved(
+            place(self.at, viewport, canvas),
+            [cosine * distance, -sine * distance],
+        )
+    }
+}
+
 impl Frame {
+    pub fn length_labels(&self, viewport: Viewport, canvas: Size<Pixels>) -> Vec<LengthLabel> {
+        let mut labels = Vec::new();
+        for link in &self.links {
+            let joints = link.joints.iter();
+            let corners: Vec<_> = joints
+                .filter_map(|joint| self.joints.get(*joint))
+                .map(|joint| place(joint.at, viewport, canvas))
+                .collect();
+            let inside = (corners.len() > 2).then(|| {
+                let sum = corners.iter().fold(Point::default(), |sum, at| sum + *at);
+                sum / corners.len() as f32
+            });
+            for length in &link.lengths {
+                let [Some(from), Some(to)] = length.joints.map(|joint| self.joints.get(joint))
+                else {
+                    continue;
+                };
+                let ends = [from, to].map(|joint| place(joint.at, viewport, canvas));
+                if let Some(at) = beside(ends, inside) {
+                    labels.push(LengthLabel {
+                        link: link.id,
+                        row: length.row,
+                        text: length.text.clone(),
+                        at,
+                    });
+                }
+            }
+        }
+        labels
+    }
+
+    pub fn place_of(
+        &self,
+        joint: usize,
+        viewport: Viewport,
+        canvas: Size<Pixels>,
+    ) -> Option<Point<Pixels>> {
+        Some(place(self.joints.get(joint)?.at, viewport, canvas))
+    }
+
+    /// The length of what is being drawn, with its place on the canvas.
+    pub fn drawn_label(
+        &self,
+        viewport: Viewport,
+        canvas: Size<Pixels>,
+    ) -> Option<(SharedString, Point<Pixels>)> {
+        let [from, to] = self.drawn?;
+        let length = (to[0] - from[0]).hypot(to[1] - from[1]);
+        let ends = [from, to].map(|at| place(at, viewport, canvas));
+        let at = beside(ends, None).unwrap_or(moved(ends[0], [0., -LABEL_DISTANCE]));
+        Some((format!("{} mm", (length * 10.).round() / 10.).into(), at))
+    }
+
+    /// The angles between the links at each joint. At a joint that is fixed to
+    /// the ground, each link has its angle from a level line.
+    pub fn angles(&self, scale: f32) -> Vec<Angle> {
+        let mut angles = Vec::new();
+        for (index, joint) in self.joints.iter().enumerate() {
+            let links = self
+                .links
+                .iter()
+                .filter(|link| link.joints.contains(&index));
+            // The directions in which each link leaves the joint.
+            let directions = links.map(|link| {
+                let others = link.joints.iter().filter(|other| **other != index);
+                others
+                    .filter_map(|other| {
+                        let to = self.joints.get(*other)?.at;
+                        let [x, y] = [to[0] - joint.at[0], to[1] - joint.at[1]];
+                        let has_room = x.hypot(y) * scale >= SHORTEST_LABELED;
+                        has_room.then(|| y.atan2(x).to_degrees())
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let directions: Vec<_> = directions.filter(|link| !link.is_empty()).collect();
+            if joint.is_fixed {
+                angles.extend(directions.iter().map(|link| Angle {
+                    at: joint.at,
+                    start: 0.,
+                    sweep: link[0].rem_euclid(360.),
+                    is_from_level: true,
+                }));
+                continue;
+            }
+            for pair in directions.windows(2) {
+                let between = pair[0].iter().flat_map(|one| {
+                    pair[1].iter().map(move |other| {
+                        let sweep = (other - one).rem_euclid(360.);
+                        if sweep <= 180. {
+                            (*one, sweep)
+                        } else {
+                            (*other, 360. - sweep)
+                        }
+                    })
+                });
+                let smallest = between.min_by(|one, other| one.1.total_cmp(&other.1));
+                angles.extend(smallest.map(|(start, sweep)| Angle {
+                    at: joint.at,
+                    start,
+                    sweep,
+                    is_from_level: false,
+                }));
+            }
+        }
+        angles
+    }
+
     /// The part of the canvas that the mechanism needs, also while it moves.
     pub fn extent(&self) -> Option<Extent> {
         let joints = self.joints.iter().map(|joint| joint.at);
@@ -129,6 +315,7 @@ impl Frame {
         &self,
         bounds: Bounds<Pixels>,
         viewport: Viewport,
+        shows_angles: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -175,6 +362,11 @@ impl Frame {
         if let Some(drawn) = self.drawn {
             let ends = drawn.map(|at| painter.on_canvas(at));
             painter.link(&ends, painter.accent, None, window);
+        }
+        if shows_angles {
+            for angle in self.angles(viewport.scale()) {
+                painter.angle(&angle, window);
+            }
         }
         for joint in &self.joints {
             painter.joint(joint, self.outline(joint.id, &painter), window);
@@ -256,10 +448,24 @@ fn hull(points: &[Point<Pixels>]) -> Vec<Point<Pixels>> {
 
 impl Painter {
     fn on_canvas(&self, at: [f32; 2]) -> Point<Pixels> {
-        let [x, y] = flipped(at);
-        let [left, top] = self.viewport.origin(self.bounds.size);
-        let scale = self.viewport.scale();
-        moved(self.bounds.origin, [(x - left) * scale, (y - top) * scale])
+        self.bounds.origin + place(at, self.viewport, self.bounds.size)
+    }
+
+    fn angle(&self, angle: &Angle, window: &mut Window) {
+        let at = self.on_canvas(angle.at);
+        let toward = |degrees: f32, radius: f32| {
+            let (sine, cosine) = degrees.to_radians().sin_cos();
+            moved(at, [cosine * radius, -sine * radius])
+        };
+        let arc = (0..=ARC_PIECES).map(|piece| {
+            let share = piece as f32 / ARC_PIECES as f32;
+            toward(angle.start + angle.sweep * share, ANGLE_RADIUS)
+        });
+        self.line(arc, px(1.5), self.muted, window);
+        if angle.is_from_level {
+            let level = [at, toward(0., ANGLE_RADIUS + 8.)];
+            self.line(level, px(1.), self.muted.opacity(0.7), window);
+        }
     }
 
     fn grid(&self, window: &mut Window) {
@@ -458,6 +664,56 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(joints: &[([f32; 2], bool)], links: &[&[usize]]) -> Frame {
+        let joints = joints.iter().enumerate();
+        let joints: Vec<_> = joints
+            .map(|(id, (at, is_fixed))| serde_json::json!({ "id": id, "at": at, "is_fixed": is_fixed }))
+            .collect();
+        let links = links.iter().enumerate();
+        let links: Vec<_> = links
+            .map(|(id, joints)| serde_json::json!({ "id": 100 + id, "joints": joints, "lengths": [] }))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "revision": 1, "is_running": false, "is_at_start": true, "time": "", "speed": 1.,
+            "has_gravity": true, "joints": joints, "links": links, "springs": [], "paths": [],
+            "selected": [], "scopes": [], "sliders": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_angles_are_between_links_or_from_a_level_line() {
+        let joints = [
+            ([0., 0.], true),
+            ([0., 50.], false),
+            ([50., 50.], false),
+            ([50., 100.], false),
+        ];
+        let texts = |frame: &Frame, scale: f32| -> Vec<_> {
+            let angles = frame.angles(scale);
+            angles
+                .iter()
+                .map(|angle| angle.text().to_string())
+                .collect()
+        };
+        let chain = frame(&joints, &[&[0, 1], &[1, 2], &[2, 3]]);
+        assert_eq!(texts(&chain, 1.), ["90°", "90°", "90°"]);
+        assert_eq!(chain.angles(1.)[1].start, -90.);
+        assert!(texts(&chain, 0.5).is_empty(), "there is no room");
+        let below = frame(&[([0., 0.], true), ([0., -50.], false)], &[&[0, 1]]);
+        assert_eq!(texts(&below, 1.), ["270°"]);
+    }
+
+    #[test]
+    fn test_a_length_is_outside_of_a_wide_link() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let level = [at(0., 0.), at(100., 0.)];
+        assert_eq!(beside(level, None), Some(at(50., -LABEL_DISTANCE)));
+        let below = Some(at(50., -30.));
+        assert_eq!(beside(level, below), Some(at(50., LABEL_DISTANCE)));
+        assert_eq!(beside([at(0., 0.), at(10., 0.)], None), None);
+    }
 
     #[test]
     fn test_the_body_of_a_link_has_no_dents() {

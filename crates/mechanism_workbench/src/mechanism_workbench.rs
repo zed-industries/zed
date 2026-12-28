@@ -3,6 +3,7 @@
 
 mod apply;
 mod frame;
+mod labels;
 mod mechanism_canvas;
 mod panel;
 mod solid;

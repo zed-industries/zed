@@ -53,6 +53,11 @@ struct Row {
 }
 
 #[derive(Deserialize)]
+struct Typed {
+    text: String,
+}
+
+#[derive(Deserialize)]
 struct Slide {
     index: usize,
     position: f64,
@@ -124,6 +129,9 @@ pub(crate) fn answer(
         "set_value" => {
             let Row { part, row, text } = read(params)?;
             mechanism.set_value(part, row, &text)?;
+        }
+        "set_typed_length" => {
+            mechanism.set_typed_length(&read::<Typed>(params)?.text)?;
         }
         "add_slider" => {
             let Row { part, row, .. } = read(params)?;

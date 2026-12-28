@@ -126,6 +126,16 @@
       <engine role="cfd-solver" status="selected" href="https://openfoam.org/">OpenFOAM Foundation distribution for meshing and solver jobs. Use a pinned headless runner; Zee owns setup, convergence, and field views.</engine>
       <candidate href="https://github.com/tangency-labs/fieldcraft">FieldCraft, described under WB-08, also has a flow solver. Compare it with OpenFOAM on a known case first.</candidate>
     </workbench>
+    <workbench id="WB-17" title="Wind tunnel" status="planned">
+      <requirement>Place a wing or a propeller in a flow and see how it performs, without setting up a full CFD case. Choose the fluid, with air and water as the first two, and set its speed, temperature, and pressure. Density and viscosity follow from these and can be typed for any other fluid.</requirement>
+      <requirement>For a wing: choose or draw the aerofoil, span, chord, twist, and angle of attack. Show lift, drag, and pitching moment, plot them against the angle of attack, and show the pressure along the surface and where the flow separates.</requirement>
+      <requirement>For a propeller: set the diameter, blade count, and the chord, twist, and aerofoil along the blade, with turning speed and speed through the fluid. Show thrust, torque, power, and efficiency, and plot them against the advance ratio. In water, warn where cavitation is likely.</requirement>
+      <requirement>Say which method gave a result and the conditions it is valid for, such as the Reynolds and Mach numbers. Never show a result outside them without a warning.</requirement>
+      <requirement>Keep each study in a file of its own, as circuits and mechanisms are, and apply the shape to 3D as an editable part. Open the same shape as a CFD case in WB-07 to check a fast result with a detailed one.</requirement>
+      <engine role="wind-tunnel" status="to-be-confirmed">No engine is chosen. Look for open source tools with fast methods first, such as panel and lifting-line methods for wings and blade-element methods for propellers, and compare them with published measurements in both air and water. WB-07 supplies the detailed solver.</engine>
+      <reference href="https://www.grc.nasa.gov/WWW/k-12/airplane/FoilElemJS/FoilSim.html">NASA FoilSim: interaction reference.</reference>
+      <acceptance>For a known aerofoil in air and a known propeller in water, the results match published measurements within a stated tolerance, and changing the fluid or the angle updates the plots.</acceptance>
+    </workbench>
     <workbench id="WB-08" title="Finite element analysis (FEA)">
       <requirement>Define a mesh, materials, loads, and constraints; solve a structural case and inspect displacement and stress with units and warnings.</requirement>
       <engine role="structural-solver" status="selected" href="https://www.dhondt.de/">CalculiX CrunchiX for structural solves from versioned input decks; Zee owns loads, constraints, and result inspection.</engine>
@@ -161,16 +171,24 @@
     </workbench>
     <workbench id="WB-14" title="Mechanism simulation">
       <requirement>Build a mechanism from links, pivots, sliders, gears, cams, springs, and motors, first in 2D. Drive it, drag it by hand, and play it. Trace the path of a point, and plot position, speed, acceleration, force, and torque. Report where it locks, cannot be assembled, or passes a limit.</requirement>
-      <requirement>Simulate a mechanism in 2D, in a file of its own. Provide an Apply to 3D command that generates a Mechanical CAD file with a solid part for each link and joints that move as the mechanism does. The person edits that file as any other design. Ask for what 2D does not say, such as thickness, pin size, and which link lies in front.</requirement>
+      <requirement>Simulate a mechanism in 2D, in a file of its own. Provide an Apply to 3D command that generates a Mechanical CAD file with a solid part for each link and joints that move as the mechanism does. The person edits that file as any other design. Ask for what 2D does not say, such as pin size and which link lies in front.</requirement>
+      <requirement>Write the lengths of the links and the angles at the joints on the drawing, each with a switch to hide them. A person defines the shape by typing: a length typed while a link is drawn or selected, or on a length in the drawing, applies on Enter.</requirement>
+      <requirement>Give each link a thickness in its properties. It counts for the mass and carries over to the solid part.</requirement>
+      <requirement status="planned" title="Friction">Simulate friction in pivots and sliders, with a value for each joint, and show its effect on motor torque and on where a mechanism sticks.</requirement>
+      <requirement status="planned" title="Gears">Add gear pairs, racks, and gear trains with tooth counts and ratios. In 2D they keep the ratio between turning links; in 3D they become parts with teeth.</requirement>
+      <requirement status="planned" title="Cams">Add cams with a profile that a person draws or derives from a wanted motion, and followers that stay on it. Report where a follower lifts off or the profile is too sharp.</requirement>
+      <requirement status="planned" title="Collisions">Detect links that hit each other or the ground, with a choice for each pair between passing in another layer, reporting the hit, and pushing back.</requirement>
+      <requirement status="planned" title="Springs in 3D">Carry springs over to 3D as parts with their ends on the links, instead of leaving them out.</requirement>
       <requirement>Mechanisms with closed loops, such as a four-bar linkage, are the first case to support, and positions must be accurate enough to design from.</requirement>
       <engine role="planar-mechanisms" status="selected" href="https://rapier.rs/">Rapier: Rust, Apache-2.0, mature. A 2D and 3D physics library with pivots, sliders, motors, and contact. Zee supplies the tools for mechanisms in a small program around it. On a four-bar linkage at 60 turns per minute, the positions stay within 0.0001 mm of a separate calculation and the motor torque within 0.02%. At 600 turns per minute they stay within 0.0014 mm and 0.8%.</engine>
       <candidate href="https://phyz.dev/">phyz: Rust, MIT. Built for finding the best design values as well as simulating. Its documentation says that it drops the constraints that close a loop, so it cannot be the first engine for linkages.</candidate>
       <candidate href="https://github.com/tangency-labs/solidcraft">SolidCraft's joints and motion studies, for moving an assembly that is already modeled.</candidate>
       <candidate href="https://mujoco.readthedocs.io/">MuJoCo, planned for WB-13, if one engine should serve both workbenches.</candidate>
       <limits as-of="2026-12-28">
-        <limit>There are no gears, cams, belts, linear actuators, or slots on moving links yet.</limit>
-        <limit>Links pass through each other in 2D. Contact is not simulated.</limit>
-        <limit>There is no friction in the joints.</limit>
+        <limit>There are no gears, cams, belts, linear actuators, or slots on moving links yet. Gears and cams are planned above.</limit>
+        <limit>Links pass through each other in 2D. Contact is not simulated. Collisions are planned above.</limit>
+        <limit>There is no friction in the joints. It is planned above.</limit>
+        <limit>Lengths can be typed on the drawing, but angles are only shown.</limit>
         <limit>Applying a mechanism again always creates a new file. It does not update the parts that an earlier run created.</limit>
         <limit>Springs are left out of the 3D parts, and pins have no heads or clips that keep them in place.</limit>
         <limit>The order of the links from back to front is chosen by Zee, so that they do not hit each other. The person cannot choose it.</limit>

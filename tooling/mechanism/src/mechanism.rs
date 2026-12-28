@@ -118,6 +118,16 @@ struct ShownLink {
     name: String,
     /// The places of its joints in the list of joints.
     joints: Vec<usize>,
+    lengths: Vec<ShownLength>,
+}
+
+/// The distance between two joints of a link.
+#[derive(Serialize)]
+struct ShownLength {
+    joints: [usize; 2],
+    text: String,
+    /// The row of the value that changes it.
+    row: usize,
 }
 
 #[derive(Serialize)]
@@ -194,6 +204,8 @@ pub struct SolidSource<'a> {
     /// The angles between which the motor turns, if there is one motor. It goes
     /// round if they are 0 and 360.
     motor_range: Option<[f64; 2]>,
+    /// How thick each link is.
+    thicknesses: Vec<f64>,
 }
 
 /// What a drag of the mouse does.
@@ -797,6 +809,7 @@ impl Mechanism {
                 .turn
                 .as_ref()
                 .map(|turn| turn.range.unwrap_or([0., 360.])),
+            thicknesses: self.design.links.iter().map(Link::thickness).collect(),
         }
     }
 
@@ -1149,20 +1162,48 @@ impl Mechanism {
                 if distance(from, to) < request.reach {
                     return Ok(());
                 }
-                let is_link = self.tool == Some(Tool::Link);
-                let mut added = 0;
-                self.change(|design| {
-                    let ends = [from, to].map(|at| joint_or_new(design, at));
-                    added = if is_link {
-                        add_link(design, ends)?
-                    } else {
-                        add_spring(design, ends)?
-                    };
-                    Ok(())
-                })?;
-                self.selected = vec![added];
-                Ok(())
+                self.add_drawn([from, to])
             }
+        }
+    }
+
+    fn add_drawn(&mut self, ends: [Position; 2]) -> Result<()> {
+        let is_link = self.tool == Some(Tool::Link);
+        let mut added = 0;
+        self.change(|design| {
+            let ends = ends.map(|at| joint_or_new(design, at));
+            added = if is_link {
+                add_link(design, ends)?
+            } else {
+                add_spring(design, ends)?
+            };
+            Ok(())
+        })?;
+        self.selected = vec![added];
+        Ok(())
+    }
+
+    /// Ends what is being drawn at a length that a person typed, in the direction
+    /// of the mouse. If nothing is being drawn, the first side of the selected
+    /// link gets that length.
+    pub fn set_typed_length(&mut self, text: &str) -> Result<()> {
+        let length = values::above_zero(values::parse(text)?, "length")?;
+        if let Gesture::Draw { from, to } = self.gesture {
+            let now = distance(from, to);
+            let direction = if now > 0. {
+                [(to[0] - from[0]) / now, (to[1] - from[1]) / now]
+            } else {
+                [1., 0.]
+            };
+            let end = [0, 1].map(|axis| from[axis] + direction[axis] * length);
+            self.gesture = Gesture::Nothing;
+            return self.add_drawn([from, end]);
+        }
+        match self.selected[..] {
+            [id] if self.design.link(id).is_some() => {
+                self.change(|design| set_length(design, id, 0, length))
+            }
+            _ => Err("Select a link to give it a length.".into()),
         }
     }
 
@@ -1199,6 +1240,7 @@ impl Mechanism {
                     id: link.id,
                     name: link.name.clone(),
                     joints: self.design.indices(&link.joints),
+                    lengths: self.lengths(link),
                 })
                 .collect(),
             springs: self
@@ -1229,6 +1271,23 @@ impl Mechanism {
                 .map(|it| self.slider(it))
                 .collect(),
         }
+    }
+
+    fn lengths(&self, link: &Link) -> Vec<ShownLength> {
+        let joints = self.design.indices(&link.joints);
+        let sides = values::sides(joints.len()).iter().enumerate();
+        sides
+            .map(|(index, [one, other])| {
+                let length = self
+                    .design
+                    .length_of([link.joints[*one], link.joints[*other]]);
+                ShownLength {
+                    joints: [joints[*one], joints[*other]],
+                    text: format!("{} mm", values::rounded(length)),
+                    row: values::LENGTH + index,
+                }
+            })
+            .collect()
     }
 
     /// The path of each traced joint: for a whole turn if one motor moves
@@ -1509,6 +1568,7 @@ fn add_link(design: &mut Design, joints: [u32; 2]) -> Result<u32> {
         name,
         joints: joints.to_vec(),
         mass: None,
+        thickness: None,
     });
     Ok(id)
 }
@@ -1548,6 +1608,16 @@ fn toggle_motor(design: &mut Design, joint: usize) -> Result<()> {
     Ok(())
 }
 
+/// Whether only one link holds a joint.
+fn is_loose(design: &Design, joint: usize) -> bool {
+    let joint = &design.joints[joint];
+    let has_spring = design
+        .springs
+        .iter()
+        .any(|spring| spring.joints.contains(&joint.id));
+    joint.ground == Ground::Free && !has_spring && design.links_at(joint.id).count() == 1
+}
+
 /// Gives a link another length, while all other links keep theirs.
 pub fn set_length(design: &mut Design, link: u32, side: usize, length: f64) -> Result<()> {
     let link = design.link(link).ok_or("The link does not exist.")?;
@@ -1563,6 +1633,19 @@ pub fn set_length(design: &mut Design, link: u32, side: usize, length: f64) -> R
         })
         .collect();
     let id = link.id;
+    // An end that nothing else holds moves alone, so that the other one stays
+    // where a person put it.
+    if let ([one, other], [(_, _, length)]) = (&joints[..], &lengths[..]) {
+        let ends = [(*one, *other), (*other, *one)];
+        let loose = ends.into_iter().find(|(_, end)| is_loose(design, *end));
+        let now = distance(design.joints[*one].at, design.joints[*other].at);
+        if let Some((start, end)) = loose.filter(|_| now > 0.) {
+            let (from, to) = (design.joints[start].at, design.joints[end].at);
+            design.joints[end].at =
+                [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * length / now);
+            return Ok(());
+        }
+    }
     let joints = with_lengths(design, id, &lengths)
         .ok_or("The links cannot be put together with that length.")?;
     for (joint, at) in design.joints.iter_mut().zip(joints) {

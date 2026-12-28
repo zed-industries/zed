@@ -16,8 +16,9 @@ const MOTOR_SPEED: usize = 5;
 const MOTOR_LINK: usize = 6;
 const TRACE: usize = 7;
 const MASS: usize = 8;
+const THICKNESS: usize = 9;
 /// The first of three rows for the sides of a link.
-const LENGTH: usize = 10;
+pub const LENGTH: usize = 10;
 const STIFFNESS: usize = 20;
 const REST_LENGTH: usize = 21;
 const DAMPING: usize = 22;
@@ -87,6 +88,9 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
     if let Some(link) = design.link(id) {
         if row == MASS {
             return Some(design.mass(link));
+        }
+        if row == THICKNESS {
+            return Some(link.thickness());
         }
         let [one, other] = *sides(link.joints.len()).get(row.checked_sub(LENGTH)?)?;
         return Some(design.length_of([link.joints[one], link.joints[other]]));
@@ -195,6 +199,7 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
             let side = format!("Length {}–{}", joint_name(*one), joint_name(*other));
             values.push(text(LENGTH + index, &side, "mm"));
         }
+        values.push(text(THICKNESS, "Thickness", "mm"));
         values.push(text(MASS, "Mass", "g"));
         return values;
     }
@@ -210,7 +215,7 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
 }
 
 /// Reads a number that may have its unit behind it.
-fn parse(text: &str) -> Result<f64> {
+pub fn parse(text: &str) -> Result<f64> {
     let digits = text
         .trim()
         .trim_end_matches(|letter: char| !letter.is_ascii_digit() && letter != '.')
@@ -225,7 +230,7 @@ fn parse(text: &str) -> Result<f64> {
     }
 }
 
-fn above_zero(number: f64, name: &str) -> Result<f64> {
+pub fn above_zero(number: f64, name: &str) -> Result<f64> {
     if number > 0. {
         return Ok(number);
     }
@@ -253,6 +258,13 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
             let mass = above_zero(number, "mass")?;
             if let Some(link) = design.link_mut(id) {
                 link.mass = Some(mass);
+            }
+            return Ok(());
+        }
+        if row == THICKNESS {
+            let thickness = above_zero(number, "thickness")?;
+            if let Some(link) = design.link_mut(id) {
+                link.thickness = Some(thickness);
             }
             return Ok(());
         }

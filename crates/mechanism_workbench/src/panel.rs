@@ -37,12 +37,28 @@ impl MechanismCanvas {
             .on_click(cx.listener(move |this, _: &ToggleState, _, cx| {
                 this.change("set_gravity", json!({ "is_on": !has_gravity }), cx)
             }));
+        let lengths = Checkbox::new("lengths", ToggleState::from(self.shows_lengths))
+            .label("Show Lengths")
+            .label_size(LabelSize::Small)
+            .on_click(cx.listener(|this, _: &ToggleState, _, cx| {
+                this.shows_lengths = !this.shows_lengths;
+                cx.notify();
+            }));
+        let angles = Checkbox::new("angles", ToggleState::from(self.shows_angles))
+            .label("Show Angles")
+            .label_size(LabelSize::Small)
+            .on_click(cx.listener(|this, _: &ToggleState, _, cx| {
+                this.shows_angles = !this.shows_angles;
+                cx.notify();
+            }));
         let panel = v_flex()
             .w_full()
             .gap_2()
             .child(row("Time", frame.time.clone()))
             .child(self.render_speed(frame.speed, cx))
             .child(gravity)
+            .child(lengths)
+            .child(angles)
             .children(
                 frame
                     .advice

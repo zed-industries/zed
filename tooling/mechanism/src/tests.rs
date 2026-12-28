@@ -431,3 +431,60 @@ fn test_refuses_files_that_it_would_damage() {
         assert!(error.contains(reason), "{error}");
     }
 }
+
+#[test]
+fn test_a_typed_length_defines_a_link() {
+    let mut test = Test::new(EMPTY);
+    test.take("link");
+    // The button is still pressed when the length is typed.
+    test.frame(
+        0,
+        json!([{ "press": [0., 0., false] }, { "drag": [30., 40.] }]),
+    );
+    test.ask("set_typed_length", json!({ "text": "100" }));
+    let frame = test.frame(0, json!([{ "release": [30., 40.] }]));
+    assert_eq!(frame["links"].as_array().unwrap().len(), 1);
+    assert_eq!(frame["links"][0]["lengths"][0]["text"], "100 mm");
+    assert!(length([test.joint("B"), [60., 80.]]) < 1e-9);
+    assert_eq!(test.state()["undo"], 1);
+
+    // The link that was just drawn is still selected.
+    test.ask("set_typed_length", json!({ "text": "50 mm" }));
+    assert_eq!(test.joint("A"), [0., 0.]);
+    assert!(length([test.joint("B"), [30., 40.]]) < 1e-6);
+    let mut refuse = |text: &str| {
+        let typed = json!({ "text": text });
+        test.try_to("set_typed_length", typed).unwrap_err()
+    };
+    assert!(refuse("0").contains("more than zero"));
+    refuse("long");
+    test.ask("select", json!([]));
+    let typed = json!({ "text": "20" });
+    assert!(test.try_to("set_typed_length", typed).is_err());
+}
+
+#[test]
+fn test_a_thicker_link_is_heavier() {
+    let mut test = Test::four_bar();
+    test.click([0., 15.]);
+    assert_eq!(test.value("Thickness").1, "4 mm");
+    let mass = test.value("Mass").1;
+    assert_eq!(mass, "4.536 g");
+    test.set("Thickness", "8").unwrap();
+    assert_eq!(test.value("Mass").1, "9.072 g");
+    assert_eq!(
+        test.ask("solid_source", json!({}))["thicknesses"],
+        json!([8., 4., 4.])
+    );
+    assert!(test.set("Thickness", "0").is_err());
+    test.ask("save", json!({}));
+    let text = fs::read_to_string(test.file()).unwrap();
+    assert_eq!(text.matches("thickness").count(), 1, "{text}");
+    test.open();
+    test.click([0., 15.]);
+    assert_eq!(test.value("Thickness").1, "8 mm");
+    // A mass that a person gave stays.
+    test.set("Mass", "20").unwrap();
+    test.set("Thickness", "2").unwrap();
+    assert_eq!(test.value("Mass").1, "20 g");
+}

@@ -39,6 +39,12 @@ impl FieldEditor {
         }
     }
 
+    /// Replaces the selected text, as if a person typed.
+    pub fn type_over(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.editor
+            .update(cx, |editor, cx| editor.insert(text, window, cx));
+    }
+
     pub fn text(&self, cx: &App) -> String {
         self.editor.read(cx).text(cx)
     }

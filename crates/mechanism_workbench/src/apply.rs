@@ -22,7 +22,7 @@ use crate::{
     solid::{Plan, Sizes, SolidSource, plan},
 };
 
-const SIZE_NAMES: [&str; 3] = ["Thickness", "Link Width", "Pin Diameter"];
+const SIZE_NAMES: [&str; 3] = ["Frame Thickness", "Link Width", "Pin Diameter"];
 
 /// Solid parts that a person looks at before they are created.
 pub struct Preview {
@@ -52,11 +52,11 @@ impl Preview {
 
     fn sizes(&mut self) -> [&mut f64; 3] {
         let Sizes {
-            thickness,
+            frame_thickness,
             width,
             pin,
         } = &mut self.sizes;
-        [thickness, width, pin]
+        [frame_thickness, width, pin]
     }
 }
 
@@ -138,6 +138,39 @@ impl MechanismCanvas {
         .detach();
     }
 
+    /// Plans the parts again after the mechanism changed.
+    pub(crate) fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let is_waiting = |preview: &Preview| !preview.is_creating;
+        if !self.preview.as_ref().is_some_and(is_waiting) {
+            return;
+        }
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let source = session.update(cx, |session, cx| {
+            session.query_as::<SolidSource>("solid_source", json!({}), cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let source = source.await;
+            let shown = this.update(cx, |this, cx| {
+                let preview = this.preview.as_mut();
+                match (source, preview.filter(|preview| is_waiting(preview))) {
+                    (Ok(source), Some(preview)) => {
+                        preview.plan = planned(&source, preview.sizes);
+                        preview.source = source;
+                    }
+                    (Ok(_), None) => {}
+                    (Err(error), _) => this.show_error(&error, cx),
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the mechanism closed before its parts were shown: {error}");
+            }
+        })
+        .detach();
+    }
+
     fn edit_size(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_size(cx);
         if let Some(preview) = &mut self.preview
@@ -200,9 +233,10 @@ impl MechanismCanvas {
         };
         list = list.child(Label::new(format!("{} parts", plan.parts.len())).mt_2());
         for part in &plan.parts {
+            let thickness = part.thickness;
             let layer = match part.layer {
-                0 => "at the back".to_owned(),
-                layer => format!("layer {layer}"),
+                0 => format!("{thickness} mm, at the back"),
+                layer => format!("{thickness} mm, layer {layer}"),
             };
             let layer = small(layer).color(Color::Muted);
             list = list.child(applied_line(part.name.clone().into(), layer));
@@ -306,8 +340,8 @@ mod tests {
             ],
             "links": [
                 { "id": 7, "name": "Crank", "joints": [1, 2] },
-                { "id": 8, "name": "Coupler", "joints": [2, 3, 5] },
-                { "id": 9, "name": "Rocker", "joints": [3, 4] },
+                { "id": 8, "name": "Coupler", "joints": [2, 3, 5], "thickness": 6 },
+                { "id": 9, "name": "Rocker", "joints": [3, 4], "thickness": 10 },
                 { "id": 10, "name": "Rod", "joints": [5, 6] },
             ],
         })

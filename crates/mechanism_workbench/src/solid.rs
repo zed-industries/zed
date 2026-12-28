@@ -35,6 +35,8 @@ pub struct SolidSource {
     travels: Vec<Option<[f64; 2]>>,
     /// The angles between which the motor turns, if there is one motor.
     pub motor_range: Option<[f64; 2]>,
+    /// How thick each link is.
+    thicknesses: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -89,7 +91,7 @@ pub struct SourceSpring {
 /// The sizes of the parts, in millimetres, which a person can change.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
-    pub thickness: f64,
+    pub frame_thickness: f64,
     pub width: f64,
     pub pin: f64,
 }
@@ -97,7 +99,7 @@ pub struct Sizes {
 impl Default for Sizes {
     fn default() -> Self {
         Self {
-            thickness: 4.,
+            frame_thickness: 4.,
             width: 14.,
             pin: 6.,
         }
@@ -107,12 +109,12 @@ impl Default for Sizes {
 impl Sizes {
     fn check(&self) -> Result<()> {
         let Self {
-            thickness,
+            frame_thickness,
             width,
             pin,
         } = *self;
         ensure!(
-            [thickness, width, pin]
+            [frame_thickness, width, pin]
                 .iter()
                 .all(|size| size.is_finite() && *size > 0. && *size <= 1000.),
             "The sizes have to be between 0 and 1000 mm."
@@ -123,10 +125,6 @@ impl Sizes {
             "The links have to be at least {least} mm wide to hold a pin of {pin} mm."
         );
         Ok(())
-    }
-
-    fn bottom(&self, layer: usize) -> f64 {
-        layer as f64 * (self.thickness + LAYER_GAP)
     }
 }
 
@@ -146,6 +144,7 @@ pub struct Part {
     pub name: String,
     /// The frame is in layer 0, at the back.
     pub layer: usize,
+    pub thickness: f64,
     /// The corners of a plate, if it is more than a bar.
     plate: Vec<Position>,
     bars: Vec<[Position; 2]>,
@@ -522,8 +521,9 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
             .poses
             .iter()
             .all(|pose| pose.len() == design.joints.len())
-            && source.travels.len() == design.joints.len(),
-        "The simulator sent positions of other joints."
+            && source.travels.len() == design.joints.len()
+            && source.thicknesses.len() == design.links.len(),
+        "The simulator sent sizes of another mechanism."
     );
 
     let corners_at = |link: &SourceLink, pose: &[Position]| {
@@ -547,12 +547,14 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
     let first_pose: Vec<_> = design.joints.iter().map(|joint| joint.at).collect();
     let link_names = distinct(design.links.iter().map(|link| link.name.clone()), &[FRAME]);
     let mut parts = vec![frame(&pivots, source, sizes)];
-    for ((link, name), layer) in design.links.iter().zip(&link_names).zip(&layer_of) {
+    let links = design.links.iter().zip(&source.thicknesses);
+    for (((link, thickness), name), layer) in links.zip(&link_names).zip(&layer_of) {
         let corners = corners_at(link, &first_pose);
         let bars = edges(&corners);
         parts.push(Part {
             name: name.clone(),
             layer: *layer,
+            thickness: *thickness,
             plate: if corners.len() > 2 {
                 corners
             } else {
@@ -682,6 +684,7 @@ fn frame(pivots: &[Pivot], source: &SolidSource, sizes: Sizes) -> Part {
     Part {
         name: FRAME.into(),
         layer: 0,
+        thickness: sizes.frame_thickness,
         plate: Vec::new(),
         bars,
         pins: Vec::new(),
@@ -717,6 +720,15 @@ fn command(name: &str, parameters: Value) -> Value {
 }
 
 impl Plan {
+    /// Where a layer starts. Each layer is as thick as its thickest part.
+    fn bottom(&self, layer: usize) -> f64 {
+        let height = |layer: usize| {
+            let parts = self.parts.iter().filter(|part| part.layer == layer);
+            parts.map(|part| part.thickness).fold(0., f64::max)
+        };
+        (0..layer).map(|below| height(below) + LAYER_GAP).sum()
+    }
+
     /// The commands that build the parts in SolidCraft and join them.
     pub fn commands(&self) -> Vec<Value> {
         let mut commands = Vec::new();
@@ -761,7 +773,7 @@ impl Plan {
 
     fn build(&self, part: &Part, is_frame: bool, commands: &mut Vec<Value>) {
         let sizes = self.sizes;
-        let bottom = sizes.bottom(part.layer);
+        let bottom = self.bottom(part.layer);
         commands.push(command(
             "component.create",
             json!({ "name": part.name, "parent": 0, "activate": true, "grounded": is_frame }),
@@ -804,22 +816,22 @@ impl Plan {
         extrude(
             "Plate",
             bottom,
-            sizes.thickness,
+            part.thickness,
             false,
             plate.into_iter().collect(),
         );
         for bar in &part.bars {
             let curves = vec![slot(*bar, sizes.width)];
-            extrude("Bar", bottom, sizes.thickness, false, curves);
+            extrude("Bar", bottom, part.thickness, false, curves);
         }
         for ends in &part.slots {
             let shape = if ends[0] == ends[1] { "Hole" } else { "Slot" };
             let curves = vec![slot(*ends, sizes.pin + PIN_CLEARANCE)];
-            extrude(shape, bottom, sizes.thickness, true, curves);
+            extrude(shape, bottom, part.thickness, true, curves);
         }
         for (at, lowest) in &part.pins {
-            let start = sizes.bottom(*lowest);
-            let height = bottom + sizes.thickness - start;
+            let start = self.bottom(*lowest);
+            let height = bottom + part.thickness - start;
             extrude(
                 "Pin",
                 start,
@@ -860,6 +872,7 @@ mod tests {
         let poses = vec![joints.iter().map(|joint| joint.at).collect()];
         SolidSource {
             travels: vec![None; joints.len()],
+            thicknesses: vec![4.; links.len()],
             design: SourceDesign {
                 joints,
                 links: links
@@ -919,6 +932,21 @@ mod tests {
             .push(vec![[0., 0.], [0., 30.], [0., 10.], [100., 0.]]);
         let crossing = plan(&moving, Sizes::default()).unwrap();
         assert_ne!(crossing.parts[1].layer, crossing.parts[3].layer);
+    }
+
+    #[test]
+    fn test_a_layer_is_as_thick_as_its_thickest_part() {
+        let joints = vec![
+            joint(1, [0., 0.], Ground::Fixed),
+            joint(2, [0., 30.], Ground::Free),
+            joint(3, [100., 30.], Ground::Free),
+            joint(4, [100., 0.], Ground::Fixed),
+        ];
+        let mut source = source(joints, &[&[1, 2], &[2, 3], &[3, 4]]);
+        source.thicknesses = vec![3., 5., 10.];
+        let plan = plan(&source, Sizes::default()).unwrap();
+        assert_eq!(layers(&plan), [0, 1, 2, 1]);
+        assert_eq!([0, 1, 2].map(|layer| plan.bottom(layer)), [0., 4.5, 15.]);
     }
 
     #[test]
