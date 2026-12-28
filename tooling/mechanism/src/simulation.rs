@@ -426,7 +426,9 @@ impl Simulation {
             let other = *self.world.bodies[joint.body2()].position() * joint.data.local_anchor2();
             let apart = other - one;
             Some(if pin.is_slot {
-                cross(joint.data.local_axis1(), apart).abs()
+                // Rapier's `local_axis1` would add the place of the joint. The
+                // ground, which has the slot, is never turned.
+                cross(joint.data.local_frame1.rotation * Vector::X, apart).abs()
             } else {
                 apart.length()
             })

@@ -169,6 +169,37 @@ fn test_simulation_matches_the_exact_positions_and_torque() {
 }
 
 #[test]
+fn test_a_slider_can_be_anywhere_and_slope() {
+    // The same machine, turned and moved away from the origin.
+    for slope in [0_f64, 20., 90., -135.] {
+        let (sine, cosine) = slope.to_radians().sin_cos();
+        let placed = |[x, y]: Position| [40. + x * cosine - y * sine, 120. + x * sine + y * cosine];
+        let design = read(serde_json::json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": placed([0., 0.]), "ground": "fixed",
+                  "motor": { "link": 4, "speed": 60 } },
+                { "id": 2, "name": "B", "at": placed([20., 0.]) },
+                { "id": 3, "name": "C", "at": placed([80., 0.]),
+                  "ground": { "slider": { "angle": slope } } },
+            ],
+            "links": [
+                { "id": 4, "name": "Crank", "joints": [1, 2] },
+                { "id": 5, "name": "Rod", "joints": [2, 3] },
+            ],
+        }));
+        let mut simulation = Simulation::new(&design, &design.positions());
+        for step in 1..=RATE as usize {
+            assert!(simulation.step(), "locked at {slope}° after {step} steps");
+            let angle = TAU * step as f64 / RATE;
+            let slider = 20. * angle.cos() + (3600. - (20. * angle.sin()).powi(2)).sqrt();
+            close(simulation.positions()[2], placed([slider, 0.]), 0.01);
+        }
+    }
+}
+
+#[test]
 fn test_a_crank_moves_a_slider() {
     let design = read(serde_json::json!({
         "version": 1, "has_gravity": true,
