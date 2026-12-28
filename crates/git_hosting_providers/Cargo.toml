@@ -29,8 +29,10 @@ urlencoding.workspace = true
 util.workspace = true
 
 [dev-dependencies]
+fs = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 indoc.workspace = true
+paths.workspace = true
 serde_json.workspace = true
 pretty_assertions.workspace = true
 git = { workspace = true, features = ["test-support"] }

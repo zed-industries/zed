@@ -1464,6 +1464,7 @@ impl GitCloneModal {
             search_generation: 0,
             input: String::new(),
             selected_repo_url: None,
+            pressed_repo: None,
         };
         let picker = cx.new(|cx| {
             let picker = Picker::uniform_list(delegate, window, cx)
@@ -1503,15 +1504,8 @@ impl Focusable for GitCloneModal {
 }
 
 impl Render for GitCloneModal {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .elevation_3(cx)
-            .w(rems(34.))
-            .overflow_hidden()
-            .rounded_sm()
-            .border_1()
-            .border_color(cx.theme().colors().border)
-            .child(self.picker.clone())
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.picker.clone()
     }
 }
 
@@ -1556,6 +1550,7 @@ struct GitCloneDelegate {
     search_generation: usize,
     input: String,
     selected_repo_url: Option<SharedString>,
+    pressed_repo: Option<(gpui::MouseButton, SharedString)>,
 }
 
 impl GitCloneDelegate {
@@ -1593,7 +1588,7 @@ impl GitCloneDelegate {
 }
 
 impl PickerDelegate for GitCloneDelegate {
-    type ListItem = ListItem;
+    type ListItem = gpui::Div;
 
     fn name() -> &'static str {
         "git clone"
@@ -1703,7 +1698,7 @@ impl PickerDelegate for GitCloneDelegate {
                                                 set_repository_search_enabled(
                                                     settings,
                                                     &provider_url,
-                                                    Some(!is_enabled),
+                                                    !is_enabled,
                                                     cx,
                                                 );
                                             },
@@ -1945,42 +1940,77 @@ impl PickerDelegate for GitCloneDelegate {
         index: usize,
         selected: bool,
         _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let suggestion = self.suggestions.get(index)?;
-        Some(
-            ListItem::new(("clone-suggestion", index))
-                .inset(true)
-                .spacing(ListItemSpacing::Sparse)
-                .toggle_state(selected)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .gap_0p5()
-                        .child(Label::new(suggestion.title.clone()).truncate())
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .gap_1p5()
-                                .when_some(suggestion.provider.clone(), |this, provider| {
-                                    this.child(
-                                        Label::new(provider)
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(
-                                        Label::new("·").size(LabelSize::Small).color(Color::Muted),
-                                    )
-                                })
-                                .child(
-                                    Label::new(suggestion.detail.clone())
+        let repo_url = suggestion.repo_url.clone();
+        let item = ListItem::new(("clone-suggestion", index))
+            .inset(true)
+            .spacing(ListItemSpacing::Sparse)
+            .toggle_state(selected)
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap_0p5()
+                    .child(Label::new(suggestion.title.clone()).truncate())
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .when_some(suggestion.provider.clone(), |this, provider| {
+                                this.child(
+                                    Label::new(provider)
                                         .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                ),
-                        ),
-                ),
+                                        .color(Color::Muted),
+                                )
+                                .child(Label::new("·").size(LabelSize::Small).color(Color::Muted))
+                            })
+                            .child(
+                                Label::new(suggestion.detail.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            ),
+                    ),
+            );
+
+        // Picker confirms by index on mouse up. A provider may have replaced
+        // that row since the press, including the literal clone source.
+        Some(
+            div()
+                .debug_selector(move || format!("clone-suggestion-{index}"))
+                // Discard a previous press that was released outside the list.
+                // This runs during capture, before the pressed row's handler below.
+                .on_mouse_down_out(cx.listener(|picker, _, _, _| {
+                    picker.delegate.pressed_repo = None;
+                }))
+                .on_any_mouse_down(cx.listener(
+                    move |picker, event: &gpui::MouseDownEvent, _, _| {
+                        picker.delegate.pressed_repo = Some((event.button, repo_url.clone()));
+                    },
+                ))
+                .capture_any_mouse_up(cx.listener(
+                    move |picker, event: &gpui::MouseUpEvent, _, cx| {
+                        let cancel = match picker.delegate.pressed_repo.take() {
+                            Some((button, url)) => {
+                                button != event.button
+                                    || picker
+                                        .delegate
+                                        .suggestions
+                                        .get(index)
+                                        .is_none_or(|item| item.repo_url != url)
+                            }
+                            // Only a right-button release can confirm without a press.
+                            // Let the query editor finish its own drags.
+                            None => event.button == gpui::MouseButton::Right,
+                        };
+                        if cancel {
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+                .child(item),
         )
     }
 }
@@ -1988,7 +2018,9 @@ impl PickerDelegate for GitCloneDelegate {
 #[cfg(test)]
 mod view_commit_tests {
     use super::*;
-    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext, WindowHandle};
+    use gpui::{
+        Modifiers, MouseButton, TestAppContext, UpdateGlobal as _, VisualTestContext, WindowHandle,
+    };
     use language::language_settings::AllLanguageSettings;
     use project::project_settings::ProjectSettings;
     use project::{FakeFs, Project, WorktreeSettings};
@@ -2259,6 +2291,8 @@ mod view_commit_tests {
                 RepositorySearchState::Searching
             );
         });
+        let position = cx.debug_bounds("clone-suggestion-0").unwrap().center();
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
         finish_gitlab.send(()).unwrap();
         cx.run_until_parked();
         picker.read_with(cx, |picker, _| {
@@ -2266,6 +2300,113 @@ mod view_commit_tests {
             assert_eq!(picker.delegate.suggestions[1].title, "studio/canvas-kit");
             assert_eq!(picker.delegate.search_state, RepositorySearchState::Idle);
         });
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(!cx.did_prompt_for_paths(), "the pressed repository moved");
+
+        // A new click on the updated row should still open the destination prompt.
+        cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| None);
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_releases_query_drag_over_suggestion(cx: &mut TestAppContext) {
+        use editor::EditorSettings;
+        use gpui::EntityInputHandler as _;
+        use std::{cell::RefCell, rc::Rc};
+
+        let editors = Rc::new(RefCell::new(Vec::new()));
+        let _observe = cx.update(|cx| {
+            let editors = editors.clone();
+            cx.observe_new::<Editor>(move |_, _, cx| {
+                editors.borrow_mut().push(cx.weak_entity());
+            })
+        });
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        let query = "studio/canvas";
+        picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+        cx.run_until_parked();
+
+        let editor = cx.update(|window, cx| {
+            let mut settings = EditorSettings::get_global(cx).clone();
+            settings.drag_and_drop_selection.enabled = true;
+            settings.drag_and_drop_selection.delay.0 = 0;
+            EditorSettings::override_global(settings, cx);
+            editors
+                .borrow()
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .find(|editor| editor.focus_handle(cx).is_focused(window))
+                .expect("focused query editor")
+        });
+        let (start, end) = editor.update_in(cx, |editor, window, cx| {
+            let bounds = *editor.last_bounds().unwrap();
+            let mut at = |offset| {
+                editor
+                    .bounds_for_range(offset..offset, bounds, window, cx)
+                    .unwrap()
+                    .center()
+            };
+            (at(2), at(query.len()))
+        });
+        let row = cx.debug_bounds("clone-suggestion-0").unwrap().center();
+        let other_row = cx.debug_bounds("clone-suggestion-1").unwrap().center();
+        for previous_press in [None, Some(other_row)] {
+            if let Some(position) = previous_press {
+                cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+                cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            }
+            editor.update_in(cx, |editor, window, cx| {
+                editor::test::select_ranges(editor, "«studioˇ»/canvas", window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(row, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(row, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!cx.did_prompt_for_paths());
+
+            // The next click must not drop the previously dragged text into the query.
+            cx.simulate_click(end, Modifiers::none());
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, cx| assert_eq!(picker.query(cx), query));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clone_picker_cancels_click_when_entered_repository_moves(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, picker, _, cx) = setup_clone_picker(cx).await;
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("first", window, cx)
+        });
+        cx.run_until_parked();
+
+        for (query, button) in [("canvas", MouseButton::Left), ("kit", MouseButton::Right)] {
+            picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.delegate.suggestions[0].repo_url, query);
+            });
+            let position = cx.debug_bounds("clone-suggestion-0").unwrap().center();
+            // The picker also handles right-button releases without a preceding click.
+            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!cx.did_prompt_for_paths());
+            cx.simulate_mouse_down(position, button, Modifiers::none());
+            cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert!(picker.delegate.suggestions[0].provider.is_some());
+            });
+            cx.simulate_mouse_up(position, button, Modifiers::none());
+            cx.run_until_parked();
+            assert!(!cx.did_prompt_for_paths(), "{query}");
+        }
     }
 
     #[gpui::test]
@@ -2399,7 +2540,14 @@ mod view_commit_tests {
     #[gpui::test]
     async fn test_clone_picker_keeps_local_components_private(cx: &mut TestAppContext) {
         let (_, picker, requests, cx) = setup_clone_picker(cx).await;
-        for input in ["src/../repo", "src/./repo", "src/.", "src/.."] {
+        for input in [
+            "src/../repo",
+            "src/./repo",
+            "src/.",
+            "src/..",
+            "src//repo",
+            "src///repo",
+        ] {
             picker.update_in(cx, |picker, window, cx| picker.set_query(input, window, cx));
             cx.run_until_parked();
             cx.executor().advance_clock(2 * REPOSITORY_SEARCH_DEBOUNCE);

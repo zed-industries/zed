@@ -215,6 +215,7 @@ fn is_explicit_local_path(input: &str) -> bool {
     input.starts_with('~')
         || input.starts_with('/')
         || input.contains('\\')
+        || input.contains("//")
         || input
             .split('/')
             .any(|component| matches!(component, "." | ".."))
@@ -431,6 +432,9 @@ mod tests {
 
     #[test]
     fn searches_only_provider_queries() {
+        assert!(should_search_providers("owner/"));
+        assert!(!should_search_providers("src//repo"));
+        assert!(!should_search_providers("src///repo"));
         assert!(should_search_providers("owner/.github"));
         assert!(should_search_providers("owner/foo.bar"));
         assert!(should_search_providers("zed"));

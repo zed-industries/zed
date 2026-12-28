@@ -181,7 +181,6 @@ trait AnySettingField {
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
-        metadata: Option<&SettingsFieldMetadata>,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>>;
 
@@ -214,7 +213,6 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
-        metadata: Option<&SettingsFieldMetadata>,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>> {
         if file_set_in == &settings::SettingsFile::Default {
@@ -225,13 +223,12 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
         }
         let this = *self;
         let store = SettingsStore::global(cx);
-        let current = store.get_content_for_file(file_set_in.clone())?;
-        let can_reset = if let Some(can_reset) = metadata.and_then(|metadata| metadata.can_reset) {
-            can_reset(current, cx)
-        } else {
-            (this.pick)(current) != (this.pick)(store.raw_default_settings())
-        };
-        if !can_reset {
+        let default_value = (this.pick)(store.raw_default_settings());
+        let is_default = store
+            .get_content_for_file(file_set_in.clone())
+            .map_or(None, this.pick)
+            == default_value;
+        if is_default {
             return None;
         }
         let current_file = current_file.clone();
@@ -441,10 +438,6 @@ impl Focusable for NonFocusableHandle {
 #[derive(Default)]
 struct SettingsFieldMetadata {
     placeholder: Option<&'static str>,
-    /// Display the merged value and disable editing when another scope controls it.
-    override_source: Option<fn(&App) -> Option<&'static str>>,
-    /// List-backed switches can have a resettable override even at their default value.
-    can_reset: Option<fn(&SettingsContent, &App) -> bool>,
     should_do_titlecase: Option<bool>,
     display_confirm_button: bool,
     display_clear_button: bool,
@@ -1542,27 +1535,17 @@ fn render_settings_item(
     let (found_in_file, _) = setting_item.field.file_set_in(file.clone(), cx);
     let file_set_in = SettingsUiFile::from_settings(found_in_file.clone());
 
-    let override_source = setting_item
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.override_source)
-        .and_then(|source| source(cx));
-    let reset_fn = if sub_field || override_source.is_some() {
+    let reset_fn = if sub_field {
         None
     } else {
-        setting_item.field.reset_to_default_fn(
-            &file,
-            &found_in_file,
-            setting_item.metadata.as_deref(),
-            cx,
-        )
+        setting_item
+            .field
+            .reset_to_default_fn(&file, &found_in_file, cx)
     };
 
-    let modified_in = override_source.map(str::to_owned).or_else(|| {
-        file_set_in
-            .filter(|f| f != &file)
-            .and_then(|f| settings_window.display_name(&f))
-    });
+    let modified_in = file_set_in
+        .filter(|f| f != &file)
+        .and_then(|f| settings_window.display_name(&f));
 
     let control = if setting_item.field.is_overridden_by_organization(cx) {
         h_flex()
@@ -5032,33 +5015,24 @@ struct CurrentSettingsValue<'a, T> {
 }
 
 fn get_current_value<'a, T>(
+    settings_store: &'a SettingsStore,
     file: &SettingsUiFile,
-    field: &SettingField<T>,
-    metadata: Option<&SettingsFieldMetadata>,
+    field: &'a SettingField<T>,
     cx: &'a App,
 ) -> Option<CurrentSettingsValue<'a, T>> {
-    let settings_store = SettingsStore::global(cx);
     let user_store = AppState::global(cx).user_store.read(cx);
     let org_config = user_store.current_organization_configuration();
 
-    let (value, disabled) =
-        if let Some(source) = metadata.and_then(|metadata| metadata.override_source) {
-            (
-                (field.pick)(settings_store.merged_settings())?,
-                source(cx).is_some(),
-            )
-        } else {
-            let (_, value) = settings_store.get_value_from_file(file.to_settings(), field.pick);
-            (value?, false)
-        };
+    let (_file, value) = settings_store.get_value_from_file(file.to_settings(), field.pick);
+    let value = value?;
 
     let org_value = org_config
         .zip(field.organization_override)
         .and_then(|(org_config, org_override)| (org_override)(org_config));
 
     Some(CurrentSettingsValue {
-        disabled: disabled || org_value.is_some(),
-        value: org_value.unwrap_or(value),
+        disabled: org_value.is_some(),
+        value: org_value.unwrap_or(&value),
     })
 }
 
@@ -5130,13 +5104,13 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
 fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
     field: SettingField<B>,
     file: SettingsUiFile,
-    metadata: Option<&SettingsFieldMetadata>,
+    _metadata: Option<&SettingsFieldMetadata>,
     title: &'static str,
     description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let value = get_current_value(&file, &field, metadata, cx);
+    let value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
     let (value, disabled) = value
         .map(|current_value| (*current_value.value, current_value.disabled))
         .unwrap_or((false.into(), false));
@@ -5228,7 +5202,7 @@ where
         .and_then(|metadata| metadata.should_do_titlecase)
         .unwrap_or(true);
 
-    let current_value = get_current_value(&file, &field, metadata, cx);
+    let current_value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
     let (current_value, disabled) = current_value
         .map(|current_value| (*current_value.value, current_value.disabled))
         .unwrap_or((variants()[0], false));
