@@ -104,13 +104,15 @@ impl FeatureManifest {
     pub(crate) fn generate_dockerfile_feature_layer(
         &self,
         use_buildkit: bool,
+        use_podman: bool,
         dest: &str,
     ) -> String {
         let id = &self.consecutive_id;
         if use_buildkit {
+            let relabel = if use_podman { ",Z" } else { "" };
             format!(
                 r#"
-RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id} \
+RUN --mount=type=bind,from=dev_containers_feature_content_source,source=./{id},target=/tmp/build-features-src/{id}{relabel} \
 cp -ar /tmp/build-features-src/{id} {dest} \
 && chmod -R 0755 {dest}/{id} \
 && cd {dest}/{id} \
@@ -182,9 +184,17 @@ RUN chmod -R 0755 {full_dest} \
         let mut env_vars: Vec<(&String, &String)> = merged_env.iter().collect();
         env_vars.sort();
 
-        let env_file_content = env_vars
-            .iter()
-            .fold("".to_string(), |acc, (k, v)| format!("{acc}{}={}\n", k, v));
+        let mut env_file_content = String::new();
+        for (key, value) in env_vars {
+            let quoted_value = shlex::try_quote(value).map_err(|error| {
+                log::error!("error quoting devcontainer feature option {key}: {error}");
+                DevContainerError::DevContainerParseFailed
+            })?;
+            env_file_content.push_str(key);
+            env_file_content.push('=');
+            env_file_content.push_str(&quoted_value);
+            env_file_content.push('\n');
+        }
 
         fs.write(
             &self.file_path.join("devcontainer-features.env"),

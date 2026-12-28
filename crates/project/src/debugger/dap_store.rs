@@ -2,7 +2,7 @@ use super::{
     breakpoint_store::BreakpointStore,
     dap_command::EvaluateCommand,
     locators,
-    session::{self, Session, SessionStateEvent},
+    session::{self, Session, SessionEndReason, SessionStateEvent},
 };
 use remote::Interactive;
 
@@ -22,7 +22,6 @@ use dap::{
     },
     client::SessionId,
     inline_value::VariableLookupKind,
-    messages::Message,
 };
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -33,7 +32,7 @@ use futures::{
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, SharedString, Task, TaskExt};
 use http_client::HttpClient;
 use language::{Buffer, LanguageToolchainStore};
-use node_runtime::NodeRuntime;
+use managed_resources::ManagedResourceStore;
 use settings::InlayHintKind;
 
 use remote::RemoteClient;
@@ -58,14 +57,8 @@ use worktree::Worktree;
 #[derive(Debug)]
 pub enum DapStoreEvent {
     DebugClientStarted(SessionId),
-    DebugSessionInitialized(SessionId),
     DebugClientShutdown(SessionId),
-    DebugClientEvent {
-        session_id: SessionId,
-        message: Message,
-    },
     Notification(String),
-    RemoteHasInitialized,
 }
 
 enum DapStoreMode {
@@ -76,7 +69,7 @@ enum DapStoreMode {
 
 pub struct LocalDapStore {
     fs: Arc<dyn Fs>,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
     http_client: Arc<dyn HttpClient>,
     environment: Entity<ProjectEnvironment>,
     toolchain_store: Arc<dyn LanguageToolchainStore>,
@@ -87,7 +80,7 @@ pub struct RemoteDapStore {
     remote_client: Entity<RemoteClient>,
     upstream_client: AnyProtoClient,
     upstream_project_id: u64,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
     http_client: Arc<dyn HttpClient>,
 }
 
@@ -133,7 +126,7 @@ impl DapStore {
     #[expect(clippy::too_many_arguments)]
     pub fn new_local(
         http_client: Arc<dyn HttpClient>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         fs: Arc<dyn Fs>,
         environment: Entity<ProjectEnvironment>,
         toolchain_store: Arc<dyn LanguageToolchainStore>,
@@ -159,7 +152,7 @@ impl DapStore {
         remote_client: Entity<RemoteClient>,
         breakpoint_store: Entity<BreakpointStore>,
         worktree_store: Entity<WorktreeStore>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
         http_client: Arc<dyn HttpClient>,
         fs: Arc<dyn Fs>,
         cx: &mut Context<Self>,
@@ -543,13 +536,14 @@ impl DapStore {
 
         cx.subscribe(&session, {
             move |this: &mut DapStore, _, event: &SessionStateEvent, cx| match event {
-                SessionStateEvent::Shutdown => {
-                    this.shutdown_session(session_id, cx).detach_and_log_err(cx);
+                SessionStateEvent::Shutdown(reason) if this.sessions.contains_key(&session_id) => {
+                    this.remove_session(session_id, *reason, cx)
+                        .detach_and_log_err(cx);
                 }
-                SessionStateEvent::Restart | SessionStateEvent::SpawnChildSession { .. } => {}
                 SessionStateEvent::Running => {
                     cx.emit(DapStoreEvent::DebugClientStarted(session_id));
                 }
+                _ => {}
             }
         })
         .detach();
@@ -648,6 +642,7 @@ impl DapStore {
             worktree.read(cx).snapshot(),
             console,
             local_store.node_runtime.clone(),
+            local_store.environment.entity_id(),
             local_store.http_client.clone(),
             local_store.toolchain_store.clone(),
             local_store
@@ -781,6 +776,15 @@ impl DapStore {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.remove_session(session_id, SessionEndReason::StopRequested, cx)
+    }
+
+    fn remove_session(
+        &mut self,
+        session_id: SessionId,
+        reason: SessionEndReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(session) = self.sessions.remove(&session_id) else {
             return Task::ready(Err(anyhow!("Could not find session: {:?}", session_id)));
         };
@@ -789,7 +793,7 @@ impl DapStore {
             .read(cx)
             .child_session_ids()
             .iter()
-            .map(|session_id| self.shutdown_session(*session_id, cx))
+            .map(|session_id| self.remove_session(*session_id, reason, cx))
             .collect::<Vec<_>>();
 
         let shutdown_parent_task = if let Some(parent_session) = session
@@ -800,7 +804,9 @@ impl DapStore {
             let shutdown_id = parent_session.update(cx, |parent_session, _| {
                 parent_session.remove_child_session_id(session_id);
 
-                if parent_session.child_session_ids().is_empty() {
+                let keep_parent = reason == SessionEndReason::AdapterTerminated
+                    && parent_session.quirks().keep_session_on_last_child_exit;
+                if parent_session.child_session_ids().is_empty() && !keep_parent {
                     Some(parent_session.session_id())
                 } else {
                     None
@@ -812,7 +818,7 @@ impl DapStore {
             None
         };
 
-        let shutdown_task = session.update(cx, |this, cx| this.shutdown(cx));
+        let shutdown_task = session.update(cx, |this, cx| this.end_session(reason, cx));
 
         cx.emit(DapStoreEvent::DebugClientShutdown(session_id));
 
@@ -978,7 +984,8 @@ pub struct DapAdapterDelegate {
     fs: Arc<dyn Fs>,
     console: mpsc::UnboundedSender<String>,
     worktree: worktree::Snapshot,
-    node_runtime: NodeRuntime,
+    node_runtime: Entity<ManagedResourceStore>,
+    resource_permission_source: gpui::EntityId,
     http_client: Arc<dyn HttpClient>,
     toolchain_store: Arc<dyn LanguageToolchainStore>,
     load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
@@ -990,7 +997,8 @@ impl DapAdapterDelegate {
         fs: Arc<dyn Fs>,
         worktree: worktree::Snapshot,
         status: mpsc::UnboundedSender<String>,
-        node_runtime: NodeRuntime,
+        node_runtime: Entity<ManagedResourceStore>,
+        resource_permission_source: gpui::EntityId,
         http_client: Arc<dyn HttpClient>,
         toolchain_store: Arc<dyn LanguageToolchainStore>,
         load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
@@ -1002,6 +1010,7 @@ impl DapAdapterDelegate {
             worktree,
             http_client,
             node_runtime,
+            resource_permission_source,
             toolchain_store,
             load_shell_env_task,
             is_headless,
@@ -1022,8 +1031,12 @@ impl dap::adapters::DapDelegate for DapAdapterDelegate {
         self.http_client.clone()
     }
 
-    fn node_runtime(&self) -> NodeRuntime {
+    fn managed_resources(&self) -> Entity<ManagedResourceStore> {
         self.node_runtime.clone()
+    }
+
+    fn resource_permission_source(&self) -> Option<gpui::EntityId> {
+        Some(self.resource_permission_source)
     }
 
     fn fs(&self) -> Arc<dyn Fs> {

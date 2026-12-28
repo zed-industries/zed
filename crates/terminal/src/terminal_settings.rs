@@ -93,7 +93,7 @@ impl settings::Settings for TerminalSettings {
                 FontFallbacks::from_fonts(
                     fallbacks
                         .into_iter()
-                        .map(|family| family.0.to_string())
+                        .map(|family| family.into_gpui().to_string())
                         .collect(),
                 )
             }),

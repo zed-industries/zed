@@ -364,7 +364,6 @@
       "escape": "vim::NormalBefore",
       "ctrl-x": null,
       "ctrl-x ctrl-o": "editor::ShowCompletions",
-      "ctrl-x ctrl-a": "assistant::InlineAssist", // zed specific
       "ctrl-x ctrl-c": "editor::ShowEditPrediction", // zed specific
       "ctrl-x ctrl-l": "editor::ToggleCodeActions", // zed specific
       "ctrl-x ctrl-z": "editor::Cancel",
@@ -549,10 +548,19 @@
       // Window mode
       "space w v": "pane::SplitRight",
       "space w s": "pane::SplitDown",
+      "space w left": "workspace::ActivatePaneLeft",
+      "space w right": "workspace::ActivatePaneRight",
+      "space w up": "workspace::ActivatePaneUp",
+      "space w down": "workspace::ActivatePaneDown",
       "space w h": "workspace::ActivatePaneLeft",
       "space w j": "workspace::ActivatePaneDown",
       "space w k": "workspace::ActivatePaneUp",
       "space w l": "workspace::ActivatePaneRight",
+      "space w shift-h": "workspace::SwapPaneLeft",
+      "space w shift-j": "workspace::SwapPaneDown",
+      "space w shift-k": "workspace::SwapPaneUp",
+      "space w shift-l": "workspace::SwapPaneRight",
+      "space w w": "workspace::ActivateNextPane",
       "space w q": "pane::CloseActiveItem",
       "space w r": "pane::SplitRight", // not a helix default
       "space w d": "pane::SplitDown", // not a helix default
@@ -955,6 +963,7 @@
       "ctrl-w shift-down": "workspace::SwapPaneDown",
       "ctrl-w x": "workspace::SwapPaneAdjacent",
       "ctrl-w ctrl-x": "workspace::SwapPaneAdjacent",
+      // In Helix, assets/keymaps/helix.json overrides Ctrl-w H/J/K/L to swap adjacent panes.
       "ctrl-w shift-h": "workspace::MovePaneLeft",
       "ctrl-w shift-l": "workspace::MovePaneRight",
       "ctrl-w shift-k": "workspace::MovePaneUp",

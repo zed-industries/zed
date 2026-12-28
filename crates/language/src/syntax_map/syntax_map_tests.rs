@@ -15,6 +15,25 @@ use unindent::Unindent as _;
 use util::test::marked_text_ranges;
 
 #[test]
+fn test_incremental_json_reparse_after_removing_a_leading_quote() -> anyhow::Result<()> {
+    let language = crate::json_lang();
+    let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1)?, r"n\n\n\ns");
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.reparse(language.clone(), &buffer);
+    let expected = syntax_map.layers(&buffer)[0].node().to_sexp();
+
+    // Reusing the escape sequences after removing the quote used to abort in error recovery.
+    for (range, replacement) in [(0..0, "\""), (0..1, "")] {
+        buffer.edit([(range, replacement)]);
+        syntax_map.interpolate(&buffer);
+        syntax_map.reparse(language.clone(), &buffer);
+    }
+
+    assert_eq!(syntax_map.layers(&buffer)[0].node().to_sexp(), expected);
+    Ok(())
+}
+
+#[test]
 fn test_parse_text_inside_multibyte_character() -> anyhow::Result<()> {
     let language = rust_lang();
     let grammar = language.grammar().expect("Rust grammar");
@@ -1397,6 +1416,40 @@ fn test_injection_grouped_by_host(cx: &mut App) {
                 &["SELECT col1 FROM tbl WHERE col2 = '", "'"],
                 &["INSERT INTO tbl VALUES ('", "')"],
             ],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # sql
+                    FIRST = "SELECT first FROM tbl"
+                    # sql
+                    SECOND = "SELECT second FROM tbl"
+            "#},
+            &[&["SELECT first FROM tbl"], &["SELECT second FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                def query():
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                if condition:
+                    # sql
+                    cmd = "SELECT col1 FROM tbl"
+            "#},
+            &[&["SELECT col1 FROM tbl"]],
+        ),
+        (
+            indoc! {r#"
+                class Queries:
+                    # not sql
+                    FIRST = "SELECT first FROM tbl"
+            "#},
+            &[],
         ),
     ];
 

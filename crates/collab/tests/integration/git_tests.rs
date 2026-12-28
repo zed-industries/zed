@@ -36,7 +36,6 @@ use extension::ExtensionHostProxy;
 use fs::FakeFs;
 use http_client::BlockedHttpClient;
 use language::LanguageRegistry;
-use node_runtime::NodeRuntime;
 use remote::{MockConnection, RemoteClient};
 use remote_server::{HeadlessAppState, HeadlessProject};
 
@@ -1743,7 +1742,10 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
                 session: server_ssh.clone(),
                 fs: remote_fs.clone(),
                 http_client: Arc::new(BlockedHttpClient),
-                node_runtime: NodeRuntime::unavailable(),
+                managed_resources: HeadlessProject::create_managed_resources(
+                    server_ssh.clone(),
+                    cx,
+                ),
                 languages,
                 extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
                 startup_time: std::time::Instant::now(),

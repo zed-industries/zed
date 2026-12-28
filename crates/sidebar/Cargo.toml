@@ -64,7 +64,6 @@ language_model = { workspace = true, features = ["test-support"] }
 release_channel.workspace = true
 semver.workspace = true
 pretty_assertions.workspace = true
-prompt_store.workspace = true
 recent_projects = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 fs = { workspace = true, features = ["test-support"] }
@@ -74,7 +73,6 @@ client = { workspace = true, features = ["test-support"] }
 clock = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
-node_runtime = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 remote = { workspace = true, features = ["test-support"] }
 remote_connection = { workspace = true, features = ["test-support"] }

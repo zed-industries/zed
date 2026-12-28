@@ -692,6 +692,38 @@ async fn test_fake_fs_rename_ignore_if_exists_leaves_source_and_target_unchanged
     );
 }
 
+#[gpui::test]
+async fn test_realfs_open_handle(executor: BackgroundExecutor) {
+    let temp_dir = TempDir::new().expect("create a directory to open");
+    let root = temp_dir.path();
+    let fs: Arc<dyn Fs> = RealFs::new(None, executor);
+    let mut open = std::pin::pin!(fs.open_handle(root));
+
+    assert!(futures::poll!(&mut open).is_pending());
+    let handle = open.await.expect("open a handle to the directory");
+    let current_path = handle
+        .current_path(&fs)
+        .expect("resolve the directory handle");
+    assert_eq!(
+        current_path
+            .canonicalize()
+            .expect("canonicalize the handle path"),
+        root.canonicalize()
+            .expect("canonicalize the directory path")
+    );
+
+    let error = fs
+        .open_handle(&root.join("missing"))
+        .await
+        .expect_err("opening a missing path should fail");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::NotFound)
+    );
+}
+
 async fn assert_copy_and_remove_semantics(root: &Path, fs: &dyn Fs) {
     let source = root.join("source.txt");
     let target = root.join("target.txt");

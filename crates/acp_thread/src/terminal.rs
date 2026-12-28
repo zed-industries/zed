@@ -239,17 +239,17 @@ impl SandboxWrap {
     /// missing.
     ///
     /// Protected paths, by contrast, are **best-effort**: we protect only the
-    /// ones that exist at creation time (`capture` succeeding *is* the existence
-    /// check), and silently drop the rest. Unlike a writable grant, a protection
-    /// can't be materialized — you can't pin the inode of a path that isn't
-    /// there — and there is an inherent, *accepted* loophole regardless: a
-    /// command in a non-git directory can `git init` and write hooks into a
-    /// `.git` that didn't exist when the sandbox was built. Since the protection
-    /// is defeatable that way no matter what, failing sandbox creation over a
-    /// currently-absent (or otherwise uncapturable) `.git` would only break
-    /// legitimate cases — non-git projects, single-file worktrees whose
-    /// synthesized `settings.json/.git` routes through a file — without closing
-    /// the hole. So we drop and move on.
+    /// ones `capture` accepts, and silently drop the rest. Linux and Windows
+    /// drop protected paths that don't exist; macOS keeps them and blocks
+    /// creating them. Off macOS, unlike a writable grant, a protection can't be
+    /// materialized — you can't pin the inode of a path that isn't there — so
+    /// there is an inherent, *accepted* loophole: a command in a non-git
+    /// directory can `git init` and write hooks into a `.git` that didn't exist
+    /// when the sandbox was built. Since the protection is defeatable that way,
+    /// failing sandbox creation over a currently-absent (or otherwise
+    /// uncapturable) `.git` would only break legitimate cases — non-git
+    /// projects, single-file worktrees whose synthesized `settings.json/.git`
+    /// routes through a file — without closing the hole. So we drop and move on.
     fn to_policy(&self) -> Result<sandbox::SandboxPolicy> {
         let protected_paths = self
             .protected_paths
@@ -1080,5 +1080,59 @@ mod linux_tests {
 
         wrap.to_policy()
             .expect("uncapturable protected paths must be dropped, not fail the policy");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+
+    /// Zed reads these folders outside the sandbox, so a sandboxed command must
+    /// not be able to create them, even when they don't exist yet.
+    #[test]
+    fn sandbox_blocks_creating_missing_protected_folders() -> Result<()> {
+        let cases = [
+            (".zed", "mkdir -p .zed && echo '{}' > .zed/settings.json"),
+            (
+                ".agents/skills",
+                "mkdir -p .agents/skills/example && echo example > .agents/skills/example/SKILL.md",
+            ),
+        ];
+        for (protected_folder, write_command) in cases {
+            for allow_fs_write in [false, true] {
+                let temp_dir = tempfile::tempdir()?;
+                let project = temp_dir.path().canonicalize()?.join("project");
+                std::fs::create_dir(&project)?;
+
+                let wrap = SandboxWrap {
+                    writable_paths: vec![project.clone()],
+                    protected_paths: vec![project.join(protected_folder)],
+                    allow_fs_write,
+                    ..Default::default()
+                };
+                let mut sandbox = sandbox::Sandbox::new(wrap.to_policy()?)?;
+                let output =
+                    futures::executor::block_on(sandbox.execute(&sandbox::CommandAndArgs {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), format!("echo ok > plain.txt; {write_command}")],
+                        env: Default::default(),
+                        cwd: Some(project.clone()),
+                    }))?;
+
+                assert!(
+                    project.join("plain.txt").exists(),
+                    "ordinary project writes should still work \
+                     ({protected_folder}, allow_fs_write={allow_fs_write})"
+                );
+                let top_level_folder = protected_folder.split('/').next().unwrap_or_default();
+                assert!(
+                    !project.join(top_level_folder).exists(),
+                    "the sandbox should block creating `{protected_folder}` \
+                     (allow_fs_write={allow_fs_write}): {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        Ok(())
     }
 }

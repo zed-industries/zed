@@ -12,8 +12,6 @@ use crate::components::{SettingsInputField, SettingsSectionHeader};
 
 const DOMAINS_DESCRIPTION: &str = "Each entry is an exact domain (github.com) or a leading-*. subdomain wildcard (*.npmjs.org). IP addresses and local domains are not allowed.";
 
-const WRITE_PATHS_DESCRIPTION: &str = "Each entry must be an absolute path and grants write access to the whole subtree, except protected Git metadata.";
-
 pub(crate) fn render_sandbox_settings_page(
     settings_window: &SettingsWindow,
     scroll_handle: &ScrollHandle,
@@ -145,10 +143,10 @@ pub(crate) fn render_sandbox_settings_page(
                     SwitchField::new(
                         "sandbox-allow-fs-write-all",
                         Some("Allow All File System Writes"),
-                        Some(
-                            "Let sandboxed commands write anywhere except protected Git metadata without prompting."
-                                .into(),
-                        ),
+                        Some(format!(
+                            "Let sandboxed commands write anywhere except {} without prompting.",
+                            agent::SANDBOX_WRITE_EXCEPTIONS
+                        ).into()),
                         permissions.allow_fs_write_all,
                         move |state, _window, cx| {
                             set_allow_fs_write_all(*state == ToggleState::Selected, cx);
@@ -158,7 +156,10 @@ pub(crate) fn render_sandbox_settings_page(
                 )
                 .child(render_list_section(
                     "Writable Paths",
-                    WRITE_PATHS_DESCRIPTION,
+                    format!(
+                        "Each entry must be an absolute path and grants write access to the whole subtree, except {}.",
+                        agent::SANDBOX_WRITE_EXCEPTIONS
+                    ),
                     path_rows,
                     add_path_input,
                     empty_border,
@@ -191,7 +192,7 @@ pub(crate) fn render_sandbox_settings_page(
 
 fn render_list_section(
     title: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     rows: Vec<AnyElement>,
     add_input: AnyElement,
     empty_border: gpui::Hsla,

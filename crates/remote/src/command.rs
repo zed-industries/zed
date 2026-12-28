@@ -1,7 +1,7 @@
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use collections::HashMap;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{self, Read, Write};
 use util::shell::ShellKind;
 
 #[derive(Serialize, Deserialize)]
@@ -23,13 +23,74 @@ impl RemoteCommand {
         });
     }
 
+    pub fn ensure_no_nul_bytes(&self) -> Result<()> {
+        ensure!(
+            !self.program.contains('\0') && !self.args.iter().any(|arg| arg.contains('\0')),
+            "The command contains a NUL byte"
+        );
+        if let Some(name) = self
+            .env
+            .iter()
+            .find_map(|(name, value)| value.contains('\0').then_some(name))
+        {
+            bail!("Environment variable {name} contains a NUL byte");
+        }
+        Ok(())
+    }
+
+    pub fn ensure_fits_size_limit(&self) -> Result<()> {
+        ensure!(
+            self.min_encoded_size() <= MAX_COMMAND_SIZE,
+            "Remote command exceeds 16 MiB"
+        );
+        let mut writer = CountingWriter {
+            written: 0,
+            limit: MAX_COMMAND_SIZE,
+        };
+        serde_json::to_writer(&mut writer, self).map_err(|error| {
+            if error.is_io() && writer.written > writer.limit {
+                anyhow::anyhow!("Remote command exceeds 16 MiB")
+            } else {
+                anyhow::Error::from(error)
+            }
+        })
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut buffer = vec![0; size_of::<u32>()];
-        serde_json::to_writer(&mut buffer, self)?;
+        ensure!(
+            self.min_encoded_size() <= MAX_COMMAND_SIZE,
+            "Remote command exceeds 16 MiB"
+        );
+        let mut writer = BoundedWriter {
+            buffer: vec![0; size_of::<u32>()],
+            limit: MAX_COMMAND_SIZE + size_of::<u32>(),
+            exceeded: false,
+        };
+        serde_json::to_writer(&mut writer, self).map_err(|error| {
+            if error.is_io() && writer.exceeded {
+                anyhow::anyhow!("Remote command exceeds 16 MiB")
+            } else {
+                anyhow::Error::from(error)
+            }
+        })?;
+        let mut buffer = writer.buffer;
         let len = buffer.len() - size_of::<u32>();
         ensure!(len <= MAX_COMMAND_SIZE, "Remote command exceeds 16 MiB");
         buffer[..size_of::<u32>()].copy_from_slice(&(len as u32).to_le_bytes());
         Ok(buffer)
+    }
+
+    fn min_encoded_size(&self) -> usize {
+        self.program
+            .len()
+            .saturating_add(self.args.iter().map(String::len).sum())
+            .saturating_add(
+                self.env
+                    .iter()
+                    .map(|(name, value)| name.len().saturating_add(value.len()))
+                    .sum(),
+            )
+            .saturating_add(self.working_dir.as_ref().map_or(0, String::len))
     }
 
     pub fn read(reader: &mut impl Read) -> Result<Self> {
@@ -71,6 +132,31 @@ pub fn home_stdio_launcher_command(
     }
 }
 
+pub fn home_staged_launcher_command(
+    shell_kind: ShellKind,
+    home_dir: Option<&str>,
+    relative_binary_path: &str,
+    socket_path: &str,
+    token: &str,
+) -> Result<String> {
+    let mut command = home_stdio_launcher_command(shell_kind, home_dir, relative_binary_path)?;
+    for arg in staged_launcher_args(socket_path, token) {
+        let arg = shell_kind.try_quote(&arg).context("shell quoting")?;
+        command.push(' ');
+        command.push_str(&arg);
+    }
+    Ok(command)
+}
+
+pub fn staged_launcher_args(socket_path: &str, token: &str) -> Vec<String> {
+    Vec::from([
+        String::from("--socket"),
+        socket_path.to_owned(),
+        String::from("--token"),
+        token.to_owned(),
+    ])
+}
+
 pub fn home_relative_path(shell_kind: ShellKind, relative_path: Option<&str>) -> Result<String> {
     let quoted = relative_path
         .map(|relative_path| shell_kind.try_quote(relative_path).context("shell quoting"))
@@ -84,6 +170,46 @@ pub fn home_relative_path(shell_kind: ShellKind, relative_path: Option<&str>) ->
 }
 
 const MAX_COMMAND_SIZE: usize = 16 * 1024 * 1024;
+
+struct CountingWriter {
+    written: usize,
+    limit: usize,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len());
+        if self.written > self.limit {
+            return Err(io::Error::other("Remote command exceeds 16 MiB"));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct BoundedWriter {
+    buffer: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.buffer.len().saturating_add(buf.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::other("Remote command exceeds 16 MiB"));
+        }
+        self.buffer.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -140,6 +266,10 @@ mod tests {
             command.program
         );
         command.program.push('a');
+        assert_eq!(
+            command.ensure_fits_size_limit().unwrap_err().to_string(),
+            "Remote command exceeds 16 MiB"
+        );
         assert_eq!(
             command.encode().unwrap_err().to_string(),
             "Remote command exceeds 16 MiB"

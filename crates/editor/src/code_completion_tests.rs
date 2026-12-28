@@ -421,7 +421,7 @@ async fn test_sort_keeps_order_of_equal_keys(cx: &mut TestAppContext) {
 
     let sorted_matches = CompletionsMenu::sort_string_matches(
         matches,
-        Some(query),
+        |_| query,
         SnippetSortOrder::default(),
         &completions,
     );
@@ -551,7 +551,7 @@ async fn filter_and_sort_matches(
     cx: &mut TestAppContext,
 ) -> Vec<StringMatch> {
     let matches = filter_matches(query, completions, cx).await;
-    CompletionsMenu::sort_string_matches(matches, Some(query), snippet_sort_order, completions)
+    CompletionsMenu::sort_string_matches(matches, |_| query, snippet_sort_order, completions)
 }
 
 async fn filter_matches(
@@ -559,7 +559,7 @@ async fn filter_matches(
     completions: &Vec<Completion>,
     cx: &mut TestAppContext,
 ) -> Vec<StringMatch> {
-    let candidates: Arc<[StringMatchCandidate]> = completions
+    let candidates = completions
         .iter()
         .enumerate()
         .map(|(id, completion)| StringMatchCandidate::new(id, completion.filter_text()))
@@ -567,12 +567,12 @@ async fn filter_matches(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let background_executor = cx.executor();
     fuzzy::match_strings(
-        &candidates,
+        Arc::new(candidates),
         query,
         query.chars().any(|c| c.is_uppercase()),
         false,
         100,
-        &cancel_flag,
+        cancel_flag,
         background_executor,
     )
     .await

@@ -3,7 +3,7 @@ use client::{
     ChannelId, LegacyUserId, User, UserStore,
     proto::{self, ChannelRole, ChannelVisibility},
 };
-use fuzzy::{StringMatchCandidate, match_strings};
+use fuzzy::{StringMatchCandidate, match_strings_sync};
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable, ParentElement,
     Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions, anchored, deferred,
@@ -50,7 +50,6 @@ impl ChannelModal {
                     user_store: user_store.clone(),
                     channel_store: channel_store.clone(),
                     channel_id,
-                    match_candidates: Vec::new(),
                     context_menu: None,
                     members: Vec::new(),
                     has_all_members: false,
@@ -242,7 +241,6 @@ pub struct ChannelModalDelegate {
     channel_id: ChannelId,
     selected_index: usize,
     mode: Mode,
-    match_candidates: Vec<StringMatchCandidate>,
     members: Vec<ChannelMembership>,
     has_all_members: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
@@ -288,35 +286,25 @@ impl PickerDelegate for ChannelModalDelegate {
         match self.mode {
             Mode::ManageMembers => {
                 if self.has_all_members {
-                    self.match_candidates.clear();
-                    self.match_candidates.extend(
-                        self.members.iter().enumerate().map(|(id, member)| {
-                            StringMatchCandidate::new(id, &member.user.username)
-                        }),
-                    );
-
-                    let matches = cx.foreground_executor().block_on(match_strings(
-                        &self.match_candidates,
+                    // Member removals can shift these indices across an await.
+                    let candidates = self
+                        .members
+                        .iter()
+                        .enumerate()
+                        .map(|(id, member)| StringMatchCandidate::new(id, &member.user.username))
+                        .collect::<Vec<_>>();
+                    let matches = match_strings_sync(
+                        &candidates,
                         &query,
                         true,
                         true,
                         usize::MAX,
                         &Default::default(),
-                        cx.background_executor().clone(),
-                    ));
-
-                    cx.spawn_in(window, async move |picker, cx| {
-                        picker
-                            .update(cx, |picker, cx| {
-                                let delegate = &mut picker.delegate;
-                                delegate.matching_member_indices.clear();
-                                delegate
-                                    .matching_member_indices
-                                    .extend(matches.into_iter().map(|m| m.candidate_id));
-                                cx.notify();
-                            })
-                            .ok();
-                    })
+                    );
+                    self.matching_member_indices.clear();
+                    self.matching_member_indices
+                        .extend(matches.into_iter().map(|m| m.candidate_id));
+                    Task::ready(())
                 } else {
                     let search_members = self.channel_store.update(cx, |store, cx| {
                         store.fuzzy_search_members(self.channel_id, query.clone(), 100, cx)

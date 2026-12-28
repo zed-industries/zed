@@ -45,7 +45,7 @@ use workspace::{
     },
 };
 
-pub use registrar::{DivRegistrar, register_pane_search_actions};
+pub use registrar::register_pane_search_actions;
 use registrar::{ForDeployed, ForDismissed, SearchActionsRegistrar};
 
 const MAX_BUFFER_SEARCH_HISTORY_SIZE: usize = 50;
@@ -174,16 +174,6 @@ impl Render for BufferSearchBar {
             select_all,
             find_in_results,
         } = self.supported_options(cx);
-
-        self.query_editor.update(cx, |query_editor, cx| {
-            if query_editor.placeholder_text(cx).is_none() {
-                query_editor.set_placeholder_text("Search…", window, cx);
-            }
-        });
-
-        self.replacement_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text("Replace with…", window, cx);
-        });
 
         let mut color_override = None;
         let match_text = self
@@ -482,6 +472,7 @@ impl Render for BufferSearchBar {
             .on_action(cx.listener(Self::previous_history_query))
             .on_action(cx.listener(Self::next_history_query))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
             .on_action(cx.listener(|this, _: &ToggleOutline, window, cx| {
@@ -791,6 +782,7 @@ impl BufferSearchBar {
             editor.set_offset_content(false, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
+            editor.set_placeholder_text("Search…", window, cx);
             editor
         });
         cx.subscribe_in(&query_editor, window, Self::on_query_editor_event)
@@ -798,6 +790,7 @@ impl BufferSearchBar {
         let replacement_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
             editor.set_offset_content(false, cx);
+            editor.set_placeholder_text("Replace with…", window, cx);
             editor
         });
         cx.subscribe(&replacement_editor, Self::on_replacement_editor_event)
@@ -3463,6 +3456,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_focus_editor_keybinding(cx: &mut TestAppContext) {
+        let (editor, search_bar, cx) = init_test(cx);
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "alt-o",
+                FocusEditor,
+                Some("BufferSearchBar"),
+            )]);
+        });
+        cx.focus(&search_bar);
+
+        cx.simulate_keystrokes("alt-o");
+
+        cx.update(|window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            assert!(!search_bar.read(cx).is_dismissed());
+        });
+    }
+
+    #[gpui::test]
     async fn test_toggle_soft_wrap_relays_to_searched_editor(cx: &mut TestAppContext) {
         init_globals(cx);
         let (editor, search_bar, cx) = init_test(cx);
@@ -4195,6 +4208,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4259,6 +4273,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4298,6 +4313,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4911,6 +4927,7 @@ mod tests {
                         regex: Some(search_settings.regex),
                         center_on_match: Some(search_settings.center_on_match),
                         search_on_type: Some(search_settings.search_on_type),
+                        focus_results_on_confirm: Some(search_settings.focus_results_on_confirm),
                     });
                 });
             });

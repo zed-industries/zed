@@ -639,7 +639,8 @@ pub struct OpenRouterProvider {
 pub enum DataCollection {
     #[default]
     Allow,
-    Disallow,
+    #[serde(alias = "disallow")]
+    Deny,
 }
 
 fn default_true() -> bool {
@@ -660,5 +661,27 @@ pub use language_model_core::ModelMode;
 impl MergeFrom for ModelMode {
     fn merge_from(&mut self, other: &Self) {
         *self = *other;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_open_router_data_collection_serialization() -> anyhow::Result<()> {
+        for (input, expected, serialized) in [
+            ("allow", DataCollection::Allow, "allow"),
+            ("deny", DataCollection::Deny, "deny"),
+            ("disallow", DataCollection::Deny, "deny"),
+        ] {
+            let data_collection: DataCollection = serde_json::from_value(json!(input))?;
+            assert_eq!(data_collection, expected);
+            assert_eq!(serde_json::to_value(data_collection)?, json!(serialized));
+        }
+
+        assert!(serde_json::from_value::<DataCollection>(json!("invalid")).is_err());
+        Ok(())
     }
 }

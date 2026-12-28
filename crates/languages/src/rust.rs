@@ -782,10 +782,11 @@ impl LspInstaller for RustLspAdapter {
         version: GitHubLspBinaryVersion,
         container_dir: PathBuf,
         delegate: &Arc<dyn LspAdapterDelegate>,
-    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        cx: AsyncApp,
+    ) -> impl Future<Output = Result<LanguageServerBinary>> + use<> {
         let delegate = delegate.clone();
 
-        async move {
+        cx.background_executor().spawn(async move {
             let GitHubLspBinaryVersion {
                 name,
                 url,
@@ -864,13 +865,14 @@ impl LspInstaller for RustLspAdapter {
                 env: None,
                 arguments: Default::default(),
             })
-        }
+        })
     }
 
     async fn cached_server_binary(
         &self,
         container_dir: PathBuf,
         _: &dyn LspAdapterDelegate,
+        _: AsyncApp,
     ) -> Option<LanguageServerBinary> {
         get_cached_server_binary(container_dir).await
     }
@@ -2210,6 +2212,51 @@ mod tests {
 
             buffer
         });
+    }
+
+    #[gpui::test]
+    fn test_rust_doc_test_runnables(cx: &mut TestAppContext) {
+        let source = indoc::indoc! {r#"
+            /// ```
+            /// one();
+            /// ```
+            pub fn one() {}
+
+            struct Unrelated;
+
+            /// ```
+            /// two();
+            /// ```
+            /* block comment */
+            #[inline]
+            // line comment
+            #[must_use]
+            pub fn two() {}
+
+            /// ```
+            /// three!();
+            /// ```
+            // line comment
+            macro_rules! three { () => {}; }
+        "#};
+        let language = language("rust", tree_sitter_rust::LANGUAGE.into());
+        let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
+        cx.executor().run_until_parked();
+
+        let doc_tests = buffer.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            let ranges = snapshot.runnable_ranges(0..source.len());
+            ranges
+                .filter_map(|range| {
+                    let row = snapshot.offset_to_point(range.run_range.start).row;
+                    Some((row, range.extra_captures.get("_doc_test_name")?.clone()))
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            doc_tests,
+            [(0, "one"), (7, "two"), (16, "three")].map(|(row, name)| (row, name.to_string()))
+        );
     }
 
     #[test]

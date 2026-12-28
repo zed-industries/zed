@@ -2,11 +2,9 @@ use crate::tasks::workflows::{
     nix_build::build_nix,
     release::{
         ReleaseBundleJobs, create_sentry_release, download_workflow_artifacts, notify_on_failure,
-        prep_release_artifacts, publish_snap,
+        prep_release_artifacts, publish_snap, windows,
     },
-    run_bundling::{
-        build_static_bwrap, bundle_linux, bundle_mac, bundle_windows, set_release_channel,
-    },
+    run_bundling::{build_static_bwrap, bundle_linux, bundle_mac, set_release_channel},
     run_tests::run_platform_tests_no_filter,
     runners::{Arch, Platform, ReleaseChannel},
     steps::{
@@ -39,8 +37,8 @@ pub fn release_nightly() -> Workflow {
         bwrap_linux_x86_64: build_static_bwrap(Arch::X86_64, &[&tests]),
         mac_aarch64: bundle_mac(Arch::AARCH64, NIGHTLY, &[&tests]),
         mac_x86_64: bundle_mac(Arch::X86_64, NIGHTLY, &[&tests]),
-        windows_aarch64: bundle_windows(Arch::AARCH64, NIGHTLY, &[&tests]),
-        windows_x86_64: bundle_windows(Arch::X86_64, NIGHTLY, &[&tests]),
+        windows_aarch64: windows::bundle(Arch::AARCH64, NIGHTLY),
+        windows_x86_64: windows::bundle(Arch::X86_64, NIGHTLY),
     };
 
     let nix_linux_x86 = build_nix(Platform::Linux, Arch::X86_64, "default", None, &[&tests]);
@@ -83,6 +81,7 @@ pub fn release_nightly() -> Workflow {
         )
         .add_env(("CARGO_TERM_COLOR", "always"))
         .add_env(("RUST_BACKTRACE", "1"))
+        .map(|workflow| windows::prepare(workflow, &[&tests], Some(&update_nightly_tag)))
         .add_job(check_tag.name, check_tag.job)
         .add_job(tests.name, tests.job)
         .map(|mut workflow| {

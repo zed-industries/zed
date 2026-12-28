@@ -254,7 +254,7 @@ fn rollout_workflows_to_extension(
         short_sha: &StepOutput,
         context_input: &WorkflowInput,
         filter_repos_input: &WorkflowInput,
-    ) -> Step<Use> {
+    ) -> (Step<Use>, Step<gh_workflow::Run>) {
         let title = format!("Update CI workflows to `{short_sha}`");
 
         let body = formatdoc! {r#"
@@ -265,7 +265,7 @@ fn rollout_workflows_to_extension(
         "#,
         };
 
-        let pr_step: Step<Use> = steps::CreatePrStep::new(title, "update-workflows", token)
+        steps::CreatePrStep::new(title, "update-workflows", token)
             .with_body(body)
             .with_path("extension")
             // Save my inbox from exploding on rollout
@@ -273,22 +273,7 @@ fn rollout_workflows_to_extension(
                 "${{{{ {repos_expr} != '' && github.actor || '' }}}}",
                 repos_expr = filter_repos_input.expr()
             ))
-            .into();
-        pr_step.id("create-pr")
-    }
-
-    fn enable_auto_merge(token: &StepOutput) -> Step<gh_workflow::Run> {
-        named::bash(indoc! {r#"
-            if [ -n "$PR_NUMBER" ]; then
-                gh pr merge "$PR_NUMBER" --auto --squash
-            fi
-        "#})
-        .working_directory("extension")
-        .add_env(("GH_TOKEN", token.to_string()))
-        .add_env((
-            "PR_NUMBER",
-            "${{ steps.create-pr.outputs.pull-request-number }}",
-        ))
+            .with_auto_merge()
     }
 
     let (authenticate, token) =
@@ -306,6 +291,8 @@ fn rollout_workflows_to_extension(
             .into();
 
     let (calculate_short_sha, short_sha) = get_short_sha();
+    let (create_pr, enable_auto_merge) =
+        create_pull_request(&token, &short_sha, extra_context_input, filter_repos_input);
 
     let job = Job::default()
         .needs([fetch_repos_job.name.clone()])
@@ -328,8 +315,8 @@ fn rollout_workflows_to_extension(
         .add_step(download_workflow_files())
         .add_step(sync_workflow_files(removed_ci, removed_shared))
         .add_step(calculate_short_sha)
-        .add_step(create_pull_request(&token, &short_sha, extra_context_input, filter_repos_input))
-        .add_step(enable_auto_merge(&token));
+        .add_step(create_pr)
+        .add_step(enable_auto_merge);
 
     named::job(job)
 }

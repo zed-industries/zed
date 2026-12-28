@@ -49,6 +49,6 @@ image.workspace = true
 indoc.workspace = true
 language = { workspace = true, features = ["test-support"] }
 languages = { workspace = true, features = ["load-grammars"] }
-node_runtime.workspace = true
+managed_resources.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 util = { workspace = true, features = ["test-support"] }

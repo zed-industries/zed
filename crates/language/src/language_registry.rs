@@ -811,7 +811,11 @@ impl LanguageRegistry {
                                     .with_context_provider(loaded_language.context_provider)
                                     .with_toolchain_lister(loaded_language.toolchain_provider)
                                     .with_manifest(loaded_language.manifest_name)
-                                    .with_queries(loaded_language.queries)
+                                    .with_queries_in_background(
+                                        loaded_language.queries,
+                                        &this.executor,
+                                    )
+                                    .await
                             } else {
                                 Ok(
                                     Language::new_with_id(

@@ -6,7 +6,7 @@ use std::process::Stdio;
 ///
 /// On Windows, if job setup and assignment succeed, dropping this struct
 /// closes the job handle and terminates processes in the job. If either step
-/// fails, the direct child remains usable but descendants are not tracked.
+/// fails, only the direct child is killed, and descendants are not tracked.
 /// A descendant spawned before job assignment can also escape the job.
 pub struct Child {
     process: smol::process::Child,
@@ -64,6 +64,7 @@ impl Child {
             .stdin(stdin)
             .stdout(stdout)
             .stderr(stderr)
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| {
                 format!(

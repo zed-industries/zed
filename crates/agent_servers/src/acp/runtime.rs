@@ -206,6 +206,7 @@ mod tests {
         let context = ClientContext {
             auth_status: Default::default(),
             sessions: Rc::new(RefCell::new(HashMap::default())),
+            active_sessions: Default::default(),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: store.clone(),
             active_request_scopes: None,

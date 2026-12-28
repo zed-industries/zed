@@ -40,7 +40,7 @@ use crate::{
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
-use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
+use zed_actions::OpenSettingsAt;
 
 pub(crate) fn patches_for_lhs_range(
     rhs_snapshot: &MultiBufferSnapshot,
@@ -160,25 +160,13 @@ impl DiffHunkRenderer for SplitLhsDiffHunkRenderer {
         status: &DiffHunkStatus,
         hunk_range: Range<Anchor>,
         is_created_file: bool,
-        line_height: Pixels,
         editor: &Entity<Editor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> AnyElement {
-        let Some(splittable) = self.splittable.upgrade() else {
-            return gpui::Empty.into_any_element();
-        };
+    ) -> Option<AnyElement> {
+        let splittable = self.splittable.upgrade()?;
         let renderer = splittable.read(cx).rhs_editor.read(cx).diff_hunk_renderer();
-        renderer.render_hunk_controls(
-            row,
-            status,
-            hunk_range,
-            is_created_file,
-            line_height,
-            editor,
-            window,
-            cx,
-        )
+        renderer.render_hunk_controls(row, status, hunk_range, is_created_file, editor, window, cx)
     }
 
     fn render_hunk_as_staged(&self, status: &DiffHunkStatus, cx: &App) -> bool {
@@ -1110,19 +1098,6 @@ impl SplittableEditor {
             } else {
                 cx.propagate();
             }
-        } else {
-            cx.propagate();
-        }
-    }
-
-    fn intercept_inline_assist(
-        &mut self,
-        _: &InlineAssist,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.lhs.is_some() {
-            cx.stop_propagation();
         } else {
             cx.propagate();
         }
@@ -2322,7 +2297,6 @@ impl Render for SplittableEditor {
             .on_action(cx.listener(Self::intercept_enable_breakpoint))
             .on_action(cx.listener(Self::intercept_disable_breakpoint))
             .on_action(cx.listener(Self::intercept_edit_log_breakpoint))
-            .on_action(cx.listener(Self::intercept_inline_assist))
             .capture_action(cx.listener(Self::toggle_soft_wrap))
             .size_full()
             .child(inner)

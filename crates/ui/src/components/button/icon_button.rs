@@ -87,6 +87,11 @@ impl IconButton {
         self
     }
 
+    pub(super) fn background(mut self, background: Hsla) -> Self {
+        self.base.background = Some(background);
+        self
+    }
+
     pub fn active_background(mut self, background: Hsla) -> Self {
         self.base.active_background = Some(background);
         self

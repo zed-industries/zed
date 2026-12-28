@@ -12,10 +12,9 @@
 //!   speaks HTTP).
 //! - Checks the destination hostname against an allowlist of exact hostnames
 //!   and leading-`*.` subdomain wildcards. Unless the allowlist allows any
-//!   host, IP-literal targets are denied, and hostnames whose DNS resolves
-//!   only into loopback / private / link-local space are denied too
-//!   (DNS-rebinding protection — the proxy runs outside the sandbox, so it
-//!   must not reopen the local network the Seatbelt rule closed off).
+//!   host, the proxy denies IP-literal targets and excludes addresses flagged
+//!   by [`is_forbidden_ip`] from direct connections. The proxy runs outside the
+//!   OS sandbox, so it must not reopen access to the local network.
 //! - Pins each TCP connection to the destination approved for its first
 //!   request: directly (to the vetted resolved addresses) or via a CONNECT
 //!   tunnel through an optional upstream HTTP proxy from the parent's

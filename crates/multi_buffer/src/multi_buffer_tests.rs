@@ -1144,6 +1144,218 @@ fn test_deleted_file_and_conflict_state_across_buffers(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_remote_selections_in_range(cx: &mut App) {
+    // Four buffers of 6 rows, each with two excerpts: rows 0-1 and rows 4-5.
+    let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+    let buffers = (0..4)
+        .map(|index| {
+            let buffer = cx.new(|cx| Buffer::local(sample_text(6, 4, 'a'), cx));
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index),
+                    buffer.clone(),
+                    [
+                        Point::new(0, 0)..Point::new(1, 4),
+                        Point::new(4, 0)..Point::new(5, 4),
+                    ],
+                    0,
+                    cx,
+                );
+            });
+            buffer
+        })
+        .collect::<Vec<_>>();
+    let cursors = |buffer: &Buffer, rows: &[u32]| -> Arc<[Selection<text::Anchor>]> {
+        rows.iter()
+            .enumerate()
+            .map(|(id, row)| {
+                let cursor = buffer.anchor_before(Point::new(*row, 0));
+                Selection {
+                    id,
+                    start: cursor,
+                    end: cursor,
+                    reversed: false,
+                    goal: text::SelectionGoal::None,
+                }
+            })
+            .collect()
+    };
+    let set_agent_cursors = |buffer: &Entity<Buffer>, rows: &[u32], cx: &mut App| {
+        buffer.update(cx, |buffer, cx| {
+            let cursors = cursors(buffer, rows);
+            buffer.set_agent_selections(cursors, false, CursorShape::Hollow, cx);
+        });
+    };
+    // Local cursors in buffers 0 and 1, agent cursors in buffers 1 and 3. Buffer 2 has none.
+    for buffer in &buffers[..2] {
+        buffer.update(cx, |buffer, cx| {
+            let cursors = cursors(buffer, &[1, 4]);
+            buffer.set_active_selections(cursors, false, CursorShape::Bar, cx);
+        });
+    }
+    set_agent_cursors(&buffers[1], &[0, 5], cx);
+    set_agent_cursors(&buffers[3], &[4], cx);
+
+    // Skipping excerpts must not change the result, for any range.
+    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let mut positions = vec![Anchor::Min];
+    positions.extend(
+        (0..=snapshot.len().0).map(|offset| snapshot.anchor_before(MultiBufferOffset(offset))),
+    );
+    positions.push(Anchor::Max);
+    for (index, start) in positions.iter().enumerate() {
+        for end in &positions[index..] {
+            let range = *start..*end;
+            let expected = snapshot
+                .selections_in_range(&range, true)
+                .filter(|(replica_id, ..)| *replica_id != ReplicaId::LOCAL)
+                .collect::<Vec<_>>();
+            let actual = snapshot
+                .selections_in_range(&range, false)
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "range {range:?}");
+        }
+    }
+
+    // Each cursor of a replica as (buffer, row), so `(1, 5)` is row 5 of `buffers[1]`.
+    let everything = Anchor::Min..Anchor::Max;
+    let cursors_of = |replica_id: ReplicaId, include_local: bool, cx: &mut App| {
+        let multibuffer = multibuffer.read(cx);
+        multibuffer.check_invariants(cx);
+        let snapshot = multibuffer.snapshot(cx);
+        snapshot
+            .selections_in_range(&everything, include_local)
+            .filter(|(selection_replica_id, ..)| *selection_replica_id == replica_id)
+            .map(|(_, _, _, selection)| {
+                let (cursor, buffer_snapshot) =
+                    snapshot.anchor_to_buffer_anchor(selection.head()).unwrap();
+                let buffer_index = buffers
+                    .iter()
+                    .position(|buffer| buffer.read(cx).remote_id() == buffer_snapshot.remote_id())
+                    .unwrap();
+                (buffer_index, cursor.to_point(buffer_snapshot).row)
+            })
+            .collect::<Vec<_>>()
+    };
+    let agent_cursors = |cx: &mut App| cursors_of(ReplicaId::AGENT, false, cx);
+
+    assert_eq!(agent_cursors(cx), [(1, 0), (1, 5), (3, 4)]);
+    assert_eq!(cursors_of(ReplicaId::LOCAL, false, cx), []);
+    assert_eq!(
+        cursors_of(ReplicaId::AGENT, true, cx),
+        [(1, 0), (1, 5), (3, 4)]
+    );
+    assert_eq!(
+        cursors_of(ReplicaId::LOCAL, true, cx),
+        [(0, 1), (0, 4), (1, 1), (1, 4)]
+    );
+
+    // The agent moves its cursors, then removes them.
+    set_agent_cursors(&buffers[1], &[1], cx);
+    assert_eq!(agent_cursors(cx), [(1, 1), (3, 4)]);
+    set_agent_cursors(&buffers[3], &[5], cx);
+    assert_eq!(agent_cursors(cx), [(1, 1), (3, 5)]);
+    set_agent_cursors(&buffers[1], &[], cx);
+    set_agent_cursors(&buffers[3], &[], cx);
+    assert_eq!(agent_cursors(cx), []);
+
+    // A buffer's agent cursors stay with it when it moves to another path, and go away
+    // when it is replaced or removed.
+    let set_path = |index: u64, buffer: &Entity<Buffer>, cx: &mut App| {
+        multibuffer.update(cx, |multibuffer, cx| {
+            let range = Point::zero()..buffer.read(cx).max_point();
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(index),
+                buffer.clone(),
+                [range],
+                0,
+                cx,
+            );
+        });
+    };
+    set_agent_cursors(&buffers[1], &[0], cx);
+    set_agent_cursors(&buffers[3], &[4], cx);
+    assert_eq!(agent_cursors(cx), [(1, 0), (3, 4)]);
+    // Buffer 1 now comes after buffer 3.
+    set_path(10, &buffers[1], cx);
+    assert_eq!(agent_cursors(cx), [(3, 4), (1, 0)]);
+    // A buffer without cursors replaces buffer 3.
+    let replacement = cx.new(|cx| Buffer::local("replacement", cx));
+    set_path(3, &replacement, cx);
+    assert_eq!(agent_cursors(cx), [(1, 0)]);
+    multibuffer.update(cx, |multibuffer, cx| {
+        multibuffer.remove_excerpts_for_buffer(buffers[1].read(cx).remote_id(), cx);
+    });
+    assert_eq!(agent_cursors(cx), []);
+}
+
+thread_local! {
+    pub(super) static SELECTIONS_IN_RANGE_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[gpui::test]
+fn test_remote_selections_in_range_skips_buffers_without_them(cx: &mut App) {
+    // 200 buffers, one excerpt each.
+    let buffer_count = 200;
+    let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+    let buffers = (0..buffer_count)
+        .map(|index| {
+            let buffer = cx.new(|cx| Buffer::local(format!("line {index}"), cx));
+            multibuffer.update(cx, |multibuffer, cx| {
+                let range = Point::zero()..buffer.read(cx).max_point();
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index),
+                    buffer.clone(),
+                    [range],
+                    0,
+                    cx,
+                );
+            });
+            buffer
+        })
+        .collect::<Vec<_>>();
+    // (selections found, excerpts visited) for the whole multibuffer.
+    let selections_and_steps = |include_local: bool, cx: &mut App| {
+        let snapshot = multibuffer.read(cx).snapshot(cx);
+        SELECTIONS_IN_RANGE_STEPS.set(0);
+        let selection_count = snapshot
+            .selections_in_range(&(Anchor::Min..Anchor::Max), include_local)
+            .count();
+        (selection_count, SELECTIONS_IN_RANGE_STEPS.get())
+    };
+    // Nobody else has a selection, so no excerpt is visited.
+    assert_eq!(selections_and_steps(false, cx), (0, 0));
+
+    let cursor = |buffer: &Buffer| -> Arc<[Selection<text::Anchor>]> {
+        let cursor = buffer.anchor_before(0);
+        Arc::from([Selection {
+            id: 0,
+            start: cursor,
+            end: cursor,
+            reversed: false,
+            goal: text::SelectionGoal::None,
+        }])
+    };
+    // Your own selection doesn't count.
+    buffers[50].update(cx, |buffer, cx| {
+        buffer.set_active_selections(cursor(buffer), false, CursorShape::Bar, cx);
+    });
+    assert_eq!(selections_and_steps(false, cx), (0, 0));
+
+    buffers[100].update(cx, |buffer, cx| {
+        buffer.set_agent_selections(cursor(buffer), false, CursorShape::Hollow, cx);
+    });
+    // One buffer has the agent's cursor, so one excerpt is visited.
+    assert_eq!(selections_and_steps(false, cx), (1, 1));
+    // Local selections can be in any buffer, so asking for them visits every excerpt.
+    assert_eq!(selections_and_steps(true, cx), (2, buffers.len()));
+
+    // The agent's cursor is gone, so nothing is visited again.
+    buffers[100].update(cx, |buffer, cx| buffer.remove_agent_selections(cx));
+    assert_eq!(selections_and_steps(false, cx), (0, 0));
+}
+
+#[gpui::test]
 fn test_clone_with_pending_changes(cx: &mut App) {
     let buffer = cx.new(|cx| Buffer::local("abc", cx));
     let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
@@ -3897,6 +4109,28 @@ async fn test_random_multibuffer(cx: &mut TestAppContext, mut rng: StdRng) {
                     needs_diff_calculation = false;
                 });
             }
+            76..=85 if !reference.excerpts.is_empty() => {
+                let excerpt = reference.excerpts.choose(&mut rng).unwrap();
+                excerpt.buffer.update(cx, |buffer, cx| {
+                    let selections = if rng.random_bool(0.7) {
+                        let offset =
+                            buffer.clip_offset(rng.random_range(0..=buffer.len()), Bias::Left);
+                        let cursor = buffer.anchor_before(offset);
+                        log::info!("setting an agent cursor in buffer {:?}", buffer.remote_id());
+                        Arc::from([Selection {
+                            id: 0,
+                            start: cursor,
+                            end: cursor,
+                            reversed: false,
+                            goal: text::SelectionGoal::None,
+                        }])
+                    } else {
+                        log::info!("removing agent cursors in buffer {:?}", buffer.remote_id());
+                        Arc::default()
+                    };
+                    buffer.set_agent_selections(selections, false, CursorShape::Hollow, cx);
+                });
+            }
             _ => {
                 // Decide if we're creating a new buffer or reusing an existing one
                 let create_new_buffer = buffers.is_empty() || rng.random_bool(0.4);
@@ -4042,6 +4276,28 @@ async fn test_random_multibuffer(cx: &mut TestAppContext, mut rng: StdRng) {
 
         multibuffer.read_with(cx, |multibuffer, cx| {
             check_multibuffer(multibuffer, &reference, &anchors, cx, &mut rng);
+            multibuffer.check_invariants(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            let mut ranges = vec![Anchor::Min..Anchor::Max];
+            if let Some((a, b)) = anchors.choose(&mut rng).zip(anchors.choose(&mut rng)) {
+                ranges.push(if a.cmp(b, &snapshot).is_le() {
+                    *a..*b
+                } else {
+                    *b..*a
+                });
+            }
+            for range in ranges {
+                // Including local selections visits every excerpt, so that result is the expected one.
+                assert_eq!(
+                    snapshot
+                        .selections_in_range(&range, false)
+                        .collect::<Vec<_>>(),
+                    snapshot
+                        .selections_in_range(&range, true)
+                        .filter(|(replica_id, ..)| *replica_id != ReplicaId::LOCAL)
+                        .collect::<Vec<_>>()
+                );
+            }
         });
     }
     let snapshot = multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
