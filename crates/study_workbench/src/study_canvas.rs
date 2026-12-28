@@ -1,0 +1,690 @@
+use std::{marker::PhantomData, rc::Rc, sync::Arc};
+
+use anyhow::Result;
+use engineering_engine::DesignDocument;
+use engineering_workbench::{
+    Applied as _, Chart, ChartCursor, Design, DesignEvent, Discipline, Live, LiveCanvas,
+    LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, render_chart,
+};
+use gpui::{Entity, FocusHandle, MouseButton, RenderImage, Subscription, Window, canvas, deferred};
+use serde_json::{Map, Value, json};
+use ui::prelude::*;
+
+use crate::{Export, Study, ToggleRunning, export::Preview, frame::StudyFrame};
+
+/// Charts smaller than this cannot be read, so the rest scrolls.
+const SMALLEST_CHART: Pixels = px(170.);
+
+pub struct StudyCanvas<S> {
+    focus_handle: FocusHandle,
+    live: Live<StudyFrame>,
+    /// The charts of a revision. They stay the same while the fluid flows.
+    charts: (u64, Vec<Rc<Chart>>),
+    cursor: Option<ChartCursor>,
+    /// The picture of the flow, and the frame that it shows.
+    flow: Option<(Arc<StudyFrame>, Arc<RenderImage>)>,
+    pub(crate) preview: Option<Preview>,
+    _design_events: Subscription,
+    study: PhantomData<S>,
+}
+
+impl<S: Study> LiveCanvas for StudyCanvas<S> {
+    type Frame = StudyFrame;
+
+    fn live(&self) -> &Live<StudyFrame> {
+        &self.live
+    }
+
+    fn live_mut(&mut self) -> &mut Live<StudyFrame> {
+        &mut self.live
+    }
+
+    fn frame_arguments(&mut self, _: &mut Context<Self>) -> Map<String, Value> {
+        Map::new()
+    }
+
+    fn has_inputs(&self) -> bool {
+        false
+    }
+}
+
+impl<S: Study> StudyCanvas<S> {
+    fn handle_design_event(&mut self, _: Entity<Design>, _: &DesignEvent, cx: &mut Context<Self>) {
+        if !self.live.design.read(cx).is_ready(cx) {
+            // A new process knows nothing of what was sent to the last one.
+            self.live.forget_requests();
+            self.preview = None;
+            self.charts = (0, Vec::new());
+        }
+    }
+
+    fn toggle_running(&mut self, _: &ToggleRunning, _: &mut Window, cx: &mut Context<Self>) {
+        if self.live.frame.as_ref().is_some_and(|frame| frame.can_run) {
+            self.send("run", json!({ "is_on": !self.live.is_running() }), cx);
+        }
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.close_preview(cx);
+        }
+    }
+
+    /// The picture of the newest frame. The last one leaves the memory of the
+    /// graphics card.
+    fn flow_image(&mut self, window: &mut Window) -> Option<(Arc<StudyFrame>, Arc<RenderImage>)> {
+        let frame = self.live.frame.clone()?;
+        let flow = frame.flow()?;
+        let is_new = self
+            .flow
+            .as_ref()
+            .is_none_or(|(shown, _)| !Arc::ptr_eq(shown, &frame));
+        if is_new {
+            match flow.image() {
+                Ok(image) => {
+                    let last = self.flow.replace((frame, image));
+                    if let Some((_, last)) = last
+                        && let Err(error) = window.drop_image(last)
+                    {
+                        log::debug!("a picture of the flow stays in memory: {error:#}");
+                    }
+                }
+                Err(error) => log::error!("{error:#}"),
+            }
+        }
+        self.flow.clone()
+    }
+
+    fn render_flow(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<S>> {
+        let frame = self.live.frame.as_ref()?;
+        let flow = frame.flow()?;
+        let this = cx.entity();
+        let picture = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let shown = this.update(cx, |this, _| this.flow_image(window));
+                if let Some((frame, image)) = shown
+                    && let Some(flow) = frame.flow()
+                {
+                    flow.paint(image, bounds, window, cx);
+                }
+            },
+        );
+        Some(
+            div()
+                .debug_selector(|| "wind-tunnel".into())
+                .relative()
+                .w_full()
+                .h(relative(0.45))
+                .min_h(px(180.))
+                .flex_none()
+                .child(picture.size_full())
+                .child(flow.render_legend(cx)),
+        )
+    }
+
+    fn render_charts(&self, cx: &mut Context<Self>) -> impl IntoElement + use<S> {
+        let border = cx.theme().colors().border;
+        let charts = self.charts.1.iter().enumerate().map(|(index, chart)| {
+            let this = cx.weak_entity();
+            let on_point = move |cursor: Option<ChartCursor>, cx: &mut App| {
+                let pointed = this.update(cx, |this, cx| {
+                    if this.cursor != cursor {
+                        this.cursor = cursor;
+                        cx.notify();
+                    }
+                });
+                if let Err(error) = pointed {
+                    log::debug!("the study closed under the mouse: {error}");
+                }
+            };
+            let chart = render_chart(index, chart.clone(), self.cursor, on_point, cx);
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .border_t_1()
+                .when(index % 2 == 1, |chart| chart.border_l_1())
+                .border_color(border)
+                .child(chart)
+                .into_any_element()
+        });
+        let mut charts = charts.collect::<Vec<_>>().into_iter();
+        let mut rows = v_flex().w_full().flex_1();
+        while let Some(first) = charts.next() {
+            rows = rows.child(
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h(SMALLEST_CHART)
+                    .child(first)
+                    .children(charts.next()),
+            );
+        }
+        rows
+    }
+}
+
+impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
+    /// The canvas asks for its frames itself.
+    type Scene = ();
+
+    const DISCIPLINE: Discipline = S::DISCIPLINE;
+    const NAME: &'static str = S::NAME;
+    const PANEL_TITLE: &'static str = S::PANEL_TITLE;
+
+    fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let design_events = cx.subscribe(&design, Self::handle_design_event);
+        Self {
+            focus_handle,
+            live: Live::new(design),
+            charts: (0, Vec::new()),
+            cursor: None,
+            flow: None,
+            preview: None,
+            _design_events: design_events,
+            study: PhantomData,
+        }
+    }
+
+    fn read_scene(_: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn scene_arguments(_: &DesignDocument) -> Value {
+        Value::Null
+    }
+
+    fn show_scene(&mut self, _: Arc<()>, cx: &mut Context<Self>) {
+        self.refresh_frame(cx);
+        self.refresh_export(cx);
+        cx.notify();
+    }
+
+    fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
+        view.on_action(window.listener_for(canvas, Self::toggle_running))
+            .on_action(window.listener_for(canvas, Self::toggle_export))
+            .on_action(window.listener_for(canvas, Self::cancel))
+    }
+
+    fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        let mut tools = Vec::new();
+        if self.live.frame.as_ref().is_some_and(|frame| frame.can_run) {
+            let (icon, label) = if self.live.is_running() {
+                (IconName::DebugPause, "Pause")
+            } else {
+                (IconName::PlayFilled, "Run")
+            };
+            tools.push(Tool::Button(ToolButton::new(
+                "run",
+                icon,
+                label,
+                ToggleRunning,
+            )));
+            tools.push(Tool::Separator);
+        }
+        if !S::TUNINGS.is_empty() {
+            let choices = S::TUNINGS.iter().map(|(label, style)| {
+                let this = cx.weak_entity();
+                MenuChoice {
+                    label: (*label).into(),
+                    choose: Rc::new(move |_, cx| {
+                        let tuned = this.update(cx, |this, cx| {
+                            this.change("tune", json!({ "style": style }), cx)
+                        });
+                        if let Err(error) = tuned {
+                            log::debug!("the controller closed before it was tuned: {error}");
+                        }
+                    }),
+                }
+            });
+            tools.push(Tool::Menu {
+                id: "tune",
+                label: "Tune".into(),
+                choices: choices.collect(),
+            });
+            tools.push(Tool::Separator);
+        }
+        let label = format!("{}…", S::EXPORT_LABEL);
+        tools.push(Tool::Button(
+            ToolButton::new("export", IconName::ForwardArrow, label, Export)
+                .active(self.preview.is_some()),
+        ));
+        tools
+    }
+
+    fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(frame) = self.live.frame.clone() else {
+            return div().into_any_element();
+        };
+        let small = |text: SharedString| Label::new(text).size(LabelSize::Small);
+        let warnings = frame.warnings.iter().cloned();
+        let sections = frame.sections.iter().enumerate().map(|(index, section)| {
+            // The rows of all sections start at zero, so they need their own
+            // names.
+            v_flex()
+                .id(("section", section.index))
+                .w_full()
+                .gap_2()
+                .when(index > 0, |section| {
+                    section.child(ui::Divider::horizontal())
+                })
+                .child(self.render_part(section, cx))
+        });
+        let sections: Vec<_> = sections.collect();
+        v_flex()
+            .w_full()
+            .gap_2()
+            .children(warnings.map(|warning| small(warning).color(Color::Warning)))
+            .children(sections)
+            .children(self.render_sliders(cx))
+            .into_any_element()
+    }
+
+    fn is_typing(&self, _: &App) -> bool {
+        self.live.editing.is_some() || self.preview.as_ref().is_some_and(Preview::is_typing)
+    }
+}
+
+impl<S: Study> Render for StudyCanvas<S> {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(frame) = &self.live.frame
+            && self.charts.0 != frame.revision()
+        {
+            self.charts = (frame.revision(), frame.shared_charts());
+        }
+        let this = cx.entity();
+        // Paints nothing, but it knows when the tab is shown.
+        let clock = canvas(
+            |_, _, _| {},
+            move |bounds, _, _, cx| this.update(cx, |this, cx| this.prepare_paint(bounds, cx)),
+        );
+        let export = self.render_export(cx).map(|export| {
+            deferred(div().absolute().top_2().right_2().child(export)).with_priority(1)
+        });
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(clock.absolute().size_full())
+            .child(
+                v_flex()
+                    .id("study")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+                    )
+                    .children(self.render_flow(cx))
+                    .child(self.render_charts(cx)),
+            )
+            .children(export)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        time::Duration,
+    };
+
+    use collections::HashSet;
+    use engineering_engine::{
+        EngineAdapter as _,
+        simulator::{CIRCUITS, CONTROLLERS, MECHANISMS, PROPELLERS, Program, Simulator, WINGS},
+        solidcraft::SolidCraft,
+    };
+    use engineering_workbench::{PartValue, Undo, ValueKind, WorkbenchView};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use project::{
+        Project,
+        trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    };
+    use workspace::{Item as _, MultiWorkspace, WorkbenchKind, item::SaveOptions};
+
+    use super::*;
+    use crate::{Control, Propeller, Wing};
+
+    struct TestStudy<'a, S: Study> {
+        folder: tempfile::TempDir,
+        file: PathBuf,
+        project: Entity<Project>,
+        view: Entity<WorkbenchView<StudyCanvas<S>>>,
+        canvas: Entity<StudyCanvas<S>>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    fn value<'a>(frame: &'a StudyFrame, section: usize, name: &str) -> &'a PartValue {
+        let values = frame.sections[section].values.iter();
+        let mut named = values.filter(|value| value.name == name);
+        named.next().unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn has_text(frame: &StudyFrame, section: usize, name: &str, expected: &str) -> bool {
+        let mut values = frame.sections[section].values.iter();
+        values.any(|value| {
+            let is_same = matches!(&value.kind, ValueKind::Text { text } if text == expected);
+            value.name == name && is_same
+        })
+    }
+
+    fn has(name: &str) -> bool {
+        let is_set = std::env::var_os(name).is_some();
+        if !is_set {
+            eprintln!("skipped: {name} is not set");
+        }
+        is_set
+    }
+
+    impl<S: Study> TestStudy<'_, S> {
+        fn wait_for(&mut self, what: &str, is_reached: impl Fn(&StudyCanvas<S>) -> bool) {
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                if self
+                    .canvas
+                    .read_with(self.cx, |canvas, _| is_reached(canvas))
+                {
+                    return;
+                }
+                // The engine is a real process, so the test clock cannot stand in.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.canvas.read_with(self.cx, |canvas, cx| {
+                let error = canvas.live.design.read(cx).error();
+                panic!("waited in vain until {what}: {error:?}");
+            });
+        }
+
+        fn wait_until(&mut self, what: &str, is_expected: impl Fn(&StudyFrame) -> bool) {
+            self.wait_for(what, |canvas| {
+                canvas.live.frame.as_deref().is_some_and(&is_expected)
+            });
+        }
+
+        fn act(&mut self, action: impl gpui::Action) {
+            let focus = self
+                .canvas
+                .read_with(self.cx, |canvas, _| canvas.focus_handle.clone());
+            self.cx.update(|window, cx| window.focus(&focus, cx));
+            self.cx.run_until_parked();
+            self.cx.dispatch_action(action);
+        }
+
+        fn type_into(&mut self, field: String, text: &str) {
+            self.cx.run_until_parked();
+            let field: &'static str = Box::leak(field.into_boxed_str());
+            let bounds = self.cx.debug_bounds(field);
+            let bounds = bounds.unwrap_or_else(|| panic!("no {field}"));
+            self.cx
+                .simulate_click(bounds.center(), Modifiers::default());
+            self.cx.simulate_input(text);
+            self.cx.dispatch_action(menu::Confirm);
+        }
+
+        fn change(&mut self, command: &str, arguments: Value) {
+            self.canvas.update(self.cx, |canvas, cx| {
+                canvas.change(command, arguments, cx);
+            });
+        }
+
+        fn set(&mut self, section: usize, name: &str, text: &str) {
+            let row = self.canvas.read_with(self.cx, |canvas, _| {
+                value(canvas.live.frame.as_ref().unwrap(), section, name).row
+            });
+            let arguments = json!({ "part": section, "row": row, "text": text });
+            self.change("set_value", arguments);
+        }
+
+        fn wait_for_export(&mut self) {
+            self.wait_for("the export is shown", |canvas| {
+                let preview = canvas.preview.as_ref();
+                preview.is_some_and(|preview| matches!(preview.made, Some(Ok(_))))
+            });
+        }
+
+        async fn create(&mut self, name: &str) -> Vec<PathBuf> {
+            let path = self.root().join(name);
+            let created = self
+                .canvas
+                .update(self.cx, |canvas, cx| canvas.create_at(path, cx));
+            let created = created.await.unwrap();
+            self.canvas.read_with(self.cx, |canvas, _| {
+                assert!(canvas.preview.is_none());
+            });
+            created
+        }
+
+        fn root(&self) -> PathBuf {
+            self.folder.path().canonicalize().unwrap()
+        }
+
+        async fn save(&mut self) {
+            let project = self.project.clone();
+            let saved = self.view.update_in(self.cx, |view, window, cx| {
+                view.save(SaveOptions::default(), project, window, cx)
+            });
+            saved.await.unwrap();
+            self.cx.run_until_parked();
+            self.canvas.read_with(self.cx, |canvas, cx| {
+                assert!(!canvas.live.design.read(cx).is_dirty(cx));
+            });
+        }
+    }
+
+    async fn open_study<'a, S: Study>(
+        program: &'static Program,
+        name: &str,
+        cx: &'a mut TestAppContext,
+    ) -> Option<TestStudy<'a, S>> {
+        if !has("ZEE_STUDIES") {
+            return None;
+        }
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let file = root.join(name);
+        program.create_design(&file).unwrap();
+        let file_system = fs::RealFs::new(None, cx.executor());
+        let project = Project::test_with_worktree_trust(file_system, [root.as_path()], cx).await;
+        let path = project.read_with(cx, |project, cx| {
+            project.project_path_for_absolute_path(&file, cx).unwrap()
+        });
+        cx.update(|cx| {
+            let store = project.read(cx).worktree_store();
+            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
+            trust.update(cx, |trust, cx| {
+                let worktree = PathTrust::Worktree(path.worktree_id);
+                trust.trust(&store, HashSet::from_iter([worktree]), cx);
+            });
+        });
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1400.), px(1400.)));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let view = cx.new(|cx| WorkbenchView::new(project.clone(), file.clone(), path, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        let mut study = TestStudy {
+            folder,
+            file,
+            project,
+            view,
+            canvas,
+            cx,
+        };
+        study.wait_until("the study is shown", |frame| frame.charts.len() == 4);
+        Some(study)
+    }
+
+    /// Whether another engine opens what was created.
+    async fn opens(program: &'static Program, variable: &str, file: &Path, cx: &TestAppContext) {
+        let executable = std::env::var_os(variable).unwrap().into();
+        let copies = file.with_extension("copies");
+        let simulator = Simulator::new(program, executable, file.to_path_buf(), copies);
+        let connection = simulator.connect(&cx.executor()).unwrap();
+        simulator.open(&connection, file).await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_designs_tunes_and_exports_a_controller(cx: &mut TestAppContext) {
+        let app = cx.clone();
+        let Some(mut study) = open_study::<Control>(&CONTROLLERS, "arm.control", cx).await else {
+            return;
+        };
+        study.type_into("part-1-value-2".into(), "7");
+        study.wait_until("the gain is typed", |frame| {
+            has_text(frame, 1, "Proportional", "7")
+        });
+        study.change("tune", json!({ "style": "calm" }));
+        study.wait_until("it is tuned", |frame| {
+            !has_text(frame, 1, "Proportional", "7")
+        });
+        study.act(Undo);
+        study.wait_until("the gain is back", |frame| {
+            has_text(frame, 1, "Proportional", "7")
+        });
+        study.change("tune", json!({ "style": "balanced" }));
+        study.save().await;
+
+        study.act(Export);
+        study.wait_for_export();
+        assert!(study.cx.debug_bounds("export-mechanism").is_some());
+        let files = study.create("arm_control").await;
+        assert!(!files.is_empty() && files.iter().all(|file| file.is_file()));
+        // A name that is taken stops all files.
+        study.act(Export);
+        study.wait_for_export();
+        let path = study.root().join("arm_control");
+        let again = study
+            .canvas
+            .update(study.cx, |canvas, cx| canvas.create_at(path, cx));
+        assert!(again.await.is_err());
+
+        if has("ZEE_CIRCUITJS") {
+            study.canvas.update(study.cx, |canvas, cx| {
+                canvas.choose_format("circuit".into(), cx);
+            });
+            study.wait_for_export();
+            study.canvas.read_with(study.cx, |canvas, _| {
+                assert_eq!(canvas.kind(), WorkbenchKind::ElectronicsSimulation);
+            });
+            study.type_into("export-option-supply".into(), "15");
+            study.wait_for_export();
+            let files = study.create("arm_electronics").await;
+            opens(&CIRCUITS, "ZEE_CIRCUITJS", &files[0], &app).await;
+        }
+
+        // Prediction needs a computer, and an integral cannot be a spring.
+        let is_offered = |frame: &StudyFrame, id: &str| {
+            let mut formats = frame.formats().iter();
+            formats.any(|format| format.id == id && format.problem.is_none())
+        };
+        study.set(1, "Controller", "1");
+        study.wait_until("only software is offered", |frame| {
+            is_offered(frame, "c")
+                && !is_offered(frame, "circuit")
+                && !is_offered(frame, "mechanism")
+        });
+        study.act(Undo);
+        study.wait_until("it is a PID again", |frame| is_offered(frame, "circuit"));
+        study.set(1, "Integral", "0");
+        study.wait_until("a spring can do it", |frame| is_offered(frame, "mechanism"));
+        if has("ZEE_MECHANISM") {
+            study.act(Export);
+            study.wait_for_export();
+            study.canvas.update(study.cx, |canvas, cx| {
+                canvas.choose_format("mechanism".into(), cx);
+            });
+            study.wait_for_export();
+            let files = study.create("arm_springs").await;
+            opens(&MECHANISMS, "ZEE_MECHANISM", &files[0], &app).await;
+        }
+        study.save().await;
+    }
+
+    async fn is_one_solid(file: &Path, cx: &TestAppContext) {
+        let engine = SolidCraft::locate(file.to_path_buf());
+        let connection = engine.connect(&cx.executor()).unwrap();
+        engine.open(&connection, file).await.unwrap();
+        let reply = engine.run_raw(&connection, "component.properties", json!({}));
+        let parts: Value = serde_json::from_str(&reply.await.unwrap()).unwrap();
+        let bodies = parts["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1, "{parts}");
+        assert_eq!(bodies[0]["closed"], true, "{parts}");
+    }
+
+    #[gpui::test]
+    async fn test_a_wing_flies_and_becomes_a_part(cx: &mut TestAppContext) {
+        let app = cx.clone();
+        let Some(mut study) = open_study::<Wing>(&WINGS, "glider.wing", cx).await else {
+            return;
+        };
+        study.wait_until("the fluid flows", |frame| {
+            frame.can_run && engineering_workbench::LiveFrame::is_running(frame)
+        });
+        study.cx.run_until_parked();
+        assert!(study.cx.debug_bounds("wind-tunnel").is_some());
+        study.act(ToggleRunning);
+        study.wait_until("it stands still", |frame| {
+            !engineering_workbench::LiveFrame::is_running(frame)
+        });
+        study.type_into("part-3-value-1".into(), "9");
+        study.wait_until("the angle is typed", |frame| {
+            has_text(frame, 3, "Angle", "9°")
+        });
+        study.change("add_slider", json!({ "part": 3, "row": 1 }));
+        study.wait_until("there is a slider", |frame| {
+            engineering_workbench::LiveFrame::sliders(frame).len() == 1
+        });
+        study.set(0, "Fluid", "1");
+        study.wait_until("it is in water", |frame| {
+            has_text(frame, 0, "Depth", "1 m") && !frame.warnings.is_empty()
+        });
+        study.act(Undo);
+        study.save().await;
+        let text = std::fs::read_to_string(&study.file).unwrap();
+        assert!(text.contains("\"angle\": 9.0"), "{text}");
+
+        if has("ZEE_SOLIDCRAFT") {
+            study.act(Export);
+            study.wait_for_export();
+            study.type_into("export-option-edge".into(), "0.8");
+            study.wait_for_export();
+            let files = study.create("glider_part").await;
+            is_one_solid(&files[0], &app).await;
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_propeller_becomes_a_part(cx: &mut TestAppContext) {
+        let app = cx.clone();
+        let opened = open_study::<Propeller>(&PROPELLERS, "drone.propeller", cx).await;
+        let Some(mut study) = opened else {
+            return;
+        };
+        study.type_into("part-2-value-2".into(), "3");
+        study.wait_until("it has three blades", |frame| {
+            has_text(frame, 2, "Blades", "3")
+        });
+        study.save().await;
+        if has("ZEE_SOLIDCRAFT") {
+            study.act(Export);
+            study.wait_for_export();
+            let files = study.create("drone_part").await;
+            is_one_solid(&files[0], &app).await;
+        }
+    }
+}

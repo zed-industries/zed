@@ -10,7 +10,7 @@ With rustup, CMake, and the Xcode Command Line Tools installed, run from the rep
 script/zee run spec/examples/programming-project
 ```
 
-This builds Zee, builds the pinned Kelvin and the circuit simulator and downloads the pinned SolidCraft if they are missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
+This builds Zee, builds the pinned Kelvin, the simulators, and the studies program and downloads the pinned SolidCraft if they are missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
 
 Always build through this script. Cargo rebuilds the dependencies whenever build settings change, and the script keeps them fixed:
 
@@ -30,15 +30,15 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench
+script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench -p study_workbench
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
-The first command includes tests that run the real engines. Without `ZEE_KELVIN`, `ZEE_SOLIDCRAFT`, `ZEE_CIRCUITJS`, and `ZEE_MECHANISM`, which the script sets, those tests are skipped.
+The first command includes tests that run the real engines. Without `ZEE_KELVIN`, `ZEE_SOLIDCRAFT`, `ZEE_CIRCUITJS`, `ZEE_MECHANISM`, and `ZEE_STUDIES`, which the script sets, those tests are skipped.
 
 ## Add a workbench
 
-`engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example.
+`engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example. A tool that is only values, charts, and exports needs no new crate: see the studies program below.
 
 ## Kelvin
 
@@ -83,6 +83,19 @@ What the two simulators share on the side of Zee is in `engineering_workbench`: 
 `hinge.rs` measures the angle of a joint and its limits: from a level line on the ground, and otherwise from the first link to the second. The solver, the simulation, and the drawing all use that angle.
 
 **Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link, as thick as the link says, and puts the links in layers, so that no link hits another link or pin in any position of the turn. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
+
+`motion.rs` turns the curve of a motor with limits into its angle, and slows the whole motion down until it meets the largest acceleration.
+
+## Studies
+
+Control Design, Wing Design, and Propeller Design run `zee-studies`, a program in `tooling/studies` without other engines behind it. `tooling/studies/build` tests it and builds it, and `ZEE_STUDIES` names another build. It opens `.control`, `.wing`, and `.propeller` files, which are JSON and only need `{"version": 1}`; the extension chooses the kind.
+
+A study is a `Subject` in `document.rs`: a list of fields, and what follows from them. The frame carries the sections, sliders, charts, and warnings ready to show, so a new value or chart needs no change in Zee. On the side of Zee, `study_workbench` draws all three with one canvas, and `engineering_workbench/src/chart.rs` draws the charts.
+
+- `control`: the plants, both controllers, the simulation, and the exports. Its tests compile the exported C and run the exported Python, so they need `cc` and `python3`.
+- `flow`: `section.rs` for aerofoils, `wing.rs`, `propeller.rs`, and `tunnel.rs` for the picture. The numbers never come from the picture. The constants for stall and friction were fitted to measurements by NACA, so changing them needs a new comparison.
+
+Exports reply with files, or with commands for SolidCraft. Zee writes files only when none of the names is taken, and copies a part to its place when it is complete.
 
 ## Drive the interface from a script
 

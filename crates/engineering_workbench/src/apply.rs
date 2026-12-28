@@ -17,7 +17,9 @@ pub trait Applied: Render + Sized {
     const NOTE: &'static str;
     /// What the button that creates it says.
     const CREATE: &'static str;
-    const KIND: WorkbenchKind;
+
+    /// The workbench that opens what is created.
+    fn kind(&self) -> WorkbenchKind;
 
     fn design(&self) -> &Entity<Design>;
 
@@ -47,13 +49,15 @@ pub trait Applied: Render + Sized {
                 let Some(chosen) = chosen.await?? else {
                     return Ok(None);
                 };
-                let creating =
-                    this.update(cx, |this, cx| this.create_at(chosen.with_extension(""), cx))?;
-                creating.await.map(Some)
+                let (kind, creating) = this.update(cx, |this, cx| {
+                    let kind = this.kind();
+                    (kind, this.create_at(chosen.with_extension(""), cx))
+                })?;
+                anyhow::Ok(Some((kind, creating.await?)))
             }
             .await;
             let opened = match created {
-                Ok(Some(files)) => open_files(&workspace, Self::KIND, files, cx).await,
+                Ok(Some((kind, files))) => open_files(&workspace, kind, files, cx).await,
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             };

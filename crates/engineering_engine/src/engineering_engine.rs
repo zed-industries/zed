@@ -11,7 +11,7 @@ pub mod solidcraft;
 
 use std::{collections::BTreeMap, path::Path};
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde_json::Value;
@@ -240,4 +240,13 @@ pub struct DesignDocument {
     /// The pages that show this file. A schematic can use one file for
     /// several sheets.
     pub pages: Vec<SharedString>,
+}
+
+/// Copies a file, and fails if something has the name already.
+pub fn copy_new(from: &Path, to: &Path) -> Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    std::fs::File::create_new(to)
+        .and_then(|mut target| std::io::copy(&mut source, &mut target))
+        .with_context(|| format!("could not create {}", to.display()))?;
+    Ok(())
 }

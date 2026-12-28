@@ -40,6 +40,9 @@ use_engines() {
     tooling/mechanism/build
     ZEE_MECHANISM="${ZEE_MECHANISM:-$(tooling/mechanism/build --path)}"
     export ZEE_MECHANISM
+    tooling/studies/build
+    ZEE_STUDIES="${ZEE_STUDIES:-$(tooling/studies/build --path)}"
+    export ZEE_STUDIES
 }
 
 command="${1:-}"

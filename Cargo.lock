@@ -18358,6 +18358,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "study_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23533,6 +23559,7 @@ dependencies = [
  "smol",
  "snippet_provider",
  "snippets_ui",
+ "study_workbench",
  "svg_preview",
  "sysinfo 0.39.6",
  "system_specs",

@@ -1,0 +1,95 @@
+//! Designs wings and propellers: fast methods for the numbers, and a small wind
+//! tunnel to see the flow.
+
+mod aerofoil;
+mod fluid;
+mod propeller;
+mod section;
+#[cfg(test)]
+mod tests;
+mod tunnel;
+mod wing;
+
+pub use propeller::Propeller;
+pub use wing::Wing;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    Result,
+    fields::{Field, rounded},
+};
+
+/// Commands for the engine of Mechanical CAD that build a part, and what a
+/// person should know about it.
+#[derive(Serialize)]
+struct Solid {
+    commands: Vec<Value>,
+    /// The one body that is left at the end.
+    body: &'static str,
+    notes: Vec<String>,
+    options: Vec<SolidOption>,
+}
+
+#[derive(Serialize)]
+struct SolidOption {
+    id: &'static str,
+    name: &'static str,
+    text: String,
+}
+
+impl SolidOption {
+    fn new(id: &'static str, name: &'static str, value: f64) -> Self {
+        Self {
+            id,
+            name,
+            text: rounded(value),
+        }
+    }
+}
+
+fn command(name: &str, parameters: Value) -> Value {
+    json!({ "command": name, "params": parameters })
+}
+
+/// A closed sketch of a section. The trailing edge is a short straight line,
+/// because no real edge is infinitely thin.
+fn sketch_section(name: &str, plane: &str, offset: f64, points: &[[f64; 2]]) -> Result<Vec<Value>> {
+    let ends = (points.first(), points.last());
+    let (Some(first), Some(last)) = ends else {
+        return Err("The section has no points.".into());
+    };
+    Ok(vec![
+        command(
+            "sketch.create",
+            json!({ "plane": plane, "offset": offset, "name": name }),
+        ),
+        command(
+            "sketch.spline.fit_tolerance",
+            json!({ "points": points, "tolerance": 0.005 }),
+        ),
+        command("sketch.line", json!({ "points": [last, first] })),
+        command("sketch.finish", json!({})),
+    ])
+}
+
+/// A typed option of an export, or what is suggested.
+fn option(params: &Value, id: &str, suggested: f64, allowed: [f64; 2]) -> Result<f64> {
+    let Some(text) = params["options"][id].as_str() else {
+        return Ok(suggested);
+    };
+    let value = crate::fields::parse(text)?;
+    if (allowed[0]..=allowed[1]).contains(&value) {
+        return Ok(value);
+    }
+    let [lowest, highest] = allowed.map(rounded);
+    Err(format!(
+        "The value has to be between {lowest} and {highest}."
+    ))
+}
+
+/// Refuses values from a file that a person could not type.
+fn check_fields(fields: Vec<Field<'_>>) -> Result<()> {
+    fields.into_iter().try_for_each(Field::check)
+}

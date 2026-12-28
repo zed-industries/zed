@@ -200,6 +200,7 @@ members = [
     "crates/sqlez",
     "crates/sqlez_macros",
     "crates/streaming_diff",
+    "crates/study_workbench",
     "crates/svg_preview",
     "crates/syntax_theme",
     "crates/system_specs",
@@ -468,6 +469,7 @@ snippets_ui = { path = "crates/snippets_ui" }
 sqlez = { path = "crates/sqlez" }
 sqlez_macros = { path = "crates/sqlez_macros" }
 streaming_diff = { path = "crates/streaming_diff" }
+study_workbench = { path = "crates/study_workbench" }
 svg_preview = { path = "crates/svg_preview" }
 syntax_theme = { path = "crates/syntax_theme" }
 system_specs = { path = "crates/system_specs" }
@@ -977,6 +979,7 @@ electrical_workbench = { opt-level = 3 }
 circuit_workbench = { opt-level = 3 }
 mechanical_workbench = { opt-level = 3 }
 mechanism_workbench = { opt-level = 3 }
+study_workbench = { opt-level = 3 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }

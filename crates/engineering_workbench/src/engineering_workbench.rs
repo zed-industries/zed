@@ -3,6 +3,7 @@
 //! same for every engine. Nothing here names an engine or a discipline.
 
 mod apply;
+mod chart;
 mod design;
 mod field_editor;
 mod live;
@@ -31,6 +32,7 @@ use workspace::{
 };
 
 pub use apply::{Applied, applied_line};
+pub use chart::{Axis, Chart, ChartCursor, ChartLine, ChartMark, Tone, render_chart};
 pub use design::{Design, DesignEvent, Discipline};
 pub use field_editor::{FieldEditor, editable_value};
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};

@@ -862,16 +862,17 @@ mod tests {
         // The middle of the crank.
         mechanism.drag([-50., 15.], [-50., 15.]);
         mechanism.wait_until("the crank is selected", |frame| frame.part.is_some());
-        let row = mechanism.canvas.read_with(mechanism.cx, |canvas, _| {
+        let (part, row) = mechanism.canvas.read_with(mechanism.cx, |canvas, _| {
             let frame = canvas.live.frame.as_ref().unwrap();
+            let part = frame.part.as_ref().unwrap().part.index;
             let value = frame.part.as_ref().unwrap().part.values.iter();
             let length = value.clone().find(
                 |value| matches!(&value.kind, ValueKind::Text { text } if text.starts_with("30")),
             );
-            length.unwrap().row
+            (part, length.unwrap().row)
         });
         mechanism.cx.run_until_parked();
-        let field: &'static str = Box::leak(format!("part-value-{row}").into_boxed_str());
+        let field: &'static str = Box::leak(format!("part-{part}-value-{row}").into_boxed_str());
         let field = mechanism.cx.debug_bounds(field).unwrap().center();
         mechanism.cx.simulate_click(field, Modifiers::default());
         mechanism.cx.simulate_input("25");
@@ -961,10 +962,11 @@ mod tests {
         mechanism.draw_four_bar();
         mechanism.drag([-50., 0.], [-50., 0.]);
         mechanism.wait_until("the motor is selected", |frame| {
-            frame
-                .part
-                .as_ref()
-                .is_some_and(|part| part.motion.is_none())
+            // The link that was drawn last is selected until then.
+            frame.part.as_ref().is_some_and(|part| {
+                let mut values = part.part.values.iter();
+                part.motion.is_none() && values.any(|value| value.name == "Limit Angle")
+            })
         });
         mechanism.canvas.update(mechanism.cx, |canvas, cx| {
             let part = canvas.live.frame.as_ref().unwrap().part.as_ref().unwrap();

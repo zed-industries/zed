@@ -49,6 +49,36 @@ pub const MECHANISMS: Program = Program {
     empty_design: "{\n  \"version\": 1,\n  \"has_gravity\": true\n}\n",
 };
 
+pub const CONTROLLERS: Program = Program {
+    name: "Zee Control",
+    variable: "ZEE_STUDIES",
+    executable: "zee-studies",
+    source: "studies",
+    recovery_folder: "control_recovery",
+    document_kind: "control",
+    empty_design: "{\n  \"version\": 1\n}\n",
+};
+
+pub const WINGS: Program = Program {
+    name: "Zee Wing",
+    variable: "ZEE_STUDIES",
+    executable: "zee-studies",
+    source: "studies",
+    recovery_folder: "wing_recovery",
+    document_kind: "wing",
+    empty_design: "{\n  \"version\": 1\n}\n",
+};
+
+pub const PROPELLERS: Program = Program {
+    name: "Zee Propeller",
+    variable: "ZEE_STUDIES",
+    executable: "zee-studies",
+    source: "studies",
+    recovery_folder: "propeller_recovery",
+    document_kind: "propeller",
+    empty_design: "{\n  \"version\": 1\n}\n",
+};
+
 impl Program {
     /// Writes an empty design to a file, which must not exist.
     pub fn create_design(&self, file: &Path) -> Result<()> {

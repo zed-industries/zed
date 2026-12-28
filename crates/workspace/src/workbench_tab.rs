@@ -24,7 +24,12 @@ const WORKBENCH_GROUPS: &[WorkbenchGroup] = &[
             WorkbenchKind::MechanicalCad,
             WorkbenchKind::MechanismSimulation,
         ],
-        topics: &[],
+        topics: &[WorkbenchGroup {
+            title: "Aerodynamics",
+            key: "aerodynamics",
+            kinds: &[WorkbenchKind::WingDesign, WorkbenchKind::PropellerDesign],
+            topics: &[],
+        }],
     },
     WorkbenchGroup {
         title: "Electronics",
@@ -33,6 +38,12 @@ const WORKBENCH_GROUPS: &[WorkbenchGroup] = &[
             WorkbenchKind::ElectronicsSimulation,
             WorkbenchKind::ElectricalCad,
         ],
+        topics: &[],
+    },
+    WorkbenchGroup {
+        title: "Control",
+        key: "control",
+        kinds: &[WorkbenchKind::ControlDesign],
         topics: &[],
     },
     WorkbenchGroup {
@@ -91,6 +102,9 @@ pub enum WorkbenchKind {
     MechanicalCad,
     ElectronicsSimulation,
     MechanismSimulation,
+    ControlDesign,
+    WingDesign,
+    PropellerDesign,
     Picker,
 }
 
@@ -102,6 +116,9 @@ impl WorkbenchKind {
             Self::MechanicalCad => "Mechanical CAD",
             Self::ElectronicsSimulation => "Electronics Simulation",
             Self::MechanismSimulation => "Mechanism Simulation",
+            Self::ControlDesign => "Control Design",
+            Self::WingDesign => "Wing Design",
+            Self::PropellerDesign => "Propeller Design",
             Self::Picker => "New Tab",
         }
     }
@@ -113,6 +130,9 @@ impl WorkbenchKind {
             Self::MechanicalCad => "mechanical-cad",
             Self::ElectronicsSimulation => "electronics-simulation",
             Self::MechanismSimulation => "mechanism-simulation",
+            Self::ControlDesign => "control-design",
+            Self::WingDesign => "wing-design",
+            Self::PropellerDesign => "propeller-design",
             Self::Picker => "picker",
         }
     }
@@ -124,6 +144,9 @@ impl WorkbenchKind {
             "mechanical-cad" => Self::MechanicalCad,
             "electronics-simulation" => Self::ElectronicsSimulation,
             "mechanism-simulation" => Self::MechanismSimulation,
+            "control-design" => Self::ControlDesign,
+            "wing-design" => Self::WingDesign,
+            "propeller-design" => Self::PropellerDesign,
             _ => Self::Picker,
         }
     }
@@ -150,6 +173,9 @@ impl WorkbenchKind {
             Self::MechanicalCad => &["sc"],
             Self::ElectronicsSimulation => &["circuit"],
             Self::MechanismSimulation => &["mechanism"],
+            Self::ControlDesign => &["control"],
+            Self::WingDesign => &["wing"],
+            Self::PropellerDesign => &["propeller"],
         }
     }
 
@@ -161,6 +187,9 @@ impl WorkbenchKind {
             Self::MechanicalCad => "Part",
             Self::ElectronicsSimulation => "Circuit",
             Self::MechanismSimulation => "Mechanism",
+            Self::ControlDesign => "Controller",
+            Self::WingDesign => "Wing",
+            Self::PropellerDesign => "Propeller",
         }
     }
 
@@ -389,6 +418,9 @@ pub(crate) fn render_empty(
                     WorkbenchKind::MechanismSimulation => {
                         "Open a mechanism, or start a new design."
                     }
+                    WorkbenchKind::ControlDesign => "Open a controller, or start a new design.",
+                    WorkbenchKind::WingDesign => "Open a wing, or start a new design.",
+                    WorkbenchKind::PropellerDesign => "Open a propeller, or start a new design.",
                     _ => "Open a project file or start an untitled file.",
                 })
                 .color(Color::Muted),

@@ -28,6 +28,10 @@ pub trait LiveFrame: DeserializeOwned + Send + 'static {
     fn is_running(&self) -> bool;
     /// The selected part, if it is the only one.
     fn part(&self) -> Option<&Part>;
+    /// A part whose values are shown, by its index.
+    fn part_at(&self, index: usize) -> Option<&Part> {
+        self.part().filter(|part| part.index == index)
+    }
     fn scopes(&self) -> &[Scope];
     fn sliders(&self) -> &[ValueSlider];
 }
@@ -238,7 +242,7 @@ pub trait LiveCanvas: Sized + 'static {
         let is_edited_part_shown = live
             .editing
             .as_ref()
-            .is_none_or(|(part, _)| frame.part().is_some_and(|shown| shown.index == *part));
+            .is_none_or(|(part, _)| frame.part_at(*part).is_some());
         if !is_edited_part_shown {
             self.live_mut().editing = None;
         }
@@ -438,7 +442,7 @@ pub trait LiveCanvas: Sized + 'static {
             (ValueKind::Text { text }, None) => {
                 let text = text.clone();
                 editable_value(("part-value", row), small(text.clone()), cx)
-                    .debug_selector(|| format!("part-value-{row}"))
+                    .debug_selector(|| format!("part-{part}-value-{row}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.edit_value(part, row, &text, window, cx)
                     }))
@@ -542,9 +546,9 @@ pub trait LiveCanvas: Sized + 'static {
         };
         let text = editor.text(cx);
         let is_changed = self.live().frame.as_ref().is_some_and(|frame| {
-            let shown = frame.part().filter(|shown| shown.index == part);
-            let value =
-                shown.and_then(|shown| shown.values.iter().find(|value| value.row == editor.index));
+            let value = frame
+                .part_at(part)
+                .and_then(|shown| shown.values.iter().find(|value| value.row == editor.index));
             value.is_some_and(
                 |value| matches!(&value.kind, ValueKind::Text { text: old } if *old != text),
             )

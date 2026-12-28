@@ -258,7 +258,10 @@ impl Applied for CircuitCanvas {
     const TITLE: &'static str = "Apply to Schematic";
     const NOTE: &'static str = "This creates a new KiCad project. No existing file changes.";
     const CREATE: &'static str = "Create Schematic…";
-    const KIND: WorkbenchKind = WorkbenchKind::ElectricalCad;
+
+    fn kind(&self) -> WorkbenchKind {
+        WorkbenchKind::ElectricalCad
+    }
 
     fn design(&self) -> &Entity<Design> {
         &self.live().design

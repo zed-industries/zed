@@ -17,7 +17,7 @@
   </terminology>
   <workspace>
     <requirement id="WS-01" title="One project">Open a local project containing source code, designs, system models, diagrams, run inputs and outputs, and relationships between them. Find those artifacts from one project view. Keep native source files usable outside Zee and authoritative for their discipline. Distinguish an interchange export from the editable original; disclose known conversion losses.</requirement>
-    <requirement id="WS-02" title="Browser-style workbench tabs and optional splits">Start with one tab group by default, showing one workbench at a time. Use a visible New Tab control to open a blank tab that offers engineering workbenches, not a web address or search field. Choosing a workbench replaces the picker in that tab. Open, select, close, and reorder workbench tabs without splitting the workspace. Allow horizontal and vertical splits into independently focused, resizable groups. While split, show Join All beside New Tab in each group. Closing the last document in a split collapses the split, unless other workbench tabs remain in it; the only group stays open. Return to one group in visual order, retaining the selected workbench in the invoking group, open documents and drafts. Do not close hidden workbenches or merge unlike environments. As a follow-on, support VS Code-style dragging to reorder workbench tabs or transfer them between groups. Show the insertion position before drop, focus the moved tab on drop, and let Escape or an invalid drop cancel without changing order or focus. Preserve each workbench's documents, selection and unsaved edits across switches, moves and joins. On reopen restore the saved group layout, tab order within each group, active selections and focused group. Identify views whose workbench is unavailable.</requirement>
+    <requirement id="WS-02" title="Browser-style workbench tabs and optional splits">Start with one tab group by default, showing one workbench at a time. Use a visible New Tab control to open a blank tab that offers engineering workbenches, not a web address or search field. Group them there by discipline and topic, as listed under workbench-list, in groups that open and close and stay as the person left them. Offer only workbenches that work. Choosing a workbench replaces the picker in that tab. Open, select, close, and reorder workbench tabs without splitting the workspace. Allow horizontal and vertical splits into independently focused, resizable groups. While split, show Join All beside New Tab in each group. Closing the last document in a split collapses the split, unless other workbench tabs remain in it; the only group stays open. Return to one group in visual order, retaining the selected workbench in the invoking group, open documents and drafts. Do not close hidden workbenches or merge unlike environments. As a follow-on, support VS Code-style dragging to reorder workbench tabs or transfer them between groups. Show the insertion position before drop, focus the moved tab on drop, and let Escape or an invalid drop cancel without changing order or focus. Preserve each workbench's documents, selection and unsaved edits across switches, moves and joins. On reopen restore the saved group layout, tab order within each group, active selections and focused group. Identify views whose workbench is unavailable.</requirement>
     <requirement id="WS-03" title="Install on demand" status="product-vision">The MVP may ship built-in workbenches with separately installed engines. Longer term, find, download, enable, update, disable, and remove optional workbenches without reinstalling the host. Show publisher, version, platform support, dependencies, license, and permissions before installation. A project can state which workbench versions it needs; do not install or upgrade them merely because the project was opened. A missing or incompatible package leaves project files intact and other workbenches usable. Removing a package never removes project artifacts.</requirement>
     <requirement id="WS-04" title="Explicit handoffs">Link artifacts across workbenches, such as a firmware target and its board, or a PCB export and an enclosure. Show the source and revision of derived outputs and mark them stale when linked inputs change. State units and coordinate frames when handing off geometry. Do not silently convert files, regenerate outputs, or overwrite external changes.</requirement>
     <requirement id="WS-05" title="Responsive, local desktop">Open, edit, and save local projects without an account or network once the necessary tools are installed. Builds and solves must not block editing or tab switching. Track status, cancellation where supported, logs, input revisions, tool versions, and result artifacts. A failed backend reports what failed without losing drafts in other panes. Target macOS, Linux, and Windows; publish actual per-workbench support.</requirement>
@@ -47,6 +47,47 @@
   </engines>
   <workbenches>
     <paragraph>These are target workflows, not immediate feature parity. ENG-03 defines the eventual 1:1 mapping for workbenches backed by an external application. Disclose which operations are editable in Zee, available only as previews, run through a background engine, or delegated to an external app. An external launch and a complete third-party interface embedded in a tab do not satisfy the workbench requirements.</paragraph>
+    <workbench-list>
+      <paragraph>The groups of the New Tab page, in the order of the work within each group. A workbench is in one group only. Those marked as available are on the page; the others join it when they work.</paragraph>
+      <group title="Mechanical">
+        <item ref="WB-03" status="available">Mechanical CAD</item>
+        <item ref="WB-14" status="available">Mechanism Simulation</item>
+        <item ref="WB-08">Structural Analysis (FEA)</item>
+        <group title="Aerodynamics">
+          <item ref="WB-17" status="available">Wing Design</item>
+          <item ref="WB-19" status="available">Propeller Design</item>
+          <item ref="WB-07">Fluid Dynamics (CFD)</item>
+        </group>
+      </group>
+      <group title="Electronics">
+        <item ref="WB-06" status="available">Electronics Simulation</item>
+        <item ref="WB-04" status="available">Electrical CAD</item>
+        <item ref="WB-20">RF and Antenna Design</item>
+      </group>
+      <group title="Control">
+        <item ref="WB-18" status="available">Control Design</item>
+        <item ref="WB-15">System Dynamics</item>
+        <item ref="WB-10">Systems Engineering</item>
+      </group>
+      <group title="Software">
+        <item ref="WB-01" status="available">Programming</item>
+        <item ref="WB-02">Embedded Development</item>
+      </group>
+      <group title="Simulation">
+        <item ref="WB-13">Robotics</item>
+        <item ref="WB-12">Flight Simulation</item>
+      </group>
+      <group title="Manufacturing">
+        <item ref="WB-09">Circuit Boards, 3D Printing, Laser Cutting, and CNC (CAM)</item>
+      </group>
+      <group title="Buildings">
+        <item ref="WB-05">Architecture and BIM</item>
+      </group>
+      <group title="General">
+        <item ref="WB-16">Calculations</item>
+        <item ref="WB-11">Diagramming</item>
+      </group>
+    </workbench-list>
     <workbench id="WB-01" title="Programming">
       <requirement>Provide a source-first IDE comparable in interaction to Zed or VS Code, not a form for editing firmware settings. Put the multi-file source editor at the center, with a project tree, quick file and symbol navigation, and project-wide search. Provide syntax highlighting, completion, go-to-definition, references, diagnostics, and Git diffs. Run builds and tests and jump from terminal output or a problem list to the relevant file and line. Integrate debugging where the target supports it. Use the same project navigation, command palette, and split behavior as the rest of Zee.</requirement>
       <requirement>Open interactive, resizable terminal sessions in the workspace. Run shells, build and test commands, and terminal-based agents in the project directory without leaving the editor. Install, update, disable, and remove editor extensions for language tooling, debuggers, themes, snippets, and context servers. State which extension ecosystem and permissions are supported; editor extensions are not the same as downloadable engineering workbenches.</requirement>
@@ -126,15 +167,37 @@
       <engine role="cfd-solver" status="selected" href="https://openfoam.org/">OpenFOAM Foundation distribution for meshing and solver jobs. Use a pinned headless runner; Zee owns setup, convergence, and field views.</engine>
       <candidate href="https://github.com/tangency-labs/fieldcraft">FieldCraft, described under WB-08, also has a flow solver. Compare it with OpenFOAM on a known case first.</candidate>
     </workbench>
-    <workbench id="WB-17" title="Wind tunnel" status="planned">
-      <requirement>Place a wing or a propeller in a flow and see how it performs, without setting up a full CFD case. Choose the fluid, with air and water as the first two, and set its speed, temperature, and pressure. Density and viscosity follow from these and can be typed for any other fluid.</requirement>
-      <requirement>For a wing: choose or draw the aerofoil, span, chord, twist, and angle of attack. Show lift, drag, and pitching moment, plot them against the angle of attack, and show the pressure along the surface and where the flow separates.</requirement>
-      <requirement>For a propeller: set the diameter, blade count, and the chord, twist, and aerofoil along the blade, with turning speed and speed through the fluid. Show thrust, torque, power, and efficiency, and plot them against the advance ratio. In water, warn where cavitation is likely.</requirement>
-      <requirement>Say which method gave a result and the conditions it is valid for, such as the Reynolds and Mach numbers. Never show a result outside them without a warning.</requirement>
-      <requirement>Keep each study in a file of its own, as circuits and mechanisms are, and apply the shape to 3D as an editable part. Open the same shape as a CFD case in WB-07 to check a fast result with a detailed one.</requirement>
-      <engine role="wind-tunnel" status="to-be-confirmed">No engine is chosen. Look for open source tools with fast methods first, such as panel and lifting-line methods for wings and blade-element methods for propellers, and compare them with published measurements in both air and water. WB-07 supplies the detailed solver.</engine>
+    <workbench id="WB-17" title="Wing design">
+      <requirement>Design a wing and see at once how it performs, without setting up a full CFD case. Choose the fluid: air, water, or another one with a typed density and viscosity. For air and water these follow from temperature, altitude, and depth.</requirement>
+      <requirement>Set the aerofoil, span, chords, sweep, twist, speed, and angle. Show lift, drag, and the weight that the wing carries, and plot lift and drag against the angle, the pressure along the surface, and the lift along the span.</requirement>
+      <requirement>Show the flow around the section in a small, live 2D wind tunnel, as speed, pressure, or swirl, with smoke. It shows what the flow does; it never supplies the numbers, and says so.</requirement>
+      <requirement>Give a warning when a result is outside the conditions that its method is valid for, and when the wing stalls or water boils on it.</requirement>
+      <requirement>Keep each wing in a file of its own. Apply to 3D creates a solid wing in Mechanical CAD that can be edited there.</requirement>
+      <requirement status="planned">Show the pitching moment. Draw or import an aerofoil of any shape, add dihedral, flaps, winglets, and a tail, and open the wing as a CFD case in WB-07 to check a fast result with a detailed one.</requirement>
+      <engine role="wing-methods" status="selected">Zee's own program in tooling/studies: a vortex panel method with boundary layers for the section, a lifting line for the wing, and a lattice Boltzmann method for the picture. These are standard methods that are small enough to own. Against measurements by NACA at a Reynolds number of three million, for NACA 0012, 2412, and 4412, the angle without lift is within 0.35°, the drag at a level angle within 0.0008, and the most lift within 18%.</engine>
+      <limits as-of="2026-12-28">
+        <limit>Aerofoils are NACA sections with four digits only.</limit>
+        <limit>The start of the stall is an estimate, and is too late for sections with much camber. Everything behind it is rough.</limit>
+        <limit>The method is for long wings with little sweep, and leaves out that fast air is squeezed. Zee warns above 20° of sweep, below an aspect ratio of 4, above Mach 0.3, and below a Reynolds number of 100000.</limit>
+        <limit>The wind tunnel runs at a Reynolds number of at most 2000, so the flow comes off the surface sooner than on a real wing.</limit>
+        <limit>The solid wing has no spars, ribs, or skin. Applying it again creates a new file.</limit>
+      </limits>
       <reference href="https://www.grc.nasa.gov/WWW/k-12/airplane/FoilElemJS/FoilSim.html">NASA FoilSim: interaction reference.</reference>
-      <acceptance>For a known aerofoil in air and a known propeller in water, the results match published measurements within a stated tolerance, and changing the fluid or the angle updates the plots.</acceptance>
+      <acceptance>For a known aerofoil the results match published measurements within a stated tolerance, and changing the fluid or the angle updates the plots. The exported wing is one closed solid with the designed span and chord.</acceptance>
+    </workbench>
+    <workbench id="WB-19" title="Propeller design">
+      <requirement>Design a propeller for air or water with the fluids, the wind tunnel, the warnings, and the files of WB-17. Set the diameter, pitch, blade count, direction, hub, chords along the blade, aerofoil, turning speed, and forward speed.</requirement>
+      <requirement>Show thrust, torque, power, and efficiency, and plot them against the advance ratio. Plot the thrust along the blades. In water, warn where cavitation starts.</requirement>
+      <requirement>Apply to 3D creates one solid with the blades, the hub, and a hole for the shaft.</requirement>
+      <requirement status="planned">Suggest a propeller for a wanted thrust, speed, and power, take the turning speed from a motor, and let the person draw chord and twist along the blade. Add ducts.</requirement>
+      <engine role="propeller-methods" status="selected">The program of WB-17, with blade elements and vortices as in Drela's QPROP. Against measurements by the University of Illinois of an APC Slow Flyer 10x4.7 at four forward speeds, thrust is within 8% and power within 15%. The aerofoil of that propeller is not published, so its camber was chosen to fit; the slope of the curves was not.</engine>
+      <limits as-of="2026-12-28">
+        <limit>No propeller in water has been compared with measurements yet.</limit>
+        <limit>The strength of the blades is not checked. A blade that breaks at full speed is dangerous.</limit>
+        <limit>The pitch is the same along the blade.</limit>
+        <limit>The wind tunnel shows one section, at 75% of the radius.</limit>
+      </limits>
+      <acceptance>For a known propeller in air and one in water, thrust and power match published measurements within a stated tolerance. The exported propeller is one closed solid.</acceptance>
     </workbench>
     <workbench id="WB-08" title="Finite element analysis (FEA)">
       <requirement>Define a mesh, materials, loads, and constraints; solve a structural case and inspect displacement and stress with units and warnings.</requirement>
@@ -215,6 +278,31 @@
       <reference href="https://www.grc.nasa.gov/WWW/k-12/airplane/FoilElemJS/FoilSim.html">NASA FoilSim: aerofoil lift.</reference>
       <reference href="https://phydemo.app/ray-optics/simulator/">Ray Optics: lenses and mirrors. Open source (Apache-2.0), so its code could be reused.</reference>
     </workbench>
+    <workbench id="WB-18" title="Control design">
+      <requirement>Design a controller for a plant and see at once how the loop behaves. Offer PID and model predictive control (MPC), in continuous and in discrete time. MPC is always discrete.</requirement>
+      <requirement>Choose the plant from common kinds, such as a motor, a mass with a spring, or an upright pendulum, or type a transfer function. Add a delay, limits of the output, a disturbance, and sensor noise.</requirement>
+      <requirement>Plot the response, what the controller does, and the gain and the phase of the loop with its margins. Warn when the loop is not stable or when a small change would make it so.</requirement>
+      <requirement>Find values without trying: calm, balanced, or fast. The person can change them afterwards.</requirement>
+      <requirement title="Exports">Let the person choose what the controller is built from, and say why a kind is not possible. Software takes every controller, as C or Python; a continuous one gets a sample time first. Electronics takes a continuous PID, as an op-amp circuit that opens in Electronics Simulation. Mechanical takes a continuous PD for a mass, as a spring and a damper that open in Mechanism Simulation. Discrete controllers and MPC are software only.</requirement>
+      <requirement title="Why not every mechanical controller">Springs, dampers, and masses only give back the energy that was put in. They cannot hold a force against an error that lasts, as an integral does, and they push with a force, so the plant has to be a mass. Such controllers are declined with that reason. A powered mechanical or hydraulic controller is a different design.</requirement>
+      <requirement status="planned">Measure the plant from recorded data, take it from a mechanism, a circuit, or a WB-15 model, and run the exported software against it as in SIM-01. Add cascaded loops, state feedback, and plants with several inputs and outputs.</requirement>
+      <engine role="control-methods" status="selected">Zee's own program in tooling/studies. The exported C and Python give the same values as the simulation. In the circuit simulator the op-amp circuit follows the ideal controller within 0.15 V on a 12 V supply after its start, and in the mechanism simulator the spring and damper follow it within 0.3% of the wanted value.</engine>
+      <limits as-of="2026-12-28">
+        <limit>Plants are linear, with one input and one output.</limit>
+        <limit>The capacitors of the circuit start empty, so its first moments differ from the simulation.</limit>
+        <limit>The circuit is for signals. The motor or heater still needs a power stage, which is not designed here.</limit>
+        <limit>MPC knows only the limits of the output of the controller, not limits of the plant.</limit>
+        <limit>The files have not been tried on a real microcontroller or a real machine.</limit>
+      </limits>
+      <acceptance>Tune a PID, export it as C, as a circuit, and, without its integral, as a mechanism. Each opens in its own workbench and behaves as the simulation did. MPC offers software only and says why.</acceptance>
+    </workbench>
+    <workbench id="WB-20" title="RF and antenna design" status="planned">
+      <requirement>Design antennas and the parts around them. For an antenna: choose a kind, such as a dipole, a patch, a Yagi, a helix, or a trace on a board, set its sizes, and see its match, impedance, bandwidth, gain, and pattern in 3D.</requirement>
+      <requirement>For the rest of the path: transmission lines, matching networks, filters, and link budgets, with a Smith chart and S-parameters. Read and write Touchstone files.</requirement>
+      <requirement>Apply an antenna or a matching network to a board in WB-04, or an antenna to 3D in WB-03. State which regulations and measurements a design still needs.</requirement>
+      <engine role="field-solver" status="to-be-confirmed">No engine is chosen. Compare NEC2-based tools for wires and openEMS for boards and volumes, and look for Rust tools first (ENG-08).</engine>
+      <acceptance>For a half-wave dipole and a published patch antenna, resonance, impedance, and gain match the published values within a stated tolerance.</acceptance>
+    </workbench>
     <paragraph>Selected names are implementation baselines, not shipped capabilities. Planned choices are for later work; integration-gated choices need the stated proof before supporting that capability. Pin versions per platform and verify APIs, native-format fidelity, packaging, and license obligations before redistribution. Reuse libraries and headless services rather than a second application shell.</paragraph>
   </workbenches>
   <simulation-runs>
@@ -238,6 +326,8 @@
     <engine role="agent-sessions" status="selected" href="https://zed.dev/docs/ai/external-agents">Reuse Zed's Agent Client Protocol (ACP) integration for Agent panel sessions. Use MCP for project inspection and tools, not as the conversation transport.</engine>
     <requirement id="AG-06" title="Explicit context across workbenches">From any workbench, select one or more entities and choose Add to Agent Context without leaving the current view. Support source lines, schematic symbols and nets, PCB footprints and pads, CAD components and faces, BIM elements, system model items, and plotted result regions where supported. Show a readable attachment preview in the composer and allow removing attachments before sending. Attaching a selection grants neither whole-project access nor permission to edit, run tools, or send it to a remote harness.</requirement>
     <requirement id="AG-07" title="Structured and revision-aware selections">An attachment identifies the workbench, artifact, revision or unsaved snapshot, and specific selected entities or ranges. Include relevant units or coordinate frame for geometry and simulation results. MCP exposes permitted structured properties for that selection; a screenshot can supplement them but not replace them. Links in the transcript reopen the artifact and reselect resolved entities. If a CAD recompute, edit, or replacement invalidates an entity reference, report it as stale or unresolved rather than selecting a different object. Apply outbound approval before sending local content to a remote harness.</requirement>
+    <requirement id="AG-08" title="Zee as an MCP server, to build your own tools" status="planned">Run an MCP server in Zee itself, so that a person can have an agent build and customize tools inside Zee. Through it an agent can list the workbenches, create a new one from parts that Zee supplies, such as values, sliders, charts, canvases, toolbars, and exports, connect it to a program or an engine, and change it while the person watches. The person needs no Zee source code and no rebuild.</requirement>
+    <requirement id="AG-09" title="Own tools are files that a person controls" status="planned">Keep such a tool as readable files in the project or in the settings, so that it can be reviewed, versioned, shared, turned off, and removed. Show which tools an agent made or changed. A new tool starts without access to files, the network, or other programs, and asks for what it needs (AG-03). A tool that fails must not take Zee or another workbench down.</requirement>
   </agent-access>
   <workflows>
     <workflow id="FLOW-01" status="proposed-first" title="Firmware beside an editable KiCad schematic">
@@ -344,5 +434,7 @@
     <question id="Q-14">How should manufacturing be organized across circuit boards, 3D printing, laser cutting, and CNC, and which comes first? Deliberately left open.</question>
     <question id="Q-15">Can the OpenModelica compiler run dependably on Apple Silicon? The project offers an unsigned Mac build, and problems with native builds are still being fixed. The alternatives are a Linux container (SIM-03) or Rumoca.</question>
     <question id="Q-16">Does the mechanism workbench share its engine with robotics (WB-13)? SolidCraft's joints reproduce pivots and sliders on the ground exactly. Can they also reproduce gears, cams, and slots on moving links when those are added in 2D?</question>
+    <question id="Q-17">What is a tool that a person builds with an agent (AG-08) made of: a description that Zee draws, a program that speaks the protocol of the study workbenches, or a Zed extension? The study workbenches already get all their values, charts, and exports from the reply of a program, so they are a candidate for the first form.</question>
+    <question id="Q-18">Should CFD in WB-07 become the detailed solver behind Wing Design and Propeller Design, or stay a workbench of its own?</question>
   </review-questions>
 </product-requirements>

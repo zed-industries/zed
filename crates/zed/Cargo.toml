@@ -163,6 +163,7 @@ markdown_preview.workspace = true
 circuit_workbench.workspace = true
 mechanical_workbench.workspace = true
 mechanism_workbench.workspace = true
+study_workbench.workspace = true
 menu.workspace = true
 migrator.workspace = true
 mimalloc = { version = "0.1", optional = true }

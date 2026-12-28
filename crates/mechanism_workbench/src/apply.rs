@@ -1,17 +1,13 @@
 //! Shows the solid parts that a mechanism becomes, and creates them.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Context as _, Result, ensure};
-use engineering_engine::{EngineAdapter as _, SaveMode, solidcraft::SolidCraft};
+use anyhow::Result;
+use engineering_engine::solidcraft::create_part;
 use engineering_workbench::{
     Applied, Design, FieldEditor, LiveCanvas as _, applied_line, editable_value,
 };
 use gpui::{BackgroundExecutor, Entity, Task, Window};
-use serde::Deserialize;
 use serde_json::json;
 use ui::prelude::*;
 use workspace::WorkbenchKind;
@@ -67,47 +63,8 @@ fn planned(source: &SolidSource, sizes: Sizes) -> Result<Arc<Plan>, SharedString
     }
 }
 
-/// Creates a design with the parts. The file appears only when it is complete.
 async fn create(plan: Arc<Plan>, file: PathBuf, executor: BackgroundExecutor) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Solved {
-        conflicts: Vec<serde_json::Value>,
-        errors: Vec<serde_json::Value>,
-    }
-
-    ensure!(!file.exists(), "{} already exists.", file.display());
-    let draft = tempfile::tempdir()?;
-    let draft = draft.path().canonicalize()?;
-    let draft_file = draft.join(file.file_name().context("the design has no name")?);
-    let engine = SolidCraft::locate(draft_file.clone());
-    engine.create_design(&executor).await?;
-    let connection = engine.connect(&executor)?;
-    engine.open(&connection, &draft_file).await?;
-    let commands = json!({ "commands": plan.commands() });
-    engine
-        .run_raw(&connection, "batch", commands)
-        .await
-        .context("SolidCraft could not build the parts")?;
-    let solved = engine
-        .run_raw(&connection, "joint.solve", json!({}))
-        .await?;
-    let solved: Solved = serde_json::from_str(&solved)?;
-    ensure!(
-        solved.conflicts.is_empty() && solved.errors.is_empty(),
-        "The joints do not fit together in 3D, so nothing was created."
-    );
-    engine.save(&connection, SaveMode::Unfinished).await?;
-    drop(connection);
-    copy_new(&draft_file, &file)
-}
-
-/// Copies a file, and fails if something took the name in the meantime.
-fn copy_new(from: &Path, to: &Path) -> Result<()> {
-    let mut source = std::fs::File::open(from)?;
-    std::fs::File::create_new(to)
-        .and_then(|mut target| std::io::copy(&mut source, &mut target))
-        .with_context(|| format!("could not create {}", to.display()))?;
-    Ok(())
+    create_part(plan.commands(), true, &file, &executor).await
 }
 
 impl MechanismCanvas {
@@ -266,7 +223,10 @@ impl Applied for MechanismCanvas {
     const NOTE: &'static str =
         "This creates a new part file with a solid for each link. The mechanism stays as it is.";
     const CREATE: &'static str = "Create Parts…";
-    const KIND: WorkbenchKind = WorkbenchKind::MechanicalCad;
+
+    fn kind(&self) -> WorkbenchKind {
+        WorkbenchKind::MechanicalCad
+    }
 
     fn design(&self) -> &Entity<Design> {
         &self.live().design
@@ -315,8 +275,9 @@ fn small(text: impl Into<SharedString>) -> Label {
 #[cfg(test)]
 mod tests {
     use engineering_engine::{
-        Connection,
+        Connection, EngineAdapter as _,
         simulator::{MECHANISMS, Simulator},
+        solidcraft::SolidCraft,
     };
     use gpui::TestAppContext;
     use serde_json::Value;

@@ -254,6 +254,47 @@ impl SolidCraft {
     }
 }
 
+/// Creates a design from commands. The file appears only when it is complete,
+/// and nothing that has the name already is replaced.
+pub async fn create_part(
+    commands: Vec<Value>,
+    has_joints: bool,
+    file: &Path,
+    executor: &BackgroundExecutor,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Solved {
+        conflicts: Vec<Value>,
+        errors: Vec<Value>,
+    }
+
+    ensure!(!file.exists(), "{} already exists.", file.display());
+    let draft = tempfile::tempdir()?;
+    let draft = draft.path().canonicalize()?;
+    let draft_file = draft.join(file.file_name().context("the design has no name")?);
+    let engine = SolidCraft::locate(draft_file.clone());
+    engine.create_design(executor).await?;
+    let connection = engine.connect(executor)?;
+    engine.open(&connection, &draft_file).await?;
+    engine
+        .run_raw(&connection, "batch", json!({ "commands": commands }))
+        .await
+        .context("SolidCraft could not build the parts")?;
+    if has_joints {
+        let solved = engine
+            .run_raw(&connection, "joint.solve", json!({}))
+            .await?;
+        let solved: Solved = serde_json::from_str(&solved)?;
+        ensure!(
+            solved.conflicts.is_empty() && solved.errors.is_empty(),
+            "The joints do not fit together in 3D, so nothing was created."
+        );
+    }
+    engine.save(&connection, SaveMode::Unfinished).await?;
+    drop(connection);
+    crate::copy_new(&draft_file, file)
+}
+
 impl EngineAdapter for SolidCraft {
     fn name(&self) -> SharedString {
         "SolidCraft".into()

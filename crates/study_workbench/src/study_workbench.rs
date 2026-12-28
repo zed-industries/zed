@@ -1,0 +1,137 @@
+//! Workbenches for studies: Control Design, Wing Design, and Propeller Design.
+//! A study is a list of values, and charts of what follows from them.
+
+mod export;
+mod frame;
+mod study_canvas;
+mod tunnel;
+
+use std::{path::Path, sync::Arc};
+
+use engineering_engine::{
+    EngineAdapter,
+    simulator::{CONTROLLERS, PROPELLERS, Program, Simulator, WINGS},
+};
+use engineering_workbench::Discipline;
+use futures::FutureExt as _;
+use gpui::{App, actions};
+use workspace::WorkbenchKind;
+
+pub use study_canvas::StudyCanvas;
+
+actions!(
+    study_workbench,
+    [
+        /// Creates a new controller.
+        NewController,
+        /// Creates a new wing.
+        NewWing,
+        /// Creates a new propeller.
+        NewPropeller,
+        /// Lets the fluid in the wind tunnel flow, or holds it still.
+        ToggleRunning,
+        /// Shows what the study can become.
+        Export,
+    ]
+);
+
+/// One kind of study.
+pub trait Study: 'static {
+    const DISCIPLINE: Discipline;
+    const NAME: &'static str;
+    const PANEL_TITLE: &'static str;
+    const EXPORT_LABEL: &'static str;
+    const EXPORT_NOTE: &'static str;
+    const EXPORT_BUTTON: &'static str;
+    /// The command of the engine that describes what is created.
+    const EXPORT_COMMAND: &'static str;
+    /// Ways to find values without trying: the names that a person and the
+    /// engine use.
+    const TUNINGS: &'static [(&'static str, &'static str)];
+}
+
+pub struct Control;
+pub struct Wing;
+pub struct Propeller;
+
+fn engine(
+    program: &'static Program,
+    design: &Path,
+) -> (Arc<dyn EngineAdapter>, std::path::PathBuf) {
+    let file = design.to_path_buf();
+    (Arc::new(Simulator::locate(program, file.clone())), file)
+}
+
+impl Study for Control {
+    const DISCIPLINE: Discipline = Discipline {
+        kind: WorkbenchKind::ControlDesign,
+        engine_for: |design| Ok(engine(&CONTROLLERS, design)),
+        reads_extension: |extension| extension == "control",
+    };
+    const NAME: &'static str = "ControlView";
+    const PANEL_TITLE: &'static str = "Controller";
+    const EXPORT_LABEL: &'static str = "Export Controller";
+    const EXPORT_NOTE: &'static str = "Choose what the controller is built from. This creates new files, and the design stays as it is.";
+    const EXPORT_BUTTON: &'static str = "Create Files…";
+    const EXPORT_COMMAND: &'static str = "export";
+    const TUNINGS: &'static [(&'static str, &'static str)] = &[
+        ("Calm: No Overshoot", "calm"),
+        ("Balanced", "balanced"),
+        ("Fast", "fast"),
+    ];
+}
+
+const PART_NOTE: &str = "This creates a new part file. The design stays as it is.";
+
+impl Study for Wing {
+    const DISCIPLINE: Discipline = Discipline {
+        kind: WorkbenchKind::WingDesign,
+        engine_for: |design| Ok(engine(&WINGS, design)),
+        reads_extension: |extension| extension == "wing",
+    };
+    const NAME: &'static str = "WingView";
+    const PANEL_TITLE: &'static str = "Wing";
+    const EXPORT_LABEL: &'static str = "Apply to 3D";
+    const EXPORT_NOTE: &'static str = PART_NOTE;
+    const EXPORT_BUTTON: &'static str = "Create Part…";
+    const EXPORT_COMMAND: &'static str = "solid";
+    const TUNINGS: &'static [(&'static str, &'static str)] = &[];
+}
+
+impl Study for Propeller {
+    const DISCIPLINE: Discipline = Discipline {
+        kind: WorkbenchKind::PropellerDesign,
+        engine_for: |design| Ok(engine(&PROPELLERS, design)),
+        reads_extension: |extension| extension == "propeller",
+    };
+    const NAME: &'static str = "PropellerView";
+    const PANEL_TITLE: &'static str = "Propeller";
+    const EXPORT_LABEL: &'static str = "Apply to 3D";
+    const EXPORT_NOTE: &'static str = PART_NOTE;
+    const EXPORT_BUTTON: &'static str = "Create Part…";
+    const EXPORT_COMMAND: &'static str = "solid";
+    const TUNINGS: &'static [(&'static str, &'static str)] = &[];
+}
+
+pub fn init(cx: &mut App) {
+    macro_rules! register {
+        ($($study:ident, $action:ident, $program:ident, $extension:literal;)*) => {
+            $(engineering_workbench::register::<StudyCanvas<$study>, $action>(
+                |chosen, _| {
+                    async move {
+                        let file = chosen.with_extension($extension);
+                        $program.create_design(&file)?;
+                        Ok(vec![file])
+                    }
+                    .boxed()
+                },
+                cx,
+            );)*
+        };
+    }
+    register! {
+        Control, NewController, CONTROLLERS, "control";
+        Wing, NewWing, WINGS, "wing";
+        Propeller, NewPropeller, PROPELLERS, "propeller";
+    }
+}

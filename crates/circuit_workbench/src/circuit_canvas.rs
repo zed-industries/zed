@@ -934,7 +934,8 @@ mod tests {
             assert_eq!(value.kind, ValueKind::Text { text: "1k".into() });
             (part.index, value.row)
         });
-        let field = circuit.cx.debug_bounds("part-value-0").unwrap().center();
+        let field: &'static str = Box::leak(format!("part-{part}-value-{row}").into_boxed_str());
+        let field = circuit.cx.debug_bounds(field).unwrap().center();
         circuit.cx.simulate_click(field, Modifiers::default());
         circuit.cx.simulate_input("2k");
         circuit.cx.dispatch_action(menu::Confirm);

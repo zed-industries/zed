@@ -721,6 +721,7 @@ fn main() {
         electrical_workbench::init(cx);
         mechanical_workbench::init(cx);
         mechanism_workbench::init(cx);
+        study_workbench::init(cx);
         circuit_workbench::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
