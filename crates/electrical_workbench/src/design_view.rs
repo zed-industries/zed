@@ -26,7 +26,7 @@ use workspace::{
 };
 
 use crate::{
-    drawing::Drawing,
+    drawing::{Drawing, Layer},
     inspector::{Inspector, InspectorEvent, ItemProperties},
     viewport::{Viewport, middle},
 };
@@ -169,6 +169,26 @@ impl project::ProjectItem for DesignFile {
 #[derive(Deserialize)]
 struct ItemsAtPoint {
     ids: Vec<SharedString>,
+}
+
+/// The color of each board layer. Its parts can differ in color: the largest has
+/// the usual one, but text only counts on a layer that holds nothing else.
+fn layer_colors(layers: &[Layer]) -> Vec<(SharedString, [f32; 4])> {
+    let mut chosen: BTreeMap<&SharedString, ((bool, usize), [f32; 4])> = BTreeMap::new();
+    for layer in layers.iter().filter(|layer| !layer.is_names) {
+        let Some(name) = &layer.name else {
+            continue;
+        };
+        let rank = (!layer.is_text, layer.shapes.len() + layer.corners.len());
+        let current = chosen.entry(name).or_insert((rank, layer.color));
+        if rank > current.0 {
+            *current = (rank, layer.color);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|(name, (_, color))| (name.clone(), color))
+        .collect()
 }
 
 fn layer_order(name: &str) -> (usize, usize) {
@@ -950,22 +970,7 @@ impl DesignView {
         let Some(drawing) = &self.drawing else {
             return Vec::new();
         };
-        // The parts of a layer can differ in color. The largest has the usual one.
-        let mut largest_parts: BTreeMap<&SharedString, (usize, [f32; 4])> = BTreeMap::new();
-        for layer in drawing.layers.iter().filter(|layer| !layer.is_names) {
-            let Some(name) = &layer.name else {
-                continue;
-            };
-            let size = layer.shapes.len() + layer.corners.len();
-            let largest = largest_parts.entry(name).or_insert((size, layer.color));
-            if size > largest.0 {
-                *largest = (size, layer.color);
-            }
-        }
-        let mut layers: Vec<_> = largest_parts
-            .into_iter()
-            .map(|(name, (_, color))| (name.clone(), color))
-            .collect();
+        let mut layers = layer_colors(&drawing.layers);
         layers.sort_by_key(|(name, _)| layer_order(name));
         layers
     }
@@ -1286,6 +1291,31 @@ mod tests {
                 .session
                 .as_ref()
                 .is_some_and(|session| *session.read(cx).status() == EngineStatus::Ready)
+    }
+
+    #[test]
+    fn test_layers_have_the_color_of_their_copper() {
+        let layer = |name: &str, is_text, color, count| Layer {
+            name: Some(name.to_string().into()),
+            is_names: false,
+            is_text,
+            color: [color, 0., 0., 1.],
+            shapes: 0..count,
+            corners: 0..0,
+        };
+        let layers = [
+            layer("F.Cu", false, 0.5, 10),
+            layer("F.Cu", true, 1., 100),
+            layer("F.Cu", false, 0.8, 20),
+            layer("Cmts.User", true, 0.3, 5),
+        ];
+        assert_eq!(
+            layer_colors(&layers),
+            [
+                ("Cmts.User".into(), [0.3, 0., 0., 1.]),
+                ("F.Cu".into(), [0.8, 0., 0., 1.]),
+            ]
+        );
     }
 
     #[test]

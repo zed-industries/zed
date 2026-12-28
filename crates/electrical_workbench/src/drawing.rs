@@ -63,6 +63,8 @@ pub struct Layer {
     /// Whether it holds only the names of nets and pads, whose color is not
     /// that of the board layer.
     pub is_names: bool,
+    /// Whether it holds only text, which can have a color of its own.
+    pub is_text: bool,
     pub color: [f32; 4],
     /// In the order in which they appear while zooming in.
     pub shapes: Range<usize>,
@@ -539,6 +541,7 @@ impl From<Scene> for Drawing {
             drawing.layers.push(Layer {
                 name: layer.board_layer.clone().map(Into::into),
                 is_names: !shapes.has_always_shown,
+                is_text: matches!(layer.class.as_str(), "Text" | "Field"),
                 color: layer.color,
                 shapes: first_shape..drawing.shapes.len(),
                 corners: first_corner..drawing.corners.len(),
