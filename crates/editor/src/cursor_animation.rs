@@ -788,12 +788,16 @@ fn constrain_axis_to_viewport(
     let mut min_origin = if target_origin >= visible_min {
         visible_min
     } else {
-        target_origin.max(visible_min + 1.0 - current_size_dev)
+        target_origin
+            .min(target_end - current_size_dev)
+            .max(visible_min + 1.0 - current_size_dev)
     };
     let mut max_origin = if target_end <= visible_max {
         visible_max - current_size_dev
     } else {
-        (target_end - current_size_dev).min(visible_max - 1.0)
+        (target_end - current_size_dev)
+            .max(target_origin)
+            .min(visible_max - 1.0)
     };
 
     if min_origin > max_origin {
@@ -802,8 +806,22 @@ fn constrain_axis_to_viewport(
     }
 
     let clamped_origin = current_origin.clamp(min_origin, max_origin);
-    if clamped_origin != current_origin {
-        axis.set_current(clamped_origin / scale_factor + current_size / 2.0);
+    if clamped_origin == current_origin {
+        return;
+    }
+
+    let desired_center = clamped_origin / scale_factor + current_size / 2.0;
+    let monotonic_center =
+        desired_center.clamp(axis.current.min(axis.target), axis.current.max(axis.target));
+    let monotonic_origin = snap_device_pixel(monotonic_center - current_size / 2.0, scale_factor);
+    let new_center =
+        if monotonic_origin + current_size_dev > visible_min && monotonic_origin < visible_max {
+            monotonic_center
+        } else {
+            desired_center
+        };
+    if (new_center - axis.current).abs() > f32::EPSILON {
+        axis.set_current(new_center);
     }
 }
 
@@ -2409,6 +2427,77 @@ mod tests {
             )
             .expect("should animate");
         widening.assert_not_covered(frame, "narrower-to-wider partially visible");
+
+        // Wider-to-narrower cursors near either viewport edge stay visible without jumping
+        // backwards away from or past the destination center.
+        for (start, target) in [
+            (
+                bounds_with_width(-2.0, 0.0, 16.0),
+                bounds_with_width(0.0, 20.0, 8.0),
+            ),
+            (
+                bounds_with_width(786.0, 0.0, 16.0),
+                bounds_with_width(792.0, 20.0, 8.0),
+            ),
+            (
+                bounds_with_width(-10.0, 0.0, 16.0),
+                bounds_with_width(-4.0, 20.0, 8.0),
+            ),
+            (
+                bounds_with_width(794.0, 0.0, 16.0),
+                bounds_with_width(796.0, 20.0, 8.0),
+            ),
+            (
+                bounds_with_width(-10.0, 0.0, 16.0),
+                bounds_with_width(-6.0, 20.0, 8.0),
+            ),
+            (
+                bounds_with_width(-100.0, 0.0, 16.0),
+                bounds_with_width(0.0, 20.0, 8.0),
+            ),
+        ] {
+            let mut narrowing =
+                NoTrailHarness::new((800.0, 600.0), 20.0, 1.0, logical_position(0, 0), start);
+            let start_center = start.center().x;
+            let target_center = target.center().x;
+            let moving_right = target_center >= start_center;
+            let (min_center, max_center) = if moving_right {
+                (start_center, target_center)
+            } else {
+                (target_center, start_center)
+            };
+            let first = narrowing
+                .move_to(logical_position(1, 0), target, 0)
+                .expect("should animate");
+            let mut previous_center = first.center().x;
+            assert!(
+                previous_center >= min_center - px(GEOMETRY_EPSILON)
+                    && previous_center <= max_center + px(GEOMETRY_EPSILON),
+                "frame 0 moved outside [{min_center:?}, {max_center:?}]: got {previous_center:?} ({start:?} -> {target:?})"
+            );
+            narrowing.assert_not_covered(first, "narrowing near edge frame 0");
+            let mut saw_tick = false;
+            for step in 1..15 {
+                if let Some(frame) = narrowing.tick(16) {
+                    saw_tick = true;
+                    let current_center = frame.center().x;
+                    let monotonic = if moving_right {
+                        current_center >= previous_center - px(GEOMETRY_EPSILON)
+                    } else {
+                        current_center <= previous_center + px(GEOMETRY_EPSILON)
+                    };
+                    assert!(
+                        monotonic
+                            && current_center >= min_center - px(GEOMETRY_EPSILON)
+                            && current_center <= max_center + px(GEOMETRY_EPSILON),
+                        "step {step} moved backwards ({start:?} -> {target:?}): prev={previous_center:?}, cur={current_center:?}"
+                    );
+                    narrowing.assert_not_covered(frame, &format!("narrowing step {step}"));
+                    previous_center = current_center;
+                }
+            }
+            assert!(saw_tick, "expected post-move animation ticks");
+        }
 
         // Relaxing dynamic edge insets (minimap/scrollbars) does not snap an active animation.
         for (start, target, inset_bounds, full_bounds) in [
