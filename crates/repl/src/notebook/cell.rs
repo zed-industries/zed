@@ -919,6 +919,14 @@ impl CodeCell {
         self.outputs.push(output);
     }
 
+    /// Display IDs belong to one kernel session, so after a restart or a
+    /// kernel change the outputs stay but no longer answer to their old IDs.
+    pub fn forget_display_ids(&mut self) {
+        for output in &mut self.outputs {
+            output.display_id = None;
+        }
+    }
+
     /// Applies an `update_display_data` message to every output of this cell
     /// that carries its display ID. The kernel may send it from any cell's
     /// execution, so the notebook passes it to all of them.
@@ -1762,10 +1770,7 @@ mod tests {
     #[gpui::test]
     async fn test_clear_output_removes_saved_outputs(cx: &mut TestAppContext) {
         let saved = outputs_after_messages(
-            vec![
-                display_data(html_and_plain("old"), None),
-                clear_output(false),
-            ],
+            vec![display_data(plain_text("old"), None), clear_output(false)],
             Vec::new(),
             cx,
         );
