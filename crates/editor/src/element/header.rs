@@ -28,7 +28,7 @@ use util::ResultExt;
 use workspace::{ItemHandle, ItemSettings, OpenInTerminal, OpenTerminal, RevealInProjectPanel};
 
 use super::{
-    BlockLayout, EditorElement, EditorLayout, LineWithInvisibles, layout_line,
+    BlockLayout, EditorElement, EditorLayout, LineWithInvisibles, SplitSide, layout_line,
     render_breadcrumb_text,
 };
 use crate::{
@@ -151,7 +151,7 @@ impl EditorElement {
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
         window: &mut Window,
         cx: &mut App,
-    ) -> (AnyElement, Bounds<Pixels>) {
+    ) -> AnyElement {
         let jump_data = header_jump_data(
             snapshot,
             DisplayRow(scroll_position.y as u32),
@@ -196,25 +196,8 @@ impl EditorElement {
             )
             .into_any_element();
 
-        let mut origin = hitbox.origin;
-        // Move floating header up to avoid colliding with the next buffer header.
-        for block in blocks.iter() {
-            if !block.is_buffer_header {
-                continue;
-            }
-
-            let Some(display_row) = block.row.filter(|row| row.0 > scroll_position.y as u32) else {
-                continue;
-            };
-
-            let max_row = display_row.0.saturating_sub(FILE_HEADER_HEIGHT);
-            let offset = scroll_position.y - max_row as f64;
-
-            if offset > 0.0 {
-                origin.y -= Pixels::from(offset * ScrollPixelOffset::from(line_height));
-            }
-            break;
-        }
+        let origin =
+            sticky_buffer_header_origin(hitbox.origin, scroll_position, line_height, blocks);
 
         let size = size(
             AvailableSpace::Definite(available_width),
@@ -222,9 +205,8 @@ impl EditorElement {
         );
 
         header.prepaint_as_root(origin, size, window, cx);
-        let card_bounds = buffer_header_card_bounds(origin, available_width, line_height, window);
 
-        (header, card_bounds)
+        header
     }
 
     pub(super) fn layout_sticky_headers(
@@ -638,6 +620,34 @@ pub(crate) fn header_jump_data(
     }
 }
 
+pub(super) fn sticky_buffer_header_origin(
+    hitbox_origin: gpui::Point<Pixels>,
+    scroll_position: gpui::Point<ScrollOffset>,
+    line_height: Pixels,
+    blocks: &[BlockLayout],
+) -> gpui::Point<Pixels> {
+    let mut origin = hitbox_origin;
+    // Move floating header up to avoid colliding with the next buffer header.
+    for block in blocks {
+        if !block.is_buffer_header {
+            continue;
+        }
+
+        let Some(display_row) = block.row.filter(|row| row.0 > scroll_position.y as u32) else {
+            continue;
+        };
+
+        let max_row = display_row.0.saturating_sub(FILE_HEADER_HEIGHT);
+        let offset = scroll_position.y - max_row as f64;
+
+        if offset > 0.0 {
+            origin.y -= Pixels::from(offset * ScrollPixelOffset::from(line_height));
+        }
+        break;
+    }
+    origin
+}
+
 pub(super) fn shows_buffer_header_background(cx: &App) -> bool {
     cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque
         || cx.theme().colors().editor_subheader_background.is_opaque()
@@ -646,21 +656,34 @@ pub(super) fn shows_buffer_header_background(cx: &App) -> bool {
 pub(super) fn buffer_header_card_bounds(
     origin: gpui::Point<Pixels>,
     width: Pixels,
+    right_margin: Pixels,
     line_height: Pixels,
+    split_side: Option<SplitSide>,
     window: &Window,
 ) -> Bounds<Pixels> {
     let snapped_origin_x = window.pixel_snap(origin.x);
     let snapped_origin_y = window.pixel_snap(origin.y);
-    let snapped_width = window.pixel_snap(width);
+    let snapped_right = window.pixel_snap(origin.x + width);
+    let snapped_right_margin = match split_side {
+        Some(SplitSide::Left) => Pixels::ZERO,
+        None | Some(SplitSide::Right) => window.pixel_snap(right_margin),
+    };
     let snapped_height = window.pixel_snap(FILE_HEADER_HEIGHT as f32 * line_height);
     let snapped_padding = window.pixel_snap(BUFFER_HEADER_PADDING.to_pixels(window.rem_size()));
+    let left_padding = match split_side {
+        Some(SplitSide::Right) => Pixels::ZERO,
+        None | Some(SplitSide::Left) => snapped_padding,
+    };
+    let right_padding = match split_side {
+        Some(SplitSide::Left) => Pixels::ZERO,
+        None | Some(SplitSide::Right) => snapped_padding,
+    };
+    let left = snapped_origin_x + left_padding;
+    let right = (snapped_right - snapped_right_margin - right_padding).max(left);
     Bounds {
-        origin: point(
-            snapped_origin_x + snapped_padding,
-            snapped_origin_y + snapped_padding,
-        ),
+        origin: point(left, snapped_origin_y + snapped_padding),
         size: size(
-            (snapped_width - snapped_padding * 2.0).max(Pixels::ZERO),
+            right - left,
             (snapped_height - snapped_padding * 2.0).max(Pixels::ZERO),
         ),
     }

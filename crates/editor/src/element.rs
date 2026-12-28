@@ -3775,7 +3775,7 @@ impl EditorElement {
                     overlaps_gutter: true,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints {
-                        self.block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -3847,7 +3847,7 @@ impl EditorElement {
                     overlaps_gutter: !block.place_near() && style != BlockStyle::Spacer,
                     is_buffer_header: block.is_buffer_header(),
                     occlusion: if collect_animation_constraints && style != BlockStyle::Spacer {
-                        self.block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
+                        Self::block_occlusion(block, element_size, sticky_header_excerpt_id, cx)
                     } else {
                         BlockOcclusion::None
                     },
@@ -3982,11 +3982,12 @@ impl EditorElement {
                 match block.occlusion {
                     BlockOcclusion::None => {}
                     BlockOcclusion::BufferHeader(size) => {
-                        let card_width = (size.width - editor_margins.right).max(Pixels::ZERO);
                         occluders.push(header::buffer_header_card_bounds(
                             origin,
-                            card_width,
+                            size.width,
+                            editor_margins.right,
                             line_height,
+                            self.split_side,
                             window,
                         ));
                     }
@@ -4891,26 +4892,22 @@ impl EditorElement {
     }
 
     fn block_occlusion(
-        &self,
         block: &Block,
         element_size: Size<Pixels>,
         sticky_header_excerpt_id: Option<BufferId>,
         cx: &App,
     ) -> BlockOcclusion {
-        let show_header_bg =
-            || self.should_show_buffer_headers() && header::shows_buffer_header_background(cx);
         match block {
             Block::BufferHeader { excerpt, .. }
-                if show_header_bg() && sticky_header_excerpt_id != Some(excerpt.buffer_id()) =>
+                if sticky_header_excerpt_id != Some(excerpt.buffer_id())
+                    && header::shows_buffer_header_background(cx) =>
             {
                 BlockOcclusion::BufferHeader(element_size)
             }
-            Block::FoldedBuffer { .. } if show_header_bg() => {
+            Block::FoldedBuffer { .. } if header::shows_buffer_header_background(cx) => {
                 BlockOcclusion::BufferHeader(element_size)
             }
-            Block::Custom(_) if block.style() != BlockStyle::Spacer => {
-                BlockOcclusion::FullBounds(element_size)
-            }
+            Block::Custom(_) => BlockOcclusion::FullBounds(element_size),
             _ => BlockOcclusion::None,
         }
     }
@@ -9604,30 +9601,27 @@ impl Element for EditorElement {
                         }
                     }
 
-                    let (sticky_buffer_header, sticky_buffer_header_card_bounds) =
-                        if self.should_show_buffer_headers() {
-                            sticky_header_excerpt
-                                .map(|sticky_header_excerpt| {
-                                    window.with_element_namespace("blocks", |window| {
-                                        self.layout_sticky_buffer_header(
-                                            sticky_header_excerpt,
-                                            scroll_position,
-                                            line_height,
-                                            right_margin,
-                                            &snapshot,
-                                            &hitbox,
-                                            &selected_buffer_ids,
-                                            &blocks,
-                                            &latest_selection_anchors,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                })
-                                .unzip()
-                        } else {
-                            (None, None)
-                        };
+                    let sticky_buffer_header = if self.should_show_buffer_headers() {
+                        sticky_header_excerpt.map(|sticky_header_excerpt| {
+                            window.with_element_namespace("blocks", |window| {
+                                self.layout_sticky_buffer_header(
+                                    sticky_header_excerpt,
+                                    scroll_position,
+                                    line_height,
+                                    right_margin,
+                                    &snapshot,
+                                    &hitbox,
+                                    &selected_buffer_ids,
+                                    &blocks,
+                                    &latest_selection_anchors,
+                                    window,
+                                    cx,
+                                )
+                            })
+                        })
+                    } else {
+                        None
+                    };
 
                     let scroll_max: gpui::Point<ScrollPixelOffset> = point(
                         ScrollPixelOffset::from(
@@ -10237,9 +10231,21 @@ impl Element for EditorElement {
                         {
                             top = top.max(bounds.origin.y + last.offset + line_height);
                         }
-                        if header::shows_buffer_header_background(cx)
-                            && let Some(card_bounds) = sticky_buffer_header_card_bounds
-                        {
+                        if has_sticky_buffer_header && header::shows_buffer_header_background(cx) {
+                            let origin = header::sticky_buffer_header_origin(
+                                hitbox.origin,
+                                scroll_position,
+                                line_height,
+                                &blocks,
+                            );
+                            let card_bounds = header::buffer_header_card_bounds(
+                                origin,
+                                hitbox.bounds.size.width,
+                                right_margin,
+                                line_height,
+                                self.split_side,
+                                window,
+                            );
                             top = top.max(card_bounds.bottom());
                         }
                         let mut right = clipped.right();
@@ -11477,32 +11483,20 @@ impl CursorLayout {
 
                 if bounds.intersects(&target_bounds)
                     && let Some(block_text) = &self.block_text
+                    && let Some(color) = self.block_text_color
                 {
                     let text_mask = bounds.inset(px(0.25 / window.scale_factor()));
                     if !text_mask.is_empty() {
                         window.with_content_mask(
                             Some(ContentMask { bounds: text_mask }),
                             |window| {
-                                if let Some(color) = self.block_text_color {
-                                    paint_block_text_glyphs(
-                                        block_text,
-                                        color,
-                                        self.origin + origin,
-                                        self.line_height,
-                                        window,
-                                    );
-                                } else {
-                                    block_text
-                                        .paint(
-                                            self.origin + origin,
-                                            self.line_height,
-                                            TextAlign::Left,
-                                            None,
-                                            window,
-                                            cx,
-                                        )
-                                        .log_err();
-                                }
+                                paint_block_text_glyphs(
+                                    block_text,
+                                    color,
+                                    self.origin + origin,
+                                    self.line_height,
+                                    window,
+                                );
                             },
                         );
                     }

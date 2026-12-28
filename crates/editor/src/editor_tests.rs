@@ -4661,6 +4661,106 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
             },
         );
     });
+
+    // 4. SplitEditorView (both rhs and lhs panes): sticky and inline SplitBufferHeadersElement
+    // headers must constrain no-trail animation even though EditorElement::should_show_buffer_headers
+    // is false.
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi_workspace, _) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    for (is_page_down, scale, visible_rows, subframes, frame_millis, shape) in [
+        (true, 1.0_f32, 6.0_f32, 2_usize, 16_u64, CursorShape::Bar),
+        (false, 1.5, 15.0, 1, 33, CursorShape::Block),
+    ] {
+        let rhs_multibuffer = cx.new(|cx| {
+            let mut multibuffer = MultiBuffer::new(ReadWrite);
+            multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer
+        });
+        let (splittable, visual_cx) = cx.add_window_view(|window, cx| {
+            crate::SplittableEditor::new(
+                settings::DiffViewStyle::Split,
+                rhs_multibuffer.clone(),
+                project.clone(),
+                workspace.clone(),
+                window,
+                cx,
+            )
+        });
+        let (base_text, current_text) = if is_page_down {
+            ("old1\nl2\nl3\nl4\nl5\nl6\n", "new1\nl2\nl3\nl4\nl5\nl6\n")
+        } else {
+            ("old line\n", "new line\n")
+        };
+        let end_row = if is_page_down { 6 } else { 1 };
+        for index in 0..16 {
+            let buffer = visual_cx.new(|cx| Buffer::local(current_text.to_string(), cx));
+            let diff = visual_cx.new(|cx| {
+                BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
+            });
+            splittable.update(visual_cx, |splittable, cx| {
+                splittable.update_excerpts_for_path(
+                    PathKey::sorted(index),
+                    buffer,
+                    [Point::new(0, 0)..Point::new(end_row, 0)],
+                    0,
+                    diff,
+                    cx,
+                );
+            });
+        }
+        visual_cx.run_until_parked();
+
+        let (lhs_editor, rhs_editor) = splittable.read_with(visual_cx, |splittable, _| {
+            (
+                splittable.lhs_editor().expect("split lhs").clone(),
+                splittable.rhs_editor().clone(),
+            )
+        });
+        let window = visual_cx.window_handle();
+        visual_cx.simulate_window_scale_factor_change(window, scale);
+        let line_height = rhs_editor.update_in(visual_cx, |editor, window, cx| {
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size())
+        });
+        visual_cx.simulate_resize(size(px(1000.0), visible_rows * line_height));
+
+        for (side_name, active_editor) in [("rhs", rhs_editor), ("lhs", lhs_editor)] {
+            visual_cx.update(|window, cx| {
+                let cursor_color = active_editor
+                    .update(cx, |editor, cx| editor.current_user_player_color(cx).cursor);
+                active_editor.update(cx, |editor, cx| {
+                    editor.set_vertical_scroll_margin(3, cx);
+                    editor.set_cursor_shape(shape, cx);
+                    editor.move_to_beginning(&MoveToBeginning, window, cx);
+                });
+                window.focus(&active_editor.focus_handle(cx), cx);
+                draw_editor_frame(&active_editor, window, cx, None);
+                let expected_height = f32::from(line_height) * window.scale_factor();
+                assert_repeated_moves_stay_visible(
+                    &active_editor,
+                    window,
+                    cx,
+                    cursor_color,
+                    expected_height,
+                    12,
+                    subframes,
+                    frame_millis,
+                    &format!("split {side_name} page_down={is_page_down} scale={scale}"),
+                    |_, editor, window, cx| {
+                        if is_page_down {
+                            editor.move_page_down(&MovePageDown::default(), window, cx);
+                        } else {
+                            editor.move_down(&Default::default(), window, cx);
+                        }
+                    },
+                );
+            });
+        }
+    }
 }
 
 #[gpui::test]
