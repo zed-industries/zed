@@ -27,7 +27,7 @@ pub enum WorkbenchKind {
 }
 
 impl WorkbenchKind {
-    pub(crate) fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Self::Programming => "Programming",
             Self::ElectricalCad => "Electrical CAD",

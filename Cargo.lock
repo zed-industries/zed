@@ -5622,10 +5622,10 @@ dependencies = [
  "earcutr",
  "editor",
  "engineering_engine",
+ "engineering_workbench",
  "fs",
  "futures 0.3.34",
  "gpui",
- "language",
  "log",
  "menu",
  "objc2 0.6.3",
@@ -5635,7 +5635,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "paths",
  "project",
  "serde",
  "serde_json",
@@ -5645,7 +5644,6 @@ dependencies = [
  "theme",
  "theme_settings",
  "ui",
- "util",
  "workspace",
 ]
 
@@ -5769,6 +5767,25 @@ dependencies = [
  "smol",
  "tempfile",
  "util",
+]
+
+[[package]]
+name = "engineering_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "db",
+ "engineering_engine",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "log",
+ "paths",
+ "project",
+ "serde_json",
+ "ui",
+ "util",
+ "workspace",
 ]
 
 [[package]]

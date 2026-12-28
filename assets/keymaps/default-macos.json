@@ -1671,21 +1671,27 @@
     },
   },
   {
-    "context": "DesignView",
+    "context": "EngineeringView",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-=": "electrical_workbench::ZoomIn",
-      "cmd-+": "electrical_workbench::ZoomIn",
-      "cmd--": "electrical_workbench::ZoomOut",
-      "cmd-0": "electrical_workbench::ZoomToFit",
+      "cmd-=": "engineering_workbench::ZoomIn",
+      "cmd-+": "engineering_workbench::ZoomIn",
+      "cmd--": "engineering_workbench::ZoomOut",
+      "cmd-0": "engineering_workbench::ZoomToFit",
+    },
+  },
+  {
+    "context": "EngineeringView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-z": "engineering_workbench::Undo",
+      "cmd-shift-z": "engineering_workbench::Redo",
     },
   },
   {
     "context": "DesignView && not_editing",
     "use_key_equivalents": true,
     "bindings": {
-      "cmd-z": "electrical_workbench::Undo",
-      "cmd-shift-z": "electrical_workbench::Redo",
       "backspace": "electrical_workbench::Delete",
       "delete": "electrical_workbench::Delete",
       "f": "electrical_workbench::FlipSide",

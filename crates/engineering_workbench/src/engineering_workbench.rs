@@ -1,0 +1,107 @@
+//! What the workbenches of all engineering tools share: the open file with its
+//! engine session, the tab around the canvas, and the controls that work the
+//! same for every engine. Nothing here names an engine or a discipline.
+
+mod design;
+mod persistence;
+mod toolbar;
+mod workbench_view;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use futures::future::BoxFuture;
+use gpui::{Action, App, AppContext as _, BackgroundExecutor, Context, Window};
+use project::ProjectPath;
+use workspace::{
+    Workbench, WorkbenchKind, Workspace, notifications::DetachAndPromptErr as _,
+    register_serializable_item, register_workbench,
+};
+
+pub use design::{Design, DesignEvent, Discipline};
+pub use toolbar::{MenuChoice, Tool, ToolButton};
+pub use workbench_view::{
+    Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo, WorkbenchCanvas,
+    WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,
+};
+
+/// Creates the files of a new design at a path without an extension, and
+/// returns those to open. The last one is shown.
+pub type CreateDesign = fn(PathBuf, BackgroundExecutor) -> BoxFuture<'static, Result<Vec<PathBuf>>>;
+
+/// Adds a workbench to the workspace. The action `A` starts a new design.
+pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, cx: &mut App) {
+    register_serializable_item::<WorkbenchView<C>>(cx);
+    register_workbench(
+        C::DISCIPLINE.kind,
+        Workbench {
+            open: |project, abs_path, project_path, cx| {
+                Box::new(cx.new(|cx| WorkbenchView::<C>::new(project, abs_path, project_path, cx)))
+            },
+            new_document: Some(("New Design…", || Box::new(A::default()))),
+        },
+        cx,
+    );
+    cx.observe_new(move |workspace: &mut Workspace, _, _| {
+        workspace.register_action(move |workspace, _: &A, window, cx| {
+            new_design(workspace, C::DISCIPLINE.kind, create, window, cx);
+        });
+    })
+    .detach();
+}
+
+fn new_design(
+    workspace: &mut Workspace,
+    kind: WorkbenchKind,
+    create: CreateDesign,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let project = workspace.project().clone();
+    let folder = project
+        .read(cx)
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .unwrap_or_else(|| paths::home_dir().clone());
+    let chosen = cx.prompt_for_new_path(&folder, Some("untitled"));
+    cx.spawn_in(window, async move |workspace, cx| {
+        let Some(chosen) = chosen.await?? else {
+            return Ok(());
+        };
+        let files = cx
+            .background_spawn(create(chosen, cx.background_executor().clone()))
+            .await?;
+        for file in files {
+            let folder = file.parent().context("the new design has no folder")?;
+            let (worktree, folder) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(folder, true, cx)
+                })
+                .await?;
+            let path = ProjectPath {
+                worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+                path: folder
+                    .join(util::rel_path::RelPath::from_unix_str(file_name(&file)?)?)
+                    .into(),
+            };
+            let opened = workspace.update_in(cx, |workspace, window, cx| {
+                if workspace.active_workbench(cx) != kind {
+                    let pane = workspace.active_pane().clone();
+                    workspace.open_workbench_tab(&pane, window, cx);
+                    let pane = workspace.active_pane().clone();
+                    workspace.choose_workbench(&pane, kind, window, cx);
+                }
+                workspace.open_path(path, None, true, window, cx)
+            })?;
+            opened.await?;
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_prompt_err("Could not create the design", window, cx, |_, _, _| None);
+}
+
+fn file_name(file: &Path) -> Result<&str> {
+    let name = file.file_name().and_then(|name| name.to_str());
+    name.context("the name of the design is not valid text")
+}

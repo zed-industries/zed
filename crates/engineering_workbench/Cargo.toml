@@ -1,0 +1,28 @@
+[package]
+name = "engineering_workbench"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/engineering_workbench.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+db.workspace = true
+engineering_engine.workspace = true
+futures.workspace = true
+gpui.workspace = true
+language.workspace = true
+log.workspace = true
+paths.workspace = true
+project.workspace = true
+serde_json.workspace = true
+ui.workspace = true
+util.workspace = true
+workspace.workspace = true
