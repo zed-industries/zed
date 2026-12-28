@@ -495,6 +495,9 @@ impl NotebookEditor {
             }
         };
 
+        // Nothing the previous kernel still sends, such as a delayed
+        // `clear_output`, may change the outputs the notebook keeps.
+        self.execution_requests.clear();
         for cell in self.cell_map.values() {
             if let Cell::Code(cell) = cell {
                 cell.update(cx, |cell, _| cell.forget_display_ids());
@@ -543,8 +546,6 @@ impl NotebookEditor {
         if let Kernel::RunningKernel(kernel) = &mut self.kernel {
             kernel.force_shutdown(window, cx).detach();
         }
-
-        self.execution_requests.clear();
 
         self.launch_kernel_with_spec(spec, window, cx);
     }
@@ -2024,11 +2025,12 @@ impl KernelSession for NotebookEditor {
 
         // A display update targets outputs by display ID, which may belong to
         // any cell, so it goes to all of them as `Session::route` does.
+        let session = &message.header.session;
         if let JupyterMessageContent::UpdateDisplayData(update) = &message.content {
             for cell in self.cell_map.values() {
                 if let Cell::Code(cell) = cell {
                     cell.update(cx, |cell, cx| {
-                        cell.update_display_data(update, window, cx);
+                        cell.update_display_data(update, session, window, cx);
                     });
                 }
             }
@@ -2036,20 +2038,29 @@ impl KernelSession for NotebookEditor {
         }
 
         // Showing a display again updates every existing instance of it, as
-        // IPython's `DisplayHandle.display` documents, and the new instance
-        // is still added below to the cell that sent it.
-        if let JupyterMessageContent::DisplayData(display) = &message.content
-            && let Some(display_id) = display
-                .transient
+        // IPython's `DisplayHandle.display` documents and JupyterLab does for
+        // both message types, and the new instance is still added below to
+        // the cell that sent it.
+        let shown_display = match &message.content {
+            JupyterMessageContent::DisplayData(display) => {
+                Some((&display.data, &display.metadata, &display.transient))
+            }
+            JupyterMessageContent::ExecuteResult(result) => {
+                Some((&result.data, &result.metadata, &result.transient))
+            }
+            _ => None,
+        };
+        if let Some((data, metadata, transient)) = shown_display
+            && let Some(display_id) = transient
                 .as_ref()
                 .and_then(|transient| transient.display_id.as_deref())
         {
-            let mut update = UpdateDisplayData::new(display.data.clone(), display_id);
-            update.metadata = display.metadata.clone();
+            let mut update = UpdateDisplayData::new(data.clone(), display_id);
+            update.metadata = metadata.clone();
             for cell in self.cell_map.values() {
                 if let Cell::Code(cell) = cell {
                     cell.update(cx, |cell, cx| {
-                        cell.update_display_data(&update, window, cx);
+                        cell.update_display_data(&update, session, window, cx);
                     });
                 }
             }
@@ -2368,6 +2379,9 @@ mod tests {
         cell_ids: Vec<CellId>,
         broken_spec: KernelSpecification,
         requests: futures::channel::mpsc::Receiver<JupyterMessage>,
+        /// The session ID the running kernel stamps on its messages. The
+        /// protocol gives each kernel process a new one.
+        kernel_session: String,
         cx: &'a mut VisualTestContext,
     }
 
@@ -2456,6 +2470,7 @@ mod tests {
                 cell_ids,
                 broken_spec,
                 requests,
+                kernel_session: String::new(),
                 cx,
             };
             notebook.replace_launching_kernel_with_fake().await;
@@ -2474,6 +2489,7 @@ mod tests {
             let (request_tx, requests) = futures::channel::mpsc::channel(16);
             let (stdin_tx, _) = futures::channel::mpsc::channel(1);
             self.requests = requests;
+            self.kernel_session = uuid::Uuid::new_v4().to_string();
             self.editor.update(self.cx, |editor, _| {
                 editor.kernel = Kernel::RunningKernel(Box::new(FakeKernel {
                     request_tx,
@@ -2513,7 +2529,20 @@ mod tests {
         }
 
         fn reply(&mut self, request: &JupyterMessage, content: impl Into<JupyterMessageContent>) {
-            let message = JupyterMessage::new(content.into(), Some(request));
+            let session = self.kernel_session.clone();
+            self.reply_in_session(&session, request, content);
+        }
+
+        /// Replies as a kernel with the given session, such as one that has
+        /// since been restarted or replaced.
+        fn reply_in_session(
+            &mut self,
+            session: &str,
+            request: &JupyterMessage,
+            content: impl Into<JupyterMessageContent>,
+        ) {
+            let mut message = JupyterMessage::new(content.into(), Some(request));
+            message.header.session = session.to_string();
             self.editor.update_in(self.cx, |editor, window, cx| {
                 editor.route(&message, window, cx);
             });
@@ -2648,6 +2677,76 @@ mod tests {
 
         assert_eq!(notebook.saved_outputs(0), ["new"]);
         assert_eq!(notebook.saved_outputs(1), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_clear_from_before_restart_keeps_outputs(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "a"));
+
+        notebook.restart_kernel().await;
+        notebook.reply(&run, jupyter_protocol::ClearOutput { wait: false });
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_execute_result_updates_existing_display(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "progress"));
+        notebook.reply(
+            &run,
+            jupyter_protocol::ExecuteResult {
+                execution_count: jupyter_protocol::ExecutionCount::new(1),
+                data: plain_media("new"),
+                metadata: serde_json::Map::new(),
+                transient: Some(jupyter_protocol::Transient {
+                    display_id: Some("progress".to_string()),
+                }),
+            },
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["new", "new"]);
+    }
+
+    // A kernel can restart without the notebook asking, and its new session
+    // must not update displays from the old one.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_ids_do_not_survive_kernel_session(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(2, cx).await;
+        let run_a = notebook.run(0);
+        notebook.reply(&run_a, display("old", "progress"));
+
+        notebook.kernel_session = uuid::Uuid::new_v4().to_string();
+        let run_b = notebook.run(1);
+        notebook.reply(&run_b, display("new", "progress"));
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+        assert_eq!(notebook.saved_outputs(1), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_late_update_from_previous_kernel_is_ignored(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let previous_session = notebook.kernel_session.clone();
+        let previous_run = notebook.run(0);
+
+        notebook.change_kernel().await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("new", "progress"));
+        notebook.reply_in_session(
+            &previous_session,
+            &previous_run,
+            jupyter_protocol::UpdateDisplayData::new(plain_media("late"), "progress"),
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["new"]);
     }
 
     /// Opening a notebook as a single file (its own worktree) leaves the

@@ -129,9 +129,17 @@ pub(super) struct CellOutput {
     view: Output,
     serialized: nbformat::v4::Output,
     /// The kernel's `transient.display_id`, which later `update_display_data`
-    /// messages target. Transient data belongs to the live session and is never
-    /// written to the notebook.
-    display_id: Option<String>,
+    /// messages target, with the session of the kernel that sent it. Transient
+    /// data belongs to the live session and is never written to the notebook.
+    display: Option<DisplayKey>,
+}
+
+/// A display ID only means something within the kernel session that issued it,
+/// and the Jupyter protocol gives a restarted kernel a new session ID.
+#[derive(PartialEq)]
+struct DisplayKey {
+    session: String,
+    display_id: String,
 }
 
 impl CellOutput {
@@ -157,12 +165,17 @@ impl CellOutput {
         Self {
             view,
             serialized: output,
-            display_id: None,
+            display: None,
         }
     }
 
-    fn with_display_id(mut self, transient: Option<&Transient>) -> Self {
-        self.display_id = transient.and_then(|transient| transient.display_id.clone());
+    fn with_display_id(mut self, transient: Option<&Transient>, session: &str) -> Self {
+        self.display = transient
+            .and_then(|transient| transient.display_id.clone())
+            .map(|display_id| DisplayKey {
+                session: session.to_string(),
+                display_id,
+            });
         self
     }
 
@@ -180,7 +193,8 @@ impl CellOutput {
             }
             nbformat::v4::Output::Stream { .. } | nbformat::v4::Output::Error(_) => return,
         }
-        self.view = Output::new(&update.data, self.display_id.clone(), window, cx);
+        let display_id = self.display.as_ref().map(|key| key.display_id.clone());
+        self.view = Output::new(&update.data, display_id, window, cx);
     }
 }
 
@@ -923,25 +937,30 @@ impl CodeCell {
     /// kernel change the outputs stay but no longer answer to their old IDs.
     pub fn forget_display_ids(&mut self) {
         for output in &mut self.outputs {
-            output.display_id = None;
+            output.display = None;
         }
     }
 
     /// Applies an `update_display_data` message to every output of this cell
-    /// that carries its display ID. The kernel may send it from any cell's
-    /// execution, so the notebook passes it to all of them.
+    /// that carries its display ID from the same kernel session. The kernel may
+    /// send it from any cell's execution, so the notebook passes it to all of them.
     pub fn update_display_data(
         &mut self,
         update: &UpdateDisplayData,
+        session: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(display_id) = update.transient.display_id.as_deref() else {
+        let Some(display_id) = update.transient.display_id.clone() else {
             return;
+        };
+        let key = DisplayKey {
+            session: session.to_string(),
+            display_id,
         };
         let mut updated = false;
         for output in &mut self.outputs {
-            if output.display_id.as_deref() == Some(display_id) {
+            if output.display.as_ref() == Some(&key) {
                 output.update(update, window, cx);
                 updated = true;
             }
@@ -1038,7 +1057,7 @@ impl CodeCell {
                         window,
                         cx,
                     )
-                    .with_display_id(display_data.transient.as_ref()),
+                    .with_display_id(display_data.transient.as_ref(), &message.header.session),
                 );
             }
             JupyterMessageContent::ExecuteResult(execute_result) => {
@@ -1052,7 +1071,7 @@ impl CodeCell {
                         window,
                         cx,
                     )
-                    .with_display_id(execute_result.transient.as_ref()),
+                    .with_display_id(execute_result.transient.as_ref(), &message.header.session),
                 );
             }
             JupyterMessageContent::ClearOutput(options) => {
@@ -1705,21 +1724,26 @@ mod tests {
         data
     }
 
+    const KERNEL_SESSION: &str = "kernel-session";
+
+    fn kernel_message(content: impl Into<JupyterMessageContent>) -> JupyterMessage {
+        let mut message = JupyterMessage::new(content, None);
+        message.header.session = KERNEL_SESSION.to_string();
+        message
+    }
+
     fn display_data(data: Media, display_id: Option<&str>) -> JupyterMessage {
-        JupyterMessage::new(
-            jupyter_protocol::DisplayData {
-                data,
-                metadata: serde_json::Map::new(),
-                transient: display_id.map(|display_id| Transient {
-                    display_id: Some(display_id.to_string()),
-                }),
-            },
-            None,
-        )
+        kernel_message(jupyter_protocol::DisplayData {
+            data,
+            metadata: serde_json::Map::new(),
+            transient: display_id.map(|display_id| Transient {
+                display_id: Some(display_id.to_string()),
+            }),
+        })
     }
 
     fn clear_output(wait: bool) -> JupyterMessage {
-        JupyterMessage::new(jupyter_protocol::ClearOutput { wait }, None)
+        kernel_message(jupyter_protocol::ClearOutput { wait })
     }
 
     // Feeds kernel messages to a new code cell through its message handler
@@ -1751,7 +1775,7 @@ mod tests {
                 cell.handle_message(message, window, cx);
             }
             for update in &updates {
-                cell.update_display_data(update, window, cx);
+                cell.update_display_data(update, KERNEL_SESSION, window, cx);
             }
         });
         cell.read_with(cx, |cell, _| cell.outputs_to_nbformat())
