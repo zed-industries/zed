@@ -177,6 +177,12 @@ pub trait AgentConnection {
         true
     }
 
+    /// Whether the agent keeps this session active although resuming it failed. Resuming it
+    /// again on this connection keeps the work it has in progress.
+    fn is_session_interrupted(&self, _session_id: &acp_v2::SessionId) -> bool {
+        false
+    }
+
     /// Whether conversation teardown should invoke `close_session`.
     /// The default preserves existing UI cleanup; backend-owned release hooks are separate.
     /// Autonomous backends can opt out without disabling explicit close support.
@@ -1091,6 +1097,7 @@ mod test_support {
         supports_receipt_submissions: bool,
         supports_retry: bool,
         supports_load_session: bool,
+        interrupted_sessions: bool,
         supports_close_session: bool,
         announces_subagents: bool,
         close_sessions_on_release: bool,
@@ -1145,6 +1152,7 @@ mod test_support {
                 supports_receipt_submissions: false,
                 supports_retry: false,
                 supports_load_session: false,
+                interrupted_sessions: false,
                 supports_close_session: false,
                 announces_subagents: false,
                 close_sessions_on_release: true,
@@ -1294,6 +1302,11 @@ mod test_support {
 
         pub fn with_supports_load_session(mut self, supports_load_session: bool) -> Self {
             self.supports_load_session = supports_load_session;
+            self
+        }
+
+        pub fn with_interrupted_sessions(mut self, interrupted_sessions: bool) -> Self {
+            self.interrupted_sessions = interrupted_sessions;
             self
         }
 
@@ -1467,6 +1480,10 @@ mod test_support {
 
         fn supports_load_session(&self) -> bool {
             self.supports_load_session
+        }
+
+        fn is_session_interrupted(&self, _session_id: &acp_v2::SessionId) -> bool {
+            self.interrupted_sessions
         }
 
         fn supports_close_session(&self) -> bool {
