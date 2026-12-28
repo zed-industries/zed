@@ -28,6 +28,7 @@ members = [
     "crates/call_hierarchy",
     "crates/channel",
     "crates/cli",
+    "crates/circuit_workbench",
     "crates/client",
     "crates/clock",
     "crates/cloud_api_client",
@@ -300,6 +301,7 @@ call = { path = "crates/call" }
 call_hierarchy = { path = "crates/call_hierarchy" }
 channel = { path = "crates/channel" }
 cli = { path = "crates/cli", default-features = false }
+circuit_workbench = { path = "crates/circuit_workbench" }
 client = { path = "crates/client" }
 clock = { path = "crates/clock" }
 cloud_api_client = { path = "crates/cloud_api_client" }
@@ -970,6 +972,7 @@ minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
 # Drawings of large boards hold millions of shapes
 electrical_workbench = { opt-level = 3 }
+circuit_workbench = { opt-level = 3 }
 mechanical_workbench = { opt-level = 3 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }

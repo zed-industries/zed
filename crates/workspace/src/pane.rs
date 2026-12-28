@@ -4400,6 +4400,7 @@ fn default_render_tab_bar_buttons(
                         if let Some(kind) = workbench.filter(|kind| kind.is_engineering()) {
                             let open_file = match kind {
                                 WorkbenchKind::MechanicalCad => "Open Part File",
+                                WorkbenchKind::ElectronicsSimulation => "Open Circuit File",
                                 _ => "Open KiCad File",
                             };
                             let new_document = new_document

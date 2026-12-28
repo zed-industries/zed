@@ -1719,6 +1719,26 @@
     },
   },
   {
+    "context": "CircuitView && not_editing",
+    "use_key_equivalents": true,
+    "bindings": {
+      "space": "circuit_workbench::ToggleRunning",
+      "a": "circuit_workbench::PlacePart",
+      "w": "circuit_workbench::Wire",
+      "r": "circuit_workbench::Resistor",
+      "c": "circuit_workbench::Capacitor",
+      "l": "circuit_workbench::Inductor",
+      "v": "circuit_workbench::VoltageSource",
+      "g": "circuit_workbench::Ground",
+      "s": "circuit_workbench::Switch",
+      "d": "circuit_workbench::Diode",
+      "backspace": "circuit_workbench::Delete",
+      "delete": "circuit_workbench::Delete",
+      "cmd-a": "circuit_workbench::SelectAll",
+      "cmd-d": "circuit_workbench::Duplicate",
+    },
+  },
+  {
     "context": "ImageViewer",
     "use_key_equivalents": true,
     "bindings": {

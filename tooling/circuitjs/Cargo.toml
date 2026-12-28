@@ -1,0 +1,18 @@
+[package]
+name = "zee-circuit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Runs the CircuitJS1 simulator for Zee, without a window"
+
+[dependencies]
+circuit-core = { git = "https://github.com/xVanTuring/circuitjs-rs", rev = "8b4d4e3e6bd9a94d866b9f9c72442b3f1e4acc0d" }
+circuit-wasm = { git = "https://github.com/xVanTuring/circuitjs-rs", rev = "8b4d4e3e6bd9a94d866b9f9c72442b3f1e4acc0d" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[workspace]

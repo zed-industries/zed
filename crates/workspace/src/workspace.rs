@@ -5995,7 +5995,9 @@ impl Workspace {
             WorkbenchKind::Picker => {
                 Task::ready(Err(anyhow!("Choose a workbench before opening files.")))
             }
-            WorkbenchKind::ElectricalCad | WorkbenchKind::MechanicalCad => {
+            WorkbenchKind::ElectricalCad
+            | WorkbenchKind::MechanicalCad
+            | WorkbenchKind::ElectronicsSimulation => {
                 let project = self.project.read(cx);
                 let Some(abs_path) = project
                     .absolute_path(&path, cx)
@@ -6010,6 +6012,9 @@ impl Workspace {
                 ) {
                     return Task::ready(Err(anyhow!(match kind {
                         WorkbenchKind::MechanicalCad => "Mechanical CAD opens .sc documents.",
+                        WorkbenchKind::ElectronicsSimulation => {
+                            "Electronics Simulation opens .circuit documents."
+                        }
                         _ => "Electrical CAD opens .kicad_sch and .kicad_pcb documents.",
                     })));
                 }

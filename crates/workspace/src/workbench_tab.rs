@@ -6,7 +6,6 @@ use util::rel_path::RelPath;
 const UNAVAILABLE_WORKBENCHES: &[&str] = &[
     "Embedded Development",
     "Architecture and BIM",
-    "Electronics Simulation",
     "Fluid Dynamics (CFD)",
     "Finite Element Analysis (FEA)",
     "Manufacturing (CAM)",
@@ -23,6 +22,7 @@ pub enum WorkbenchKind {
     Programming,
     ElectricalCad,
     MechanicalCad,
+    ElectronicsSimulation,
     Picker,
 }
 
@@ -32,6 +32,7 @@ impl WorkbenchKind {
             Self::Programming => "Programming",
             Self::ElectricalCad => "Electrical CAD",
             Self::MechanicalCad => "Mechanical CAD",
+            Self::ElectronicsSimulation => "Electronics Simulation",
             Self::Picker => "New Tab",
         }
     }
@@ -41,6 +42,7 @@ impl WorkbenchKind {
             Self::Programming => "programming",
             Self::ElectricalCad => "electrical-cad",
             Self::MechanicalCad => "mechanical-cad",
+            Self::ElectronicsSimulation => "electronics-simulation",
             Self::Picker => "picker",
         }
     }
@@ -50,6 +52,7 @@ impl WorkbenchKind {
             "programming" => Self::Programming,
             "electrical-cad" => Self::ElectricalCad,
             "mechanical-cad" => Self::MechanicalCad,
+            "electronics-simulation" => Self::ElectronicsSimulation,
             _ => Self::Picker,
         }
     }
@@ -69,13 +72,19 @@ impl WorkbenchKind {
             Self::MechanicalCad => {
                 extension.is_some_and(|extension| extension.eq_ignore_ascii_case("sc"))
             }
+            Self::ElectronicsSimulation => {
+                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("circuit"))
+            }
             Self::Picker => false,
         }
     }
 
     /// Whether an engineering engine opens the files, instead of an editor.
     pub(crate) fn is_engineering(self) -> bool {
-        matches!(self, Self::ElectricalCad | Self::MechanicalCad)
+        matches!(
+            self,
+            Self::ElectricalCad | Self::MechanicalCad | Self::ElectronicsSimulation
+        )
     }
 }
 
@@ -202,6 +211,10 @@ pub(crate) fn render_empty(
                             (WorkbenchKind::Programming, "open-programming-workbench"),
                             (WorkbenchKind::ElectricalCad, "open-electrical-workbench"),
                             (WorkbenchKind::MechanicalCad, "open-mechanical-workbench"),
+                            (
+                                WorkbenchKind::ElectronicsSimulation,
+                                "open-simulation-workbench",
+                            ),
                         ]
                         .into_iter()
                         .enumerate()
@@ -235,7 +248,8 @@ pub(crate) fn render_empty(
                 ),
             WorkbenchKind::Programming
             | WorkbenchKind::ElectricalCad
-            | WorkbenchKind::MechanicalCad => v_flex()
+            | WorkbenchKind::MechanicalCad
+            | WorkbenchKind::ElectronicsSimulation => v_flex()
                 .gap_4()
                 .child(Headline::new(kind.title()))
                 .child(
@@ -245,6 +259,9 @@ pub(crate) fn render_empty(
                         }
                         WorkbenchKind::MechanicalCad => {
                             "Open a SolidCraft part, or start a new design."
+                        }
+                        WorkbenchKind::ElectronicsSimulation => {
+                            "Open a circuit, or start a new design."
                         }
                         _ => "Open a project file or start an untitled file.",
                     })

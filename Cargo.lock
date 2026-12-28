@@ -2983,6 +2983,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "circuit_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23366,6 +23391,7 @@ dependencies = [
  "call_hierarchy",
  "channel",
  "chrono",
+ "circuit_workbench",
  "clap",
  "cli",
  "client",

@@ -256,6 +256,18 @@ impl Design {
         })
     }
 
+    /// Takes the file for a change that does not go through [`Self::change`],
+    /// such as a drag. Shows why that is refused, and returns whether it is not.
+    pub fn begin_change(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.prepare_change(cx) {
+            Ok(_) => true,
+            Err(error) => {
+                self.show_error(&error, cx);
+                false
+            }
+        }
+    }
+
     fn prepare_change(&mut self, cx: &mut Context<Self>) -> Result<Entity<EngineSession>> {
         let session = self
             .session

@@ -1,5 +1,6 @@
 //! Engineering tools that run as separate processes behind one interface.
 
+pub mod circuitjs;
 mod connection;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;

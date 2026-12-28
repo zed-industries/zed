@@ -34,6 +34,9 @@ use_engines() {
     tooling/solidcraft/fetch
     ZEE_SOLIDCRAFT="${ZEE_SOLIDCRAFT:-$(tooling/solidcraft/fetch --path)}"
     export ZEE_SOLIDCRAFT
+    tooling/circuitjs/build
+    ZEE_CIRCUITJS="${ZEE_CIRCUITJS:-$(tooling/circuitjs/build --path)}"
+    export ZEE_CIRCUITJS
 }
 
 command="${1:-}"

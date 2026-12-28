@@ -8,6 +8,7 @@ mod field_editor;
 pub mod native_canvas;
 mod persistence;
 mod search_picker;
+mod slider;
 mod toolbar;
 mod workbench_view;
 
@@ -25,6 +26,7 @@ use workspace::{
 pub use design::{Design, DesignEvent, Discipline};
 pub use field_editor::{FieldEditor, editable_value};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
+pub use slider::{SliderMove, slider};
 pub use toolbar::{MenuChoice, Tool, ToolButton};
 pub use workbench_view::{
     CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,

@@ -10,7 +10,7 @@ With rustup, CMake, and the Xcode Command Line Tools installed, run from the rep
 script/zee run spec/examples/programming-project
 ```
 
-This builds Zee, builds the pinned Kelvin and downloads the pinned SolidCraft if they are missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
+This builds Zee, builds the pinned Kelvin and the circuit simulator and downloads the pinned SolidCraft if they are missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
 
 Always build through this script. Cargo rebuilds the dependencies whenever build settings change, and the script keeps them fixed:
 
@@ -30,11 +30,11 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench
+script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
-The first command includes tests that run the real Kelvin and the real SolidCraft. Without `ZEE_KELVIN` and `ZEE_SOLIDCRAFT`, which the script sets, those tests are skipped.
+The first command includes tests that run the real engines. Without `ZEE_KELVIN`, `ZEE_SOLIDCRAFT`, and `ZEE_CIRCUITJS`, which the script sets, those tests are skipped.
 
 ## Add a workbench
 
@@ -57,6 +57,16 @@ Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checko
 ## SolidCraft
 
 Mechanical CAD runs the official release of [SolidCraft](https://github.com/tangency-labs/solidcraft) without a patch. `tooling/solidcraft/fetch` downloads the pinned version and checks its hash. To use another one, set `ZEE_SOLIDCRAFT` to its path. Without its own window SolidCraft keeps no recovery copies, so unsaved work is lost when its process ends unexpectedly.
+
+## Circuit simulator
+
+Electronics Simulation runs `zee-circuit`, a small program in `tooling/circuitjs` around a pinned revision of [circuitjs-rs](https://github.com/xVanTuring/circuitjs-rs), the Rust port of Falstad's simulator. `tooling/circuitjs/build` tests it and builds it in `~/Library/Caches/zee-tooling`, and does nothing when the result is current. To use another build, set `ZEE_CIRCUITJS` to its path.
+
+The program reads one JSON-RPC request per line. Unlike the other engines it has no scene to load: the canvas asks for a `frame`, which sends the mouse input since the last one, lets the circuit run for the time that passed, and returns what to draw. A hidden tab asks for no frames, so its circuit waits. Circuits are saved as `.circuit` files in the text format of CircuitJS1.
+
+Unsaved work is copied to `circuit_recovery` in Zee's data folder while it changes, and offered again after a crash.
+
+A rectifier with a 1 kHz source, 1 kΩ, and 1 µF gave the same highest, lowest, and average voltage as ngspice within 0.04% at a time step of 1 µs, and within 0.3% at 5 µs.
 
 ## Drive the interface from a script
 
