@@ -260,6 +260,7 @@ fn format_relative_time(timestamp: OffsetDateTime, reference: OffsetDateTime) ->
     let difference = reference - timestamp;
     let minutes = difference.whole_minutes();
     match minutes {
+        ..0 => Some("In the future".to_string()),
         0 => Some("Just now".to_string()),
         1 => Some("1 minute ago".to_string()),
         2..=59 => Some(format!("{} minutes ago", minutes)),
@@ -845,6 +846,28 @@ mod tests {
             format_timestamp_naive(timestamp, reference, true),
             "04/10/1990 8:20 PM"
         );
+    }
+
+    #[test]
+    fn test_relative_future_timestamp() {
+        let reference = create_offset_datetime(2026, 12, 31, 23, 55, 0);
+        assert_eq!(
+            format_local_timestamp(
+                reference + time::Duration::seconds(30),
+                reference,
+                TimestampFormat::Relative,
+            ),
+            "Just now"
+        );
+        for timestamp in [
+            create_offset_datetime(2027, 1, 1, 0, 5, 0),
+            create_offset_datetime(2026, 12, 31, 23, 56, 0),
+        ] {
+            assert_eq!(
+                format_local_timestamp(timestamp, reference, TimestampFormat::Relative),
+                "In the future"
+            );
+        }
     }
 
     #[test]
