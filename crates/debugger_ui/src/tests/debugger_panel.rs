@@ -99,6 +99,49 @@ async fn test_close_after_directional_navigation_targets_the_debugger(cx: &mut T
     debug_pane.read_with(cx, |pane, _| {
         assert!(!pane.items().any(|item| item.item_id() == variables_id));
     });
+
+    running.update_in(cx, |running, window, cx| {
+        running.activate_item(DebuggerPaneItem::Terminal, window, cx);
+    });
+    cx.run_until_parked();
+    let terminal_pane = running.read_with(cx, |running, _| running.active_pane().clone());
+    terminal_pane.read_with(cx, |pane, cx| {
+        assert_eq!(pane.items_len(), 1);
+        let terminal = pane.active_item().expect("Terminal in its own pane");
+        assert_eq!(
+            terminal
+                .downcast::<crate::session::running::SubView>()
+                .expect("debugger item")
+                .read(cx)
+                .view_kind(),
+            DebuggerPaneItem::Terminal
+        );
+    });
+    cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+    cx.run_until_parked();
+    running.read_with(cx, |running, _| {
+        assert_ne!(running.active_pane(), &terminal_pane)
+    });
+    cx.update(|window, cx| editor.focus_handle(cx).focus(window, cx));
+    cx.run_until_parked();
+    cx.dispatch_action(workspace::ActivatePaneDown);
+    cx.dispatch_action(FocusConsole);
+    cx.run_until_parked();
+    running.read_with(cx, |running, cx| {
+        let console = running
+            .active_pane()
+            .read(cx)
+            .active_item()
+            .expect("active Console");
+        assert_eq!(
+            console
+                .downcast::<crate::session::running::SubView>()
+                .expect("debugger item")
+                .read(cx)
+                .view_kind(),
+            DebuggerPaneItem::Console
+        );
+    });
 }
 
 #[gpui::test]

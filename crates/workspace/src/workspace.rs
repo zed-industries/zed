@@ -9214,6 +9214,7 @@ impl Workspace {
             let panel = dock.visible_panel()?;
             Some(FocusablePart::landmark(
                 wrapper.clone(),
+                dock.focus_handle(cx),
                 panel.activation_focus_handle(cx),
             ))
         };
@@ -9235,9 +9236,11 @@ impl Workspace {
                 .as_ref()
                 .and_then(|pane| pane.upgrade())
                 .unwrap_or_else(|| self.center.first_pane());
+            let pane_focus = center_pane.focus_handle(cx);
             parts.push(FocusablePart::landmark(
                 self.region_focus_handles.editor.clone(),
-                center_pane.read(cx).focus_handle(cx),
+                pane_focus.clone(),
+                pane_focus,
             ));
         }
 
@@ -9291,7 +9294,7 @@ impl Workspace {
                     window.focus(&container, cx);
                 }
             }
-            PartBehavior::Landmark { content } => {
+            PartBehavior::Landmark { entry, root } => {
                 // Only redirect to the (otherwise non-focusable) wrapper when a
                 // screen reader is active, so it is announced as a landmark.
                 // Without a screen reader, focus the interactive content so
@@ -9299,8 +9302,10 @@ impl Workspace {
                 // before this feature existed.
                 if window.is_a11y_active() {
                     window.focus(&part.container, cx);
+                } else if entry.is_rendered(window) {
+                    window.focus(entry, cx);
                 } else {
-                    window.focus(content, cx);
+                    window.focus(root, cx);
                 }
             }
         }
@@ -10170,7 +10175,10 @@ enum PartBehavior {
     /// it is announced. Otherwise we focus the interactive `content` so sighted
     /// keyboard users land on something usable, exactly as before - and the
     /// wrapper is left non-focusable so it never affects mouse focus.
-    Landmark { content: FocusHandle },
+    Landmark {
+        root: FocusHandle,
+        entry: FocusHandle,
+    },
 }
 
 impl FocusablePart {
@@ -10181,23 +10189,25 @@ impl FocusablePart {
         }
     }
 
-    fn landmark(wrapper: FocusHandle, content: FocusHandle) -> Self {
+    fn landmark(wrapper: FocusHandle, root: FocusHandle, entry: FocusHandle) -> Self {
         Self {
             container: wrapper,
-            behavior: PartBehavior::Landmark { content },
+            behavior: PartBehavior::Landmark { root, entry },
         }
     }
 
     /// Whether focus currently lies within this region. Checks both the wrapper
     /// (focused/ancestor when a screen reader is active) and, for landmarks, the
-    /// interactive content (focused when a screen reader is not active, since
+    /// content root (when a screen reader is not active, since
     /// the wrapper isn't in the focus tree then).
     fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         if self.container.contains_focused(window, cx) {
             return true;
         }
         match &self.behavior {
-            PartBehavior::Landmark { content } => content.contains_focused(window, cx),
+            PartBehavior::Landmark { root, entry } => {
+                root.contains_focused(window, cx) || entry.contains_focused(window, cx)
+            }
             PartBehavior::Toolbar => false,
         }
     }
@@ -17208,91 +17218,62 @@ mod tests {
         })
     }
 
-    fn render_center_group(
-        workspace: &Workspace,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> pane_group::PaneRenderResult {
-        workspace.center.root.render(
-            0,
-            None,
-            None,
-            &PaneRenderContext {
-                obscured_by_zoom: false,
-                editor_region_focused: Some(
-                    workspace.region_focus_handles.editor.is_focused(window),
-                ),
-                follower_states: &workspace.follower_states,
-                active_call: workspace.active_call(),
-                active_pane: &workspace.active_pane,
-                app_state: &workspace.app_state,
-                project: &workspace.project,
-                workspace: &workspace.weak_self,
-            },
-            window,
-            cx,
-        )
-    }
-
     #[gpui::test]
-    async fn test_active_pane_decorations_follow_window_focus(cx: &mut gpui::TestAppContext) {
+    async fn test_active_pane_border_follows_window_focus(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        let project = Project::test(fs, None, cx).await;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r##"{
+                    "active_pane_modifiers": { "border_size": 2 },
+                    "experimental.theme_overrides": { "border.selected": "#cc1122" }
+                }"##,
+                    cx,
+                )
+                .expect("valid pane settings");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-
-        // Decorations are only painted for splits, so a second pane is needed.
         add_an_item_to_active_pane(cx, &workspace, 1);
         let second_pane = split_pane(cx, &workspace);
-        add_an_item_to_active_pane(cx, &workspace, 2);
-
+        let second_item = add_an_item_to_active_pane(cx, &workspace, 2);
         let panel = workspace.update_in(cx, |workspace, window, cx| {
-            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 0, cx));
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
             workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<TestPanel>(window, cx);
             panel
         });
         cx.run_until_parked();
 
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(workspace.active_pane(), &second_pane);
-            let result = render_center_group(workspace, window, cx);
-            assert!(result.contains_active_pane);
-            assert_eq!(
-                result.decorated_pane_ix,
-                Some(1),
-                "the active pane should be decorated while it has focus"
-            );
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.toggle_panel_focus::<TestPanel>(window, cx);
-        });
-        cx.run_until_parked();
-        workspace.update_in(cx, |_, window, cx| {
-            assert!(panel.focus_handle(cx).is_focused(window));
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            assert_eq!(workspace.active_pane(), &second_pane);
-            let result = render_center_group(workspace, window, cx);
-            assert!(result.contains_active_pane);
-            assert_eq!(
-                result.decorated_pane_ix, None,
-                "an unfocused group should not decorate its active pane"
-            );
-        });
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            let focus_handle = workspace.active_pane().read(cx).focus_handle(cx);
-            window.focus(&focus_handle, cx);
-        });
-        cx.run_until_parked();
-
-        workspace.update_in(cx, |workspace, window, cx| {
-            let result = render_center_group(workspace, window, cx);
-            assert_eq!(result.decorated_pane_ix, Some(1));
-        });
+        for editor_focused in [true, false, true] {
+            cx.update(|window, cx| {
+                let focus = if editor_focused {
+                    second_item.focus_handle(cx)
+                } else {
+                    panel.focus_handle(cx)
+                };
+                focus.focus(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let workspace = workspace.read(cx);
+                assert_eq!(workspace.active_pane(), &second_pane);
+                let center = workspace
+                    .bounding_box_for_pane(&second_pane)
+                    .expect("second pane bounds")
+                    .center()
+                    .scale(window.scale_factor());
+                let borders = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.border_color == cx.theme().colors().border_selected)
+                    .collect::<Vec<_>>();
+                assert_eq!(borders.is_empty(), !editor_focused);
+                assert!(borders.iter().all(|border| border.bounds.contains(&center)));
+            });
+        }
     }
 
     #[gpui::test]
@@ -21437,6 +21418,56 @@ mod tests {
                 .await;
             assert!(handle.is_err());
         }
+    }
+
+    #[gpui::test]
+    async fn test_region_navigation_recognizes_dock_focus_outside_entry(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel =
+                cx.new(|cx| TestPanel::new_with_activation_child(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let entry = panel.activation_focus_handle(cx);
+            assert!(!entry.is_rendered(window));
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+            assert!(entry.is_focused(window));
+            workspace.move_part_focus(true, window, cx);
+            assert!(
+                workspace
+                    .status_bar
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!window.is_a11y_active());
+            panel.focus_handle(cx).focus(window, cx);
+            assert!(
+                !panel
+                    .activation_focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
+        cx.dispatch_action(FocusNextPart);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .status_bar
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
     }
 
     #[gpui::test]

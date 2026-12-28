@@ -1633,11 +1633,14 @@ impl RunningState {
                 }
             }
             Event::Remove { .. } => {
-                let _did_find_pane = this.panes.remove(source_pane).is_ok();
-                debug_assert!(_did_find_pane);
+                if this.panes.remove(source_pane).log_err() == Some(true)
+                    && this.active_pane == *source_pane
+                {
+                    this.active_pane = this.panes.first_pane();
+                }
                 cx.notify();
             }
-            Event::Focus => {
+            Event::Focus if this.panes.root.contains_pane(source_pane) => {
                 this.active_pane = source_pane.clone();
             }
             _ => {}

@@ -34,10 +34,7 @@ pub struct PaneGroup {
 
 pub struct PaneRenderResult {
     pub element: gpui::AnyElement,
-    pub contains_active_pane: bool,
     highlight: Option<PaneHighlight>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub decorated_pane_ix: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -537,10 +534,7 @@ impl Member {
                 if zoomed == Some(&pane.downgrade().into()) {
                     return PaneRenderResult {
                         element: div().into_any(),
-                        contains_active_pane: false,
                         highlight: None,
-                        #[cfg(any(test, feature = "test-support"))]
-                        decorated_pane_ix: None,
                     };
                 }
 
@@ -548,10 +542,7 @@ impl Member {
                     if maximized.upgrade().as_ref() != Some(pane) {
                         return PaneRenderResult {
                             element: div().into_any(),
-                            contains_active_pane: false,
                             highlight: None,
-                            #[cfg(any(test, feature = "test-support"))]
-                            decorated_pane_ix: None,
                         };
                     }
                     true
@@ -560,7 +551,6 @@ impl Member {
                 };
 
                 let decoration = render_cx.decorate(pane, cx);
-                let is_active = pane == render_cx.active_pane();
                 let focused = render_cx.pane_has_focus(pane, window, cx);
                 let border_inset = if focused && decoration.border.is_some() {
                     FOLLOWING_BORDER_WIDTH
@@ -611,13 +601,10 @@ impl Member {
                         .when(is_maximized, |this| this.p_2())
                         .child(pane)
                         .into_any(),
-                    contains_active_pane: is_active,
                     highlight: (!obscured_by_zoom).then_some(PaneHighlight {
                         focused,
                         border_inset,
                     }),
-                    #[cfg(any(test, feature = "test-support"))]
-                    decorated_pane_ix: None,
                 }
             }
             Member::Axis(axis) => axis.render(basis + 1, zoomed, maximized, render_cx, window, cx),
@@ -1014,14 +1001,6 @@ impl PaneAxis {
                 member.render((basis + ix) * 10, zoomed, None, render_cx, window, cx)
             })
             .collect::<Vec<_>>();
-        let contains_active_pane = rendered_children
-            .iter()
-            .any(|child| child.contains_active_pane);
-        #[cfg(any(test, feature = "test-support"))]
-        let decorated_pane_ix = rendered_children
-            .iter()
-            .position(|child| child.highlight.is_some_and(|highlight| highlight.focused));
-
         let settings = WorkspaceSettings::get_global(cx);
         let panel = settings.active_panel_modifiers;
         let panel_highlight_enabled = panel.border_size.is_some_and(|size| size.0 > 0.)
@@ -1044,10 +1023,7 @@ impl PaneAxis {
 
         PaneRenderResult {
             element,
-            contains_active_pane,
             highlight: None,
-            #[cfg(any(test, feature = "test-support"))]
-            decorated_pane_ix,
         }
     }
 }

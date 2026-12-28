@@ -6,10 +6,7 @@ use agent_skills::SkillIndex;
 use anyhow::{Context as _, Result};
 use cloud_api_types::OrganizationConfiguration;
 use editor::{Editor, EditorEvent};
-use futures::{
-    StreamExt,
-    channel::{mpsc, oneshot},
-};
+use futures::{StreamExt, channel::mpsc};
 use fuzzy::StringMatchCandidate;
 use gpui::{
     Action, App, AsyncApp, AvailableSpace, ClipboardItem, DEFAULT_ADDITIONAL_WINDOW_SIZE, Div,
@@ -4825,20 +4822,20 @@ fn update_settings_file(
     cx: &mut App,
     update: impl 'static + Send + FnOnce(&mut SettingsContent, &App),
 ) -> Result<()> {
-    drop(update_settings_file_with_completion(
-        file, file_name, window, cx, update,
-    )?);
-    Ok(())
+    let mut update = Some(update);
+    update_settings_file_inner(file, file_name, window, cx, &mut || {
+        Box::new(update.take().expect("called once"))
+    })
 }
 
 #[inline(never)]
-fn update_settings_file_with_completion(
+fn update_settings_file_inner(
     file: SettingsUiFile,
     file_name: Option<&'static str>,
     window: &mut Window,
     cx: &mut App,
-    update: impl 'static + Send + FnOnce(&mut SettingsContent, &App),
-) -> Result<oneshot::Receiver<Result<()>>> {
+    update: &mut dyn FnMut() -> Box<dyn Send + FnOnce(&mut SettingsContent, &App)>,
+) -> Result<()> {
     telemetry::event!("Settings Change", setting = file_name, type = file.setting_type());
 
     match file {
@@ -4848,16 +4845,13 @@ fn update_settings_file_with_completion(
                 anyhow::bail!("No settings window found");
             };
 
-            update_project_setting_file(
-                worktree_id,
-                rel_path.into(),
-                Box::new(update),
-                settings_window,
-                cx,
-            )
+            update_project_setting_file(worktree_id, rel_path.into(), update, settings_window, cx)
         }
-        SettingsUiFile::User => Ok(SettingsStore::global(cx)
-            .update_settings_file_with_completion(<dyn fs::Fs>::global(cx), update)),
+        SettingsUiFile::User => {
+            // todo(settings_ui) error?
+            SettingsStore::global(cx).update_settings_file(<dyn fs::Fs>::global(cx), update());
+            Ok(())
+        }
         SettingsUiFile::Server(_) => unimplemented!(),
     }
 }
@@ -4872,7 +4866,7 @@ struct ProjectSettingsUpdateEntry {
 }
 
 struct ProjectSettingsUpdateQueue {
-    tx: mpsc::UnboundedSender<(ProjectSettingsUpdateEntry, oneshot::Sender<Result<()>>)>,
+    tx: mpsc::UnboundedSender<ProjectSettingsUpdateEntry>,
     _task: Task<()>,
 }
 
@@ -4880,37 +4874,23 @@ impl Global for ProjectSettingsUpdateQueue {}
 
 impl ProjectSettingsUpdateQueue {
     fn new(cx: &mut App) -> Self {
-        let (tx, mut rx) =
-            mpsc::unbounded::<(ProjectSettingsUpdateEntry, oneshot::Sender<Result<()>>)>();
+        let (tx, mut rx) = mpsc::unbounded();
         let task = cx.spawn(async move |mut cx| {
-            while let Some((entry, completion)) = rx.next().await {
-                let result = Self::process_entry(entry, &mut cx).await;
-                if let Err(err) = &result {
+            while let Some(entry) = rx.next().await {
+                if let Err(err) = Self::process_entry(entry, &mut cx).await {
                     log::error!("Failed to update project settings: {err:?}");
                 }
-                drop(completion.send(result));
             }
         });
         Self { tx, _task: task }
     }
 
-    fn enqueue_with_completion(
-        cx: &mut App,
-        entry: ProjectSettingsUpdateEntry,
-    ) -> Result<oneshot::Receiver<Result<()>>> {
-        let (sender, receiver) = oneshot::channel();
-        cx.update_global::<Self, _>(|queue, _cx| {
-            queue
-                .tx
-                .unbounded_send((entry, sender))
-                .map_err(|err| anyhow::anyhow!("Failed to enqueue project settings update: {err}"))
-        })?;
-        Ok(receiver)
-    }
-
-    #[cfg(test)]
     fn enqueue(cx: &mut App, entry: ProjectSettingsUpdateEntry) {
-        drop(Self::enqueue_with_completion(cx, entry).expect("queue settings update"));
+        cx.update_global::<Self, _>(|queue, _cx| {
+            if let Err(err) = queue.tx.unbounded_send(entry) {
+                log::error!("Failed to enqueue project settings update: {err}");
+            }
+        });
     }
 
     async fn process_entry(entry: ProjectSettingsUpdateEntry, cx: &mut AsyncApp) -> Result<()> {
@@ -4998,10 +4978,10 @@ impl ProjectSettingsUpdateQueue {
 fn update_project_setting_file(
     worktree_id: WorktreeId,
     rel_path: Arc<RelPath>,
-    update: Box<dyn Send + FnOnce(&mut SettingsContent, &App)>,
+    update: &mut dyn FnMut() -> Box<dyn Send + FnOnce(&mut SettingsContent, &App)>,
     settings_window: Entity<SettingsWindow>,
     cx: &mut App,
-) -> Result<oneshot::Receiver<Result<()>>> {
+) -> Result<()> {
     let Some((worktree, project)) =
         all_projects(settings_window.read(cx).original_window.as_ref(), cx).find_map(|project| {
             project
@@ -5019,10 +4999,12 @@ fn update_project_setting_file(
         settings_window: settings_window.downgrade(),
         project: project.downgrade(),
         worktree: worktree.downgrade(),
-        update,
+        update: update(),
     };
 
-    ProjectSettingsUpdateQueue::enqueue_with_completion(cx, entry)
+    ProjectSettingsUpdateQueue::enqueue(cx, entry);
+
+    Ok(())
 }
 
 /// Derives a human-readable label for assistive technology from a setting's
@@ -5184,10 +5166,10 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
         .when(!description.is_empty(), |this| {
             this.aria_description(description)
         })
-        .on_change_with_completion({
+        .on_change({
             move |value, window, cx| {
                 let value = *value;
-                update_settings_file_with_completion(
+                update_settings_file(
                     file.clone(),
                     field.json_path,
                     window,
@@ -5196,6 +5178,7 @@ fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
                         (field.write)(settings, Some(value), app);
                     },
                 )
+                .log_err(); // todo(settings_ui) don't log err
             }
         })
         .into_any_element()
