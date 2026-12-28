@@ -8,7 +8,7 @@ const NIL_ID: &str = "00000000-0000-0000-0000-000000000000";
 /// The reply to Kelvin's `item_properties` command.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ItemProperties {
-    pub kind: String,
+    kind: String,
     properties: Vec<Property>,
 }
 
@@ -54,6 +54,40 @@ impl Property {
 }
 
 impl ItemProperties {
+    /// The kind of the item with what tells it from others, such as `Pad 1 · VCC`.
+    pub fn title(&self) -> String {
+        let text = |name: &str| {
+            let property = self
+                .properties
+                .iter()
+                .find(|property| property.name == name)?;
+            property.value.as_str().filter(|text| !text.is_empty())
+        };
+        let kind = match self.kind.as_str() {
+            "segment" => "Track".to_owned(),
+            kind => {
+                let kind = kind
+                    .trim_start_matches("gr_")
+                    .trim_start_matches("fp_")
+                    .replace('_', " ");
+                let mut letters = kind.chars();
+                let first = letters.next().into_iter().flat_map(char::to_uppercase);
+                first.chain(letters).collect()
+            }
+        };
+        let label = ["Pad Number", "Reference", "Text"]
+            .into_iter()
+            .find_map(text);
+        let name = match label {
+            Some(label) => format!("{kind} {label}"),
+            None => kind,
+        };
+        match text("NetName") {
+            Some(net) => format!("{name} · {net}"),
+            None => name,
+        }
+    }
+
     pub fn render(&self, cx: &App) -> impl IntoElement + use<> {
         let mut rows = v_flex().w_full().gap_0p5();
         let mut group: Option<&SharedString> = None;
@@ -104,6 +138,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_titles_tell_items_apart() {
+        let title = |kind: &str, properties: &[(&str, &str)]| {
+            let properties: Vec<_> = properties
+                .iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            let item = json!({ "kind": kind, "properties": properties });
+            serde_json::from_value::<ItemProperties>(item)
+                .unwrap()
+                .title()
+        };
+        assert_eq!(
+            title("pad", &[("NetName", "VCC"), ("Pad Number", "1")]),
+            "Pad 1 · VCC"
+        );
+        assert_eq!(title("footprint", &[("Reference", "C1")]), "Footprint C1");
+        assert_eq!(title("segment", &[("NetName", "")]), "Track");
+        assert_eq!(title("fp_line", &[]), "Line");
+    }
 
     #[test]
     fn test_values_are_shown_in_the_units_of_the_drawing() {

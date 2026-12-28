@@ -17,7 +17,7 @@ use language::Capability;
 use project::{Project, ProjectPath, trusted_worktrees::TrustedWorktrees};
 use serde::Deserialize;
 use serde_json::json;
-use ui::{ContextMenu, Tooltip, prelude::*};
+use ui::{CommonAnimationExt as _, ContextMenu, Tooltip, prelude::*};
 use workspace::{
     Item, ItemNavHistory,
     item::{ItemBufferKind, ItemEvent},
@@ -111,42 +111,6 @@ pub struct DesignView {
 #[derive(Deserialize)]
 struct ItemsAtPoint {
     ids: Vec<SharedString>,
-}
-
-/// The reply to Kelvin's `items` command.
-#[derive(Deserialize)]
-struct ItemList {
-    items: Vec<ItemSummary>,
-}
-
-#[derive(Deserialize)]
-struct ItemSummary {
-    id: SharedString,
-    kind: String,
-    label: String,
-}
-
-impl ItemSummary {
-    fn title(&self) -> String {
-        let kind = item_kind_name(&self.kind);
-        if self.label.is_empty() {
-            kind
-        } else {
-            format!("{kind} {}", self.label)
-        }
-    }
-}
-
-fn item_kind_name(kind: &str) -> String {
-    let name = kind
-        .trim_start_matches("gr_")
-        .trim_start_matches("fp_")
-        .replace('_', " ");
-    let mut letters = name.chars();
-    letters
-        .next()
-        .map(|first| first.to_uppercase().chain(letters).collect())
-        .unwrap_or_default()
 }
 
 fn layer_order(name: &str) -> (usize, usize) {
@@ -389,18 +353,26 @@ impl DesignView {
                 if found.ids.len() < 2 {
                     return anyhow::Ok((found.ids, Vec::new()));
                 }
-                let arguments = json!({ "ids": found.ids });
-                let list = session
-                    .update(cx, |session, cx| {
-                        session.query_as::<ItemList>("items", arguments, cx)
-                    })
-                    .await?;
-                Ok((found.ids, list.items))
+                let candidates = session.update(cx, |session, cx| {
+                    let candidates = found.ids.iter().map(|id| {
+                        session.query_as::<ItemProperties>(
+                            "item_properties",
+                            json!({ "id": id }),
+                            cx,
+                        )
+                    });
+                    futures::future::try_join_all(candidates.collect::<Vec<_>>())
+                });
+                let titles = candidates.await?;
+                let titles = titles.iter().map(ItemProperties::title);
+                Ok((Vec::new(), found.ids.into_iter().zip(titles).collect()))
             }
             .await;
             let shown = this.update_in(cx, |this, window, cx| match found {
-                Ok((ids, items)) if items.len() < 2 => this.select(ids, extend, cx),
-                Ok((_, items)) => this.open_selection_menu(items, click, extend, window, cx),
+                Ok((ids, candidates)) if candidates.is_empty() => this.select(ids, extend, cx),
+                Ok((_, candidates)) => {
+                    this.open_selection_menu(candidates, click, extend, window, cx)
+                }
                 Err(error) => log::error!("could not select at a point: {error:#}"),
             });
             if let Err(error) = shown {
@@ -412,7 +384,7 @@ impl DesignView {
     /// Lets the user choose between items that a click hits equally well.
     fn open_selection_menu(
         &mut self,
-        items: Vec<ItemSummary>,
+        candidates: Vec<(SharedString, String)>,
         position: Point<Pixels>,
         extend: bool,
         window: &mut Window,
@@ -420,12 +392,11 @@ impl DesignView {
     ) {
         let this = cx.weak_entity();
         let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
-            for item in items {
+            for (id, title) in candidates {
                 let this = this.clone();
-                let title = item.title();
                 menu = menu.entry(title, None, move |_, cx| {
                     let selected = this.update(cx, |this, cx| {
-                        this.select(vec![item.id.clone()], extend, cx);
+                        this.select(vec![id.clone()], extend, cx);
                     });
                     if let Err(error) = selected {
                         log::debug!("the design closed before the selection: {error}");
@@ -687,7 +658,7 @@ impl DesignView {
             return self.render_message("Could not draw this design", error.clone(), None, cx);
         }
         if self.drawing.is_none() {
-            return self.render_message("Drawing design…", "", None, cx);
+            return self.render_loading("Drawing the design…");
         }
         let native_canvas = match self.native_canvas(window, cx) {
             Ok(native_canvas) => native_canvas,
@@ -754,7 +725,7 @@ impl DesignView {
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().panel_background);
         let title = match (self.selection.len(), &self.properties) {
-            (1, Some(Ok(properties))) => item_kind_name(&properties.kind),
+            (1, Some(Ok(properties))) => properties.title(),
             (0 | 1, _) => "Properties".into(),
             (count, _) => format!("{count} items selected"),
         };
@@ -881,6 +852,23 @@ impl DesignView {
             )
     }
 
+    fn render_loading(&self, step: impl Into<SharedString>) -> AnyElement {
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Icon::new(IconName::LoadCircle)
+                    .size(IconSize::Medium)
+                    .color(Color::Muted)
+                    .with_rotate_animation(2),
+            )
+            .child(Headline::new(self.file_name.clone()).size(HeadlineSize::Small))
+            .child(Label::new(step).color(Color::Muted))
+            .into_any_element()
+    }
+
     fn render_message(
         &self,
         title: impl Into<SharedString>,
@@ -918,16 +906,13 @@ impl DesignView {
             );
         }
         let Some(session) = &self.session else {
-            return self.render_message("Opening design…", "", None, cx);
+            return self.render_loading("Opening the project…");
         };
         let session = session.read(cx);
         match session.status() {
-            EngineStatus::Starting => self.render_message(
-                "Opening design…",
-                format!("Starting {}", session.engine_name()),
-                None,
-                cx,
-            ),
+            EngineStatus::Starting => {
+                self.render_loading(format!("Starting {}…", session.engine_name()))
+            }
             EngineStatus::Failed(reason) => self.render_message(
                 format!("{} stopped", session.engine_name()),
                 reason.clone(),
@@ -1037,6 +1022,11 @@ mod tests {
 	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
 	(net 0 "")
 	(segment (start 10 10) (end 20 10) (width 0.2) (layer "F.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000001"))
+	(segment (start 15 12) (end 12 14) (width 0.2) (layer "F.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000002"))
+	(segment (start 15 12) (end 18 14) (width 0.2) (layer "F.Cu") (net 0) (uuid "00000000-0000-4000-8000-000000000003"))
+	(footprint "a:b" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 15 12)
+		(pad "1" smd rect (at 0 0) (size 0.2 0.2) (layers "F.Cu") (uuid "00000000-0000-4000-8000-000000000005")))
+	(gr_rect (start 10 6) (end 20 14) (stroke (width 0.05) (type solid)) (fill no) (layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000006"))
 )
 "#;
 
@@ -1183,7 +1173,7 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.selection, ["00000000-0000-4000-8000-000000000001"]);
             let properties = view.properties.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(properties.kind, "segment");
+            assert_eq!(properties.title(), "Track");
             assert!(!view.highlight.as_ref().unwrap().shapes.is_empty());
             let layers = view.board_layers();
             let (_, [red, green, blue, _]) =
@@ -1199,6 +1189,17 @@ mod tests {
         click_at(&view, cx, track, Modifiers::default());
         wait_until(&view, cx, |view, _| view.selection.is_empty());
         view.read_with(cx, |view, _| assert!(view.highlight.is_none()));
+
+        // Two tracks end on the pad of a footprint, so the click is ambiguous.
+        view.update(cx, |view, cx| view.toggle_layer("F.Cu".into(), cx));
+        let pad = view.read_with(cx, |view, _| {
+            let viewport = view.viewport.unwrap();
+            let [x, y] = viewport.origin(view.canvas_bounds.size);
+            let offset = [15. - x, 12. - y].map(|side| px(side * viewport.scale()));
+            view.canvas_bounds.origin + gpui::point(offset[0], offset[1])
+        });
+        click_at(&view, cx, pad, Modifiers::default());
+        wait_until(&view, cx, |view, _| view.selection_menu.is_some());
 
         let session = view.read_with(cx, |view, _| view.session.clone().unwrap());
         let process = session.read_with(cx, |session, _| session.process_id().unwrap());
