@@ -1498,6 +1498,7 @@ impl Render for TerminalPanel {
         });
         self.workspace
             .update(cx, |workspace, cx| {
+                let previewed_pane = workspace.modal_previewed_pane(window, cx);
                 registrar
                     .track_focus(&self.focus_handle)
                     .size_full()
@@ -1507,6 +1508,7 @@ impl Render for TerminalPanel {
                         None,
                         &workspace::PaneRenderContext {
                             editor_region_focused: None,
+                            previewed_pane: previewed_pane.as_ref(),
                             obscured_by_zoom:
                                 !workspace.dock_is_visible_through_zoom(self.position(window, cx)),
                             follower_states: &HashMap::default(),
@@ -2462,6 +2464,15 @@ mod tests {
 
     struct FocusOnlyModal {
         focus_handle: gpui::FocusHandle,
+        previewed_pane: Option<Entity<Pane>>,
+    }
+    impl FocusOnlyModal {
+        fn new(focus_handle: gpui::FocusHandle) -> Self {
+            Self {
+                focus_handle,
+                previewed_pane: None,
+            }
+        }
     }
     impl gpui::EventEmitter<gpui::DismissEvent> for FocusOnlyModal {}
     impl gpui::Focusable for FocusOnlyModal {
@@ -2474,7 +2485,11 @@ mod tests {
             gpui::div().track_focus(&self.focus_handle)
         }
     }
-    impl workspace::ModalView for FocusOnlyModal {}
+    impl workspace::ModalView for FocusOnlyModal {
+        fn previewed_pane(&self, _: &Workspace, _: &App) -> Option<Entity<Pane>> {
+            self.previewed_pane.clone()
+        }
+    }
 
     async fn open_center_display_terminal(
         workspace: &Entity<Workspace>,
@@ -2522,7 +2537,7 @@ mod tests {
             let focus_handle = cx.focus_handle();
             workspace.toggle_modal(window, cx, {
                 let focus_handle = focus_handle.clone();
-                move |_, _| FocusOnlyModal { focus_handle }
+                move |_, _| FocusOnlyModal::new(focus_handle)
             });
             focus_handle
         });
@@ -2595,7 +2610,7 @@ mod tests {
             let focus_handle = cx.focus_handle();
             workspace.toggle_modal(window, cx, {
                 let focus_handle = focus_handle.clone();
-                move |_, _| FocusOnlyModal { focus_handle }
+                move |_, _| FocusOnlyModal::new(focus_handle)
             });
             focus_handle
         });
@@ -2710,6 +2725,15 @@ mod tests {
                 Some(&terminal_panel.downgrade().into())
             );
         });
+        let first_terminal_pane =
+            terminal_panel.read_with(cx, |panel, _| panel.center.first_pane());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, |_, cx| FocusOnlyModal {
+                focus_handle: cx.focus_handle(),
+                previewed_pane: Some(first_terminal_pane),
+            });
+        });
+        assert!(!has_terminal_overlay(cx));
     }
 
     #[gpui::test]
@@ -2913,7 +2937,7 @@ mod tests {
             let focus_handle = cx.focus_handle();
             workspace.toggle_modal(window, cx, {
                 let focus_handle = focus_handle.clone();
-                move |_, _| FocusOnlyModal { focus_handle }
+                move |_, _| FocusOnlyModal::new(focus_handle)
             });
             focus_handle
         });
@@ -3003,7 +3027,7 @@ mod tests {
             let focus_handle = cx.focus_handle();
             workspace.toggle_modal(window, cx, {
                 let focus_handle = focus_handle.clone();
-                move |_, _| FocusOnlyModal { focus_handle }
+                move |_, _| FocusOnlyModal::new(focus_handle)
             });
             focus_handle
         });

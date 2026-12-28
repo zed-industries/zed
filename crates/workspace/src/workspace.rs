@@ -8949,6 +8949,10 @@ impl Workspace {
         self.modal_layer.read(cx).active_modal()
     }
 
+    pub fn modal_previewed_pane(&self, window: &Window, cx: &App) -> Option<Entity<Pane>> {
+        self.modal_layer.read(cx).previewed_pane(self, window, cx)
+    }
+
     /// Toggles a modal of type `V`. If a modal of the same type is currently active,
     /// it will be hidden. If a different modal is active, it will be replaced with the new one.
     /// If no modal is active, the new modal will be shown.
@@ -9156,17 +9160,8 @@ impl Workspace {
                 let surface = FocusedSurface::Dock(position);
                 container.children(panel_highlight_overlay(focused_surface, surface, cx).map(
                     |overlay| {
-                        // Preserve the dock's own drop feedback, which is painted below
-                        // its dimming overlay.
                         overlay.when(focused_surface != Some(surface), |overlay| {
-                            overlay
-                                .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
-                                    style.invisible()
-                                })
-                                .drag_over::<pane::DraggedSelection>(|style, _, _, _| {
-                                    style.invisible()
-                                })
-                                .drag_over::<pane::DraggedTab>(|style, _, _, _| style.invisible())
+                            undim_during_drop(overlay, true)
                         })
                     },
                 ))
@@ -9872,7 +9867,12 @@ pub enum ActiveCallEvent {
     RoomLeft,
 }
 
-fn pane_highlight(focused: bool, extra_workspace_layer: bool, cx: &App) -> Option<Div> {
+fn pane_highlight(
+    focused: bool,
+    extra_workspace_layer: bool,
+    accepts_external_paths: bool,
+    cx: &App,
+) -> Option<Div> {
     let colors = cx.theme().colors();
     highlight_overlay(
         WorkspaceSettings::get_global(cx).active_pane_modifiers,
@@ -9880,6 +9880,21 @@ fn pane_highlight(focused: bool, extra_workspace_layer: bool, cx: &App) -> Optio
         colors.border_selected,
         colors.editor_background_for_overlay(extra_workspace_layer),
     )
+    .map(|overlay| {
+        overlay.when(!focused, |overlay| {
+            undim_during_drop(overlay, accepts_external_paths)
+        })
+    })
+}
+
+// Drop feedback belongs to the pane or panel and is painted under its dimming overlay.
+fn undim_during_drop(overlay: Div, accepts_external_paths: bool) -> Div {
+    overlay
+        .when(accepts_external_paths, |overlay| {
+            overlay.drag_over::<gpui::ExternalPaths>(|style, _, _, _| style.invisible())
+        })
+        .drag_over::<pane::DraggedSelection>(|style, _, _, _| style.invisible())
+        .drag_over::<pane::DraggedTab>(|style, _, _, _| style.invisible())
 }
 
 pub(crate) fn panel_highlight_overlay(
@@ -10430,16 +10445,32 @@ impl Render for Workspace {
         let bottom_dock_layout = WorkspaceSettings::get_global(cx).bottom_dock_layout;
 
         let focused_surface = self.focused_surface(window, cx);
+        let modal_layer = self.modal_layer.read(cx);
+        let previewed_pane = self
+            .modal_previewed_pane(window, cx)
+            .filter(|pane| self.panes.contains(pane))
+            .and_then(|pane| {
+                if let Some(zoomed) = &self.zoomed {
+                    zoomed.upgrade()?.downcast::<Pane>().ok()
+                } else {
+                    self.maximized_pane
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .or(Some(pane))
+                }
+            });
         let pane_render_context = PaneRenderContext {
             obscured_by_zoom: self.zoomed.is_some(),
             editor_region_focused: Some(
                 self.region_focus_handles.editor.is_focused(window)
-                    || self.modal_layer.read(cx).holds_focus_for(
-                        &self.active_pane.focus_handle(cx),
-                        window,
-                        cx,
-                    ),
+                    || (previewed_pane.is_none()
+                        && modal_layer.holds_focus_for(
+                            &self.active_pane.focus_handle(cx),
+                            window,
+                            cx,
+                        )),
             ),
+            previewed_pane: previewed_pane.as_ref(),
             follower_states: &self.follower_states,
             active_call: self.active_call(),
             active_pane: &self.active_pane,
@@ -10865,6 +10896,7 @@ impl Render for Workspace {
                                                 cx,
                                             ),
                                             true,
+                                            self.active_pane.read(cx).accepts_external_paths(cx),
                                             cx,
                                         ))
                                         .into_any_element()
@@ -17411,7 +17443,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_split_drop_preview_paints_above_inactive_pane_dimming(cx: &mut TestAppContext) {
+    async fn test_tab_and_split_drop_feedback_stay_visible_in_inactive_panes(
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {
             store
@@ -17419,7 +17453,8 @@ mod tests {
                     r##"{
                     "active_pane_modifiers": { "inactive_opacity": 0 },
                     "experimental.theme_overrides": {
-                        "editor.background": "#112233",
+                        "background": "#00000000",
+                        "editor.background": "#11223380",
                         "drop_target.background": "#ff00ff"
                     }
                 }"##,
@@ -17434,46 +17469,82 @@ mod tests {
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
         add_an_item_to_active_pane(cx, &workspace, 1);
-        workspace.update_in(cx, |workspace, window, cx| {
+        let content_pane = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
             workspace.add_panel(panel, window, cx);
             workspace.focus_panel::<TestPanel>(window, cx);
+            workspace.active_pane().clone()
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
         let content = cx.debug_bounds("pane_content").expect("editor content");
-        let position = point(content.right() - px(8.), content.center().y);
+        for (position, expected_left_edge) in [
+            (
+                point(content.right() - px(8.), content.center().y),
+                Some(content.center().x),
+            ),
+            (cx.debug_bounds("TAB-0").expect("editor tab").center(), None),
+        ] {
+            cx.simulate_event(gpui::FileDropEvent::Entered {
+                position,
+                paths: gpui::ExternalPaths(
+                    vec![PathBuf::from(path!("/project/dropped.txt"))].into(),
+                ),
+            });
+            cx.simulate_event(gpui::FileDropEvent::Pending { position });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(cx.has_active_drag());
+                window.draw(cx).clear(cx);
+                let target = position.scale(window.scale_factor());
+                let colors = cx.theme().colors();
+                let dimming = colors.editor_background_for_overlay(false).alpha(1.);
+                let quads = window.painted_quads();
+                let preview = quads
+                    .iter()
+                    .find(|quad| {
+                        quad.bounds.contains(&target)
+                            && quad.background.as_solid() == Some(colors.drop_target_background)
+                    })
+                    .expect("drop feedback");
+                assert!(!quads.iter().any(|quad| {
+                    quad.bounds.contains(&target) && quad.background.as_solid() == Some(dimming)
+                }));
+                if let Some(left) = expected_left_edge {
+                    assert_eq!(preview.bounds.origin.x, left.scale(window.scale_factor()));
+                }
+            });
+            cx.simulate_event(gpui::FileDropEvent::Exited);
+        }
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(content_pane, SplitDirection::Right, window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let position = cx.debug_bounds("TAB-0").expect("editor tab").center();
         cx.simulate_event(gpui::FileDropEvent::Entered {
             position,
             paths: gpui::ExternalPaths(vec![PathBuf::from(path!("/project/dropped.txt"))].into()),
         });
-        cx.simulate_event(gpui::FileDropEvent::Pending { position });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            assert!(cx.has_active_drag());
             window.draw(cx).clear(cx);
             let target = position.scale(window.scale_factor());
             let colors = cx.theme().colors();
-            let quads = window
-                .painted_quads()
-                .into_iter()
-                .filter(|quad| quad.bounds.contains(&target))
-                .collect::<Vec<_>>();
-            let dimming = quads
-                .iter()
-                .rposition(|quad| {
-                    quad.background.as_solid()
-                        == Some(colors.editor_background_for_overlay(false).alpha(1.))
-                })
-                .expect("inactive pane overlay");
-            let preview = quads
-                .iter()
-                .rposition(|quad| quad.background.as_solid() == Some(colors.drop_target_background))
-                .expect("split preview");
-            assert!(preview > dimming);
-            assert_eq!(
-                quads[preview].bounds.origin.x,
-                content.center().x.scale(window.scale_factor())
+            let dimming = colors.editor_background_for_overlay(false).alpha(1.);
+            let quads = window.painted_quads();
+            assert!(quads.iter().any(|quad| quad.bounds.contains(&target)
+                && quad.background.as_solid() == Some(colors.drop_target_background)));
+            assert!(
+                quads
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(dimming))
+            );
+            assert!(
+                !quads.iter().any(|quad| quad.bounds.contains(&target)
+                    && quad.background.as_solid() == Some(dimming))
             );
         });
         cx.simulate_event(gpui::FileDropEvent::Exited);

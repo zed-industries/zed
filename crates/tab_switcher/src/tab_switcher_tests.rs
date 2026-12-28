@@ -5,9 +5,11 @@ use menu::SelectPrevious;
 use project::{Project, ProjectPath};
 use serde_json::json;
 use settings::SettingsStore;
+use theme::ActiveTheme;
 use util::{path, rel_path::rel_path};
 use workspace::{
     ActivatePreviousItem, AppState, CloseItemInAllPanes, MultiWorkspace, Workspace,
+    dock::{DockPosition, test::TestPanel},
     item::test::TestItem,
 };
 
@@ -791,6 +793,128 @@ async fn test_toggle_all_stays_open_after_closing_last_tab_in_active_pane(
         assert_match_at_position(picker, 0, tab_a.boxed_clone());
         let _ = cx;
     });
+}
+
+#[gpui::test]
+async fn test_file_preview_stays_visible_with_tab_bar_hidden(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(
+                r##"{
+                    "active_pane_modifiers": { "inactive_opacity": 0 },
+                    "tab_bar": { "show": false },
+                    "experimental.theme_overrides": {
+                        "background": "#00000000", "editor.background": "#11223380"
+                    }
+                }"##,
+                cx,
+            )
+            .expect("valid settings");
+    });
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({ "1.txt": "First", "2.txt": "Second", "3.txt": "Third", "hidden.txt": "Hidden" }),
+        )
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |root, _| root.workspace().clone());
+    open_buffer("1.txt", &workspace, cx).await;
+    open_buffer("2.txt", &workspace, cx).await;
+    let original = open_buffer("3.txt", &workspace, cx).await;
+
+    for from_dock in [false, true] {
+        if from_dock {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+                workspace.add_panel(panel, window, cx);
+                workspace.focus_panel::<TestPanel>(window, cx);
+            });
+        }
+        cx.run_until_parked();
+        cx.simulate_modifiers_change(Modifiers::control());
+        let switcher = open_tab_switcher(false, &workspace, cx);
+        for _ in 0..2 {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let selected = switcher.read(cx).delegate.selected_item_id();
+                assert_ne!(selected, Some(original.item_id()));
+                let active_item = workspace.read(cx).active_item(cx).expect("active item");
+                assert_eq!(selected, Some(active_item.item_id()));
+                let dimming = cx
+                    .theme()
+                    .colors()
+                    .editor_background_for_overlay(false)
+                    .alpha(1.);
+                assert!(
+                    !window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| { quad.background.as_solid() == Some(dimming) })
+                );
+            });
+            cx.dispatch_action(Toggle { select_last: false });
+        }
+        cx.dispatch_action(menu::Cancel);
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert_tab_switcher_is_closed(workspace.clone(), cx);
+    }
+
+    let visible = workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.active_pane().clone();
+        workspace.split_pane(pane.clone(), workspace::SplitDirection::Right, window, cx);
+        pane
+    });
+    let hidden_item = open_buffer("hidden.txt", &workspace, cx).await;
+    cx.update(|window, cx| original.item_focus_handle(cx).focus(window, cx));
+    cx.run_until_parked();
+
+    for maximized in [false, true] {
+        if maximized {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.toggle_editor_zoom(&workspace::ToggleEditorZoom, window, cx);
+            });
+        } else {
+            visible.update_in(cx, |pane, window, cx| {
+                pane.zoom_in(&workspace::ZoomIn, window, cx);
+            });
+        }
+        cx.run_until_parked();
+        cx.dispatch_action(ToggleAll);
+        cx.run_until_parked();
+        let switcher = get_active_tab_switcher(&workspace, cx);
+        switcher.update_in(cx, |switcher, window, cx| {
+            let selection = switcher
+                .delegate
+                .matches
+                .iter()
+                .position(|entry| entry.item.item_id() == hidden_item.item_id())
+                .expect("hidden tab is searchable");
+            switcher.delegate.set_selected_index(selection, window, cx);
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(workspace.read(cx).active_pane(), &visible);
+            let dimming = cx
+                .theme()
+                .colors()
+                .editor_background_for_overlay(true)
+                .alpha(1.);
+            assert!(
+                !window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| { quad.background.as_solid() == Some(dimming) })
+            );
+        });
+        cx.dispatch_action(menu::Cancel);
+    }
 }
 
 #[gpui::test]

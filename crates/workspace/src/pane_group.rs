@@ -41,6 +41,7 @@ pub struct PaneRenderResult {
 struct PaneHighlight {
     focused: bool,
     border_inset: Pixels,
+    accepts_external_paths: bool,
 }
 
 impl PaneGroup {
@@ -286,6 +287,7 @@ pub struct PaneRenderContext<'a> {
     pub follower_states: &'a HashMap<CollaboratorId, FollowerState>,
     pub active_call: Option<&'a dyn AnyActiveCall>,
     pub editor_region_focused: Option<bool>,
+    pub previewed_pane: Option<&'a Entity<Pane>>,
     pub obscured_by_zoom: bool,
     pub active_pane: &'a Entity<Pane>,
     pub app_state: &'a Arc<AppState>,
@@ -305,9 +307,14 @@ pub trait PaneLeaderDecorator {
         None
     }
 
+    fn previewed_pane(&self) -> Option<&Entity<Pane>> {
+        None
+    }
+
     fn pane_has_focus(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
         pane.read(cx).has_focus(window, cx)
             || (pane == self.active_pane() && self.editor_region_focused().unwrap_or(false))
+            || self.previewed_pane() == Some(pane)
     }
 
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration;
@@ -359,6 +366,10 @@ impl PaneLeaderDecorator for PaneRenderContext<'_> {
 
     fn editor_region_focused(&self) -> Option<bool> {
         self.editor_region_focused
+    }
+
+    fn previewed_pane(&self) -> Option<&Entity<Pane>> {
+        self.previewed_pane
     }
 
     fn decorate(&self, pane: &Entity<Pane>, cx: &App) -> LeaderDecoration {
@@ -559,8 +570,9 @@ impl Member {
                 };
                 let is_editor = render_cx.editor_region_focused().is_some();
                 let obscured_by_zoom = render_cx.obscured_by_zoom();
+                let accepts_external_paths = pane.read(cx).accepts_external_paths(cx);
                 let overlay = if !obscured_by_zoom && ((basis == 0 && is_editor) || is_maximized) {
-                    crate::pane_highlight(focused, is_maximized, cx)
+                    crate::pane_highlight(focused, is_maximized, accepts_external_paths, cx)
                         .map(|overlay| overlay.inset(border_inset))
                 } else {
                     None
@@ -605,6 +617,7 @@ impl Member {
                     highlight: (!obscured_by_zoom).then_some(PaneHighlight {
                         focused,
                         border_inset,
+                        accepts_external_paths,
                     }),
                 }
             }
@@ -1107,8 +1120,8 @@ mod element {
 
     use gpui::{
         Along, AnyElement, App, Axis, BorderStyle, Bounds, Edges, Element, GlobalElementId,
-        HitboxBehavior, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Size, Style,
-        WeakEntity, Window, px, relative, size,
+        HitboxBehavior, Hsla, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Size,
+        Style, WeakEntity, Window, px, relative, size,
     };
     use gpui::{CursorStyle, Hitbox};
     use parking_lot::Mutex;
@@ -1159,6 +1172,7 @@ mod element {
     pub struct PaneAxisLayout {
         dragged_handle: Rc<RefCell<Option<usize>>>,
         children: Vec<PaneAxisChildLayout>,
+        inactive_background: Option<Hsla>,
     }
 
     struct PaneAxisChildLayout {
@@ -1166,6 +1180,7 @@ mod element {
         element: AnyElement,
         handle: Option<PaneAxisHandleLayout>,
         highlight: Option<PaneHighlight>,
+        dim_overlay: Option<AnyElement>,
     }
 
     struct PaneAxisHandleLayout {
@@ -1361,7 +1376,14 @@ mod element {
             let mut layout = PaneAxisLayout {
                 dragged_handle,
                 children: Vec::new(),
+                inactive_background: crate::inactive_overlay_color(
+                    self.modifiers,
+                    cx.theme().colors().editor_background_for_overlay(false),
+                ),
             };
+            // An idle overlay can paint without a hitbox so the inspector can pick
+            // the pane content underneath it.
+            let drag_background = layout.inactive_background.filter(|_| cx.has_active_drag());
             for (ix, mut child) in mem::take(&mut self.children).into_iter().enumerate() {
                 let child_flex = flexes[ix];
 
@@ -1379,6 +1401,24 @@ mod element {
                 child.element.layout_as_root(child_size.into(), window, cx);
                 child.element.prepaint_at(origin, window, cx);
 
+                let dim_overlay = child
+                    .highlight
+                    .filter(|highlight| !highlight.focused)
+                    .zip(drag_background)
+                    .map(|(highlight, background)| {
+                        let bounds = child_bounds.extend(Edges {
+                            left: -px(DIVIDER_SIZE),
+                            ..Edges::default()
+                        });
+                        let mut overlay = crate::undim_during_drop(
+                            div().size_full().bg(background),
+                            highlight.accepts_external_paths,
+                        )
+                        .into_any_element();
+                        overlay.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+                        overlay
+                    });
+
                 origin = origin.apply_along(self.axis, |val| val + child_size.along(self.axis));
 
                 layout.children.push(PaneAxisChildLayout {
@@ -1386,6 +1426,7 @@ mod element {
                     element: child.element,
                     handle: None,
                     highlight: child.highlight,
+                    dim_overlay,
                 })
             }
 
@@ -1417,17 +1458,10 @@ mod element {
                 child.element.paint(window, cx);
             }
 
-            let colors = cx.theme().colors();
-            let inactive_background = crate::inactive_overlay_color(
-                self.modifiers,
-                colors.editor_background_for_overlay(false),
-            );
             let active_border = self.modifiers.border_size.filter(|size| size.0 > 0.);
 
             for (ix, child) in layout.children.iter_mut().enumerate() {
-                if let Some(highlight) = child.highlight
-                    && (inactive_background.is_some() || active_border.is_some())
-                {
+                if let Some(highlight) = child.highlight {
                     // Leave room for the divider at the left edge of the pane.
                     let inset = highlight.border_inset;
                     let overlay_bounds = child.bounds.extend(Edges {
@@ -1435,14 +1469,16 @@ mod element {
                         ..Edges::all(-inset)
                     });
 
-                    if let Some(background) = inactive_background
-                        && !highlight.focused
+                    if let Some(overlay) = &mut child.dim_overlay {
+                        overlay.paint(window, cx);
+                    } else if !highlight.focused
+                        && let Some(background) = layout.inactive_background
                     {
                         window.paint_quad(gpui::fill(overlay_bounds, background));
                     }
 
-                    if let Some(border) = active_border
-                        && highlight.focused
+                    if highlight.focused
+                        && let Some(border) = active_border
                     {
                         window.paint_quad(gpui::quad(
                             overlay_bounds,

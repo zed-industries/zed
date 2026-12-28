@@ -4,6 +4,8 @@ use gpui::{
 };
 use ui::prelude::*;
 
+use crate::{Pane, Workspace};
+
 #[derive(Debug)]
 pub enum DismissDecision {
     Dismiss(bool),
@@ -58,6 +60,11 @@ pub trait ModalView: ManagedView {
     fn fade_out_background(&self) -> bool {
         false
     }
+
+    /// Returns the workspace pane showing a live preview for this modal.
+    fn previewed_pane(&self, _workspace: &Workspace, _cx: &App) -> Option<Entity<Pane>> {
+        None
+    }
 }
 
 trait ModalViewHandle {
@@ -66,6 +73,7 @@ trait ModalViewHandle {
     fn focus_handle(&self, cx: &App) -> FocusHandle;
     fn subscribe_dismiss(&self, window: &mut Window, cx: &mut Context<ModalLayer>) -> Subscription;
     fn fade_out_background(&self, cx: &mut App) -> bool;
+    fn previewed_pane(&self, workspace: &Workspace, cx: &App) -> Option<Entity<Pane>>;
 }
 
 impl<V: ModalView> ModalViewHandle for Entity<V> {
@@ -90,6 +98,10 @@ impl<V: ModalView> ModalViewHandle for Entity<V> {
     fn fade_out_background(&self, cx: &mut App) -> bool {
         self.read(cx).fade_out_background()
     }
+
+    fn previewed_pane(&self, workspace: &Workspace, cx: &App) -> Option<Entity<Pane>> {
+        self.read(cx).previewed_pane(workspace, cx)
+    }
 }
 
 pub struct ActiveModal {
@@ -97,6 +109,14 @@ pub struct ActiveModal {
     _subscriptions: [Subscription; 2],
     previous_focus_handle: Option<FocusHandle>,
     focus_handle: FocusHandle,
+    modal_focus_handle: FocusHandle,
+}
+
+impl ActiveModal {
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        // The modal can receive focus before its wrapper is mounted.
+        self.modal_focus_handle.is_focused(window) || self.focus_handle.contains_focused(window, cx)
+    }
 }
 
 pub struct ModalLayer {
@@ -186,6 +206,7 @@ impl ModalLayer {
             ],
             previous_focus_handle,
             focus_handle,
+            modal_focus_handle: modal_focus_handle.clone(),
         });
         cx.defer_in(window, move |_, window, cx| {
             window.focus(&modal_focus_handle, cx);
@@ -242,8 +263,8 @@ impl ModalLayer {
 
         if let Some(active_modal) = self.active_modal.take() {
             let reopenable = focus_handle_is_reopenable(&active_modal.modal.focus_handle(cx), cx);
-            if let Some(previous_focus) = active_modal.previous_focus_handle
-                && active_modal.focus_handle.contains_focused(window, cx)
+            if let Some(previous_focus) = &active_modal.previous_focus_handle
+                && active_modal.is_focused(window, cx)
             {
                 previous_focus.focus(window, cx);
             }
@@ -273,12 +294,26 @@ impl ModalLayer {
 
     pub(crate) fn holds_focus_for(&self, region: &FocusHandle, window: &Window, cx: &App) -> bool {
         self.active_modal.as_ref().is_some_and(|modal| {
-            modal.focus_handle.contains_focused(window, cx)
+            modal.is_focused(window, cx)
                 && modal
                     .previous_focus_handle
                     .as_ref()
                     .is_some_and(|previous| region.contains(previous, window))
         })
+    }
+
+    pub(crate) fn previewed_pane(
+        &self,
+        workspace: &Workspace,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<Pane>> {
+        let modal = self.active_modal.as_ref()?;
+        if modal.is_focused(window, cx) {
+            modal.modal.previewed_pane(workspace, cx)
+        } else {
+            None
+        }
     }
 
     pub fn has_active_modal(&self) -> bool {

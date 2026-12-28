@@ -15,7 +15,7 @@ use text::{Bias, Point};
 use theme::ActiveTheme;
 use ui::prelude::*;
 use util::paths::FILE_ROW_COLUMN_DELIMITER;
-use workspace::{DismissDecision, ModalView};
+use workspace::{DismissDecision, ModalView, Pane, Workspace};
 
 pub fn init(cx: &mut App) {
     cx.observe_new(GoToLine::register).detach();
@@ -32,6 +32,20 @@ pub struct GoToLine {
 }
 
 impl ModalView for GoToLine {
+    fn previewed_pane(&self, workspace: &Workspace, cx: &App) -> Option<Entity<Pane>> {
+        workspace
+            .panes()
+            .iter()
+            .find(|pane| {
+                pane.read(cx)
+                    .active_item()
+                    .and_then(|item| item.act_as::<Editor>(cx))
+                    .as_ref()
+                    == Some(&self.active_editor)
+            })
+            .cloned()
+    }
+
     fn on_before_dismiss(
         &mut self,
         _window: &mut Window,
@@ -361,7 +375,10 @@ mod tests {
     use serde_json::json;
     use std::{num::NonZeroU32, sync::Arc, time::Duration};
     use util::{path, rel_path::rel_path};
-    use workspace::{AppState, MultiWorkspace, Workspace};
+    use workspace::{
+        AppState, MultiWorkspace,
+        dock::{DockPosition, test::TestPanel},
+    };
 
     #[gpui::test]
     async fn test_go_to_line_view_row_highlights(cx: &mut TestAppContext) {
@@ -399,27 +416,49 @@ mod tests {
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-        let _buffer = project
+        let buffer = project
             .update(cx, |project, cx| {
                 project.open_local_buffer(path!("/dir/a.rs"), cx)
             })
             .await
             .unwrap();
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
+        let workspace_handle = workspace.clone();
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
+            let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            let item = cx.new(|cx| {
+                editor::SplittableEditor::new(
+                    settings::DiffViewStyle::Unified,
+                    multibuffer,
+                    project,
+                    workspace_handle,
+                    window,
+                    cx,
+                )
+            });
+            let editor = item.read(cx).rhs_editor().clone();
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            editor
+        });
 
-        let go_to_line_view = open_go_to_line_view(&workspace, cx);
+        let (go_to_line_view, panel) = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            let buffer = editor.read(cx).active_buffer(cx).expect("active buffer");
+            workspace.toggle_modal(window, cx, |window, cx| {
+                GoToLine::new(editor.clone(), buffer, window, cx)
+            });
+            (
+                workspace.active_modal::<GoToLine>(cx).expect("Go to Line"),
+                panel,
+            )
+        });
+        cx.update(|window, cx| {
+            assert_eq!(
+                workspace.read(cx).modal_previewed_pane(window, cx).as_ref(),
+                Some(workspace.read(cx).active_pane())
+            );
+        });
         assert_eq!(
             highlighted_display_rows(&editor, cx),
             Vec::<u32>::new(),
@@ -459,6 +498,10 @@ mod tests {
         assert_single_caret_at_row(&editor, 0, cx);
 
         cx.dispatch_action(menu::Cancel);
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).is_focused(window));
+            editor.focus_handle(cx).focus(window, cx);
+        });
         drop(go_to_line_view);
         editor.update(cx, |_, _| {});
         assert_eq!(

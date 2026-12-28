@@ -2992,6 +2992,11 @@ impl Pane {
             .drag_over::<DraggedSelection>(|tab, _, _, cx| {
                 tab.bg(cx.theme().colors().drop_target_background)
             })
+            .when(self.accepts_external_paths(cx), |tab| {
+                tab.drag_over::<ExternalPaths>(|tab, _, _, cx| {
+                    tab.bg(cx.theme().colors().drop_target_background)
+                })
+            })
             .when_some(self.can_drop_predicate.clone(), |this, p| {
                 this.can_drop(move |a, window, cx| p(a, window, cx))
             })
@@ -3729,6 +3734,11 @@ impl Pane {
             .drag_over::<DraggedSelection>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
             })
+            .when(self.accepts_external_paths(cx), |bar| {
+                bar.drag_over::<ExternalPaths>(|bar, _, _, cx| {
+                    bar.bg(cx.theme().colors().drop_target_background)
+                })
+            })
             .on_drop(
                 cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
                     this.drag_split_direction = None;
@@ -3774,6 +3784,11 @@ impl Pane {
             })
             .drag_over::<DraggedSelection>(|bar, _, _, cx| {
                 bar.bg(cx.theme().colors().drop_target_background)
+            })
+            .when(self.accepts_external_paths(cx), |bar| {
+                bar.drag_over::<ExternalPaths>(|bar, _, _, cx| {
+                    bar.bg(cx.theme().colors().drop_target_background)
+                })
             })
             .on_drop(
                 cx.listener(move |this, dragged_tab: &DraggedTab, window, cx| {
@@ -4179,6 +4194,14 @@ impl Pane {
             .log_err();
     }
 
+    pub(crate) fn accepts_external_paths(&self, cx: &App) -> bool {
+        // WSL remotes accept dropped host files by translating their paths with wslpath.
+        self.project.upgrade().is_some_and(|project| {
+            let project = project.read(cx);
+            project.is_local() || project.is_via_wsl(cx)
+        })
+    }
+
     fn handle_external_paths_drop(
         &mut self,
         paths: &ExternalPaths,
@@ -4519,11 +4542,7 @@ impl Render for Pane {
         let Some(project) = self.project.upgrade() else {
             return div().track_focus(&self.focus_handle(cx));
         };
-        // WSL remotes accept dropped host files too, since their paths can be translated with `wslpath`; see `Pane::handle_external_paths_drop`.
-        let accepts_external_paths = {
-            let project = project.read(cx);
-            project.is_local() || project.is_via_wsl(cx)
-        };
+        let accepts_external_paths = self.accepts_external_paths(cx);
 
         v_flex()
             .key_context(key_context)

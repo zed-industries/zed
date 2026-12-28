@@ -70,7 +70,19 @@ pub struct TabSwitcher {
     init_modifiers: Option<Modifiers>,
 }
 
-impl ModalView for TabSwitcher {}
+impl ModalView for TabSwitcher {
+    fn previewed_pane(&self, _: &Workspace, cx: &App) -> Option<Entity<Pane>> {
+        let delegate = &self.picker.read(cx).delegate;
+        if delegate.mode.opens_in_active_pane()
+            || !TabSwitcherSettings::get_global(cx).show_file_preview
+        {
+            return None;
+        }
+        let selected_match = delegate.matches.get(delegate.selected_index)?;
+        let pane = selected_match.pane.upgrade()?;
+        (pane.read(cx).active_item()?.item_id() == selected_match.item.item_id()).then_some(pane)
+    }
+}
 
 pub fn init(cx: &mut App) {
     cx.observe_new(TabSwitcher::register).detach();
@@ -779,6 +791,7 @@ impl PickerDelegate for TabSwitcherDelegate {
         cx: &mut Context<Picker<Self>>,
     ) {
         self.selected_index = ix;
+        App::notify(cx, self.workspace.entity_id());
 
         if !self.mode.opens_in_active_pane()
             && TabSwitcherSettings::get_global(cx).show_file_preview
