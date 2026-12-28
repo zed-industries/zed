@@ -31,6 +31,7 @@ workspace.workspace = true
 [dev-dependencies]
 collections.workspace = true
 db = { workspace = true, features = ["test-support"] }
+editor = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }

@@ -7,8 +7,12 @@ use anyhow::{Context as _, Result, ensure};
 use engineering_engine::{
     DesignDocument, EngineAdapter, EngineSession, EngineStatus, Recovery, SaveMode, SessionEvent,
 };
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
-use project::{LocalEditReservation, Project, ProjectPath, trusted_worktrees::TrustedWorktrees};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, EventEmitter, SharedString, Subscription, Task,
+};
+use project::{
+    LocalEditReservation, OpenAsText, Project, ProjectPath, trusted_worktrees::TrustedWorktrees,
+};
 use serde_json::{Value, json};
 use workspace::{WorkbenchKind, item::SaveOptions};
 
@@ -43,6 +47,8 @@ pub struct Design {
 pub(crate) struct Notice {
     pub text: SharedString,
     pub is_error: bool,
+    /// The text buffers of the file that keep it from being edited.
+    pub text_buffers: Vec<EntityId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -213,9 +219,11 @@ impl Design {
 
     pub fn show_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         log::warn!("the design was not changed: {error:#}");
+        let open_as_text = error.downcast_ref::<OpenAsText>();
         self.notice = Some(Notice {
             text: format!("{error:#}").into(),
             is_error: true,
+            text_buffers: open_as_text.map_or_else(Vec::new, |open| open.buffers.clone()),
         });
         cx.notify();
     }
@@ -224,6 +232,7 @@ impl Design {
         self.notice = Some(Notice {
             text: text.into(),
             is_error: false,
+            text_buffers: Vec::new(),
         });
         cx.notify();
     }
@@ -347,6 +356,7 @@ impl Design {
                     )
                     .into(),
                     is_error: false,
+                    text_buffers: Vec::new(),
                 });
                 cx.notify();
             })

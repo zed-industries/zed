@@ -2989,6 +2989,7 @@ dependencies = [
  "anyhow",
  "collections",
  "db",
+ "editor",
  "engineering_engine",
  "engineering_workbench",
  "fs",

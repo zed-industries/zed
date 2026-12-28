@@ -11,8 +11,8 @@ use project::{Project, ProjectEntryId, ProjectPath};
 use serde_json::Value;
 use ui::{CommonAnimationExt as _, Tooltip, prelude::*};
 use workspace::{
-    Item, ItemNavHistory, OpenOptions, Workspace,
-    item::{ItemBufferKind, ItemEvent, SaveOptions},
+    Item, ItemNavHistory, OpenOptions, Pane, SaveIntent, Workspace,
+    item::{ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
 };
 
 use crate::{Design, DesignEvent, Discipline, Tool, ToolButton};
@@ -497,6 +497,86 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
     }
 
     /// The messages above the canvas, most urgent first.
+    /// The tabs that keep this file open as text, also in hidden workbench tabs.
+    fn text_tabs(
+        &self,
+        workspace: &Workspace,
+        cx: &Context<Self>,
+    ) -> Vec<(Entity<Pane>, Box<dyn ItemHandle>)> {
+        let Some(notice) = self.design.read(cx).notice() else {
+            return Vec::new();
+        };
+        let holds_file = |item: &dyn ItemHandle| {
+            let buffers = item.project_item_model_ids(cx);
+            notice.text_buffers.iter().any(|id| buffers.contains(id))
+        };
+        let this = cx.entity_id();
+        let panes = workspace.panes().iter();
+        panes
+            .flat_map(|pane| {
+                let items = pane.read(cx).items();
+                items
+                    // This view is being updated, so it cannot be read.
+                    .filter(|item| item.item_id() != this && holds_file(item.as_ref()))
+                    .map(|item| (pane.clone(), item.boxed_clone()))
+            })
+            .collect()
+    }
+
+    fn show_text_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = Workspace::for_window(window, cx) else {
+            return;
+        };
+        let tab = self.text_tabs(workspace.read(cx), cx).into_iter().next();
+        let Some((_, item)) = tab else {
+            self.show_missing_text_tab(cx);
+            return;
+        };
+        // The workspace updates this view when it hides it.
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.reveal_item(item.as_ref(), window, cx);
+            });
+        });
+    }
+
+    fn close_text_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = Workspace::for_window(window, cx) else {
+            return;
+        };
+        let tabs = self.text_tabs(workspace.read(cx), cx);
+        if tabs.is_empty() {
+            self.show_missing_text_tab(cx);
+            return;
+        }
+        let design = self.design.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            for (pane, item) in tabs {
+                let id = item.item_id();
+                let closed = pane.update_in(cx, |pane, window, cx| {
+                    pane.close_item_by_id(id, SaveIntent::Close, window, cx)
+                })?;
+                closed.await?;
+                if pane.read_with(cx, |pane, _| pane.items().any(|item| item.item_id() == id)) {
+                    // The question about unsaved text was canceled.
+                    return Ok(());
+                }
+            }
+            design.update(cx, |design, cx| design.dismiss_notice(cx));
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn show_missing_text_tab(&mut self, cx: &mut Context<Self>) {
+        self.design.update(cx, |design, cx| {
+            design.show_notice(
+                "This file is still in use as text, but no tab shows it. Try again in a moment.",
+                cx,
+            )
+        });
+    }
+
     fn render_notices(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         let row = |text: SharedString, color: Color| {
@@ -579,8 +659,25 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             } else {
                 Color::Warning
             };
+            let has_text = !notice.text_buffers.is_empty();
             notices.push(
                 row(notice.text.clone(), color)
+                    .when(has_text, |row| {
+                        row.child(div().debug_selector(|| "show-text-file".into()).child(
+                            Button::new("show-text-file", "Go to Text File").on_click(
+                                cx.listener(|this, _, window, cx| this.show_text_file(window, cx)),
+                            ),
+                        ))
+                        .child(
+                            div().debug_selector(|| "close-text-file".into()).child(
+                                Button::new("close-text-file", "Close Text File")
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_text_file(window, cx)
+                                    })),
+                            ),
+                        )
+                    })
                     .child(
                         IconButton::new("dismiss-notice", IconName::Close)
                             .icon_size(IconSize::Small)

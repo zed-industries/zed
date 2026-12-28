@@ -5956,6 +5956,12 @@ mod tests {
             assert_eq!(item.item_id(), document.item_id());
             assert!(item.is_dirty(cx));
         });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_workbench_tab(&picker, right.entity_id(), window, cx);
+            assert!(workspace.reveal_item(document.as_ref(), window, cx));
+            assert!(workspace.center.contains(&picker));
+            assert_eq!(workspace.active_pane(), &picker);
+        });
         left.read_with(cx, |pane, _| {
             assert_eq!(pane.active_item().unwrap().item_id(), source.item_id());
         });

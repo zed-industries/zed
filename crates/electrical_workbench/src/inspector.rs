@@ -1,9 +1,11 @@
 use anyhow::{Context as _, Result, bail};
 use engineering_workbench::{FieldEditor, editable_value};
-use gpui::{EventEmitter, SharedString};
+use gpui::{EventEmitter, FocusHandle, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, prelude::*};
+
+use crate::design_canvas::ChooseFootprint;
 
 const NIL_ID: &str = "00000000-0000-0000-0000-000000000000";
 const NANOMETRES: f64 = 1_000_000.;
@@ -16,6 +18,14 @@ pub struct ItemProperties {
     kind: String,
     properties: Vec<Property>,
 }
+
+/// The reply to Kelvin's `item` command.
+#[derive(Debug, Deserialize)]
+pub struct ItemText {
+    text: String,
+}
+
+const FOOTPRINT: &str = "footprint";
 
 #[derive(Clone, Debug, Deserialize)]
 struct Property {
@@ -122,6 +132,35 @@ impl Property {
 }
 
 impl ItemProperties {
+    /// Kelvin lists no footprint among the properties of a symbol, because
+    /// KiCad edits it in a dialog.
+    pub fn add_footprint(&mut self, item: &ItemText) {
+        if self.part_reference().is_none() {
+            return;
+        }
+        let field = item.text.split_once("(property \"Footprint\" \"");
+        let Some((footprint, _)) = field.and_then(|(_, rest)| rest.split_once('"')) else {
+            return;
+        };
+        let after = self
+            .properties
+            .iter()
+            .position(|property| property.name == "Value")
+            .map_or(self.properties.len(), |index| index + 1);
+        self.properties.insert(
+            after,
+            Property {
+                name: "Footprint".into(),
+                group: "Fields".into(),
+                value_type: FOOTPRINT.into(),
+                unit: None,
+                choices: Vec::new(),
+                value: json!(footprint),
+                writable: true,
+            },
+        );
+    }
+
     /// The reference of a symbol that stands for a real part.
     fn part_reference(&self) -> Option<SharedString> {
         let reference = self
@@ -174,6 +213,8 @@ pub struct Inspector {
     item: ItemProperties,
     is_on_sheet: bool,
     editing: Option<FieldEditor>,
+    /// The canvas, which handles the actions of the panel.
+    focus_handle: FocusHandle,
 }
 
 pub enum InspectorEvent {
@@ -188,11 +229,12 @@ pub enum InspectorEvent {
 impl EventEmitter<InspectorEvent> for Inspector {}
 
 impl Inspector {
-    pub fn new(item: ItemProperties, is_on_sheet: bool) -> Self {
+    pub fn new(item: ItemProperties, is_on_sheet: bool, focus_handle: FocusHandle) -> Self {
         Self {
             item,
             is_on_sheet,
             editing: None,
+            focus_handle,
         }
     }
 
@@ -202,6 +244,15 @@ impl Inspector {
 
     pub fn part_reference(&self) -> Option<SharedString> {
         self.item.part_reference()
+    }
+
+    #[cfg(test)]
+    pub fn footprint(&self) -> Option<&str> {
+        let mut properties = self.item.properties.iter();
+        properties
+            .find(|property| property.value_type == FOOTPRINT)?
+            .value
+            .as_str()
     }
 
     pub fn is_editing(&self) -> bool {
@@ -294,6 +345,28 @@ impl Inspector {
                             })
                         }))
                     })
+                    .into_any_element()
+            }
+            FOOTPRINT => {
+                let is_missing = value.is_empty();
+                let label = Label::new(if is_missing {
+                    "Choose…".into()
+                } else {
+                    value
+                })
+                .size(LabelSize::Small)
+                .when(is_missing, |label| label.color(Color::Accent));
+                div()
+                    .debug_selector(|| "part-footprint".into())
+                    .child(editable_value(id, label, cx).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            let focus_handle = this.focus_handle.clone();
+                            // The canvas reads this panel to find the symbol.
+                            window.defer(cx, move |window, cx| {
+                                focus_handle.dispatch_action(&ChooseFootprint, window, cx)
+                            });
+                        },
+                    )))
                     .into_any_element()
             }
             "boolean" => {

@@ -81,6 +81,12 @@
       <requirement>Let a person save unfinished work that still has rule errors, and tell them what is unfinished. Never write over a file that changed outside Zee. Agents keep the stricter save, which refuses new errors.</requirement>
       <candidate href="https://github.com/2AMLogic/kicad-tools">Headless Python API and CLI for inspecting and modifying native KiCad files; qualify each edit for native round-trip fidelity. Not a live editor or a replacement for KiCad ERC and DRC.</candidate>
       <candidate href="https://docs.atopile.io/atopile/essentials/2-the-ato-compiler">Use atopile as an opt-in code-first workflow for projects whose logical design is authored in .ato. Keep .ato and ato.yaml in source control. Let an agent propose reviewable source diffs and request a pinned ato build for a named build target. Return diagnostics and previewable artifact revisions through the same project-aware agent tools; build against a separate output or reviewed working copy, since atopile can update the PCB. Preserve hand-authored KiCad files unless the user explicitly applies a reviewed change. Do not infer or promise a bidirectional conversion between .ato and native KiCad schematics.</candidate>
+      <limits as-of="2026-12-28">
+        <limit>A symbol with several units can only be placed as its first unit.</limit>
+        <limit>The command palette does not reach Kelvin commands that have no button.</limit>
+        <limit>Moving a part on a board leaves its tracks behind.</limit>
+        <limit>Library files that macOS keeps only in iCloud time out. Zee does not say so where the person is searching.</limit>
+      </limits>
       <acceptance>Prove a schematic edit and a board edit through Zee, reopen both in upstream KiCad with hierarchical references and custom libraries intact, and compare ERC/DRC on the same saved inputs. A preview, GUI-dependent adapter, or lossy archive does not pass.</acceptance>
       <acceptance>Create a design, add an existing KiCad library to it, import one part from a catalogue, and place a part from each. Save, disconnect from the network, and reopen the design in Zee and in KiCad: both parts keep their symbols, footprints and library links.</acceptance>
       <acceptance>Zoom at the pointer, pan and return to a centered Fit on both schematic and PCB plots without changing the design. In each editor find a tool from the toolbar, menu and keyboard, check its active state, cancel an unfinished operation, undo and redo a completed edit, and verify that a disabled command explains its prerequisite.</acceptance>
@@ -104,6 +110,15 @@
       <candidate status="rejected" href="https://github.com/arwidcool/BetterSPICE">BetterSPICE is the closest match in features, but its license adds the Commons Clause, which forbids selling. That is not an open-source license and conflicts with Zee's GPL. Use it only as a reference for interaction.</candidate>
       <candidate href="https://github.com/GLODI-Engineering/general-simulator">general-simulator: Rust, AGPL-3.0, command line. Simulates switching circuits together with control blocks and takes a netlist. It models diodes and switches as straight-line segments, so it suits power electronics and does not replace SPICE for detailed device behavior. Very new, with few users.</candidate>
       <reference href="https://www.falstad.com/circuit/">Falstad's circuit simulator is the interaction reference for visible current, sliders, and scopes. Its source is GPL-2.0-or-later, so it can be reused in Zee with its notices kept.</reference>
+      <limits as-of="2026-12-28">
+        <limit>Applying a circuit again always creates a new project. It does not update the schematic that an earlier run created; see Q-13.</limit>
+        <limit>Logic gates and integrated circuits such as the 555 timer have no matching symbol yet and are left out, with their nets named.</limit>
+        <limit>The supply pins of op-amps are left for the person to connect, and are listed as such.</limit>
+        <limit>Footprints are not chosen when the schematic is created. A person picks them in the Properties panel, one part at a time.</limit>
+        <limit>Names and values can overlap in crowded circuits, and a very large circuit can be larger than its A4 sheet.</limit>
+        <limit>Oscilloscopes have no trigger or cursors, and are added from a selected part, not by clicking a wire.</limit>
+        <limit>The marks always show conventional current. Electron flow cannot be chosen yet.</limit>
+      </limits>
       <acceptance>Complete FLOW-07.</acceptance>
     </workbench>
     <workbench id="WB-07" title="Computational fluid dynamics (CFD)">

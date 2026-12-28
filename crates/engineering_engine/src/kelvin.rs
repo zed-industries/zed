@@ -16,6 +16,8 @@ const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
 /// Names the folder of KiCad's settings, which has one folder per version.
 const SETTINGS_VARIABLE: &str = "KICAD_CONFIG_HOME";
 const SETTINGS_VERSION: &str = "10.0";
+/// Names the folder with what KiCad's plugin manager installed.
+const PACKAGES_VARIABLE: &str = "KICAD10_3RD_PARTY";
 const BOARD_UNITS_PER_MM: f64 = 1_000_000.;
 const SHEET_UNITS_PER_MM: f64 = 10_000.;
 
@@ -30,6 +32,7 @@ pub struct Kelvin {
 struct Settings {
     kicad: PathBuf,
     copy: PathBuf,
+    packages: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -190,6 +193,13 @@ impl Kelvin {
             settings: Some(Settings {
                 kicad: paths::home_dir().join("Library/Preferences/kicad"),
                 copy: engines.join("kelvin-settings"),
+                packages: Some(
+                    paths::home_dir()
+                        .join("Documents/KiCad")
+                        .join(SETTINGS_VERSION)
+                        .join("3rdparty"),
+                )
+                .filter(|packages| packages.is_dir()),
             }),
             ..kelvin
         }
@@ -255,6 +265,14 @@ impl Kelvin {
             && settings.refresh()?
         {
             command.env(SETTINGS_VARIABLE, &settings.copy);
+            // KiCad sets this for itself. Without it, Kelvin takes the
+            // libraries of KiCad's plugin manager off the list.
+            let packages = settings.packages.as_ref();
+            if let Some(packages) =
+                packages.filter(|_| std::env::var_os(PACKAGES_VARIABLE).is_none())
+            {
+                command.env(PACKAGES_VARIABLE, packages);
+            }
         }
         Connection::spawn(command, executor)
     }
@@ -555,6 +573,7 @@ mod tests {
         let settings = Settings {
             kicad: folder.path().join("kicad"),
             copy: folder.path().join("copy"),
+            packages: None,
         };
         assert!(!settings.refresh().unwrap());
         assert!(!settings.copy.exists());

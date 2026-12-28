@@ -26,13 +26,14 @@ use engineering_workbench::native_canvas::NativeCanvas;
 
 use crate::{
     drawing::{Drawing, Extent, Layer},
-    inspector::{Inspector, InspectorEvent, ItemProperties},
+    inspector::{Inspector, InspectorEvent, ItemProperties, ItemText},
     viewport::{Viewport, middle},
 };
 
 mod authoring;
 mod editing;
 
+pub(crate) use authoring::ChooseFootprint;
 use authoring::{ActiveTool, OpenSearch};
 use editing::Drag;
 
@@ -333,9 +334,20 @@ impl DesignCanvas {
         let highlight = session.update(cx, |session, cx| {
             session.query_as::<Drawing>("scene", arguments, cx)
         });
+        let is_on_sheet = !self.is_board(cx);
         let properties = match self.selection.as_slice() {
             [id] => Some(session.update(cx, |session, cx| {
-                session.query_as::<ItemProperties>("item_properties", json!({ "id": id }), cx)
+                let arguments = json!({ "id": id });
+                let properties =
+                    session.query_as::<ItemProperties>("item_properties", arguments.clone(), cx);
+                let item = session.query_as::<ItemText>("item", arguments, cx);
+                cx.background_spawn(async move {
+                    let mut properties = properties.await?;
+                    if is_on_sheet {
+                        properties.add_footprint(&item.await?);
+                    }
+                    Ok(properties)
+                })
             })),
             _ => None,
         };
@@ -384,7 +396,8 @@ impl DesignCanvas {
         let is_on_sheet = !self.is_board(cx);
         self.inspector = properties.map(|properties| {
             let properties = properties.map_err(|error| format!("{error:#}"))?;
-            let inspector = cx.new(|_| Inspector::new(properties, is_on_sheet));
+            let focus_handle = self.focus_handle.clone();
+            let inspector = cx.new(|_| Inspector::new(properties, is_on_sheet, focus_handle));
             self._inspector_events = Some(cx.subscribe(&inspector, Self::handle_inspector_event));
             Ok(inspector)
         });
@@ -820,7 +833,15 @@ impl Render for DesignCanvas {
             )
             .children(self.render_hint(cx))
             .children(self.search.as_ref().map(|(search, _)| {
-                deferred(div().absolute().top_2().left_2().child(search.clone())).with_priority(1)
+                deferred(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_2()
+                        .occlude()
+                        .child(search.clone()),
+                )
+                .with_priority(1)
             }))
             .children(self.selection_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
@@ -844,10 +865,7 @@ mod tests {
     use workspace::{Item as _, Workspace, item::SaveOptions};
 
     use super::{
-        authoring::{
-            ChooseFootprint, PlaceLabel, PlacePart, PlacedItem, Placement, ToolKind,
-            UpdateFromSchematic,
-        },
+        authoring::{PlaceLabel, PlacePart, PlacedItem, Placement, ToolKind, UpdateFromSchematic},
         *,
     };
 
@@ -1451,10 +1469,20 @@ mod tests {
             wait_until(&canvas, cx, |canvas, cx| {
                 canvas.selected_part(cx).as_deref() == Some(reference)
             });
-            canvas.update_in(cx, |canvas, window, cx| {
-                canvas.choose_footprint(&ChooseFootprint, window, cx)
-            });
+            show(&canvas, cx);
+            let field = cx.debug_bounds("part-footprint").unwrap().center();
+            cx.simulate_click(field, Modifiers::default());
+            wait_until(&canvas, cx, |canvas, _| canvas.search.is_some());
             choose(&canvas, cx, "R_Small", "zee_test:R_Small");
+            wait_until(&canvas, cx, |canvas, cx| {
+                let inspector = canvas
+                    .inspector
+                    .as_ref()
+                    .and_then(|found| found.as_ref().ok());
+                inspector.is_some_and(|inspector| {
+                    inspector.read(cx).footprint() == Some("zee_test:R_Small")
+                })
+            });
         }
 
         let root = folder.path().canonicalize().unwrap();

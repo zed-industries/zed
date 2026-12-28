@@ -861,7 +861,16 @@ impl Render for CircuitCanvas {
             },
         );
         let search = self.search.as_ref().map(|(search, _)| {
-            deferred(div().absolute().top_2().left_2().child(search.clone())).with_priority(1)
+            deferred(
+                div()
+                    .absolute()
+                    .top_2()
+                    .left_2()
+                    .occlude()
+                    .debug_selector(|| "search-list".into())
+                    .child(search.clone()),
+            )
+            .with_priority(1)
         });
         let preview = self.render_preview(cx).map(|preview| {
             deferred(div().absolute().top_2().right_2().child(preview)).with_priority(1)
@@ -895,7 +904,7 @@ mod tests {
         Project,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
     };
-    use workspace::{Item as _, Workspace, item::SaveOptions};
+    use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
     use super::*;
     use crate::frame::ValueKind;
@@ -1076,6 +1085,7 @@ mod tests {
             cx.set_global(settings_store);
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
             trusted_worktrees::init(Default::default(), cx);
         });
         let folder = tempfile::tempdir().unwrap();
@@ -1096,8 +1106,9 @@ mod tests {
                 trust.trust(&store, HashSet::from_iter([worktree]), cx);
             });
         });
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
         let view = workspace.update_in(cx, |workspace, window, cx| {
             let view = cx.new(|cx| WorkbenchView::new(project.clone(), file.clone(), path, cx));
             workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
@@ -1233,6 +1244,90 @@ mod tests {
             canvas.preview.is_none()
         });
         assert_eq!(std::fs::read_to_string(&circuit.file).unwrap(), before);
+    }
+
+    #[gpui::test]
+    async fn test_a_file_that_is_open_as_text_can_be_closed(cx: &mut TestAppContext) {
+        let Some(mut circuit) = open_circuit(cx).await else {
+            return;
+        };
+        let path = circuit.view.read_with(circuit.cx, |view, cx| {
+            workspace::Item::active_project_path(view, cx).unwrap()
+        });
+        let opened = circuit
+            .project
+            .update(circuit.cx, |project, cx| project.open_buffer(path, cx));
+        let buffer = opened.await.unwrap();
+        let workspace = circuit
+            .cx
+            .update(|window, cx| Workspace::for_window(window, cx).unwrap());
+        let project = circuit.project.clone();
+        let view = circuit.view.clone();
+        // The text is in a workbench tab that is hidden behind the circuit.
+        let editor = workspace.update_in(circuit.cx, |workspace, window, cx| {
+            let circuit_tab = workspace.active_pane().clone();
+            workspace.open_workbench_tab(&circuit_tab, window, cx);
+            let text_tab = workspace.active_pane().clone();
+            workspace.choose_workbench(&text_tab, WorkbenchKind::Programming, window, cx);
+            let editor = cx.new(|cx| editor::Editor::for_buffer(buffer, Some(project), window, cx));
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            assert!(workspace.reveal_item(&view, window, cx));
+            assert_eq!(workspace.active_pane(), &circuit_tab);
+            editor
+        });
+
+        let press = |circuit: &mut TestCircuit, button: &'static str| {
+            let is_refused = circuit.canvas.update(circuit.cx, |canvas, cx| {
+                !canvas
+                    .design
+                    .update(cx, |design, cx| design.begin_change(cx))
+            });
+            assert!(is_refused);
+            circuit.cx.run_until_parked();
+            let button = circuit.cx.debug_bounds(button).unwrap().center();
+            circuit.cx.simulate_click(button, Modifiers::default());
+            circuit.cx.run_until_parked();
+        };
+        press(&mut circuit, "show-text-file");
+        workspace.update_in(circuit.cx, |workspace, window, cx| {
+            let shown = workspace.active_item(cx).unwrap();
+            assert_eq!(shown.item_id(), editor.entity_id());
+            assert!(workspace.reveal_item(&view, window, cx));
+        });
+        drop(editor);
+        press(&mut circuit, "close-text-file");
+        circuit.canvas.update(circuit.cx, |canvas, cx| {
+            let can_edit = canvas
+                .design
+                .update(cx, |design, cx| design.begin_change(cx));
+            assert!(can_edit);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_scrolling_a_list_keeps_the_view(cx: &mut TestAppContext) {
+        let Some(mut circuit) = open_circuit(cx).await else {
+            return;
+        };
+        let before = circuit.on_screen([0., 0.]);
+        circuit.act(PlacePart);
+        circuit.wait_until("the parts are listed", |canvas, _| canvas.search.is_some());
+        circuit.cx.run_until_parked();
+        let list = circuit.cx.debug_bounds("search-list").unwrap();
+        let below = point(list.center().x, list.bottom() + px(20.));
+        for position in [list.center(), below] {
+            circuit.cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+        }
+        // Only the second one reached the circuit.
+        circuit.wait_until("the view has moved", |canvas, _| {
+            let [_, _, _, _, _, y] = canvas.frame.as_ref().unwrap().view;
+            let moved = canvas.bounds.origin.y + px(y) - before.y;
+            (moved + px(40.)).abs() < px(0.1)
+        });
     }
 
     #[gpui::test]

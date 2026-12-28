@@ -8,8 +8,8 @@ use client::Client;
 use collections::{HashMap, HashSet, hash_map};
 use futures::{FutureExt as _, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Subscription, Task, TaskExt,
-    WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Subscription, Task,
+    TaskExt, WeakEntity,
 };
 use language::{
     Buffer, BufferEvent, Capability, DiskState, File as _, Language, LineEnding, Operation,
@@ -89,6 +89,20 @@ struct LocalBufferStore {
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
 }
+
+/// Why a native editor cannot edit a file that has text buffers.
+#[derive(Debug)]
+pub struct OpenAsText {
+    pub buffers: Vec<EntityId>,
+}
+
+impl std::fmt::Display for OpenAsText {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("This file is also open as text, so it cannot be edited here.")
+    }
+}
+
+impl std::error::Error for OpenAsText {}
 
 /// Keeps a local file reserved for a native editor until the last clone is dropped.
 #[must_use]
@@ -1059,15 +1073,19 @@ impl BufferStore {
             !self.loading_buffers.keys().any(matches),
             "This file is opening as text"
         );
-        anyhow::ensure!(
-            !self.buffers().any(|buffer| {
+        let buffers: Vec<_> = self
+            .buffers()
+            .filter(|buffer| {
                 File::from_dyn(buffer.read(cx).file()).is_some_and(|open| {
                     (open.entry_id.is_some() && open.entry_id == file.entry_id)
                         || file.matches(open.worktree.read(cx), &open.path)
                 })
-            }),
-            "Close the text buffer for this file before editing it in the native editor"
-        );
+            })
+            .map(|buffer| buffer.entity_id())
+            .collect();
+        if !buffers.is_empty() {
+            return Err(OpenAsText { buffers }.into());
+        }
         Ok(LocalEditReservation {
             _file: track_local_access(&local.edit_reservations, file),
         })

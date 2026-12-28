@@ -5327,6 +5327,27 @@ impl Workspace {
         self.serialize_workspace(window, cx);
     }
 
+    /// Brings an item to the front, also from a workbench tab that is hidden.
+    pub fn reveal_item(
+        &mut self,
+        item: &dyn ItemHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pane) = self.pane_for(item) else {
+            return false;
+        };
+        let shown = self
+            .center
+            .panes()
+            .into_iter()
+            .find(|shown| **shown != pane && self.workbench_tabs_for(shown).contains(&pane));
+        if let Some(shown) = shown.cloned() {
+            self.activate_workbench_tab(&shown, pane.entity_id(), window, cx);
+        }
+        self.activate_item(item, true, true, window, cx)
+    }
+
     pub fn choose_workbench(
         &mut self,
         pane: &Entity<Pane>,

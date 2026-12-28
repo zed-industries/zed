@@ -10444,9 +10444,10 @@ async fn test_local_edit_reservation(cx: &mut TestAppContext) {
     buffer.update(cx, |buffer, cx| {
         buffer.edit([(0..0, "draft ")], None, cx);
     });
-    assert!(project.read_with(cx, |project, cx| {
-        project.reserve_local_edit(&link, cx).is_err()
-    }));
+    let refused = project.read_with(cx, |project, cx| project.reserve_local_edit(&link, cx));
+    let refused = refused.err().unwrap();
+    let open = refused.downcast_ref::<project::OpenAsText>().unwrap();
+    assert_eq!(open.buffers, [buffer.entity_id()]);
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.text()),
         "draft original"
