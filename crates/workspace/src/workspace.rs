@@ -5379,6 +5379,8 @@ impl Workspace {
                         visible.update(cx, |_, cx| cx.notify());
                     }
                     cx.emit(Event::PaneRemoved);
+                } else if this.center.panes().len() > 1 {
+                    this.remove_pane(tab.clone(), None, window, cx);
                 } else if this.center.contains(&tab) {
                     tab.update(cx, |pane, cx| {
                         pane.set_workbench_kind(WorkbenchKind::Picker);
@@ -7010,7 +7012,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.center.contains(&pane) || self.workbench_tabs.contains_key(&pane.entity_id()) {
+        if !self.center.contains(&pane) {
+            return;
+        }
+        if self.workbench_tabs.contains_key(&pane.entity_id()) {
+            // Collapsing the split would also discard its hidden workbenches.
+            self.active_item_path_changed(true, window, cx);
             return;
         }
         if self.center.remove(&pane).unwrap() {
@@ -17776,6 +17783,76 @@ mod tests {
             let item = ws.active_pane().read(cx).active_item().unwrap();
             assert_eq!(item.item_id(), draft.item_id());
             assert!(item.is_dirty(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_workbench_split_collapses_with_last_document(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let left = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        let open_split = |cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let split = workspace.split_pane(left.clone(), SplitDirection::Right, window, cx);
+                let item = cx.new(TestItem::new);
+                workspace.add_item(split.clone(), Box::new(item), None, true, true, window, cx);
+                split
+            })
+        };
+        let close_document = |pane: &Entity<Pane>, cx: &mut VisualTestContext| {
+            let close = pane.update_in(cx, |pane, window, cx| {
+                pane.close_active_item(&Default::default(), window, cx)
+            });
+            cx.executor().run_until_parked();
+            close
+        };
+
+        let split = open_split(cx);
+        close_document(&split, cx).await.unwrap();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.center.panes(), vec![&left]);
+            assert_eq!(workspace.active_pane(), &left);
+        });
+
+        // Hidden workbench tabs keep their split open.
+        let split = open_split(cx);
+        let ecad = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_workbench_tab(&split, window, cx);
+            let ecad = workspace.active_pane().clone();
+            workspace.choose_workbench(&ecad, WorkbenchKind::ElectricalCad, window, cx);
+            let item = cx.new(TestItem::new);
+            workspace.add_item(ecad.clone(), Box::new(item), None, true, true, window, cx);
+            ecad
+        });
+        close_document(&ecad, cx).await.unwrap();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.center.panes(), vec![&left, &ecad]);
+            assert_eq!(
+                workspace.workbench_tabs_for(&ecad),
+                &[split.clone(), ecad.clone()]
+            );
+            assert_eq!(split.read(cx).items_len(), 1);
+        });
+
+        // Closing an empty workbench collapses its split once no others remain in it.
+        for tab in [&split, &ecad] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.close_workbench_tab(ecad.clone(), tab.entity_id(), window, cx)
+            });
+            cx.executor().run_until_parked();
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(workspace.center.panes(), vec![&left]);
+            assert!(workspace.workbench_tabs.is_empty());
+            workspace.close_workbench_tab(left.clone(), left.entity_id(), window, cx);
+        });
+        cx.executor().run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.center.panes(), vec![&left]);
+            assert_eq!(left.read(cx).workbench_kind(), WorkbenchKind::Picker);
         });
     }
 

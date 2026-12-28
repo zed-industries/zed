@@ -2208,9 +2208,7 @@ impl Pane {
         cx.emit(Event::RemovedItem { item: item.clone() });
         if self.items.is_empty() {
             item.deactivated(window, cx);
-            if close_pane_if_empty
-                && (self.workbench.is_none() || focus_on_pane_if_closed.is_some())
-            {
+            if close_pane_if_empty {
                 self.update_toolbar(window, cx);
                 cx.emit(Event::Remove {
                     focus_on_pane: focus_on_pane_if_closed,
