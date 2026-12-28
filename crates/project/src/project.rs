@@ -389,6 +389,10 @@ pub enum Event {
     WorktreeRemoved(WorktreeId),
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
     WorktreeUpdatedRootRepoCommonDir(WorktreeId),
+    WorktreeUpdatedRootAbsPath {
+        worktree_id: WorktreeId,
+        old_path: PathBuf,
+    },
     WorktreePathsChanged {
         old_worktree_paths: WorktreePaths,
     },
@@ -4108,6 +4112,16 @@ impl Project {
             WorktreeStoreEvent::WorktreeUpdatedGitRepositories(_, _) => {}
             WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(worktree_id) => {
                 cx.emit(Event::WorktreeUpdatedRootRepoCommonDir(*worktree_id));
+                self.emit_group_key_changed_if_needed(cx);
+            }
+            WorktreeStoreEvent::WorktreeUpdatedRootAbsPath {
+                worktree_id,
+                old_path,
+            } => {
+                cx.emit(Event::WorktreeUpdatedRootAbsPath {
+                    worktree_id: *worktree_id,
+                    old_path: old_path.as_path().to_path_buf(),
+                });
                 self.emit_group_key_changed_if_needed(cx);
             }
         }

@@ -2679,6 +2679,150 @@ mod tests {
         assert_eq!(notification_ids(cx), vec![id]);
     }
 
+    #[gpui::test]
+    async fn test_worktree_root_moved_shows_reload_toast_for_visible_directory_only(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::WorktreeRootMovedNotification;
+        use fs::{Fs as _, RenameOptions};
+        use serde_json::json;
+        use std::path::Path;
+        use util::{path, paths::SanitizedPath};
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "dir": { "lib.rs": "pub fn f() {}" },
+                "hidden": { "dep.rs": "pub fn dep() {}" },
+                "single.rs": "fn main() {}",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/projects/dir").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+
+        let (hidden_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/projects/hidden"), false, cx)
+            })
+            .await
+            .unwrap();
+        let (single_file_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(path!("/projects/single.rs"), true, cx)
+            })
+            .await
+            .unwrap();
+        let dir_worktree = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .find(|worktree| {
+                    worktree.read(cx).abs_path().as_ref() == Path::new(path!("/projects/dir"))
+                })
+                .unwrap()
+        });
+        let dir_worktree_id = dir_worktree.read_with(cx, |worktree, _| worktree.id());
+
+        // Single-file and invisible worktree moves should not prompt to reload Zed.
+        fs.rename(
+            path!("/projects/single.rs").as_ref(),
+            path!("/projects/single-moved.rs").as_ref(),
+            RenameOptions::default(),
+        )
+        .await
+        .unwrap();
+        single_file_worktree.update(cx, |worktree, cx| {
+            worktree
+                .as_local_mut()
+                .unwrap()
+                .update_abs_path_and_refresh(
+                    SanitizedPath::new_arc(path!("/projects/single-moved.rs")),
+                    cx,
+                );
+        });
+        fs.rename(
+            path!("/projects/hidden").as_ref(),
+            path!("/projects/hidden-moved").as_ref(),
+            RenameOptions::default(),
+        )
+        .await
+        .unwrap();
+        hidden_worktree.update(cx, |worktree, cx| {
+            worktree
+                .as_local_mut()
+                .unwrap()
+                .update_abs_path_and_refresh(
+                    SanitizedPath::new_arc(path!("/projects/hidden-moved")),
+                    cx,
+                );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+            Vec::new(),
+        );
+
+        // Moving a visible directory worktree shows a persistent reload toast.
+        fs.rename(
+            path!("/projects/dir").as_ref(),
+            path!("/projects/dir-moved").as_ref(),
+            RenameOptions::default(),
+        )
+        .await
+        .unwrap();
+        dir_worktree.update(cx, |worktree, cx| {
+            worktree
+                .as_local_mut()
+                .unwrap()
+                .update_abs_path_and_refresh(
+                    SanitizedPath::new_arc(path!("/projects/dir-moved")),
+                    cx,
+                );
+        });
+        cx.run_until_parked();
+        let expected_id = NotificationId::composite::<WorktreeRootMovedNotification>(usize::from(
+            dir_worktree_id,
+        ));
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+            vec![expected_id.clone()],
+        );
+
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+            vec![expected_id.clone()],
+        );
+
+        // Moving it again replaces the existing notification rather than stacking duplicates.
+        fs.rename(
+            path!("/projects/dir-moved").as_ref(),
+            path!("/projects/dir-moved-again").as_ref(),
+            RenameOptions::default(),
+        )
+        .await
+        .unwrap();
+        dir_worktree.update(cx, |worktree, cx| {
+            worktree
+                .as_local_mut()
+                .unwrap()
+                .update_abs_path_and_refresh(
+                    SanitizedPath::new_arc(path!("/projects/dir-moved-again")),
+                    cx,
+                );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
+            vec![expected_id],
+        );
+    }
+
     fn emit_language_server_prompt(
         project: &Entity<Project>,
         server: &str,

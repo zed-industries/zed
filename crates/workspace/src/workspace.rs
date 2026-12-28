@@ -726,6 +726,8 @@ pub enum CloseIntent {
     ReplaceWindow,
 }
 
+struct WorktreeRootMovedNotification;
+
 #[derive(Clone)]
 pub struct Toast {
     id: NotificationId,
@@ -1987,6 +1989,46 @@ impl Workspace {
 
                 project::Event::LanguageServerPrompt(request) => {
                     return this.show_language_server_prompt(request, cx);
+                }
+
+                project::Event::WorktreeUpdatedRootAbsPath {
+                    worktree_id,
+                    old_path,
+                } => {
+                    if let Some(worktree) = this.project().read(cx).worktree_for_id(*worktree_id, cx)
+                    {
+                        let (is_local, is_visible, is_single_file, new_path) = {
+                            let worktree = worktree.read(cx);
+                            (
+                                worktree.is_local(),
+                                worktree.is_visible(),
+                                worktree.is_single_file(),
+                                worktree.abs_path(),
+                            )
+                        };
+                        if is_visible {
+                            this.update_window_title(window, cx);
+                            this.serialize_workspace(window, cx);
+                            this.update_history(cx);
+                            if is_local && !is_single_file {
+                                let message = format!(
+                                    "Project folder moved from \"{}\" to \"{}\". Reload Zed to update language servers and other tools.",
+                                    old_path.display(),
+                                    new_path.display(),
+                                );
+                                this.show_toast(
+                                    Toast::new(
+                                        NotificationId::composite::<WorktreeRootMovedNotification>(
+                                            usize::from(*worktree_id),
+                                        ),
+                                        message,
+                                    )
+                                    .on_click("Reload Zed", |_, cx| reload(cx)),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                 }
 
                 project::Event::AgentLocationChanged => {
