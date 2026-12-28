@@ -1,19 +1,86 @@
 use crate::{NewFile, Pane, ToggleFileFinder, Workspace};
-use gpui::{App, Entity, Focusable, StatefulInteractiveElement, WeakEntity};
-use ui::{Headline, Tab, TabBar, Tooltip, prelude::*};
-use util::rel_path::RelPath;
+use collections::BTreeMap;
+use db::kvp::KeyValueStore;
+use gpui::{App, Entity, Focusable, Global, StatefulInteractiveElement, WeakEntity};
+use ui::{Disclosure, Headline, Tab, TabBar, Tooltip, prelude::*};
+use util::{ResultExt as _, rel_path::RelPath};
 
-const UNAVAILABLE_WORKBENCHES: &[&str] = &[
-    "Embedded Development",
-    "Architecture and BIM",
-    "Fluid Dynamics (CFD)",
-    "Finite Element Analysis (FEA)",
-    "Manufacturing (CAM)",
-    "Systems Engineering",
-    "Diagramming",
-    "Flight Simulation",
-    "Robotics and Multibody Simulation",
+const OPEN_GROUPS_KEY: &str = "workbench_groups";
+
+/// The workbenches of one discipline or topic, in the order of the work.
+struct WorkbenchGroup {
+    title: &'static str,
+    /// Names the group in the stored state, and in tests.
+    key: &'static str,
+    kinds: &'static [WorkbenchKind],
+    topics: &'static [WorkbenchGroup],
+}
+
+const WORKBENCH_GROUPS: &[WorkbenchGroup] = &[
+    WorkbenchGroup {
+        title: "Mechanical",
+        key: "mechanical",
+        kinds: &[
+            WorkbenchKind::MechanicalCad,
+            WorkbenchKind::MechanismSimulation,
+        ],
+        topics: &[],
+    },
+    WorkbenchGroup {
+        title: "Electronics",
+        key: "electronics",
+        kinds: &[
+            WorkbenchKind::ElectronicsSimulation,
+            WorkbenchKind::ElectricalCad,
+        ],
+        topics: &[],
+    },
+    WorkbenchGroup {
+        title: "Software",
+        key: "software",
+        kinds: &[WorkbenchKind::Programming],
+        topics: &[],
+    },
 ];
+
+/// The groups that a person closed or opened. The others are open.
+#[derive(Default)]
+struct OpenGroups(BTreeMap<String, bool>);
+
+impl Global for OpenGroups {}
+
+fn is_group_open(key: &str, cx: &App) -> bool {
+    let changed = match cx.try_global::<OpenGroups>() {
+        Some(groups) => groups.0.get(key).copied(),
+        None => stored_groups(cx).get(key).copied(),
+    };
+    changed.unwrap_or(true)
+}
+
+fn stored_groups(cx: &App) -> BTreeMap<String, bool> {
+    KeyValueStore::global(cx)
+        .read_kvp(OPEN_GROUPS_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|text| serde_json::from_str(&text).log_err())
+        .unwrap_or_default()
+}
+
+fn toggle_group(key: &'static str, cx: &mut App) {
+    let is_open = is_group_open(key, cx);
+    if !cx.has_global::<OpenGroups>() {
+        let stored = stored_groups(cx);
+        cx.set_global(OpenGroups(stored));
+    }
+    let groups = &mut cx.global_mut::<OpenGroups>().0;
+    groups.insert(key.to_owned(), !is_open);
+    let Some(text) = serde_json::to_string(groups).log_err() else {
+        return;
+    };
+    let store = KeyValueStore::global(cx);
+    cx.background_spawn(async move { store.write_kvp(OPEN_GROUPS_KEY.to_owned(), text).await })
+        .detach_and_log_err(cx);
+}
 
 /// The environment that owns a center pane's document tabs and file actions.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -67,34 +134,39 @@ impl WorkbenchKind {
     }
 
     pub fn accepts_extension(self, extension: Option<&str>) -> bool {
+        self == Self::Programming
+            || extension.is_some_and(|extension| {
+                self.extensions()
+                    .iter()
+                    .any(|accepted| extension.eq_ignore_ascii_case(accepted))
+            })
+    }
+
+    /// The files that an engineering engine opens.
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Programming => true,
-            Self::ElectricalCad => extension.is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("kicad_sch")
-                    || extension.eq_ignore_ascii_case("kicad_pcb")
-            }),
-            Self::MechanicalCad => {
-                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("sc"))
-            }
-            Self::ElectronicsSimulation => {
-                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("circuit"))
-            }
-            Self::MechanismSimulation => {
-                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("mechanism"))
-            }
-            Self::Picker => false,
+            Self::Programming | Self::Picker => &[],
+            Self::ElectricalCad => &["kicad_sch", "kicad_pcb"],
+            Self::MechanicalCad => &["sc"],
+            Self::ElectronicsSimulation => &["circuit"],
+            Self::MechanismSimulation => &["mechanism"],
+        }
+    }
+
+    /// What the menus call a file of the workbench.
+    pub(crate) fn document(self) -> &'static str {
+        match self {
+            Self::Programming | Self::Picker => "Project",
+            Self::ElectricalCad => "KiCad",
+            Self::MechanicalCad => "Part",
+            Self::ElectronicsSimulation => "Circuit",
+            Self::MechanismSimulation => "Mechanism",
         }
     }
 
     /// Whether an engineering engine opens the files, instead of an editor.
     pub(crate) fn is_engineering(self) -> bool {
-        matches!(
-            self,
-            Self::ElectricalCad
-                | Self::MechanicalCad
-                | Self::ElectronicsSimulation
-                | Self::MechanismSimulation
-        )
+        !matches!(self, Self::Programming | Self::Picker)
     }
 }
 
@@ -201,6 +273,85 @@ pub(crate) fn render_strip(
     )
 }
 
+fn render_group(
+    group: &'static WorkbenchGroup,
+    is_topic: bool,
+    workspace: &WeakEntity<Workspace>,
+    pane: &WeakEntity<Pane>,
+    cx: &App,
+) -> AnyElement {
+    let is_open = is_group_open(group.key, cx);
+    let toggle = {
+        let pane = pane.clone();
+        move |cx: &mut App| {
+            toggle_group(group.key, cx);
+            pane.update(cx, |_, cx| cx.notify()).log_err();
+        }
+    };
+    let header = h_flex()
+        .id(group.key)
+        .debug_selector(|| format!("workbench-group-{}", group.key))
+        .w_full()
+        .gap_1()
+        .cursor_pointer()
+        .child(Disclosure::new((group.key, 0usize), is_open))
+        .child(Label::new(group.title).size(if is_topic {
+            LabelSize::Small
+        } else {
+            LabelSize::Default
+        }))
+        .on_click(move |_, _, cx| toggle(cx));
+    let content = is_open.then(|| {
+        v_flex()
+            .w_full()
+            .pl_5()
+            .gap_0p5()
+            .children(
+                group
+                    .kinds
+                    .iter()
+                    .map(|kind| render_choice(*kind, workspace, pane)),
+            )
+            .children(
+                group
+                    .topics
+                    .iter()
+                    .map(|topic| render_group(topic, true, workspace, pane, cx)),
+            )
+    });
+    v_flex()
+        .w_full()
+        .gap_0p5()
+        .child(header)
+        .children(content)
+        .into_any_element()
+}
+
+fn render_choice(
+    kind: WorkbenchKind,
+    workspace: &WeakEntity<Workspace>,
+    pane: &WeakEntity<Pane>,
+) -> impl IntoElement {
+    let id = format!("open-{}", kind.storage_key());
+    let (workspace, pane) = (workspace.clone(), pane.clone());
+    div()
+        .debug_selector({
+            let id = id.clone();
+            move || id
+        })
+        .child(
+            Button::new(id, kind.title())
+                .tab_index(0isize)
+                .on_click(move |_, window, cx| {
+                    if let (Some(workspace), Some(pane)) = (workspace.upgrade(), pane.upgrade()) {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.choose_workbench(&pane, kind, window, cx);
+                        });
+                    }
+                }),
+        )
+}
+
 pub(crate) fn render_empty(
     kind: WorkbenchKind,
     workspace: WeakEntity<Workspace>,
@@ -209,129 +360,86 @@ pub(crate) fn render_empty(
 ) -> AnyElement {
     let new_document =
         crate::registered_workbench(kind, cx).and_then(|workbench| workbench.new_document);
-    let body =
-        match kind {
-            WorkbenchKind::Picker => v_flex()
-                .gap_4()
-                .child(Headline::new("Open a Workbench"))
-                .child(Label::new("Choose an environment for this tab.").color(Color::Muted))
-                .child(
-                    h_flex().flex_wrap().gap_2().children(
-                        [
-                            (WorkbenchKind::Programming, "open-programming-workbench"),
-                            (WorkbenchKind::ElectricalCad, "open-electrical-workbench"),
-                            (WorkbenchKind::MechanicalCad, "open-mechanical-workbench"),
-                            (
-                                WorkbenchKind::ElectronicsSimulation,
-                                "open-simulation-workbench",
-                            ),
-                            (
-                                WorkbenchKind::MechanismSimulation,
-                                "open-mechanism-workbench",
-                            ),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (kind, id))| {
-                            let workspace = workspace.clone();
-                            let pane = pane.clone();
-                            div().debug_selector(move || id.into()).child(
-                                Button::new(id, kind.title())
-                                    .tab_index(index as isize)
-                                    .style(ButtonStyle::Outlined)
-                                    .on_click(move |_, window, cx| {
-                                        if let (Some(workspace), Some(pane)) =
-                                            (workspace.upgrade(), pane.upgrade())
-                                        {
-                                            workspace.update(cx, |workspace, cx| {
-                                                workspace.choose_workbench(&pane, kind, window, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                        }),
-                    ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(Label::new("Not Available in This Build"))
-                        .children(UNAVAILABLE_WORKBENCHES.iter().map(|name| {
-                            Label::new(*name).size(LabelSize::Small).color(Color::Muted)
-                        })),
+    let body = match kind {
+        WorkbenchKind::Picker => v_flex()
+            .gap_4()
+            .child(Headline::new("Open a Workbench"))
+            .child(Label::new("Choose an environment for this tab.").color(Color::Muted))
+            .child(
+                v_flex().w_full().gap_2().children(
+                    WORKBENCH_GROUPS
+                        .iter()
+                        .map(|group| render_group(group, false, &workspace, &pane, cx)),
                 ),
-            WorkbenchKind::Programming
-            | WorkbenchKind::ElectricalCad
-            | WorkbenchKind::MechanicalCad
-            | WorkbenchKind::ElectronicsSimulation
-            | WorkbenchKind::MechanismSimulation => v_flex()
-                .gap_4()
-                .child(Headline::new(kind.title()))
-                .child(
-                    Label::new(match kind {
-                        WorkbenchKind::ElectricalCad => {
-                            "Open a KiCad schematic or board, or start a new design."
-                        }
-                        WorkbenchKind::MechanicalCad => {
-                            "Open a SolidCraft part, or start a new design."
-                        }
-                        WorkbenchKind::ElectronicsSimulation => {
-                            "Open a circuit, or start a new design."
-                        }
-                        WorkbenchKind::MechanismSimulation => {
-                            "Open a mechanism, or start a new design."
-                        }
-                        _ => "Open a project file or start an untitled file.",
-                    })
-                    .color(Color::Muted),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("workbench-open-file", "Open File…")
-                                .tab_index(0isize)
-                                .style(ButtonStyle::Outlined)
-                                .on_click({
-                                    let pane = pane.clone();
-                                    move |_, window, cx| {
-                                        if let Some(pane) = pane.upgrade() {
-                                            window.focus(&pane.focus_handle(cx), cx);
-                                            window.dispatch_action(
-                                                Box::new(ToggleFileFinder::default()),
-                                                cx,
-                                            );
-                                        }
+            ),
+        _ => v_flex()
+            .gap_4()
+            .child(Headline::new(kind.title()))
+            .child(
+                Label::new(match kind {
+                    WorkbenchKind::ElectricalCad => {
+                        "Open a KiCad schematic or board, or start a new design."
+                    }
+                    WorkbenchKind::MechanicalCad => {
+                        "Open a SolidCraft part, or start a new design."
+                    }
+                    WorkbenchKind::ElectronicsSimulation => {
+                        "Open a circuit, or start a new design."
+                    }
+                    WorkbenchKind::MechanismSimulation => {
+                        "Open a mechanism, or start a new design."
+                    }
+                    _ => "Open a project file or start an untitled file.",
+                })
+                .color(Color::Muted),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("workbench-open-file", "Open File…")
+                            .tab_index(0isize)
+                            .style(ButtonStyle::Outlined)
+                            .on_click({
+                                let pane = pane.clone();
+                                move |_, window, cx| {
+                                    if let Some(pane) = pane.upgrade() {
+                                        window.focus(&pane.focus_handle(cx), cx);
+                                        window.dispatch_action(
+                                            Box::new(ToggleFileFinder::default()),
+                                            cx,
+                                        );
+                                    }
+                                }
+                            }),
+                    )
+                    .when_some(new_document, |row, (label, action)| {
+                        let pane = pane.clone();
+                        row.child(
+                            Button::new("workbench-new-document", label)
+                                .tab_index(1isize)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(pane) = pane.upgrade() {
+                                        window.focus(&pane.focus_handle(cx), cx);
+                                        window.dispatch_action(action(), cx);
                                     }
                                 }),
                         )
-                        .when_some(new_document, |row, (label, action)| {
-                            let pane = pane.clone();
-                            row.child(
-                                Button::new("workbench-new-document", label)
-                                    .tab_index(1isize)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(pane) = pane.upgrade() {
-                                            window.focus(&pane.focus_handle(cx), cx);
-                                            window.dispatch_action(action(), cx);
-                                        }
-                                    }),
-                            )
-                        })
-                        .when(kind == WorkbenchKind::Programming, |row| {
-                            row.child(
-                                Button::new("workbench-new-file", "New File")
-                                    .tab_index(1isize)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(pane) = pane.upgrade() {
-                                            window.focus(&pane.focus_handle(cx), cx);
-                                            window.dispatch_action(Box::new(NewFile), cx);
-                                        }
-                                    }),
-                            )
-                        }),
-                ),
-        };
+                    })
+                    .when(kind == WorkbenchKind::Programming, |row| {
+                        row.child(
+                            Button::new("workbench-new-file", "New File")
+                                .tab_index(1isize)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(pane) = pane.upgrade() {
+                                        window.focus(&pane.focus_handle(cx), cx);
+                                        window.dispatch_action(Box::new(NewFile), cx);
+                                    }
+                                }),
+                        )
+                    }),
+            ),
+    };
     v_flex()
         .id("workbench-empty")
         .size_full()

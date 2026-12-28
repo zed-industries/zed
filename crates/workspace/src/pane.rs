@@ -4398,12 +4398,7 @@ fn default_render_tab_bar_buttons(
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
                         if let Some(kind) = workbench.filter(|kind| kind.is_engineering()) {
-                            let open_file = match kind {
-                                WorkbenchKind::MechanicalCad => "Open Part File",
-                                WorkbenchKind::ElectronicsSimulation => "Open Circuit File",
-                                WorkbenchKind::MechanismSimulation => "Open Mechanism File",
-                                _ => "Open KiCad File",
-                            };
+                            let open_file = format!("Open {} File", kind.document());
                             let new_document = new_document
                                 .as_ref()
                                 .map(|(label, action)| (*label, action.boxed_clone()));
@@ -5932,8 +5927,16 @@ mod tests {
         });
         assert_ne!(picker, right);
 
+        let group = cx
+            .debug_bounds("workbench-group-software")
+            .expect("the groups should be visible in the picker");
+        for is_open in [false, true] {
+            cx.simulate_click(group.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("open-programming").is_some(), is_open);
+        }
         let programming = cx
-            .debug_bounds("open-programming-workbench")
+            .debug_bounds("open-programming")
             .expect("native Programming control should be visible in the picker");
         cx.simulate_click(programming.center(), Modifiers::none());
         cx.run_until_parked();
