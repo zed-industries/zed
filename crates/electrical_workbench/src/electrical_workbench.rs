@@ -1,8 +1,6 @@
 //! The Electrical CAD workbench: schematics and boards, edited by an engine.
 
 #[cfg(target_os = "macos")]
-mod canvas;
-#[cfg(target_os = "macos")]
 mod canvas_renderer;
 mod design_canvas;
 mod drawing;

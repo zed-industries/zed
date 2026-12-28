@@ -180,7 +180,7 @@ impl SolidCraft {
         Ok(serde_json::from_str(&reply)?)
     }
 
-    async fn has_visible_body(&self, connection: &Connection) -> Result<bool> {
+    fn has_visible_body(design: &str) -> Result<bool> {
         #[derive(Deserialize)]
         struct Bodies {
             bodies: Vec<Body>,
@@ -189,21 +189,27 @@ impl SolidCraft {
         struct Body {
             visible: bool,
         }
-        let arguments = json!({ "measure": false, "timeline": false, "sketches": false });
-        let reply = self.tool(connection, "inspect_design", arguments).await?;
-        let bodies = serde_json::from_str::<Bodies>(&reply)?.bodies;
+        let bodies = serde_json::from_str::<Bodies>(design)?.bodies;
         Ok(bodies.iter().any(|body| body.visible))
     }
 
-    /// Reads the visible bodies. The caller has the turn.
-    async fn visible_bodies(&self, connection: &Connection) -> Result<Vec<u8>> {
-        if !self.has_visible_body(connection).await? {
-            return Ok(Vec::new());
+    /// Reads what a canvas shows: the length of a JSON text in four bytes, that
+    /// text, which has the sketches, and a GLB file if there are visible bodies.
+    /// The caller has the turn.
+    async fn visible_scene(&self, connection: &Connection) -> Result<Vec<u8>> {
+        let arguments = json!({ "measure": false, "timeline": false });
+        let design = self.tool(connection, "inspect_design", arguments).await?;
+        let mut scene = u32::try_from(design.len())?.to_le_bytes().to_vec();
+        scene.extend_from_slice(design.as_bytes());
+        if !Self::has_visible_body(&design)? {
+            return Ok(scene);
         }
         let file = self.exchange()?.join("scene.glb");
         let parameters = json!({ "path": file, "overwrite": true, "visible_only": true });
         self.execute(connection, "file.export", parameters).await?;
-        std::fs::read(&file).context("could not read the exported shapes")
+        let bodies = std::fs::read(&file).context("could not read the exported shapes")?;
+        scene.extend(bodies);
+        Ok(scene)
     }
 
     fn execute(
@@ -393,7 +399,7 @@ impl EngineAdapter for SolidCraft {
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         async move {
             let _turn = self.turn.lock().await;
-            self.visible_bodies(connection).await
+            self.visible_scene(connection).await
         }
         .boxed()
     }
@@ -408,7 +414,7 @@ impl EngineAdapter for SolidCraft {
             let _turn = self.turn.lock().await;
             self.visit(connection, async {
                 self.execute(connection, command, arguments).await?;
-                self.visible_bodies(connection).await
+                self.visible_scene(connection).await
             })
             .await
         }
@@ -427,7 +433,7 @@ impl EngineAdapter for SolidCraft {
                 for position in 0..=steps {
                     let to = json!({ "position": position });
                     self.execute(connection, "timeline.rollback", to).await?;
-                    scenes.push(self.visible_bodies(connection).await?);
+                    scenes.push(self.visible_scene(connection).await?);
                 }
                 Ok(scenes)
             })

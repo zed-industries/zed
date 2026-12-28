@@ -1,0 +1,754 @@
+use std::{collections::HashMap, ops::Range};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui::SharedString;
+use serde::Deserialize;
+
+use crate::camera::{Extent, Plane, Ray, Vector, add, cross, dot, normalized, subtract};
+
+const GLB_MAGIC: &[u8] = b"glTF";
+const GLB_HEADER: usize = 12;
+const CHUNK_HEADER: usize = 8;
+const UNSIGNED_SHORT: u32 = 5123;
+const UNSIGNED_INT: u32 = 5125;
+const FLOAT: u32 = 5126;
+const CIRCLE_STEPS: usize = 64;
+
+/// Matches `PartVertex` in `part.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vertex {
+    pub position: Vector,
+    pub normal: Vector,
+}
+
+/// A straight line. Matches `Segment` in `part.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    pub start: Vector,
+    pub end: Vector,
+}
+
+/// What the engine sends to be drawn, in millimetres.
+#[derive(Debug, Default)]
+pub struct Part {
+    pub vertices: Vec<Vertex>,
+    /// The corners of the triangles, face by face.
+    pub indices: Vec<u32>,
+    pub bodies: Vec<Body>,
+    pub faces: Vec<Face>,
+    pub edges: Vec<Segment>,
+    pub sketches: Vec<Sketch>,
+    /// The sketch that is being drawn.
+    pub active_sketch: Option<Sketch>,
+}
+
+#[derive(Debug)]
+pub struct Body {
+    pub name: SharedString,
+    pub color: [f32; 4],
+    pub indices: Range<usize>,
+}
+
+#[derive(Debug)]
+pub struct Face {
+    pub body: usize,
+    pub indices: Range<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sketch {
+    pub id: u64,
+    pub name: SharedString,
+    pub plane: Plane,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Deserialize)]
+struct Design {
+    active_sketch: Option<u64>,
+    #[serde(default)]
+    sketches: Vec<DesignSketch>,
+}
+
+#[derive(Deserialize)]
+struct DesignSketch {
+    id: u64,
+    name: SharedString,
+    visible: bool,
+    world_plane: Option<Plane>,
+    #[serde(default)]
+    curves: Vec<Curve>,
+}
+
+#[derive(Deserialize)]
+struct Curve {
+    #[serde(rename = "type")]
+    kind: String,
+    start_at: Option<[f32; 2]>,
+    end_at: Option<[f32; 2]>,
+    center_at: Option<[f32; 2]>,
+    radius: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct Gltf {
+    #[serde(default)]
+    scenes: Vec<Scene>,
+    #[serde(default)]
+    nodes: Vec<Node>,
+    #[serde(default)]
+    meshes: Vec<Mesh>,
+    #[serde(default)]
+    materials: Vec<Material>,
+    #[serde(default)]
+    accessors: Vec<Accessor>,
+    #[serde(default, rename = "bufferViews")]
+    buffer_views: Vec<BufferView>,
+}
+
+#[derive(Deserialize)]
+struct Scene {
+    #[serde(default)]
+    nodes: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    #[serde(default)]
+    children: Vec<usize>,
+    mesh: Option<usize>,
+    name: Option<SharedString>,
+    matrix: Option<[f32; 16]>,
+    translation: Option<Vector>,
+    rotation: Option<[f32; 4]>,
+    scale: Option<Vector>,
+}
+
+#[derive(Deserialize)]
+struct Mesh {
+    primitives: Vec<Primitive>,
+}
+
+#[derive(Deserialize)]
+struct Primitive {
+    attributes: Attributes,
+    indices: usize,
+    material: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+struct Attributes {
+    position: usize,
+    normal: usize,
+}
+
+#[derive(Deserialize)]
+struct Material {
+    #[serde(rename = "pbrMetallicRoughness")]
+    surface: Option<MaterialSurface>,
+}
+
+#[derive(Deserialize)]
+struct MaterialSurface {
+    #[serde(rename = "baseColorFactor")]
+    color: Option<[f32; 4]>,
+}
+
+#[derive(Deserialize)]
+struct Accessor {
+    #[serde(rename = "bufferView")]
+    view: usize,
+    #[serde(default, rename = "byteOffset")]
+    offset: usize,
+    #[serde(rename = "componentType")]
+    component: u32,
+    count: usize,
+}
+
+#[derive(Deserialize)]
+struct BufferView {
+    #[serde(default, rename = "byteOffset")]
+    offset: usize,
+    #[serde(rename = "byteLength")]
+    length: usize,
+    #[serde(rename = "byteStride")]
+    stride: Option<usize>,
+}
+
+/// Turns, sizes and moves what a node holds.
+#[derive(Clone, Copy)]
+struct Placement {
+    columns: [Vector; 3],
+    origin: Vector,
+}
+
+impl Placement {
+    const NONE: Self = Self {
+        columns: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        origin: [0.; 3],
+    };
+
+    fn of(node: &Node) -> Self {
+        if let Some(matrix) = node.matrix {
+            let column = |index: usize| std::array::from_fn(|axis| matrix[index * 4 + axis]);
+            return Self {
+                columns: [column(0), column(1), column(2)],
+                origin: column(3),
+            };
+        }
+        let [x, y, z, w] = node.rotation.unwrap_or([0., 0., 0., 1.]);
+        let scale = node.scale.unwrap_or([1.; 3]);
+        let columns = [
+            [
+                1. - 2. * (y * y + z * z),
+                2. * (x * y + z * w),
+                2. * (x * z - y * w),
+            ],
+            [
+                2. * (x * y - z * w),
+                1. - 2. * (x * x + z * z),
+                2. * (y * z + x * w),
+            ],
+            [
+                2. * (x * z + y * w),
+                2. * (y * z - x * w),
+                1. - 2. * (x * x + y * y),
+            ],
+        ];
+        Self {
+            columns: std::array::from_fn(|axis| columns[axis].map(|side| side * scale[axis])),
+            origin: node.translation.unwrap_or_default(),
+        }
+    }
+
+    fn direction(&self, vector: Vector) -> Vector {
+        std::array::from_fn(|axis| {
+            (0..3)
+                .map(|column| self.columns[column][axis] * vector[column])
+                .sum()
+        })
+    }
+
+    fn point(&self, point: Vector) -> Vector {
+        add(self.origin, self.direction(point))
+    }
+
+    fn within(&self, outer: &Self) -> Self {
+        Self {
+            columns: self.columns.map(|column| outer.direction(column)),
+            origin: outer.point(self.origin),
+        }
+    }
+}
+
+struct Glb<'a> {
+    gltf: Gltf,
+    data: &'a [u8],
+}
+
+impl<'a> Glb<'a> {
+    fn read(file: &'a [u8]) -> Result<Self> {
+        ensure!(file.starts_with(GLB_MAGIC), "the shapes are not a GLB file");
+        let chunk = |start: usize| {
+            let header = file.get(start..start + CHUNK_HEADER)?;
+            let length = u32::from_le_bytes(header.first_chunk().copied()?);
+            let start = start + CHUNK_HEADER;
+            file.get(start..start.checked_add(usize::try_from(length).ok()?)?)
+        };
+        let text = chunk(GLB_HEADER).context("the shapes end too early")?;
+        let data = chunk(GLB_HEADER + CHUNK_HEADER + text.len()).unwrap_or_default();
+        Ok(Self {
+            gltf: serde_json::from_slice(text)?,
+            data,
+        })
+    }
+
+    fn elements(
+        &self,
+        accessor: usize,
+        component: u32,
+        size: usize,
+    ) -> Result<impl Iterator<Item = &'a [u8]> + use<'a>> {
+        let accessor = self
+            .gltf
+            .accessors
+            .get(accessor)
+            .context("the shapes lack a list")?;
+        ensure!(
+            accessor.component == component,
+            "the shapes have numbers of an unknown type"
+        );
+        let view = self
+            .gltf
+            .buffer_views
+            .get(accessor.view)
+            .context("the shapes lack data")?;
+        let data = self
+            .data
+            .get(view.offset..view.offset + view.length)
+            .and_then(|data| data.get(accessor.offset..))
+            .context("the shapes end too early")?;
+        let stride = view.stride.unwrap_or(size).max(1);
+        let elements = data.chunks(stride).filter_map(move |data| data.get(..size));
+        ensure!(
+            elements.clone().count() >= accessor.count,
+            "the shapes end too early"
+        );
+        Ok(elements.take(accessor.count))
+    }
+
+    fn vectors(&self, accessor: usize) -> Result<Vec<Vector>> {
+        let elements = self.elements(accessor, FLOAT, 12)?;
+        Ok(elements
+            .map(|bytes| {
+                let mut numbers = bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|number| f32::from_le_bytes(*number));
+                std::array::from_fn(|_| numbers.next().unwrap_or_default())
+            })
+            .collect())
+    }
+
+    fn indices(&self, accessor: usize) -> Result<Vec<u32>> {
+        let kind = self.gltf.accessors.get(accessor);
+        match kind.map(|accessor| accessor.component) {
+            Some(UNSIGNED_INT) => Ok(self
+                .elements(accessor, UNSIGNED_INT, 4)?
+                .filter_map(|bytes| Some(u32::from_le_bytes(*bytes.first_chunk()?)))
+                .collect()),
+            Some(UNSIGNED_SHORT) => Ok(self
+                .elements(accessor, UNSIGNED_SHORT, 2)?
+                .filter_map(|bytes| Some(u16::from_le_bytes(*bytes.first_chunk()?).into()))
+                .collect()),
+            _ => bail!("the shapes have corners of an unknown type"),
+        }
+    }
+}
+
+impl Part {
+    /// Reads the text about the design and the GLB file that follows it, as
+    /// the SolidCraft adapter describes.
+    pub fn read(scene: &[u8]) -> Result<Self> {
+        let (length, rest) = scene
+            .split_first_chunk()
+            .context("the engine sent no design")?;
+        let (text, shapes) = rest
+            .split_at_checked(usize::try_from(u32::from_le_bytes(*length))?)
+            .context("the engine sent only a part of the design")?;
+        let mut part = Self::default();
+        part.read_sketches(serde_json::from_slice(text)?);
+        if !shapes.is_empty() {
+            let glb = Glb::read(shapes)?;
+            let root = glb.gltf.scenes.first();
+            for node in root.map(|scene| scene.nodes.as_slice()).unwrap_or_default() {
+                // The root only turns the part and its units to those of the
+                // format. Zee draws what is inside, in millimetres and with
+                // the Z axis up.
+                let node = glb
+                    .gltf
+                    .nodes
+                    .get(*node)
+                    .context("the shapes lack a node")?;
+                for child in &node.children {
+                    part.read_node(&glb, *child, Placement::NONE, 0)?;
+                }
+            }
+        }
+        Ok(part)
+    }
+
+    fn read_sketches(&mut self, design: Design) {
+        for sketch in design.sketches {
+            let is_active = design.active_sketch == Some(sketch.id);
+            let Some(plane) = sketch.world_plane.filter(|_| sketch.visible || is_active) else {
+                continue;
+            };
+            let mut segments = Vec::new();
+            for curve in &sketch.curves {
+                let points = curve.points();
+                segments.extend(points.windows(2).map(|ends| Segment {
+                    start: plane.point_at(ends[0]),
+                    end: plane.point_at(ends[1]),
+                }));
+            }
+            let sketch = Sketch {
+                id: sketch.id,
+                name: sketch.name,
+                plane,
+                segments,
+            };
+            if is_active {
+                self.active_sketch = Some(sketch);
+            } else {
+                self.sketches.push(sketch);
+            }
+        }
+    }
+
+    fn read_node(&mut self, glb: &Glb, node: usize, outer: Placement, depth: usize) -> Result<()> {
+        ensure!(
+            depth <= glb.gltf.nodes.len(),
+            "the shapes contain themselves"
+        );
+        let node = glb.gltf.nodes.get(node).context("the shapes lack a node")?;
+        let placement = Placement::of(node).within(&outer);
+        if let Some(mesh) = node.mesh {
+            let mesh = glb
+                .gltf
+                .meshes
+                .get(mesh)
+                .context("the shapes lack a body")?;
+            for primitive in &mesh.primitives {
+                let name = node.name.clone().unwrap_or_default();
+                self.read_body(glb, primitive, name, placement)?;
+            }
+        }
+        for child in &node.children {
+            self.read_node(glb, *child, placement, depth + 1)?;
+        }
+        Ok(())
+    }
+
+    fn read_body(
+        &mut self,
+        glb: &Glb,
+        primitive: &Primitive,
+        name: SharedString,
+        placement: Placement,
+    ) -> Result<()> {
+        let positions = glb.vectors(primitive.attributes.position)?;
+        let normals = glb.vectors(primitive.attributes.normal)?;
+        ensure!(
+            positions.len() == normals.len(),
+            "a body has corners without a direction"
+        );
+        let first = u32::try_from(self.vertices.len())?;
+        let count = u32::try_from(positions.len())?;
+        let vertices = positions.into_iter().zip(normals);
+        self.vertices
+            .extend(vertices.map(|(position, normal)| Vertex {
+                position: placement.point(position),
+                normal: normalized(placement.direction(normal)),
+            }));
+        let corners = glb.indices(primitive.indices)?;
+        ensure!(
+            corners.iter().all(|corner| *corner < count),
+            "a body has a triangle without a corner"
+        );
+        let (triangles, _) = corners.as_chunks::<3>();
+
+        let body = self.bodies.len();
+        let start = self.indices.len();
+        for face in faces_of(triangles, count as usize) {
+            let face_start = self.indices.len();
+            let mut sides: HashMap<(u32, u32), usize> = HashMap::new();
+            for triangle in &face {
+                for (one, other) in sides_of(triangle) {
+                    *sides.entry((one.min(other), one.max(other))).or_default() += 1;
+                }
+                self.indices
+                    .extend(triangle.iter().map(|corner| first + corner));
+            }
+            // A side of one triangle only is where the face ends.
+            let position = |corner: u32| {
+                let vertex = self.vertices.get((first + corner) as usize);
+                vertex.map(|vertex| vertex.position)
+            };
+            let mut ends: Vec<_> = sides
+                .into_iter()
+                .filter(|(_, count)| *count == 1)
+                .map(|(side, _)| side)
+                .collect();
+            ends.sort_unstable();
+            self.edges
+                .extend(ends.into_iter().filter_map(|(start, end)| {
+                    Some(Segment {
+                        start: position(start)?,
+                        end: position(end)?,
+                    })
+                }));
+            self.faces.push(Face {
+                body,
+                indices: face_start..self.indices.len(),
+            });
+        }
+        let material = primitive
+            .material
+            .and_then(|material| glb.gltf.materials.get(material));
+        let color = material
+            .and_then(|material| material.surface.as_ref()?.color)
+            .unwrap_or([0.5, 0.5, 0.5, 1.]);
+        let [red, green, blue, alpha] = color;
+        self.bodies.push(Body {
+            name,
+            color: [screen(red), screen(green), screen(blue), alpha],
+            indices: start..self.indices.len(),
+        });
+        Ok(())
+    }
+
+    pub fn extent(&self) -> Option<Extent> {
+        let sketches = self.sketches.iter().chain(&self.active_sketch);
+        let segments = sketches.flat_map(|sketch| &sketch.segments);
+        let ends = segments.flat_map(|segment| [segment.start, segment.end]);
+        let corners = self.vertices.iter().map(|vertex| vertex.position);
+        Extent::around(corners.chain(ends))
+    }
+
+    /// The nearest face on a line, and where the line meets it.
+    pub fn face_at(&self, ray: Ray) -> Option<(usize, Vector)> {
+        let mut nearest: Option<(usize, f32)> = None;
+        for (index, face) in self.faces.iter().enumerate() {
+            let corners = self.indices.get(face.indices.clone()).unwrap_or_default();
+            for triangle in corners.as_chunks::<3>().0 {
+                let corners = triangle.map(|corner| self.vertices.get(corner as usize));
+                let [Some(one), Some(two), Some(three)] = corners else {
+                    continue;
+                };
+                let hit = distance_to(ray, [one.position, two.position, three.position]);
+                if let Some(distance) = hit
+                    && nearest.is_none_or(|(_, nearest)| distance < nearest)
+                {
+                    nearest = Some((index, distance));
+                }
+            }
+        }
+        nearest.map(|(face, distance)| (face, ray.at(distance)))
+    }
+}
+
+impl Curve {
+    /// Points along the curve, as straight pieces. Kinds that Zee does not
+    /// know yet are left out.
+    fn points(&self) -> Vec<[f32; 2]> {
+        match (self.kind.as_str(), self.start_at, self.end_at) {
+            ("line", Some(start), Some(end)) => vec![start, end],
+            ("circle", _, _) => self.arc(0., std::f32::consts::TAU),
+            ("arc", Some(start), Some(end)) => {
+                let Some(center) = self.center_at else {
+                    return Vec::new();
+                };
+                let angle = |[x, y]: [f32; 2]| (y - center[1]).atan2(x - center[0]);
+                let start = angle(start);
+                let sweep = (angle(end) - start).rem_euclid(std::f32::consts::TAU);
+                self.arc(start, sweep)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn arc(&self, start: f32, sweep: f32) -> Vec<[f32; 2]> {
+        let (Some([x, y]), Some(radius)) = (self.center_at, self.radius) else {
+            return Vec::new();
+        };
+        (0..=CIRCLE_STEPS)
+            .map(|step| {
+                let angle = start + sweep * step as f32 / CIRCLE_STEPS as f32;
+                [x + radius * angle.cos(), y + radius * angle.sin()]
+            })
+            .collect()
+    }
+}
+
+fn sides_of([one, two, three]: &[u32; 3]) -> [(u32, u32); 3] {
+    [(*one, *two), (*two, *three), (*three, *one)]
+}
+
+/// The engine gives each face corners of its own, so triangles that share
+/// corners belong to the same face.
+fn faces_of(triangles: &[[u32; 3]], corner_count: usize) -> Vec<Vec<[u32; 3]>> {
+    let mut parents: Vec<usize> = (0..corner_count).collect();
+    fn root(parents: &mut [usize], mut corner: usize) -> usize {
+        while parents[corner] != corner {
+            parents[corner] = parents[parents[corner]];
+            corner = parents[corner];
+        }
+        corner
+    }
+    for [one, two, three] in triangles {
+        let first = root(&mut parents, *one as usize);
+        for corner in [two, three] {
+            let other = root(&mut parents, *corner as usize);
+            parents[other] = first;
+        }
+    }
+    let mut faces: Vec<Vec<[u32; 3]>> = Vec::new();
+    let mut known: HashMap<usize, usize> = HashMap::new();
+    for triangle in triangles {
+        let face = *known
+            .entry(root(&mut parents, triangle[0] as usize))
+            .or_insert_with(|| {
+                faces.push(Vec::new());
+                faces.len() - 1
+            });
+        faces[face].push(*triangle);
+    }
+    faces
+}
+
+/// How far along a line it meets a triangle, seen from either side.
+fn distance_to(ray: Ray, [one, two, three]: [Vector; 3]) -> Option<f32> {
+    let (first, second) = (subtract(two, one), subtract(three, one));
+    let across = cross(ray.direction, second);
+    let area = dot(first, across);
+    if area.abs() < 1e-9 {
+        return None;
+    }
+    let from = subtract(ray.origin, one);
+    let u = dot(from, across) / area;
+    let around = cross(from, first);
+    let v = dot(ray.direction, around) / area;
+    if u < 0. || v < 0. || u + v > 1. {
+        return None;
+    }
+    Some(dot(second, around) / area)
+}
+
+/// The format has linear colors, the screen does not.
+fn screen(color: f32) -> f32 {
+    if color <= 0.003_130_8 {
+        color * 12.92
+    } else {
+        1.055 * color.powf(1. / 2.4) - 0.055
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Two square faces at a right angle, as the engine sends them.
+    pub fn scene(design: Value) -> Vec<u8> {
+        let corners: [[f32; 6]; 8] = [
+            [0., 0., 10., 0., 0., 1.],
+            [20., 0., 10., 0., 0., 1.],
+            [20., 20., 10., 0., 0., 1.],
+            [0., 20., 10., 0., 0., 1.],
+            [0., 0., 0., 0., -1., 0.],
+            [20., 0., 0., 0., -1., 0.],
+            [20., 0., 10., 0., -1., 0.],
+            [0., 0., 10., 0., -1., 0.],
+        ];
+        let indices: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+        let mut data: Vec<u8> = corners
+            .iter()
+            .flat_map(|corner| corner[..3].iter().chain(&corner[3..]))
+            .flat_map(|number| number.to_le_bytes())
+            .collect();
+        let vertices = data.len();
+        data.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+        let gltf = json!({
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "children": [1], "scale": [0.001, 0.001, 0.001] },
+                { "mesh": 0, "name": "Body1", "translation": [0, 0, 5] },
+            ],
+            "meshes": [{ "primitives": [
+                { "attributes": { "POSITION": 0, "NORMAL": 1 }, "indices": 2, "material": 0 },
+            ] }],
+            "materials": [
+                { "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.0, 0.0, 1.0] } },
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 8 },
+                { "bufferView": 0, "byteOffset": 12, "componentType": 5126, "count": 8 },
+                { "bufferView": 1, "componentType": 5125, "count": 12 },
+            ],
+            "bufferViews": [
+                { "byteOffset": 0, "byteLength": vertices, "byteStride": 24 },
+                { "byteOffset": vertices, "byteLength": data.len() - vertices },
+            ],
+        });
+        let mut text = gltf.to_string().into_bytes();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let length = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap().to_le_bytes();
+        let design = design.to_string().into_bytes();
+        let mut scene = length(&design).to_vec();
+        scene.extend(design);
+        scene.extend(b"glTF\x02\0\0\0\0\0\0\0");
+        scene.extend(length(&text));
+        scene.extend(b"JSON");
+        scene.extend(text);
+        scene.extend(length(&data));
+        scene.extend(b"BIN\0");
+        scene.extend(data);
+        scene
+    }
+
+    #[test]
+    fn test_reads_faces_edges_and_colors() {
+        let part = Part::read(&scene(json!({ "active_sketch": null }))).unwrap();
+        assert_eq!(part.faces.len(), 2);
+        assert_eq!(part.edges.len(), 8);
+        assert_eq!(part.bodies.len(), 1);
+        assert_eq!(part.bodies[0].name, "Body1");
+        let color = part.bodies[0].color.map(|side| (side * 255.).round());
+        assert_eq!(color, [255., 0., 0., 255.]);
+        assert_eq!(
+            part.extent(),
+            Some(Extent {
+                min: [0., 0., 5.],
+                max: [20., 20., 15.],
+            })
+        );
+        let down = Ray {
+            origin: [3., 4., 0.],
+            direction: [0., 0., -1.],
+        };
+        assert_eq!(part.face_at(down), Some((0, [3., 4., 15.])));
+        let beside = Ray {
+            origin: [30., 4., 0.],
+            ..down
+        };
+        assert_eq!(part.face_at(beside), None);
+    }
+
+    #[test]
+    fn test_reads_the_sketches_that_show() {
+        let plane = json!({ "origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0] });
+        let sketch = |id: u64, visible: bool, curves: Value| {
+            json!({
+                "id": id, "name": "Sketch", "visible": visible,
+                "world_plane": plane, "curves": curves,
+            })
+        };
+        let line = json!({ "type": "line", "start_at": [1, 2], "end_at": [3, 4] });
+        let half = json!({
+            "type": "arc", "center_at": [0, 0], "radius": 2,
+            "start_at": [2, 0], "end_at": [-2, 0],
+        });
+        let design = json!({ "active_sketch": 3, "sketches": [
+            sketch(1, false, json!([line])),
+            sketch(2, true, json!([line, { "type": "spline" }])),
+            sketch(3, false, json!([half])),
+        ] });
+        let part = Part::read(&scene(design)).unwrap();
+        assert_eq!(part.sketches.len(), 1);
+        assert_eq!(
+            part.sketches[0].segments,
+            [Segment {
+                start: [1., 2., 5.],
+                end: [3., 4., 5.],
+            }]
+        );
+        let half = part.active_sketch.unwrap().segments;
+        let top = half[CIRCLE_STEPS / 2].start;
+        assert!((top[1] - 2.).abs() < 1e-3, "{top:?}");
+    }
+
+    #[test]
+    fn test_refuses_shapes_that_end_early() {
+        let whole = scene(json!({ "active_sketch": null }));
+        assert!(Part::read(&[]).is_err());
+        for end in [2, 10, whole.len() - 200, whole.len() - 1] {
+            assert!(Part::read(&whole[..end]).is_err(), "{end}");
+        }
+    }
+}

@@ -134,6 +134,7 @@ members = [
     "crates/managed_resources",
     "crates/markdown",
     "crates/markdown_preview",
+    "crates/mechanical_workbench",
     "crates/menu",
     "crates/mermaid_render",
     "crates/migrator",
@@ -400,6 +401,7 @@ lsp_locations = { path = "crates/lsp_locations" }
 managed_resources = { path = "crates/managed_resources" }
 markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
+mechanical_workbench = { path = "crates/mechanical_workbench" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
 migrator = { path = "crates/migrator" }
@@ -968,6 +970,7 @@ minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
 # Drawings of large boards hold millions of shapes
 electrical_workbench = { opt-level = 3 }
+mechanical_workbench = { opt-level = 3 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }

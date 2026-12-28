@@ -4226,9 +4226,7 @@ impl Workspace {
             for (pane, item) in dirty_items {
                 if save_intent == SaveIntent::Close
                     || (save_intent != SaveIntent::Skip
-                        && pane.read_with(cx, |pane, _| {
-                            pane.workbench_kind() == WorkbenchKind::ElectricalCad
-                        }))
+                        && pane.read_with(cx, |pane, _| pane.workbench_kind().is_engineering()))
                 {
                     workspace.update_in(cx, |workspace, window, cx| {
                         let active = workspace
@@ -5997,24 +5995,23 @@ impl Workspace {
             WorkbenchKind::Picker => {
                 Task::ready(Err(anyhow!("Choose a workbench before opening files.")))
             }
-            WorkbenchKind::ElectricalCad => {
+            WorkbenchKind::ElectricalCad | WorkbenchKind::MechanicalCad => {
                 let project = self.project.read(cx);
                 let Some(abs_path) = project
                     .absolute_path(&path, cx)
                     .filter(|_| project.is_local())
                 else {
-                    return Task::ready(Err(anyhow!(
-                        "Electrical CAD requires a local KiCad file."
-                    )));
+                    return Task::ready(Err(anyhow!("{} requires a local file.", kind.title())));
                 };
                 if !kind.accepts_extension(
                     abs_path
                         .extension()
                         .and_then(|extension| extension.to_str()),
                 ) {
-                    return Task::ready(Err(anyhow!(
-                        "Electrical CAD opens .kicad_sch and .kicad_pcb documents."
-                    )));
+                    return Task::ready(Err(anyhow!(match kind {
+                        WorkbenchKind::MechanicalCad => "Mechanical CAD opens .sc documents.",
+                        _ => "Electrical CAD opens .kicad_sch and .kicad_pcb documents.",
+                    })));
                 }
                 let project = self.project.clone();
                 let Some(workbench) = registered_workbench(kind, cx) else {

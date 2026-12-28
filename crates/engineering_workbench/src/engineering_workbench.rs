@@ -3,6 +3,9 @@
 //! same for every engine. Nothing here names an engine or a discipline.
 
 mod design;
+mod field_editor;
+#[cfg(target_os = "macos")]
+pub mod native_canvas;
 mod persistence;
 mod toolbar;
 mod workbench_view;
@@ -19,6 +22,7 @@ use workspace::{
 };
 
 pub use design::{Design, DesignEvent, Discipline};
+pub use field_editor::{FieldEditor, editable_value};
 pub use toolbar::{MenuChoice, Tool, ToolButton};
 pub use workbench_view::{
     Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo, WorkbenchCanvas,

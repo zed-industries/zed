@@ -10,7 +10,7 @@ With rustup, CMake, and the Xcode Command Line Tools installed, run from the rep
 script/zee run spec/examples/programming-project
 ```
 
-This builds Zee, builds the pinned Kelvin engine if it is missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
+This builds Zee, builds the pinned Kelvin and downloads the pinned SolidCraft if they are missing, and starts Zee with its own profile in `target/zee-profile`, so an installed Zed keeps its settings. `script/zee build` only builds.
 
 Always build through this script. Cargo rebuilds the dependencies whenever build settings change, and the script keeps them fixed:
 
@@ -23,18 +23,22 @@ Measured on an M1 with 16 GB of memory:
 | Build | Time |
 |---|---|
 | Full build of Zee | about 8 minutes |
-| Zee after an edit to `workspace`, plus two new crates | 107 seconds |
+| Zee after an edit to `workspace`, plus two new crates | 107 to 185 seconds |
 
 `target` grows past 50 GB with tests included.
 
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_engine -p electrical_workbench
+script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
-The first command includes tests that run the real Kelvin. Without `ZEE_KELVIN`, which the script sets, those tests are skipped.
+The first command includes tests that run the real Kelvin and the real SolidCraft. Without `ZEE_KELVIN` and `ZEE_SOLIDCRAFT`, which the script sets, those tests are skipped.
+
+## Add a workbench
+
+`engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example.
 
 ## Kelvin
 
@@ -47,6 +51,10 @@ git add --all && git diff --cached --binary > /path/to/zee/tooling/kelvin/patche
 ```
 
 Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checkout with and without the patch.
+
+## SolidCraft
+
+Mechanical CAD runs the official release of [SolidCraft](https://github.com/tangency-labs/solidcraft) without a patch. `tooling/solidcraft/fetch` downloads the pinned version and checks its hash. To use another one, set `ZEE_SOLIDCRAFT` to its path. Without its own window SolidCraft keeps no recovery copies, so unsaved work is lost when its process ends unexpectedly.
 
 ## Drive the interface from a script
 

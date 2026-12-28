@@ -1089,7 +1089,7 @@ impl Pane {
             }
         } else {
             for (index, item) in self.items.iter().enumerate() {
-                let matches = if self.workbench == Some(WorkbenchKind::ElectricalCad) {
+                let matches = if self.workbench.is_some_and(WorkbenchKind::is_engineering) {
                     item.project_path(cx).as_ref() == Some(&project_path)
                 } else {
                     item.buffer_kind(cx) == ItemBufferKind::Singleton
@@ -4397,7 +4397,11 @@ fn default_render_tab_bar_buttons(
                 .with_handle(pane.new_item_context_menu_handle.clone())
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
-                        if workbench == Some(WorkbenchKind::ElectricalCad) {
+                        if let Some(kind) = workbench.filter(|kind| kind.is_engineering()) {
+                            let open_file = match kind {
+                                WorkbenchKind::MechanicalCad => "Open Part File",
+                                _ => "Open KiCad File",
+                            };
                             let new_document = new_document
                                 .as_ref()
                                 .map(|(label, action)| (*label, action.boxed_clone()));
@@ -4405,10 +4409,7 @@ fn default_render_tab_bar_buttons(
                                 .when_some(new_document, |menu, (label, action)| {
                                     menu.action(label, action)
                                 })
-                                .action(
-                                    "Open KiCad File",
-                                    ToggleFileFinder::default().boxed_clone(),
-                                );
+                                .action(open_file, ToggleFileFinder::default().boxed_clone());
                         }
                         menu.action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())

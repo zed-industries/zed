@@ -719,6 +719,7 @@ fn main() {
         editor::init(cx);
         image_viewer::init(cx);
         electrical_workbench::init(cx);
+        mechanical_workbench::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);
 

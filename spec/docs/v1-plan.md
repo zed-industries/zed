@@ -17,7 +17,7 @@ Tests on Kelvin 0.2.7 (small demo board, headless): open 30–50 ms, list 464 it
 - **Zee draws from Kelvin's item data**, not from its PNG renderer. PNGs are used only as references in tests.
 - **The canvas is a Metal view, on macOS only.** GPUI's own drawing calls rebuild every shape on every frame, which took 228 ms for a common board (KiCad's `video` demo) at 3440×1440. With the shapes kept on the graphics card, the same frame took 8 ms. Other platforms need their own renderer, after v1.
 - **The canvas uses KiCad's layer colours.** Controls and panels use the zee theme.
-- **Generic parts stay separate from Kelvin-specific parts**, so SolidCraft can be added later (requirements ENG-01 to ENG-08). No speculative SolidCraft code in v1.
+- **Generic parts stay separate from Kelvin-specific parts**, so that SolidCraft uses the same frame (requirements ENG-01 to ENG-09).
 
 ### New crates
 | Crate | Contents |
@@ -60,13 +60,16 @@ Offering the patch upstream is public, so it waits for the project owner's go-ah
 **3. Edit.** Create a new design, and open it ready to edit. Move, rotate, delete, change values, undo, redo, save, save unfinished, recovery, external-change warning. Remove the old KiCad/Python code.
 *Done when:* a new design can be created, edited and saved, saved files open in KiCad with only the intended changes, and edits survive a killed engine up to the last recovery copy. **Small working version: ask, then push.**
 
+**3b. Second engine.** Move the parts that every engine shares into `engineering_workbench`, and add a small Mechanical CAD workbench on SolidCraft: sketch a rectangle, extrude it, change it from the history, and play the history (the first part of FLOW-06). It comes before milestone 4 to prove the shared frame with a second tool.
+*Done when:* that part can be built, changed, played and saved in zee, and Electrical CAD still works as before.
+
 **4. Author.** Place symbols and footprints from the libraries that the project already uses, draw wires, labels, command search, ERC and DRC with click-to-find.
 *Done when:* a small schematic can be drawn from scratch, passes ERC, and its parts reach the board.
 
 **5. Agent.** Agents use the same live session through zee; their edits appear immediately, are marked as theirs in history, and can be undone.
 *Done when:* an agent changes an open design while the user watches, and one undo reverses it. **v1 complete.**
 
-After v1: adding KiCad libraries and importing parts from catalogues (Kelvin has commands for both), routing, 3D, library editors, Gerbers, simulation, then SolidCraft. v1 is macOS only.
+After v1: adding KiCad libraries and importing parts from catalogues (Kelvin has commands for both), routing, 3D, library editors, Gerbers, simulation, and the rest of SolidCraft. v1 is macOS only.
 
 ## Risks
 - **Drawing accuracy and speed** (text, pad shapes, filled copper) is the largest piece of work. If the large-board test fails, stop and revisit the canvas approach before continuing milestone 2.

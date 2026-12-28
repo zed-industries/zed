@@ -19,6 +19,11 @@ use serde_json::{Value, json};
 use ui::{ContextMenu, prelude::*};
 use workspace::WorkbenchKind;
 
+#[cfg(target_os = "macos")]
+use crate::canvas_renderer::{DrawingRenderer, Frame};
+#[cfg(target_os = "macos")]
+use engineering_workbench::native_canvas::NativeCanvas;
+
 use crate::{
     drawing::{Drawing, Layer},
     inspector::{Inspector, InspectorEvent, ItemProperties},
@@ -83,7 +88,7 @@ pub struct DesignCanvas {
     board_grid: f32,
     selection_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     #[cfg(target_os = "macos")]
-    canvas: Option<Result<crate::canvas::Canvas, SharedString>>,
+    canvas: NativeCanvas<DrawingRenderer>,
     _find_items: Task<()>,
     _load_selection: Task<()>,
     _inspector_events: Option<Subscription>,
@@ -471,24 +476,7 @@ impl DesignCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<gpui::NativeView, SharedString> {
-        use crate::canvas::Canvas;
-
-        // A native view cannot follow its tab into another window.
-        if let Some(Ok(canvas)) = &self.canvas
-            && canvas.window() != window.window_handle()
-        {
-            self.canvas = None;
-        }
-        self.canvas
-            .get_or_insert_with(|| {
-                Canvas::new(window, cx).map_err(|error| {
-                    log::error!("could not create a canvas: {error:#}");
-                    format!("{error:#}").into()
-                })
-            })
-            .as_ref()
-            .map(|canvas| canvas.view())
-            .map_err(Clone::clone)
+        self.canvas.view(window, cx)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -517,32 +505,15 @@ impl DesignCanvas {
             .viewport
             .get_or_insert_with(|| Viewport::fitting(extent, bounds.size));
         #[cfg(target_os = "macos")]
-        if let Some(Ok(canvas)) = &mut self.canvas {
-            let shown = canvas.show(crate::canvas::Frame {
+        {
+            let frame = Frame {
                 drawing,
                 highlight: self.highlight.clone(),
                 highlight_offset: self.highlight_offset,
                 hidden_layers: self.hidden_layers.clone(),
                 viewport,
-                size: bounds.size,
-                scale_factor: window.scale_factor(),
-            });
-            match shown {
-                Ok(true) => {}
-                Ok(false) => {
-                    let this = cx.weak_entity();
-                    window.on_next_frame(move |_, cx| {
-                        if let Err(error) = this.update(cx, |_, cx| cx.notify()) {
-                            log::debug!("the design closed before its next frame: {error}");
-                        }
-                    });
-                }
-                Err(error) => {
-                    log::error!("{error:#}");
-                    self.canvas = Some(Err(format!("{error:#}").into()));
-                    cx.notify();
-                }
-            }
+            };
+            self.canvas.show(frame, bounds.size, window, cx);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (viewport, window, cx);
@@ -656,7 +627,7 @@ impl WorkbenchCanvas for DesignCanvas {
             board_grid: 0.25,
             selection_menu: None,
             #[cfg(target_os = "macos")]
-            canvas: None,
+            canvas: NativeCanvas::default(),
             _find_items: Task::ready(()),
             _load_selection: Task::ready(()),
             _inspector_events: None,

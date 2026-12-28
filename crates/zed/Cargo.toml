@@ -160,6 +160,7 @@ lsp_locations.workspace = true
 managed_resources.workspace = true
 markdown.workspace = true
 markdown_preview.workspace = true
+mechanical_workbench.workspace = true
 menu.workspace = true
 migrator.workspace = true
 mimalloc = { version = "0.1", optional = true }

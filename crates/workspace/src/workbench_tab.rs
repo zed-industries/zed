@@ -5,7 +5,6 @@ use util::rel_path::RelPath;
 
 const UNAVAILABLE_WORKBENCHES: &[&str] = &[
     "Embedded Development",
-    "Mechanical CAD",
     "Architecture and BIM",
     "Electronics Simulation",
     "Fluid Dynamics (CFD)",
@@ -23,6 +22,7 @@ pub enum WorkbenchKind {
     #[default]
     Programming,
     ElectricalCad,
+    MechanicalCad,
     Picker,
 }
 
@@ -31,6 +31,7 @@ impl WorkbenchKind {
         match self {
             Self::Programming => "Programming",
             Self::ElectricalCad => "Electrical CAD",
+            Self::MechanicalCad => "Mechanical CAD",
             Self::Picker => "New Tab",
         }
     }
@@ -39,6 +40,7 @@ impl WorkbenchKind {
         match self {
             Self::Programming => "programming",
             Self::ElectricalCad => "electrical-cad",
+            Self::MechanicalCad => "mechanical-cad",
             Self::Picker => "picker",
         }
     }
@@ -47,6 +49,7 @@ impl WorkbenchKind {
         match key {
             "programming" => Self::Programming,
             "electrical-cad" => Self::ElectricalCad,
+            "mechanical-cad" => Self::MechanicalCad,
             _ => Self::Picker,
         }
     }
@@ -63,8 +66,16 @@ impl WorkbenchKind {
                 extension.eq_ignore_ascii_case("kicad_sch")
                     || extension.eq_ignore_ascii_case("kicad_pcb")
             }),
+            Self::MechanicalCad => {
+                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("sc"))
+            }
             Self::Picker => false,
         }
+    }
+
+    /// Whether an engineering engine opens the files, instead of an editor.
+    pub(crate) fn is_engineering(self) -> bool {
+        matches!(self, Self::ElectricalCad | Self::MechanicalCad)
     }
 }
 
@@ -179,24 +190,24 @@ pub(crate) fn render_empty(
 ) -> AnyElement {
     let new_document =
         crate::registered_workbench(kind, cx).and_then(|workbench| workbench.new_document);
-    let body = match kind {
-        WorkbenchKind::Picker => v_flex()
-            .gap_4()
-            .child(Headline::new("Open a Workbench"))
-            .child(Label::new("Choose an environment for this tab.").color(Color::Muted))
-            .child(
-                h_flex().gap_2().children(
-                    [WorkbenchKind::Programming, WorkbenchKind::ElectricalCad]
+    let body =
+        match kind {
+            WorkbenchKind::Picker => v_flex()
+                .gap_4()
+                .child(Headline::new("Open a Workbench"))
+                .child(Label::new("Choose an environment for this tab.").color(Color::Muted))
+                .child(
+                    h_flex().gap_2().children(
+                        [
+                            (WorkbenchKind::Programming, "open-programming-workbench"),
+                            (WorkbenchKind::ElectricalCad, "open-electrical-workbench"),
+                            (WorkbenchKind::MechanicalCad, "open-mechanical-workbench"),
+                        ]
                         .into_iter()
                         .enumerate()
-                        .map(|(index, kind)| {
+                        .map(|(index, (kind, id))| {
                             let workspace = workspace.clone();
                             let pane = pane.clone();
-                            let id = match kind {
-                                WorkbenchKind::Programming => "open-programming-workbench",
-                                WorkbenchKind::ElectricalCad => "open-electrical-workbench",
-                                WorkbenchKind::Picker => unreachable!(),
-                            };
                             div().debug_selector(move || id.into()).child(
                                 Button::new(id, kind.title())
                                     .tab_index(index as isize)
@@ -212,76 +223,80 @@ pub(crate) fn render_empty(
                                     }),
                             )
                         }),
-                ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(Label::new("Not Available in This Build"))
-                    .children(
-                        UNAVAILABLE_WORKBENCHES.iter().map(|name| {
-                            Label::new(*name).size(LabelSize::Small).color(Color::Muted)
-                        }),
                     ),
-            ),
-        WorkbenchKind::Programming | WorkbenchKind::ElectricalCad => v_flex()
-            .gap_4()
-            .child(Headline::new(kind.title()))
-            .child(
-                Label::new(if kind == WorkbenchKind::Programming {
-                    "Open a project file or start an untitled file."
-                } else {
-                    "Open a KiCad schematic or board, or start a new design."
-                })
-                .color(Color::Muted),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("workbench-open-file", "Open File…")
-                            .tab_index(0isize)
-                            .style(ButtonStyle::Outlined)
-                            .on_click({
-                                let pane = pane.clone();
-                                move |_, window, cx| {
-                                    if let Some(pane) = pane.upgrade() {
-                                        window.focus(&pane.focus_handle(cx), cx);
-                                        window.dispatch_action(
-                                            Box::new(ToggleFileFinder::default()),
-                                            cx,
-                                        );
-                                    }
-                                }
-                            }),
-                    )
-                    .when_some(new_document, |row, (label, action)| {
-                        let pane = pane.clone();
-                        row.child(
-                            Button::new("workbench-new-document", label)
-                                .tab_index(1isize)
-                                .on_click(move |_, window, cx| {
-                                    if let Some(pane) = pane.upgrade() {
-                                        window.focus(&pane.focus_handle(cx), cx);
-                                        window.dispatch_action(action(), cx);
-                                    }
-                                }),
-                        )
+                )
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(Label::new("Not Available in This Build"))
+                        .children(UNAVAILABLE_WORKBENCHES.iter().map(|name| {
+                            Label::new(*name).size(LabelSize::Small).color(Color::Muted)
+                        })),
+                ),
+            WorkbenchKind::Programming
+            | WorkbenchKind::ElectricalCad
+            | WorkbenchKind::MechanicalCad => v_flex()
+                .gap_4()
+                .child(Headline::new(kind.title()))
+                .child(
+                    Label::new(match kind {
+                        WorkbenchKind::ElectricalCad => {
+                            "Open a KiCad schematic or board, or start a new design."
+                        }
+                        WorkbenchKind::MechanicalCad => {
+                            "Open a SolidCraft part, or start a new design."
+                        }
+                        _ => "Open a project file or start an untitled file.",
                     })
-                    .when(kind == WorkbenchKind::Programming, |row| {
-                        row.child(
-                            Button::new("workbench-new-file", "New File")
-                                .tab_index(1isize)
-                                .on_click(move |_, window, cx| {
-                                    if let Some(pane) = pane.upgrade() {
-                                        window.focus(&pane.focus_handle(cx), cx);
-                                        window.dispatch_action(Box::new(NewFile), cx);
+                    .color(Color::Muted),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("workbench-open-file", "Open File…")
+                                .tab_index(0isize)
+                                .style(ButtonStyle::Outlined)
+                                .on_click({
+                                    let pane = pane.clone();
+                                    move |_, window, cx| {
+                                        if let Some(pane) = pane.upgrade() {
+                                            window.focus(&pane.focus_handle(cx), cx);
+                                            window.dispatch_action(
+                                                Box::new(ToggleFileFinder::default()),
+                                                cx,
+                                            );
+                                        }
                                     }
                                 }),
                         )
-                    }),
-            ),
-    };
+                        .when_some(new_document, |row, (label, action)| {
+                            let pane = pane.clone();
+                            row.child(
+                                Button::new("workbench-new-document", label)
+                                    .tab_index(1isize)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(pane) = pane.upgrade() {
+                                            window.focus(&pane.focus_handle(cx), cx);
+                                            window.dispatch_action(action(), cx);
+                                        }
+                                    }),
+                            )
+                        })
+                        .when(kind == WorkbenchKind::Programming, |row| {
+                            row.child(
+                                Button::new("workbench-new-file", "New File")
+                                    .tab_index(1isize)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(pane) = pane.upgrade() {
+                                            window.focus(&pane.focus_handle(cx), cx);
+                                            window.dispatch_action(Box::new(NewFile), cx);
+                                        }
+                                    }),
+                            )
+                        }),
+                ),
+        };
     v_flex()
         .id("workbench-empty")
         .size_full()

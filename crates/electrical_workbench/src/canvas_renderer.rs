@@ -1,28 +1,28 @@
-use std::{mem, ptr::NonNull, sync::Arc};
+use std::{collections::BTreeSet, mem, ptr::NonNull, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow};
-use objc2::{Message, rc::Retained, runtime::ProtocolObject};
+use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPixelFormat,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLStoreAction, MTLTexture,
 };
 
-use crate::drawing::{Drawing, Layer, Shape};
+use engineering_workbench::native_canvas::{
+    CanvasArea, CanvasRenderer, PIXEL_FORMAT, SAMPLE_COUNT, sampled_texture, upload,
+};
+use gpui::SharedString;
 
-pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
-/// Shapes smooth their own edges. The samples smooth the filled polygons.
-const SAMPLE_COUNT: usize = 4;
+use crate::{
+    drawing::{Drawing, Layer, Shape},
+    viewport::Viewport,
+};
 
-/// Draws a [`Drawing`] with Metal.
-///
-/// GPUI rebuilds all it draws on every frame, which takes a quarter of a second
-/// for a common board. Here the shapes stay on the graphics card, and a frame
-/// only moves the camera.
-pub struct CanvasRenderer {
+/// Draws a [`Drawing`] with Metal. Shapes smooth their own edges. The samples
+/// smooth the filled polygons.
+pub struct DrawingRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     shapes: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -40,7 +40,7 @@ struct UploadedDrawing {
 /// Matches `Camera` in `canvas.metal`.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
-pub struct Camera {
+struct Camera {
     /// The point at the top left, in millimetres.
     pub origin: [f32; 2],
     /// The size of the target, in pixels.
@@ -51,8 +51,36 @@ pub struct Camera {
     pub point_size: f32,
 }
 
-impl CanvasRenderer {
-    pub fn new() -> Result<Self> {
+#[derive(Clone)]
+pub struct Frame {
+    pub drawing: Arc<Drawing>,
+    /// Drawn over the drawing.
+    pub highlight: Option<Arc<Drawing>>,
+    /// How far the highlight is dragged, in millimetres.
+    pub highlight_offset: [f32; 2],
+    pub hidden_layers: Arc<BTreeSet<SharedString>>,
+    pub viewport: Viewport,
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        let is_same_highlight = match (&self.highlight, &other.highlight) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
+        Arc::ptr_eq(&self.drawing, &other.drawing)
+            && is_same_highlight
+            && self.highlight_offset == other.highlight_offset
+            && self.hidden_layers == other.hidden_layers
+            && self.viewport == other.viewport
+    }
+}
+
+impl CanvasRenderer for DrawingRenderer {
+    type Frame = Frame;
+
+    fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("this Mac has no Metal device")?;
         let queue = device
             .newCommandQueue()
@@ -73,14 +101,38 @@ impl CanvasRenderer {
         })
     }
 
-    pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+    fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
         &self.device
     }
 
-    /// Encodes a frame into a new command buffer, for the caller to commit.
+    fn draw(
+        &mut self,
+        frame: &Frame,
+        area: CanvasArea,
+        target: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let camera = Camera {
+            origin: frame.viewport.origin(area.size),
+            size: area.pixels(),
+            scale: frame.viewport.scale() * area.scale_factor,
+            point_size: area.scale_factor,
+        };
+        let highlight = frame.highlight.as_ref();
+        let highlight = highlight.map(|highlight| (highlight, frame.highlight_offset));
+        let mut drawings = vec![(&frame.drawing, [0.; 2])];
+        drawings.extend(highlight);
+        let is_visible = |layer: &Layer| {
+            let name = layer.name.as_ref();
+            name.is_none_or(|name| !frame.hidden_layers.contains(name))
+        };
+        self.draw_layers(&drawings, is_visible, camera, target)
+    }
+}
+
+impl DrawingRenderer {
     /// The first drawing gives the background, and the next ones cover it. Each
     /// comes with its offset in millimetres.
-    pub fn draw(
+    fn draw_layers(
         &mut self,
         drawings: &[(&Arc<Drawing>, [f32; 2])],
         is_visible: impl Fn(&Layer) -> bool,
@@ -88,7 +140,7 @@ impl CanvasRenderer {
         target: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.upload(drawings)?;
-        let samples = self.samples_for(target)?;
+        let samples = sampled_texture(&mut self.samples, &self.device, target, PIXEL_FORMAT)?;
         let (first, _) = drawings.first().context("there is nothing to draw")?;
         let commands = self
             .queue
@@ -184,63 +236,14 @@ impl CanvasRenderer {
             let uploaded = match existing {
                 Some(index) => previous.swap_remove(index),
                 None => UploadedDrawing {
-                    shapes: self.buffer(&drawing.shapes)?,
-                    corners: self.buffer(&drawing.corners)?,
+                    shapes: upload(&self.device, &drawing.shapes)?,
+                    corners: upload(&self.device, &drawing.corners)?,
                     drawing: drawing.clone(),
                 },
             };
             self.uploaded.push(uploaded);
         }
         Ok(())
-    }
-
-    fn buffer<T: Copy>(
-        &self,
-        content: &[T],
-    ) -> Result<Option<Retained<ProtocolObject<dyn MTLBuffer>>>> {
-        if content.is_empty() {
-            return Ok(None);
-        }
-        // SAFETY: Metal copies exactly the bytes of this slice.
-        let buffer = unsafe {
-            self.device.newBufferWithBytes_length_options(
-                NonNull::from(content).cast(),
-                mem::size_of_val(content),
-                MTLResourceOptions::StorageModeShared,
-            )
-        };
-        buffer
-            .context("the graphics card has no room for this drawing")
-            .map(Some)
-    }
-
-    fn samples_for(
-        &mut self,
-        target: &ProtocolObject<dyn MTLTexture>,
-    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
-        if let Some(samples) = &self.samples
-            && samples.width() == target.width()
-            && samples.height() == target.height()
-        {
-            return Ok(samples.clone());
-        }
-        let descriptor = MTLTextureDescriptor::new();
-        // SAFETY: The size is that of an existing texture.
-        unsafe {
-            descriptor.setTextureType(MTLTextureType::Type2DMultisample);
-            descriptor.setSampleCount(SAMPLE_COUNT);
-            descriptor.setWidth(target.width());
-            descriptor.setHeight(target.height());
-        }
-        descriptor.setPixelFormat(PIXEL_FORMAT);
-        descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        descriptor.setStorageMode(MTLStorageMode::Private);
-        let samples = self
-            .device
-            .newTextureWithDescriptor(&descriptor)
-            .context("the graphics card has no room for the canvas")?;
-        self.samples = Some(samples.retain());
-        Ok(samples)
     }
 }
 
@@ -275,7 +278,10 @@ fn pipeline(
 
 #[cfg(test)]
 mod tests {
-    use objc2_metal::{MTLCommandBufferStatus, MTLOrigin, MTLRegion, MTLSize};
+    use objc2_metal::{
+        MTLCommandBufferStatus, MTLOrigin, MTLRegion, MTLSize, MTLStorageMode,
+        MTLTextureDescriptor, MTLTextureUsage,
+    };
     use serde_json::json;
 
     use super::*;
@@ -303,7 +309,7 @@ mod tests {
         drawings: &[(&Arc<Drawing>, [f32; 2])],
         is_visible: impl Fn(&Layer) -> bool,
     ) -> Vec<[u8; 4]> {
-        let mut renderer = CanvasRenderer::new().unwrap();
+        let mut renderer = DrawingRenderer::new().unwrap();
         let descriptor = MTLTextureDescriptor::new();
         unsafe {
             descriptor.setWidth(SIDE);
@@ -323,7 +329,7 @@ mod tests {
             point_size: 1.,
         };
         let commands = renderer
-            .draw(drawings, is_visible, camera, &target)
+            .draw_layers(drawings, is_visible, camera, &target)
             .unwrap();
         commands.commit();
         commands.waitUntilCompleted();

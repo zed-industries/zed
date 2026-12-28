@@ -1,0 +1,1266 @@
+use std::sync::Arc;
+
+use anyhow::Result;
+use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft::SolidCraft};
+#[cfg(target_os = "macos")]
+use engineering_workbench::native_canvas::NativeCanvas;
+use engineering_workbench::{
+    Design, DesignEvent, Discipline, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    canvas_error,
+};
+use gpui::{
+    Bounds, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent,
+    Pixels, Point, Rgba, ScrollDelta, ScrollEvent, Size, Subscription, Task, actions, canvas,
+    point,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ui::prelude::*;
+use workspace::WorkbenchKind;
+
+#[cfg(target_os = "macos")]
+use crate::part_renderer::{Frame, Lines, PartRenderer};
+use crate::{
+    camera::{Camera, Extent, Plane, Vector, add},
+    part::{Part, Segment},
+    step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
+};
+
+const ZOOM_STEP: f32 = 1.25;
+/// How far a scroll has to go to zoom by a factor of e.
+const SCROLL_PER_ZOOM: f32 = 300.;
+const WHEEL_LINE: Pixels = px(20.);
+/// How far the mouse moves before a press becomes a drag, in points.
+const DRAG_THRESHOLD: f32 = 3.;
+/// The least distance of two lines of the grid, in points.
+const SMALLEST_GRID_CELL: f32 = 9.;
+const GRID_LINES: i32 = 40;
+/// The height of a new extrusion, in millimetres, until a person changes it.
+const FIRST_DISTANCE: f32 = 10.;
+/// What an empty design shows, in millimetres.
+const EMPTY_EXTENT: Extent = Extent {
+    min: [-50., -50., 0.],
+    max: [50., 50., 0.],
+};
+
+actions!(
+    mechanical_workbench,
+    [
+        /// Starts a sketch on the selected face, or else on the ground plane.
+        Sketch,
+        /// Draws rectangles in the sketch, from corner to corner.
+        Rectangle,
+        /// Ends the sketch.
+        FinishSketch,
+        /// Turns the last sketch into a solid.
+        Extrude,
+    ]
+);
+
+/// The drawing area of a part.
+pub struct PartCanvas {
+    design: Entity<Design>,
+    focus_handle: FocusHandle,
+    part: Option<Arc<Part>>,
+    /// An earlier step of the part, while its history is played.
+    playback: Option<Arc<Part>>,
+    camera: Option<Camera>,
+    /// Where the view returns when the sketch ends.
+    camera_before_sketch: Option<Camera>,
+    bounds: Bounds<Pixels>,
+    gesture: Option<Gesture>,
+    is_drawing_rectangles: bool,
+    rectangle: Option<RectangleDraft>,
+    /// Drawn already, but not yet part of what the engine sent.
+    pending_rectangle: Option<[[f32; 2]; 2]>,
+    selected_face: Option<SelectedFace>,
+    /// The sketch that was started on a face, so that its solid joins the body.
+    sketch_on_body: Option<u64>,
+    selected_step: Option<SharedString>,
+    inspector: Option<Result<Entity<StepInspector>, SharedString>>,
+    #[cfg(target_os = "macos")]
+    canvas: NativeCanvas<PartRenderer>,
+    _load_step: Task<()>,
+    _inspector_events: Option<Subscription>,
+    _design_events: Subscription,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedFace {
+    index: usize,
+    point: Vector,
+}
+
+struct Gesture {
+    start: Point<Pixels>,
+    last: Point<Pixels>,
+    button: MouseButton,
+    motion: Motion,
+    has_moved: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Motion {
+    Orbit,
+    Pan,
+}
+
+/// A rectangle between its first and its second corner, in millimetres on the
+/// plane of the sketch.
+#[derive(Clone, Copy, Debug)]
+struct RectangleDraft {
+    start: [f32; 2],
+    end: [f32; 2],
+    pointer: Point<Pixels>,
+}
+
+/// The reply to SolidCraft's `view.pick` command.
+#[derive(Deserialize)]
+struct Picked {
+    hits: Vec<Option<PickedFace>>,
+}
+
+#[derive(Deserialize)]
+struct PickedFace {
+    body: String,
+    face: usize,
+    point: [f64; 3],
+}
+
+/// The step of the grid at a zoom: 1, 2 or 5 times a power of ten.
+fn grid_step(scale: f32) -> f32 {
+    let least = SMALLEST_GRID_CELL / scale;
+    let power = 10f32.powf(least.log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|factor| factor * power)
+        .find(|step| *step >= least)
+        .unwrap_or(10. * power)
+}
+
+fn snapped(position: [f32; 2], step: f32) -> [f32; 2] {
+    position.map(|side| (side / step).round() * step)
+}
+
+/// A length as the engine should store it. Single precision ends in digits
+/// that nobody chose.
+fn millimetres(side: f32) -> f64 {
+    (f64::from(side) * 10_000.).round() / 10_000.
+}
+
+fn rectangle_lines(plane: Plane, [[left, bottom], [right, top]]: [[f32; 2]; 2]) -> Vec<Segment> {
+    let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
+    let corners = corners.map(|corner| plane.point_at(corner));
+    let [one, two, three, four] = corners;
+    [(one, two), (two, three), (three, four), (four, one)]
+        .map(|(start, end)| Segment { start, end })
+        .to_vec()
+}
+
+fn is_same_point(one: [f32; 2], other: [f32; 2]) -> bool {
+    one[0] == other[0] || one[1] == other[1]
+}
+
+fn color(color: Hsla) -> [f32; 4] {
+    let Rgba { r, g, b, a } = color.into();
+    [r, g, b, a]
+}
+
+impl PartCanvas {
+    fn session(&self, cx: &App) -> Option<Entity<EngineSession>> {
+        self.design.read(cx).session().cloned()
+    }
+
+    /// Why the engine refuses a command now, if it does.
+    fn refusal(&self, command: &str, cx: &App) -> Option<SharedString> {
+        let session = self.session(cx)?;
+        let unavailable = &session.read(cx).state().unavailable;
+        unavailable.get(command).cloned()
+    }
+
+    fn active_plane(&self) -> Option<Plane> {
+        let sketch = self.part.as_ref()?.active_sketch.as_ref()?;
+        Some(sketch.plane)
+    }
+
+    fn change(&mut self, command: &str, arguments: Value, cx: &mut Context<Self>) {
+        self.design
+            .update(cx, |design, cx| design.change(command, arguments, cx))
+            .detach();
+    }
+
+    fn start_sketch(&mut self, _: &Sketch, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let Some(face) = self.selected_face else {
+            self.sketch_on_body = None;
+            self.change("sketch.create", json!({ "plane": "XY" }), cx);
+            return;
+        };
+        let Some(camera) = self.camera else {
+            return;
+        };
+        // The engine numbers the faces in its own way, so it has to say which
+        // one is under the point.
+        let origin = add(face.point, camera.back());
+        let direction = camera.back().map(|side| -side);
+        let rays = json!({ "rays": [{ "origin": origin, "dir": direction }] });
+        let picked = session.update(cx, |session, cx| {
+            session.query_as::<Picked>("view.pick", rays, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let created = async {
+                let picked = picked.await?.hits.into_iter().flatten().next();
+                let Some(face) = picked else {
+                    anyhow::bail!("There is no face at the selected point.");
+                };
+                let arguments = json!({
+                    "plane": { "face": face.point, "body": face.body, "index": face.face },
+                    // The outline of the face would become part of the solid.
+                    "project_edges": false,
+                });
+                let created = this.update(cx, |this, cx| {
+                    this.design.update(cx, |design, cx| {
+                        design.change("sketch.create", arguments, cx)
+                    })
+                })?;
+                let created = created.await;
+                this.update(cx, |this, _| {
+                    this.sketch_on_body = created.and_then(|reply| reply["sketch"].as_u64());
+                })
+            }
+            .await;
+            if let Err(error) = created {
+                let shown = this.update(cx, |this, cx| {
+                    this.design
+                        .update(cx, |design, cx| design.show_error(&error, cx))
+                });
+                if let Err(closed) = shown {
+                    log::debug!("the design closed before its sketch started: {closed}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_rectangle(&mut self, _: &Rectangle, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_plane().is_none() {
+            return;
+        }
+        self.is_drawing_rectangles = !self.is_drawing_rectangles;
+        self.rectangle = None;
+        cx.notify();
+    }
+
+    fn finish_sketch(&mut self, _: &FinishSketch, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_plane().is_some() {
+            self.change("sketch.finish", json!({}), cx);
+        }
+    }
+
+    /// Extrudes by a first distance and opens it for editing, so that the
+    /// person sees the solid while they type.
+    fn extrude(&mut self, _: &Extrude, window: &mut Window, cx: &mut Context<Self>) {
+        let mut arguments = json!({ "distance": FIRST_DISTANCE });
+        let active = self
+            .part
+            .as_ref()
+            .and_then(|part| part.active_sketch.as_ref());
+        // A sketch that was picked in the history goes before the last one.
+        let selected = self.selected_step.as_ref().and_then(|id| {
+            let session = self.session(cx)?;
+            let history = session.read(cx).state().history.as_ref()?;
+            let step = history.steps.iter().find(|step| step.id == *id)?;
+            (step.kind == "Sketch").then(|| step.name.clone())
+        });
+        if active.is_none()
+            && let Some(sketch) = selected
+        {
+            arguments["sketch"] = json!(sketch.as_ref());
+        }
+        if self.sketch_on_body.is_some()
+            && active.is_none_or(|sketch| Some(sketch.id) == self.sketch_on_body)
+        {
+            arguments["operation"] = json!("join");
+        }
+        let extruded = self.design.update(cx, |design, cx| {
+            design.change("solid.extrude", arguments, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(reply) = extruded.await else {
+                return;
+            };
+            let Some(step) = reply["feature"].as_u64() else {
+                return;
+            };
+            let loaded = this.update(cx, |this, cx| {
+                this.sketch_on_body = None;
+                this.selected_face = None;
+                this.show_step(step.to_string().into(), cx)
+            });
+            let edited = match loaded {
+                Ok(loaded) => {
+                    loaded.await;
+                    this.update_in(cx, |this, window, cx| {
+                        if let Some(Ok(inspector)) = &this.inspector {
+                            inspector.update(cx, |inspector, cx| inspector.edit(0, window, cx));
+                        }
+                    })
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = edited {
+                log::debug!("the design closed before its step was shown: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the numbers of the selected step.
+    fn load_step(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let id = self.selected_step.clone();
+        let step = self.session(cx).zip(id).and_then(|(session, id)| {
+            let session = session.read(cx);
+            let steps = &session.state().history.as_ref()?.steps;
+            // An undo can take the step away.
+            steps.iter().any(|step| step.id == id).then_some(id)
+        });
+        let (Some(session), Some(id)) = (self.session(cx), step) else {
+            self.selected_step = None;
+            self.inspector = None;
+            cx.notify();
+            return Task::ready(());
+        };
+        let arguments = json!({ "feature": id.parse::<u64>().unwrap_or_default() });
+        let details = session.update(cx, |session, cx| {
+            session.query_as::<StepDetails>("timeline.inspect", arguments, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let details = details.await;
+            let shown = this.update(cx, |this, cx| {
+                if this.selected_step.as_ref() != Some(&id) || this.is_typing(cx) {
+                    return;
+                }
+                this._inspector_events = None;
+                this.inspector = Some(match details {
+                    Ok(details) => {
+                        let inspector = cx.new(|_| StepInspector::new(details));
+                        this._inspector_events =
+                            Some(cx.subscribe(&inspector, Self::handle_inspector_event));
+                        Ok(inspector)
+                    }
+                    Err(error) => Err(format!("{error:#}").into()),
+                });
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its step was read: {error}");
+            }
+        })
+    }
+
+    fn set_parameter(&mut self, name: &str, expression: &str, cx: &mut Context<Self>) {
+        let arguments = json!({ "name": name, "expression": expression });
+        self.change("parameters.change", arguments, cx);
+    }
+
+    /// Opens a step in the panel, after it has taken what is being typed.
+    fn show_step(&mut self, id: SharedString, cx: &mut Context<Self>) -> Task<()> {
+        if let Some(Ok(inspector)) = self.inspector.take() {
+            let edit = inspector.update(cx, |inspector, cx| inspector.take_edit(cx));
+            if let Some((name, expression)) = edit {
+                self.set_parameter(&name, &expression, cx);
+            }
+        }
+        self.selected_step = Some(id);
+        self.load_step(cx)
+    }
+
+    fn handle_inspector_event(
+        &mut self,
+        _: Entity<StepInspector>,
+        event: &StepInspectorEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let step = self
+            .selected_step
+            .as_ref()
+            .and_then(|step| step.parse::<u64>().ok());
+        match event {
+            StepInspectorEvent::SetParameter { name, expression } => {
+                self.set_parameter(name, expression, cx);
+            }
+            StepInspectorEvent::SetOperation(operation) => {
+                let arguments = json!({ "feature": step, "set": { "operation": operation } });
+                self.change("timeline.edit", arguments, cx);
+            }
+            StepInspectorEvent::EditSketch => {
+                self.change("sketch.edit", json!({ "sketch": step }), cx);
+            }
+            StepInspectorEvent::FinishedEditing => cx.notify(),
+        }
+    }
+
+    fn change_camera(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Camera, Size<Pixels>),
+    ) {
+        if let Some(camera) = &mut self.camera {
+            change(camera, self.bounds.size);
+            cx.notify();
+        }
+    }
+
+    fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.change_camera(cx, |camera, size| {
+            camera.zoom(factor, point(size.width / 2., size.height / 2.), size)
+        });
+    }
+
+    fn zoom_to_fit(&mut self, _: &ZoomToFit, _: &mut Window, cx: &mut Context<Self>) {
+        let extent = self.part.as_ref().and_then(|part| part.extent());
+        self.change_camera(cx, |camera, size| {
+            camera.fit(extent.unwrap_or(EMPTY_EXTENT), size)
+        });
+    }
+
+    fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        if self.rectangle.take().is_none() && !std::mem::take(&mut self.is_drawing_rectangles) {
+            self.selected_face = None;
+            self.selected_step = None;
+            self.inspector = None;
+        }
+        cx.notify();
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(WHEEL_LINE);
+        let position = event.position - self.bounds.origin;
+        // As on the board, a trackpad pans and a wheel zooms.
+        let is_wheel = matches!(event.delta, ScrollDelta::Lines(_));
+        self.change_camera(cx, |camera, size| {
+            if is_wheel || event.modifiers.platform || event.modifiers.control {
+                let factor = (delta.y.as_f32() / SCROLL_PER_ZOOM).exp();
+                camera.zoom(factor, position, size);
+            } else if event.modifiers.shift {
+                camera.orbit(delta);
+            } else {
+                camera.pan(delta);
+            }
+        });
+        cx.stop_propagation();
+    }
+
+    fn handle_pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let position = event.position - self.bounds.origin;
+        self.change_camera(cx, |camera, size| {
+            camera.zoom(1. + event.delta, position, size)
+        });
+        cx.stop_propagation();
+    }
+
+    /// The nearest point of the grid of the sketch under a point of the window.
+    fn sketch_position(&self, position: Point<Pixels>) -> Option<[f32; 2]> {
+        let camera = self.camera?;
+        let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
+        let position = self.active_plane()?.crossed_by(ray)?;
+        Some(snapped(position, grid_step(camera.scale)))
+    }
+
+    fn handle_press(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        if event.button == MouseButton::Left
+            && self.is_drawing_rectangles
+            && let Some(position) = self.sketch_position(event.position)
+        {
+            match self.rectangle.take() {
+                Some(draft) => {
+                    self.draw_rectangle(draft.start, position, cx);
+                }
+                None => {
+                    self.rectangle = Some(RectangleDraft {
+                        start: position,
+                        end: position,
+                        pointer: event.position,
+                    });
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let is_orbit = (event.button == MouseButton::Left) != event.modifiers.shift;
+        self.gesture = Some(Gesture {
+            start: event.position,
+            last: event.position,
+            button: event.button,
+            motion: if is_orbit { Motion::Orbit } else { Motion::Pan },
+            has_moved: false,
+        });
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rectangle.is_some() {
+            let end = self.sketch_position(event.position);
+            if let (Some(draft), Some(end)) = (&mut self.rectangle, end) {
+                draft.end = end;
+                draft.pointer = event.position;
+                cx.notify();
+            }
+            return;
+        }
+        let Some(gesture) = &mut self.gesture else {
+            return;
+        };
+        if event.pressed_button != Some(gesture.button) {
+            // The button was released outside the window.
+            self.gesture = None;
+            return;
+        }
+        let moved = event.position - gesture.start;
+        if !gesture.has_moved && moved.x.as_f32().hypot(moved.y.as_f32()) < DRAG_THRESHOLD {
+            return;
+        }
+        gesture.has_moved = true;
+        let delta = event.position - gesture.last;
+        gesture.last = event.position;
+        let motion = gesture.motion;
+        self.change_camera(cx, |camera, _| match motion {
+            Motion::Orbit => camera.orbit(delta),
+            Motion::Pan => camera.pan(delta),
+        });
+    }
+
+    fn handle_release(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        // A click sets the first corner and leaves the second to another one.
+        if let Some(draft) = self
+            .rectangle
+            .take_if(|draft| !is_same_point(draft.start, draft.end))
+        {
+            self.draw_rectangle(draft.start, draft.end, cx);
+        }
+        if let Some(gesture) = self.gesture.take()
+            && !gesture.has_moved
+            && gesture.button == MouseButton::Left
+        {
+            self.select_at(position, cx);
+        }
+        cx.notify();
+    }
+
+    fn draw_rectangle(&mut self, start: [f32; 2], end: [f32; 2], cx: &mut Context<Self>) {
+        if is_same_point(start, end) {
+            return;
+        }
+        self.pending_rectangle = Some([start, end]);
+        let corners = json!({ "p0": start.map(millimetres), "p1": end.map(millimetres) });
+        let drawn = self.design.update(cx, |design, cx| {
+            design.change("sketch.rectangle.two_point", corners, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            if drawn.await.is_none()
+                && let Err(error) = this.update(cx, |this, cx| {
+                    this.pending_rectangle = None;
+                    cx.notify();
+                })
+            {
+                log::debug!("the design closed before its rectangle was drawn: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn select_at(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let (Some(camera), Some(part)) = (self.camera, &self.part) else {
+            return;
+        };
+        let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
+        self.selected_face = part
+            .face_at(ray)
+            .map(|(index, point)| SelectedFace { index, point });
+        cx.notify();
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn native_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::NativeView, SharedString> {
+        self.canvas.view(window, cx)
+    }
+
+    /// Only the main thread can make a native view, and tests run on others.
+    #[cfg(test)]
+    fn native_canvas(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Result<gpui::Empty, SharedString> {
+        Ok(gpui::Empty)
+    }
+
+    #[cfg(not(any(target_os = "macos", test)))]
+    fn native_canvas(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Result<gpui::Empty, SharedString> {
+        Err("Zee draws designs only on macOS for now.".into())
+    }
+
+    fn paint_part(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.bounds = bounds;
+        let Some(part) = self.playback.clone().or_else(|| self.part.clone()) else {
+            return;
+        };
+        let camera = *self.camera.get_or_insert_with(|| {
+            let mut camera = Camera::new();
+            camera.fit(part.extent().unwrap_or(EMPTY_EXTENT), bounds.size);
+            camera
+        });
+        #[cfg(target_os = "macos")]
+        {
+            let frame = self.frame(part, camera, cx);
+            self.canvas.show(frame, bounds.size, window, cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (part, camera, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn frame(&self, part: Arc<Part>, camera: Camera, cx: &App) -> Frame {
+        let colors = cx.theme().colors();
+        let accent = color(colors.text_accent);
+        let mut lines = Vec::new();
+        let is_empty = part.bodies.is_empty();
+        let plane = part.active_sketch.as_ref().map(|sketch| sketch.plane);
+        if let Some(plane) = plane.or(is_empty.then_some(Plane::GROUND)) {
+            lines.extend(grid(plane, &camera, color(colors.border)));
+        }
+        let sketch_lines = |segments: Vec<Segment>, on_top| Lines {
+            segments,
+            color: accent,
+            width: 2.,
+            on_top,
+        };
+        for sketch in &part.sketches {
+            lines.push(sketch_lines(sketch.segments.clone(), false));
+        }
+        if let Some(sketch) = &part.active_sketch {
+            let mut segments = sketch.segments.clone();
+            let draft = self.rectangle.map(|draft| [draft.start, draft.end]);
+            for corners in self.pending_rectangle.into_iter().chain(draft) {
+                segments.extend(rectangle_lines(sketch.plane, corners));
+            }
+            lines.push(sketch_lines(segments, true));
+        }
+        let is_playing = self.playback.is_some();
+        Frame {
+            part,
+            camera,
+            background: color(colors.editor_background),
+            edge_color: color(colors.text),
+            selected_face: self
+                .selected_face
+                .filter(|_| !is_playing)
+                .map(|face| face.index),
+            selection_color: accent,
+            lines,
+        }
+    }
+
+    /// What to do next, for a person who sees the workbench for the first time.
+    fn hint(&self) -> Option<&'static str> {
+        let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
+        match &part.active_sketch {
+            Some(_) if self.is_drawing_rectangles => {
+                Some("Drag from corner to corner. Press Escape to stop drawing.")
+            }
+            Some(sketch) if sketch.segments.is_empty() => {
+                Some("Choose Rectangle to draw in this sketch.")
+            }
+            Some(_) => Some("Choose Extrude to turn this sketch into a solid."),
+            None if part.bodies.is_empty() && part.sketches.is_empty() => {
+                Some("Choose Sketch to start a part.")
+            }
+            None => None,
+        }
+    }
+
+    fn render_labels(&self, cx: &Context<Self>) -> impl Iterator<Item = AnyElement> + use<> {
+        let label = |text: SharedString| {
+            div()
+                .absolute()
+                .px_2()
+                .py_0p5()
+                .elevation_2(cx)
+                .child(Label::new(text).size(LabelSize::Small))
+        };
+        let hint = self
+            .hint()
+            .map(|hint| label(hint.into()).top_2().left_2().into_any_element());
+        let size = self.rectangle.map(|draft| {
+            let [width, height] = std::array::from_fn(|axis| {
+                millimetres((draft.end[axis] - draft.start[axis]).abs())
+            });
+            let position = draft.pointer - self.bounds.origin;
+            label(format!("{width} × {height} mm").into())
+                .left(position.x + px(14.))
+                .top(position.y + px(14.))
+                .into_any_element()
+        });
+        hint.into_iter().chain(size)
+    }
+}
+
+/// The lines around the middle of the canvas, with every tenth and the axes
+/// standing out.
+#[cfg(target_os = "macos")]
+fn grid(plane: Plane, camera: &Camera, color: [f32; 4]) -> [Lines; 2] {
+    let step = grid_step(camera.scale);
+    let middle = plane.position_of(camera.target);
+    let middle = middle.map(|side| (side / step).round() as i32);
+    let reach = GRID_LINES as f32 * step;
+    let mut fine = Vec::new();
+    let mut strong = Vec::new();
+    for offset in -GRID_LINES..=GRID_LINES {
+        for axis in 0..2 {
+            let line = middle[axis].saturating_add(offset);
+            let along = middle[1 - axis] as f32 * step;
+            let mut ends = [[line as f32 * step; 2]; 2];
+            ends[0][1 - axis] = along - reach;
+            ends[1][1 - axis] = along + reach;
+            let segments = if line % 10 == 0 {
+                &mut strong
+            } else {
+                &mut fine
+            };
+            segments.push(Segment {
+                start: plane.point_at(ends[0]),
+                end: plane.point_at(ends[1]),
+            });
+        }
+    }
+    let [red, green, blue, alpha] = color;
+    let lines = |segments, alpha| Lines {
+        segments,
+        color: [red, green, blue, alpha],
+        width: 1.,
+        on_top: false,
+    };
+    [lines(fine, alpha * 0.4), lines(strong, alpha)]
+}
+
+impl WorkbenchCanvas for PartCanvas {
+    type Scene = Part;
+
+    const DISCIPLINE: Discipline = Discipline {
+        kind: WorkbenchKind::MechanicalCad,
+        engine_for: |design| {
+            let file = design.to_path_buf();
+            Ok((Arc::new(SolidCraft::locate(file.clone())), file))
+        },
+        reads_extension: |extension| extension == "sc",
+    };
+    const NAME: &'static str = "PartView";
+    const PANEL_TITLE: &'static str = "Properties";
+
+    fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let design_events = cx.subscribe(&design, |this, _, event, cx| {
+            if *event == DesignEvent::Changed {
+                this._load_step = this.load_step(cx);
+            }
+        });
+        Self {
+            design,
+            focus_handle,
+            part: None,
+            playback: None,
+            camera: None,
+            camera_before_sketch: None,
+            bounds: Bounds::default(),
+            gesture: None,
+            is_drawing_rectangles: false,
+            rectangle: None,
+            pending_rectangle: None,
+            selected_face: None,
+            sketch_on_body: None,
+            selected_step: None,
+            inspector: None,
+            #[cfg(target_os = "macos")]
+            canvas: NativeCanvas::default(),
+            _load_step: Task::ready(()),
+            _inspector_events: None,
+            _design_events: design_events,
+        }
+    }
+
+    fn read_scene(scene: &[u8]) -> Result<Part> {
+        Part::read(scene)
+    }
+
+    fn scene_arguments(_: &DesignDocument) -> Value {
+        Value::Null
+    }
+
+    fn show_scene(&mut self, scene: Arc<Part>, cx: &mut Context<Self>) {
+        let previous = self.active_plane();
+        self.part = Some(scene);
+        self.pending_rectangle = None;
+        // The faces of the new part have other numbers.
+        self.selected_face = None;
+        match (previous, self.active_plane()) {
+            (None, Some(plane)) => {
+                let before = self.camera;
+                self.camera_before_sketch = before;
+                let scale = before.map_or(Camera::new().scale, |camera| camera.scale);
+                self.camera = Some(Camera::facing(plane, scale));
+            }
+            (Some(_), None) => {
+                self.is_drawing_rectangles = false;
+                self.rectangle = None;
+                // Without a view from before, the next frame fits the part.
+                self.camera = self.camera_before_sketch.take();
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn show_playback(&mut self, scene: Option<Arc<Part>>, cx: &mut Context<Self>) {
+        self.playback = scene;
+        cx.notify();
+    }
+
+    fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
+        view.on_action(window.listener_for(canvas, Self::start_sketch))
+            .on_action(window.listener_for(canvas, Self::toggle_rectangle))
+            .on_action(window.listener_for(canvas, Self::finish_sketch))
+            .on_action(window.listener_for(canvas, Self::extrude))
+            .on_action(window.listener_for(canvas, |this, _: &ZoomIn, _, cx| {
+                this.zoom_by(ZOOM_STEP, cx)
+            }))
+            .on_action(window.listener_for(canvas, |this, _: &ZoomOut, _, cx| {
+                this.zoom_by(1. / ZOOM_STEP, cx)
+            }))
+            .on_action(window.listener_for(canvas, Self::zoom_to_fit))
+            .on_action(window.listener_for(canvas, Self::cancel))
+    }
+
+    fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        let is_sketching = self.active_plane().is_some();
+        let has_sketch = self.session(cx).is_some_and(|session| {
+            let history = session.read(cx).state().history.as_ref();
+            history.is_some_and(|history| history.steps.iter().any(|step| step.kind == "Sketch"))
+        });
+        let sketch = if self.selected_face.is_some() {
+            "Sketch on Selected Face"
+        } else {
+            "Sketch on Ground Plane"
+        };
+        let needs_sketch = (!is_sketching).then_some("Start a sketch first");
+        let sketch_refusal = is_sketching
+            .then(|| "Finish the open sketch first".into())
+            .or_else(|| self.refusal("sketch.create", cx));
+        let extrude_refusal = (!has_sketch)
+            .then(|| "Draw a sketch first".into())
+            .or_else(|| self.refusal("solid.extrude", cx));
+        vec![
+            Tool::Button(
+                ToolButton::new("sketch", IconName::Pencil, sketch, Sketch)
+                    .unavailable(sketch_refusal),
+            ),
+            Tool::Button(
+                ToolButton::new("rectangle", IconName::Rectangle, "Rectangle", Rectangle)
+                    .active(self.is_drawing_rectangles)
+                    .unavailable(needs_sketch),
+            ),
+            Tool::Button(
+                ToolButton::new(
+                    "finish-sketch",
+                    IconName::Check,
+                    "Finish Sketch",
+                    FinishSketch,
+                )
+                .unavailable(needs_sketch),
+            ),
+            Tool::Separator,
+            Tool::Button(
+                ToolButton::new("extrude", IconName::Extrude, "Extrude", Extrude)
+                    .unavailable(extrude_refusal),
+            ),
+        ]
+    }
+
+    fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let step = self.session(cx).and_then(|session| {
+            let history = session.read(cx).state().history.as_ref()?;
+            let step = history
+                .steps
+                .iter()
+                .find(|step| Some(&step.id) == self.selected_step.as_ref())?;
+            Some(step.name.clone())
+        });
+        let panel = v_flex()
+            .w_full()
+            .gap_1()
+            .child(Label::new(step.unwrap_or_else(|| "Properties".into())));
+        match &self.inspector {
+            Some(Ok(inspector)) => panel.child(inspector.clone()),
+            Some(Err(error)) => panel.child(Label::new(error.clone()).color(Color::Error)),
+            None => panel.child(
+                Label::new("Click a step of the history to change it.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+        }
+        .into_any_element()
+    }
+
+    fn is_typing(&self, cx: &App) -> bool {
+        match &self.inspector {
+            Some(Ok(inspector)) => inspector.read(cx).is_editing(),
+            _ => false,
+        }
+    }
+
+    fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
+        self._load_step = self.show_step(step.id.clone(), cx);
+        cx.notify();
+    }
+
+    fn is_step_selected(&self, step: &HistoryStep) -> bool {
+        self.selected_step.as_ref() == Some(&step.id)
+    }
+}
+
+impl Render for PartCanvas {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let native_canvas = match self.native_canvas(window, cx) {
+            Ok(native_canvas) => native_canvas,
+            Err(error) => return canvas_error(error),
+        };
+        let this = cx.entity();
+        let mut input = div()
+            .id("part-canvas")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_scroll(cx.listener(Self::handle_scroll))
+            .on_pinch(cx.listener(Self::handle_pinch))
+            .on_mouse_move(cx.listener(Self::handle_mouse_move));
+        for button in [MouseButton::Left, MouseButton::Middle] {
+            input = input
+                .on_mouse_down(button, cx.listener(Self::handle_press))
+                .on_mouse_up(
+                    button,
+                    cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                        this.handle_release(event.position, cx)
+                    }),
+                );
+        }
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(native_canvas)
+            // The canvas would keep the mouse from this view, so an element in
+            // front of it takes all input.
+            .child(
+                input.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            this.update(cx, |this, cx| this.paint_part(bounds, window, cx))
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .children(self.render_labels(cx))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, time::Duration};
+
+    use collections::HashSet;
+    use engineering_workbench::{TogglePlayback, Undo, WorkbenchView};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use project::{
+        Project,
+        trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    };
+    use workspace::{Item as _, Workspace, item::SaveOptions};
+
+    use super::*;
+
+    #[test]
+    fn test_the_grid_has_round_steps_that_can_be_seen() {
+        for (scale, step) in [(9., 1.), (5., 2.), (2., 5.), (1., 10.), (90., 0.1)] {
+            let actual = grid_step(scale);
+            assert!((actual - step).abs() < step * 1e-3, "{scale}: {actual}");
+            assert!(actual * scale >= SMALLEST_GRID_CELL * 0.99);
+        }
+        assert_eq!(snapped([1.2, -3.7], 0.5), [1., -3.5]);
+        assert_eq!(millimetres(0.1 + 0.2), 0.3);
+    }
+
+    struct TestPart<'a> {
+        _folder: tempfile::TempDir,
+        file: PathBuf,
+        project: Entity<Project>,
+        view: Entity<WorkbenchView<PartCanvas>>,
+        canvas: Entity<PartCanvas>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl TestPart<'_> {
+        fn wait_until(&mut self, what: &str, is_expected: impl Fn(&PartCanvas, &App) -> bool) {
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                let canvas = &self.canvas;
+                if canvas.read_with(self.cx, |canvas, cx| is_expected(canvas, cx)) {
+                    return;
+                }
+                // The engine is a real process, so the test clock cannot stand in.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.canvas.read_with(self.cx, |canvas, cx| {
+                let status = canvas
+                    .session(cx)
+                    .map(|session| session.read(cx).status().clone());
+                let error = canvas.design.read(cx).error();
+                panic!("waited in vain until {what}, at {status:?}, error {error:?}");
+            });
+        }
+
+        fn act(&mut self, action: impl gpui::Action) {
+            let focus = self
+                .canvas
+                .read_with(self.cx, |canvas, _| canvas.focus_handle.clone());
+            self.cx.update(|window, cx| window.focus(&focus, cx));
+            self.cx.run_until_parked();
+            self.cx.dispatch_action(action);
+        }
+
+        /// Where a point of the sketch is in the window.
+        fn on_screen(&mut self, [x, y]: [f32; 2]) -> Point<Pixels> {
+            self.canvas.read_with(self.cx, |canvas, _| {
+                let camera = canvas.camera.unwrap();
+                let target = canvas.active_plane().unwrap().position_of(camera.target);
+                let middle = canvas.bounds.center();
+                middle
+                    + point(
+                        px((x - target[0]) * camera.scale),
+                        px((target[1] - y) * camera.scale),
+                    )
+            })
+        }
+
+        fn drag_rectangle(&mut self, corners: [[f32; 2]; 2]) {
+            self.act(Rectangle);
+            let [from, to] = corners.map(|corner| self.on_screen(corner));
+            let left = MouseButton::Left;
+            self.cx
+                .simulate_mouse_down(from, left, Modifiers::default());
+            self.cx.simulate_mouse_move(to, left, Modifiers::default());
+            self.cx.simulate_mouse_up(to, left, Modifiers::default());
+            self.wait_until("the rectangle is drawn", |canvas, _| {
+                let sketch = canvas.part.as_ref().unwrap().active_sketch.as_ref();
+                sketch.is_some_and(|sketch| sketch.segments.len() == 4)
+            });
+        }
+
+        fn height(&mut self) -> f32 {
+            self.canvas.read_with(self.cx, |canvas, _| {
+                canvas.part.as_ref().unwrap().extent().unwrap().max[2]
+            })
+        }
+    }
+
+    async fn open_part(cx: &mut TestAppContext) -> Option<TestPart<'_>> {
+        if std::env::var_os("ZEE_SOLIDCRAFT").is_none() {
+            eprintln!("skipped: ZEE_SOLIDCRAFT is not set");
+            return None;
+        }
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let file = root.join("bracket.sc");
+        let engine = SolidCraft::locate(file.clone());
+        engine.create_design(&cx.executor()).await.unwrap();
+
+        let file_system = fs::RealFs::new(None, cx.executor());
+        let project = Project::test_with_worktree_trust(file_system, [root.as_path()], cx).await;
+        let path = project.read_with(cx, |project, cx| {
+            project.project_path_for_absolute_path(&file, cx).unwrap()
+        });
+        cx.update(|cx| {
+            let store = project.read(cx).worktree_store();
+            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
+            trust.update(cx, |trust, cx| {
+                let worktree = PathTrust::Worktree(path.worktree_id);
+                trust.trust(&store, HashSet::from_iter([worktree]), cx);
+            });
+        });
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let view = cx.new(|cx| WorkbenchView::new(project.clone(), file.clone(), path, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        let mut part = TestPart {
+            _folder: folder,
+            file,
+            project,
+            view,
+            canvas,
+            cx,
+        };
+        part.wait_until("the part is shown", |canvas, _| canvas.camera.is_some());
+        Some(part)
+    }
+
+    #[gpui::test]
+    async fn test_builds_a_part_from_a_sketch_and_its_history(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let start = part.canvas.read_with(part.cx, |canvas, _| canvas.camera);
+        part.act(Sketch);
+        part.wait_until("a sketch is open", |canvas, _| {
+            canvas.active_plane().is_some()
+        });
+        part.drag_rectangle([[-20., -10.], [20., 10.]]);
+
+        part.act(Extrude);
+        part.wait_until("the distance can be typed", |canvas, cx| {
+            canvas.is_typing(cx) && canvas.part.as_ref().unwrap().bodies.len() == 1
+        });
+        assert_eq!(part.height(), 10.);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert!(canvas.active_plane().is_none());
+            assert!(!canvas.is_drawing_rectangles);
+            assert_eq!(canvas.camera, start);
+            assert_eq!(canvas.part.as_ref().unwrap().faces.len(), 6);
+        });
+        part.cx.simulate_input("35");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the part is higher", |canvas, _| {
+            canvas.part.as_ref().unwrap().extent().unwrap().max[2] == 35.
+        });
+
+        // A second solid on top of the first one joins it.
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.camera = Some(Camera::facing(Plane::GROUND, 5.));
+            canvas.select_at(canvas.bounds.center(), cx);
+            assert_eq!(canvas.selected_face.unwrap().point, [0., 0., 35.]);
+        });
+        part.act(Sketch);
+        part.wait_until("a sketch is open", |canvas, _| {
+            canvas.active_plane().is_some()
+        });
+        part.drag_rectangle([[-4., -4.], [4., 4.]]);
+        part.act(Extrude);
+        part.wait_until("there is a boss", |canvas, _| {
+            canvas.part.as_ref().unwrap().extent().unwrap().max[2] == 45.
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.part.as_ref().unwrap().bodies.len(), 1);
+        });
+        part.wait_until("the distance can be typed", |canvas, cx| {
+            canvas.is_typing(cx)
+        });
+        // Another step opens while a person is still typing.
+        part.cx.simulate_input("12");
+        let first = part.canvas.read_with(part.cx, |canvas, cx| {
+            let session = canvas.session(cx).unwrap();
+            session.read(cx).state().history.clone().unwrap().steps[0].clone()
+        });
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.select_step(&first, cx));
+        part.wait_until("the typed distance is used", |canvas, _| {
+            canvas.part.as_ref().unwrap().extent().unwrap().max[2] == 47.
+        });
+
+        let history = |canvas: &PartCanvas, cx: &App| {
+            let session = canvas.session(cx).unwrap();
+            session.read(cx).state().history.clone().unwrap()
+        };
+        let before = part.canvas.read_with(part.cx, history);
+        assert_eq!(before.steps.len(), 4);
+        part.act(TogglePlayback);
+        part.wait_until("the history is played", |canvas, _| {
+            canvas.playback.is_some()
+        });
+        let mut heights = Vec::new();
+        for _ in 0..before.steps.len() {
+            let height = part.canvas.read_with(part.cx, |canvas, _| {
+                let shown = canvas.playback.as_ref().unwrap();
+                shown.extent().map_or(0., |extent| extent.max[2])
+            });
+            heights.push(height);
+            part.cx.executor().advance_clock(Duration::from_millis(500));
+            part.cx.run_until_parked();
+        }
+        assert_eq!(heights, [0., 0., 35., 35.]);
+        part.cx.executor().advance_clock(Duration::from_millis(500));
+        part.wait_until("the playback ends", |canvas, _| canvas.playback.is_none());
+        assert_eq!(part.canvas.read_with(part.cx, history), before);
+
+        // An earlier step changes what was built on it.
+        let step = before.steps[1].clone();
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.select_step(&step, cx));
+        part.wait_until("the step is shown", |canvas, _| canvas.inspector.is_some());
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            let inspector = canvas.inspector.as_ref().unwrap().as_ref().unwrap();
+            inspector.update(cx, |inspector, cx| inspector.edit(0, window, cx));
+        });
+        part.cx.run_until_parked();
+        part.cx.simulate_input("20");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the whole part is lower", |canvas, _| {
+            canvas.part.as_ref().unwrap().extent().unwrap().max[2] == 32.
+        });
+        part.act(Undo);
+        part.wait_until("the change is undone", |canvas, _| {
+            canvas.part.as_ref().unwrap().extent().unwrap().max[2] == 47.
+        });
+
+        let empty = std::fs::metadata(&part.file).unwrap().len();
+        let project = part.project.clone();
+        let save = part.view.update_in(part.cx, |view, window, cx| {
+            assert!(view.is_dirty(cx));
+            view.save(SaveOptions::default(), project, window, cx)
+        });
+        save.await.unwrap();
+        part.view
+            .read_with(part.cx, |view, cx| assert!(!view.is_dirty(cx)));
+        assert!(std::fs::metadata(&part.file).unwrap().len() > empty);
+    }
+}

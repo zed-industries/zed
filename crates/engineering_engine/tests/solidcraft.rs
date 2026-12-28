@@ -153,7 +153,11 @@ async fn test_playback_and_previews_leave_the_design_as_it_is(cx: &mut TestAppCo
     let Some(part) = Part::new(cx).await else {
         return;
     };
-    let size = |scene: &[u8]| Ok(scene.len());
+    // What follows the text about the sketches is the size of the bodies.
+    let size = |scene: &[u8]| {
+        let (length, rest) = scene.split_at(4);
+        Ok(rest.len() - u32::from_le_bytes(length.try_into()?) as usize)
+    };
     let scene = part
         .session
         .update(cx, |session, cx| session.scene(Value::Null, size, cx));

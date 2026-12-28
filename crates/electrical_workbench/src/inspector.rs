@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result, bail};
-use editor::{Editor, EditorEvent};
-use gpui::{Entity, EventEmitter, Focusable as _, SharedString, Subscription};
+use engineering_workbench::{FieldEditor, editable_value};
+use gpui::{EventEmitter, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, prelude::*};
@@ -162,13 +162,7 @@ impl ItemProperties {
 pub struct Inspector {
     item: ItemProperties,
     is_on_sheet: bool,
-    editing: Option<EditedProperty>,
-}
-
-struct EditedProperty {
-    index: usize,
-    editor: Entity<Editor>,
-    _events: Subscription,
+    editing: Option<FieldEditor>,
 }
 
 pub enum InspectorEvent {
@@ -205,23 +199,7 @@ impl Inspector {
             return;
         };
         let text = property.editable_text();
-        let editor = cx.new(|cx| {
-            let mut editor = Editor::single_line(window, cx);
-            editor.set_text(text, window, cx);
-            editor.select_all(&editor::actions::SelectAll, window, cx);
-            editor
-        });
-        window.focus(&editor.focus_handle(cx), cx);
-        let events = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
-            if matches!(event, EditorEvent::Blurred) {
-                this.commit(cx);
-            }
-        });
-        self.editing = Some(EditedProperty {
-            index,
-            editor,
-            _events: events,
-        });
+        self.editing = Some(FieldEditor::open(index, text, window, cx, Self::commit));
         cx.notify();
     }
 
@@ -234,7 +212,7 @@ impl Inspector {
         let Some(property) = self.item.properties.get(editing.index) else {
             return;
         };
-        let text = editing.editor.read(cx).text(cx);
+        let text = editing.text(cx);
         if text == property.editable_text() {
             return;
         }
@@ -265,16 +243,7 @@ impl Inspector {
             .as_ref()
             .filter(|editing| editing.index == index)
         {
-            return div()
-                .w_full()
-                .px_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(cx.theme().colors().border_focused)
-                .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.commit(cx)))
-                .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.cancel(cx)))
-                .child(editing.editor.clone())
-                .into_any_element();
+            return editing.render(cx, Self::commit, Self::cancel);
         }
         let value = property.display_value();
         let label = Label::new(value.clone()).size(LabelSize::Small);
@@ -323,18 +292,11 @@ impl Inspector {
                     }))
                     .into_any_element()
             }
-            "string" | "integer" | "number" | "integer or null" | "number or null" => div()
-                .id(id)
-                .w_full()
-                .min_h_5()
-                .px_1()
-                .rounded_sm()
-                .cursor_text()
-                .bg(cx.theme().colors().element_background)
-                .hover(|value| value.bg(cx.theme().colors().element_hover))
-                .on_click(cx.listener(move |this, _, window, cx| this.edit(index, window, cx)))
-                .child(label)
-                .into_any_element(),
+            "string" | "integer" | "number" | "integer or null" | "number or null" => {
+                editable_value(id, label, cx)
+                    .on_click(cx.listener(move |this, _, window, cx| this.edit(index, window, cx)))
+                    .into_any_element()
+            }
             _ => label.color(Color::Muted).into_any_element(),
         }
     }
