@@ -3,7 +3,8 @@
 use serde::Serialize;
 
 use crate::{
-    design::{Design, Ground, Result},
+    design::{Design, Ground, Result, are_limits},
+    hinge::Hinge,
     mechanism::set_length,
 };
 
@@ -17,11 +18,17 @@ const MOTOR_LINK: usize = 6;
 const TRACE: usize = 7;
 const MASS: usize = 8;
 const THICKNESS: usize = 9;
+const LIMITED: usize = 13;
+const LOWEST: usize = 14;
+const HIGHEST: usize = 15;
 /// The first of three rows for the sides of a link.
 pub const LENGTH: usize = 10;
 const STIFFNESS: usize = 20;
 const REST_LENGTH: usize = 21;
 const DAMPING: usize = 22;
+
+/// How far a joint can turn each way when its limits are switched on.
+const FIRST_LIMIT: f64 = 45.;
 
 const GROUNDS: [&str; 3] = ["Free", "Fixed", "Slider"];
 
@@ -82,6 +89,8 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
                 Ground::Free | Ground::Fixed => None,
             },
             MOTOR_SPEED => joint.motor.map(|motor| motor.speed),
+            LOWEST => joint.limits.map(|[lowest, _]| lowest),
+            HIGHEST => joint.limits.map(|[_, highest]| highest),
             _ => None,
         };
     }
@@ -177,6 +186,29 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
                     },
                     can_slide: false,
                 });
+            }
+        }
+        if design
+            .joint_index(id)
+            .and_then(|index| Hinge::of(design, index))
+            .is_some()
+        {
+            values.push(Value {
+                row: LIMITED,
+                name: "Limit Angle".into(),
+                kind: Row::Switch {
+                    is_on: joint.limits.is_some(),
+                },
+                can_slide: false,
+            });
+            if joint.limits.is_some() {
+                // A slider could push one limit past the other.
+                for (row, name) in [(LOWEST, "Lowest Angle"), (HIGHEST, "Highest Angle")] {
+                    values.push(Value {
+                        can_slide: false,
+                        ..text(row, name, "°")
+                    });
+                }
             }
         }
         values.push(Value {
@@ -284,6 +316,9 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
         return Ok(());
     }
     let links: Vec<_> = design.links_at(id).map(|link| link.id).collect();
+    let index = design.joint_index(id);
+    let hinge = index.and_then(|index| Hinge::of(design, index));
+    let start = design.positions();
     let joint = design.joint_mut(id).ok_or("The item does not exist.")?;
     match row {
         X => joint.at[0] = parse(text)?,
@@ -311,6 +346,28 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
             let index: usize = text.parse().map_err(|_| "There is no such choice.")?;
             let link = *links.get(index).ok_or("There is no such choice.")?;
             joint.motor.as_mut().ok_or("The joint has no motor.")?.link = link;
+        }
+        LIMITED if text == "1" => {
+            let hinge = hinge.ok_or("The joint has no angle to limit.")?;
+            let angle = hinge.angle(&start).round();
+            joint.limits = Some([angle - FIRST_LIMIT, angle + FIRST_LIMIT]);
+        }
+        LIMITED => joint.limits = None,
+        LOWEST | HIGHEST => {
+            let angle = parse(text)?;
+            let [lowest, highest] = joint.limits.ok_or("The joint has no limits.")?;
+            let limits = if row == LOWEST {
+                [angle, highest]
+            } else {
+                [lowest, angle]
+            };
+            if !are_limits(limits) {
+                return Err(
+                    "The lowest angle has to be below the highest one, by less than a whole turn."
+                        .into(),
+                );
+            }
+            joint.limits = Some(limits);
         }
         TRACE => joint.is_traced = text == "1",
         _ => return Err("The joint has no such value.".into()),

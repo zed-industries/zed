@@ -21,6 +21,7 @@ const SPRING_WIDTH: f32 = 7.;
 const SPRING_TURNS: usize = 8;
 const ARC_PIECES: usize = 24;
 const ANGLE_RADIUS: f32 = 26.;
+const LIMITS_RADIUS: f32 = 36.;
 /// How far a text is from the line or the arc that it belongs to.
 const LABEL_DISTANCE: f32 = 18.;
 /// Links that are shorter on the canvas have no room for texts.
@@ -64,6 +65,17 @@ pub struct Joint {
     pub is_fixed: bool,
     /// Whether the motor at the joint turns counterclockwise.
     pub motor: Option<bool>,
+    pub limits: Option<Limits>,
+}
+
+/// The angles that a joint is allowed to have, in degrees.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct Limits {
+    /// The direction from which they count.
+    pub start: f32,
+    pub lowest: f32,
+    pub highest: f32,
+    pub angle: f32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,8 +283,23 @@ impl Frame {
                     .collect::<Vec<_>>()
             });
             let directions: Vec<_> = directions.filter(|link| !link.is_empty()).collect();
+            // An angle with limits is measured as they are.
+            let limited = joint.limits.filter(|_| !directions.is_empty());
+            angles.extend(limited.map(|limits| Angle {
+                at: joint.at,
+                start: limits.start,
+                sweep: limits.angle,
+                is_from_level: joint.is_fixed,
+            }));
             if joint.is_fixed {
-                angles.extend(directions.iter().map(|link| Angle {
+                let is_shown = |direction: f32| {
+                    limited.is_some_and(|limits| {
+                        let apart = (direction - limits.angle).rem_euclid(360.);
+                        apart.min(360. - apart) < 0.1
+                    })
+                };
+                let links = directions.iter().filter(|link| !is_shown(link[0]));
+                angles.extend(links.map(|link| Angle {
                     at: joint.at,
                     start: 0.,
                     sweep: link[0].rem_euclid(360.),
@@ -280,7 +307,8 @@ impl Frame {
                 }));
                 continue;
             }
-            for pair in directions.windows(2) {
+            // The limits are for the first two links.
+            for pair in directions.windows(2).skip(usize::from(limited.is_some())) {
                 let between = pair[0].iter().flat_map(|one| {
                     pair[1].iter().map(move |other| {
                         let sweep = (other - one).rem_euclid(360.);
@@ -346,6 +374,10 @@ impl Frame {
             }
             if joint.is_fixed {
                 painter.ground(joint.at, window);
+            }
+            let is_selected = self.selected.contains(&joint.id);
+            if let Some(limits) = joint.limits.filter(|_| shows_angles || is_selected) {
+                painter.limits(joint.at, limits, window);
             }
         }
         for (index, link) in self.links.iter().enumerate() {
@@ -449,6 +481,25 @@ fn hull(points: &[Point<Pixels>]) -> Vec<Point<Pixels>> {
 impl Painter {
     fn on_canvas(&self, at: [f32; 2]) -> Point<Pixels> {
         self.bounds.origin + place(at, self.viewport, self.bounds.size)
+    }
+
+    /// The part of the turn that a joint is allowed to make.
+    fn limits(&self, at: [f32; 2], limits: Limits, window: &mut Window) {
+        let at = self.on_canvas(at);
+        let span = limits.highest - limits.lowest;
+        let mut corners = vec![at];
+        corners.extend((0..=ARC_PIECES).map(|piece| {
+            let share = piece as f32 / ARC_PIECES as f32;
+            let degrees = limits.start + limits.lowest + span * share;
+            let (sine, cosine) = degrees.to_radians().sin_cos();
+            moved(at, [cosine * LIMITS_RADIUS, -sine * LIMITS_RADIUS])
+        }));
+        let mut allowed = PathBuilder::fill();
+        allowed.add_polygon(&corners, true);
+        paint(allowed, self.accent.opacity(0.15), window);
+        for end in [corners.get(1), corners.last()].into_iter().flatten() {
+            self.line([at, *end], px(1.5), self.accent, window);
+        }
     }
 
     fn angle(&self, angle: &Angle, window: &mut Window) {
@@ -701,6 +752,16 @@ mod tests {
         assert_eq!(texts(&chain, 1.), ["90°", "90°", "90°"]);
         assert_eq!(chain.angles(1.)[1].start, -90.);
         assert!(texts(&chain, 0.5).is_empty(), "there is no room");
+        let mut limited = frame(&joints, &[&[0, 1], &[1, 2], &[2, 3]]);
+        let limits = |angle: f32| Limits {
+            start: 0.,
+            lowest: -90.,
+            highest: 100.,
+            angle,
+        };
+        limited.joints[0].limits = Some(limits(90.));
+        limited.joints[1].limits = Some(limits(-30.));
+        assert_eq!(texts(&limited, 1.), ["90°", "-30°", "90°"]);
         let below = frame(&[([0., 0.], true), ([0., -50.], false)], &[&[0, 1]]);
         assert_eq!(texts(&below, 1.), ["270°"]);
     }

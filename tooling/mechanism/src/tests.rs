@@ -488,3 +488,73 @@ fn test_a_thicker_link_is_heavier() {
     test.set("Thickness", "2").unwrap();
     assert_eq!(test.value("Mass").1, "20 g");
 }
+
+#[test]
+fn test_limits_of_joints_hold_and_tell_what_they_block() {
+    let mut test = Test::four_bar();
+    test.click([0., 0.]);
+    let switch = |test: &mut Test, is_on: &str| test.set("Limit Angle", is_on).unwrap();
+    switch(&mut test, "1");
+    assert_eq!(test.value("Lowest Angle").1, "45°");
+    assert_eq!(test.value("Highest Angle").1, "135°");
+    test.set("Lowest Angle", "60").unwrap();
+    assert!(test.set("Highest Angle", "50").is_err());
+    assert!(test.set("Highest Angle", "430").is_err());
+    let source = test.ask("solid_source", json!({}));
+    let limits = [0, 1].map(|side| number(&source["limits"][0][side]));
+    assert!((limits[0] + 30.).abs() < 1e-9 && (limits[1] - 45.).abs() < 1e-9);
+    let range = [0, 1].map(|side| number(&source["motor_range"][side]));
+    assert!((range[0] + 30.).abs() < 1e-9 && (range[1] - 45.).abs() < 1e-9);
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["advice"], Value::Null);
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..100 {
+        let frame = test.frame(10, json!([]));
+        let angle = number(&frame["joints"][0]["limits"]["angle"]);
+        assert!((59.9..=135.1).contains(&angle), "{angle}");
+        assert_eq!(frame["stopped"], Value::Null);
+    }
+    test.ask("save", json!({}));
+    test.open();
+    test.click([0., 0.]);
+    assert_eq!(test.value("Lowest Angle").1, "60°");
+    // Without its own limits, the motor runs until the rocker is at its limit.
+    switch(&mut test, "0");
+    test.click([100., 0.]);
+    switch(&mut test, "1");
+    let angle = number(&test.frame(0, json!([]))["joints"][3]["limits"]["angle"]);
+    test.set("Lowest Angle", &(angle - 5.).to_string()).unwrap();
+    test.set("Highest Angle", &(angle + 5.).to_string())
+        .unwrap();
+    let frame = test.frame(0, json!([]));
+    let advice = frame["advice"].as_str().unwrap();
+    assert!(advice.contains("cannot go all the way"), "{advice}");
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..100 {
+        test.frame(10, json!([]));
+    }
+    let stopped = test.frame(0, json!([]))["stopped"].clone();
+    assert!(stopped.to_string().contains("Joint D"), "{stopped}");
+
+    // A hand cannot push it past the limit either.
+    test.ask("reset", json!({}));
+    test.take("hand");
+    let mut inputs = vec![json!({ "press": [0., 30., false] })];
+    for degrees in (0..=90).step_by(2) {
+        let (sine, cosine) = f64::from(90 + degrees).to_radians().sin_cos();
+        inputs.push(json!({ "drag": [30. * cosine, 30. * sine] }));
+    }
+    let frame = test.frame(0, Value::Array(inputs));
+    let shown = &frame["joints"][3]["limits"];
+    let excess = (number(&shown["angle"]) - angle).abs();
+    assert!((3. ..=5.01).contains(&excess), "{excess}");
+
+    // A joint outside its limits does not start.
+    test.ask("reset", json!({}));
+    test.put_back();
+    test.click([100., 0.]);
+    test.set("Highest Angle", &(angle - 1.).to_string())
+        .unwrap();
+    let frame = test.frame(0, json!([]));
+    assert!(frame["advice"].as_str().unwrap().contains("does not start"));
+}

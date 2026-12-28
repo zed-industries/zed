@@ -47,6 +47,9 @@ pub struct Joint {
     pub motor: Option<Motor>,
     #[serde(default)]
     pub is_traced: bool,
+    /// The lowest and the highest angle, as `Hinge` measures it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<[f64; 2]>,
 }
 
 /// How a joint is held by the ground.
@@ -174,6 +177,11 @@ pub struct Slider {
     pub highest: f64,
 }
 
+/// Whether there is room between two angles, but less than a whole turn.
+pub fn are_limits([lowest, highest]: [f64; 2]) -> bool {
+    lowest.is_finite() && highest.is_finite() && lowest < highest && highest - lowest < 360.
+}
+
 impl Default for Design {
     fn default() -> Self {
         Self {
@@ -223,6 +231,9 @@ impl Design {
                 .all(|number| number.is_finite())
             {
                 return Err(format!("Joint {} has a wrong number.", joint.name));
+            }
+            if joint.limits.is_some_and(|limits| !are_limits(limits)) {
+                return Err(format!("The limits of joint {} are wrong.", joint.name));
             }
             if let Some(motor) = joint.motor {
                 let is_on_link = self

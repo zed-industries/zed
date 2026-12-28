@@ -5,6 +5,7 @@
 //! nobody looks at it.
 
 mod design;
+mod hinge;
 mod mechanism;
 #[cfg(test)]
 mod physics_tests;

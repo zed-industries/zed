@@ -1,6 +1,7 @@
 //! One open mechanism: its file, its editing, and what a canvas shows of it.
 
 use std::{
+    f64::consts::TAU,
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -13,6 +14,7 @@ use crate::{
         Design, Ground, Joint, Link, Motor, Plot, Position, Quantity, Result, Slider, Spring,
         distance,
     },
+    hinge::{EXACT, Hinge, PUSHED, outside},
     simulation::{Item, RATE, Simulation, link_angles},
     solver::{Drive, Grip, Rules, base_of, with_lengths},
     values::{self, Row, Value},
@@ -110,6 +112,17 @@ struct ShownJoint {
     is_fixed: bool,
     /// Whether the motor at the joint turns counterclockwise.
     motor: Option<bool>,
+    limits: Option<ShownLimits>,
+}
+
+/// The angles that a joint is allowed to have, in degrees.
+#[derive(Serialize)]
+struct ShownLimits {
+    /// The direction from which they count.
+    start: f64,
+    lowest: f64,
+    highest: f64,
+    angle: f64,
 }
 
 #[derive(Serialize)]
@@ -206,6 +219,8 @@ pub struct SolidSource<'a> {
     motor_range: Option<[f64; 2]>,
     /// How thick each link is.
     thicknesses: Vec<f64>,
+    /// How far each joint may turn from its first position, if it has limits.
+    limits: Vec<Option<[f64; 2]>>,
 }
 
 /// What a drag of the mouse does.
@@ -283,6 +298,8 @@ struct Turn {
     poses: Vec<Vec<Position>>,
     /// The angles between which the motor can turn if it cannot go round.
     range: Option<[f64; 2]>,
+    /// Whether the motor stops before its limits, or before a whole turn.
+    is_blocked: bool,
 }
 
 impl Analysis {
@@ -297,29 +314,47 @@ impl Analysis {
                 turn: None,
             };
         }
-        let step = std::f64::consts::TAU / PATH_POSITIONS as f64;
-        let sweep = |direction: f64| {
+        let step = TAU / PATH_POSITIONS as f64;
+        if outside(design, &start, EXACT).is_some() {
+            return Self {
+                freedom,
+                turn: None,
+            };
+        }
+        let mut motors = Hinge::all(design).filter(|hinge| hinge.is_driven);
+        let limits = motors.find_map(|hinge| hinge.turns(design));
+        // Returns how far the motor comes, in radians, and whether that is all
+        // that it should.
+        let sweep = |direction: f64, limit: Option<f64>| {
             let mut drive = Drive::new(design);
             let mut poses = Vec::new();
+            let mut reached = 0.;
+            let most = limit.map_or(TAU, |limit| limit.abs().to_radians());
             for index in 1..=PATH_POSITIONS {
-                if !drive.turn_to(&[direction * step * index as f64]) {
+                if reached >= most {
                     break;
                 }
+                let next = (step * index as f64).min(most);
+                if !drive.turn_to(&[direction * next]) {
+                    return (poses, reached, true);
+                }
+                reached = next;
                 poses.push(drive.joints.clone());
             }
-            poses
+            (poses, reached, false)
         };
-        let onward = sweep(1.);
+        let (onward, up, is_blocked_up) = sweep(1., limits.map(|[_, highest]| highest));
         // Links that are in line can move in more ways there than elsewhere.
         let freedom = onward
             .get(PATH_POSITIONS / 7)
             .map_or(freedom, |pose| freedom.min(rules.freedom(pose, design)));
-        let is_whole = onward.len() == PATH_POSITIONS;
-        let back = if is_whole { Vec::new() } else { sweep(-1.) };
-        let range = (!is_whole).then(|| {
-            let degrees = step.to_degrees();
-            [-degrees * back.len() as f64, degrees * onward.len() as f64]
-        });
+        let is_whole = limits.is_none() && !is_blocked_up;
+        let (back, down, is_blocked_down) = if is_whole {
+            (Vec::new(), 0., false)
+        } else {
+            sweep(-1., limits.map(|[lowest, _]| lowest))
+        };
+        let range = (!is_whole).then(|| [-down.to_degrees(), up.to_degrees()]);
         let poses = back
             .into_iter()
             .rev()
@@ -328,7 +363,11 @@ impl Analysis {
             .collect();
         Self {
             freedom,
-            turn: Some(Turn { poses, range }),
+            turn: Some(Turn {
+                poses,
+                range,
+                is_blocked: is_blocked_up || is_blocked_down,
+            }),
         }
     }
 
@@ -343,7 +382,20 @@ impl Analysis {
         {
             return Some("Nothing is fixed to the ground, so the links fall.".into());
         }
-        if let Some([lowest, highest]) = self.turn.as_ref().and_then(|turn| turn.range) {
+        if let Some(joint) = outside(design, &design.positions(), EXACT) {
+            return Some(format!(
+                "Joint {} does not start between its limits.",
+                design.joints[joint].name
+            ));
+        }
+        let blocked = self.turn.as_ref().filter(|turn| turn.is_blocked);
+        if let Some([lowest, highest]) = blocked.and_then(|turn| turn.range) {
+            if design.joints.iter().any(|joint| joint.limits.is_some()) {
+                return Some(format!(
+                    "The motor cannot go all the way. It can turn from {lowest:.0}° to \
+                     {highest:.0}° from where it starts."
+                ));
+            }
             return Some(format!(
                 "The motor cannot go all the way round. It can turn from {lowest:.0}° to \
                  {highest:.0}°."
@@ -586,7 +638,8 @@ impl Mechanism {
         self.trails = vec![Vec::new(); self.design.joints.len()];
         let mut drive = Drive::new(&self.design);
         let can_follow = self.design.motors().count() == 1
-            && turned.is_some_and(|turned| drive.turn_to(&[turned % std::f64::consts::TAU]));
+            && turned.is_some_and(|turned| drive.turn_to(&[turned % TAU]))
+            && outside(&self.design, &drive.joints, PUSHED).is_none();
         if can_follow {
             self.joints = drive.joints;
             self.simulation = Some(Simulation::new(&self.design, &self.joints));
@@ -809,6 +862,9 @@ impl Mechanism {
                 .turn
                 .as_ref()
                 .map(|turn| turn.range.unwrap_or([0., 360.])),
+            limits: (0..self.design.joints.len())
+                .map(|joint| Hinge::of(&self.design, joint)?.turns(&self.design))
+                .collect(),
             thicknesses: self.design.links.iter().map(Link::thickness).collect(),
         }
     }
@@ -828,6 +884,16 @@ impl Mechanism {
             return;
         }
         let started = Instant::now();
+        if self.simulation.is_none()
+            && let Some(joint) = outside(&self.design, &self.joints, PUSHED)
+        {
+            self.is_running = false;
+            self.stopped = Some(format!(
+                "Joint {} is not between its limits. Change them or the links first.",
+                self.design.joints[joint].name
+            ));
+            return;
+        }
         let simulation = self
             .simulation
             .get_or_insert_with(|| Simulation::new(&self.design, &self.joints));
@@ -836,6 +902,22 @@ impl Mechanism {
         self.rest = wanted - steps as f64;
         for step in 0..steps {
             let holds = simulation.step();
+            // A stiff limit pulls the links apart before it gives way.
+            let forced = if !holds {
+                simulation.joint_past_limits(-PUSHED)
+            } else if step % STEPS_PER_SAMPLE == 0 {
+                simulation.joint_past_limits(PUSHED)
+            } else {
+                None
+            };
+            if let Some(joint) = forced {
+                self.is_running = false;
+                self.stopped = Some(format!(
+                    "Joint {} is at its limit, so the links cannot go on. Reset to start again.",
+                    self.design.joints[joint].name
+                ));
+                break;
+            }
             if !holds {
                 self.is_running = false;
                 self.stopped = Some(match simulation.motor_angles().first() {
@@ -1126,7 +1208,12 @@ impl Mechanism {
             }
             Gesture::Draw { to, .. } => *to = snapped,
             Gesture::Hand(grip) => {
-                self.joints = Rules::of(&self.design).pull(&self.joints, *grip, at);
+                let pulled = Rules::of(&self.design).pull(&self.joints, *grip, at);
+                let is_stopped = outside(&self.design, &pulled, EXACT).is_some()
+                    && outside(&self.design, &self.joints, PUSHED).is_none();
+                if !is_stopped {
+                    self.joints = pulled;
+                }
                 // The motors go on from where the hand leaves the links.
                 self.simulation = None;
                 self.stopped = None;
@@ -1208,7 +1295,7 @@ impl Mechanism {
     }
 
     fn shown(&self, request: &FrameRequest) -> Frame {
-        let joints = self.design.joints.iter().zip(&self.joints);
+        let joints = self.design.joints.iter().zip(&self.joints).enumerate();
         Frame {
             revision: self.revision,
             is_running: self.is_running,
@@ -1220,7 +1307,7 @@ impl Mechanism {
             advice: self.analysis.advice(&self.design),
             tool: self.tool,
             joints: joints
-                .map(|(joint, at)| ShownJoint {
+                .map(|(index, (joint, at))| ShownJoint {
                     id: joint.id,
                     name: joint.name.clone(),
                     at: *at,
@@ -1230,6 +1317,7 @@ impl Mechanism {
                     },
                     is_fixed: joint.ground == Ground::Fixed,
                     motor: joint.motor.map(|motor| motor.speed >= 0.),
+                    limits: self.shown_limits(index),
                 })
                 .collect(),
             links: self
@@ -1271,6 +1359,17 @@ impl Mechanism {
                 .map(|it| self.slider(it))
                 .collect(),
         }
+    }
+
+    fn shown_limits(&self, joint: usize) -> Option<ShownLimits> {
+        let hinge = Hinge::of(&self.design, joint)?;
+        let [lowest, highest] = hinge.limits?;
+        Some(ShownLimits {
+            start: hinge.start(&self.joints),
+            lowest,
+            highest,
+            angle: hinge.angle(&self.joints),
+        })
     }
 
     fn lengths(&self, link: &Link) -> Vec<ShownLength> {
@@ -1538,6 +1637,7 @@ fn add_joint(design: &mut Design, at: Position) -> u32 {
         ground: Ground::Free,
         motor: None,
         is_traced: false,
+        limits: None,
     });
     id
 }

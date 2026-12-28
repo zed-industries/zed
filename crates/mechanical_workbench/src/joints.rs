@@ -260,7 +260,7 @@ mod tests {
                 { "name": "angle", "unit": "deg", "value": -200., "limits": null },
             ] },
             { "id": 5, "name": "B", "values": [
-                { "name": "angle", "unit": "deg", "value": 0., "limits": { "min": -10., "max": 30. } },
+                { "name": "angle", "unit": "deg", "value": 0., "limits": [-10., 30.] },
                 { "name": "slide", "unit": "mm", "value": 150., "limits": null },
             ] },
             { "id": 6, "name": "C", "suppressed": true, "values": [

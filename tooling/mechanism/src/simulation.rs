@@ -6,6 +6,7 @@ use rapier2d_f64::prelude::*;
 
 use crate::{
     design::{Design, Ground, Position, Quantity, distance},
+    hinge::Hinge,
     solver::{Drive, base_of, size_of},
 };
 
@@ -17,6 +18,8 @@ const GRAVITY: f64 = 9810.;
 const LARGEST_GAP: f64 = 5e-4;
 /// How fast a held link follows the mouse, in radians for each second.
 const HAND_RATE: f64 = 60.;
+/// The share of its way in which a motor slows down before a limit.
+const SLOWING_SHARE: f64 = 0.05;
 /// The time over which the first speeds are measured.
 const INSTANT: f64 = 1e-6;
 
@@ -29,6 +32,7 @@ pub struct Simulation {
     drives: Vec<MotorDrive>,
     hand: Option<Hand>,
     size: f64,
+    stops: Vec<Hinge>,
     /// The speeds of the joints one step ago, for their accelerations.
     last_speeds: Vec<Vector>,
 }
@@ -66,6 +70,84 @@ struct MotorDrive {
     link: usize,
     speed: f64,
     angle: f64,
+    sweep: Option<Sweep>,
+}
+
+/// How a motor goes there and back between two angles, in radians. It slows
+/// down before each of them, because turning back at once would need an endless
+/// force.
+#[derive(Clone, Copy, Debug)]
+pub struct Sweep {
+    lowest: f64,
+    span: f64,
+    /// Always positive.
+    speed: f64,
+    /// The time since it was at the lowest angle.
+    time: f64,
+}
+
+impl Sweep {
+    /// Goes on from an angle between the limits, in the direction of the speed.
+    pub fn new([lowest, highest]: [f64; 2], angle: f64, speed: f64) -> Option<Self> {
+        if speed == 0. {
+            return None;
+        }
+        let mut sweep = Self {
+            lowest,
+            span: highest - lowest,
+            speed: speed.abs(),
+            time: 0.,
+        };
+        let passed = (angle - lowest).clamp(0., sweep.span);
+        let (slowing, half) = (sweep.slowing(), sweep.half());
+        let ramp = |way: f64| (2. * way * slowing / sweep.speed).sqrt();
+        let slow = sweep.speed * slowing / 2.;
+        let time = if passed < slow {
+            ramp(passed)
+        } else if passed > sweep.span - slow {
+            half - ramp(sweep.span - passed)
+        } else {
+            slowing + (passed - slow) / sweep.speed
+        };
+        sweep.time = if speed > 0. { time } else { 2. * half - time };
+        Some(sweep)
+    }
+
+    /// The time that it takes to stop.
+    fn slowing(&self) -> f64 {
+        2. * SLOWING_SHARE * self.span / self.speed
+    }
+
+    /// The time from one limit to the other.
+    fn half(&self) -> f64 {
+        self.slowing() + self.span / self.speed
+    }
+
+    pub fn advance(&mut self, time: f64) {
+        self.time = (self.time + time).rem_euclid(2. * self.half());
+    }
+
+    /// The angle and the speed.
+    pub fn state(&self) -> (f64, f64) {
+        let (half, slowing) = (self.half(), self.slowing());
+        let (time, direction) = if self.time <= half {
+            (self.time, 1.)
+        } else {
+            (2. * half - self.time, -1.)
+        };
+        let slow = self.speed * slowing / 2.;
+        let (passed, speed) = if time < slowing {
+            let speed = self.speed * time / slowing;
+            (speed * time / 2., speed)
+        } else if time > half - slowing {
+            let left = half - time;
+            let speed = self.speed * left / slowing;
+            (self.span - speed * left / 2., speed)
+        } else {
+            (slow + self.speed * (time - slowing), self.speed)
+        };
+        (self.lowest + passed, speed * direction)
+    }
 }
 
 struct Hand {
@@ -110,6 +192,17 @@ pub fn motor_turns(design: &Design, joints: &[Position]) -> Vec<f64> {
         .collect()
 }
 
+/// The way of a motor that has limits, from a turn since the first position.
+fn sweep_of(design: &Design, joint: usize, turned: f64, speed: f64) -> Option<Sweep> {
+    let limits = Hinge::of(design, joint)?
+        .turns(design)?
+        .map(f64::to_radians);
+    let middle = (limits[0] + limits[1]) / 2.;
+    // The turn that has the limits in it.
+    let turned = turned - TAU * ((turned - middle) / TAU).round();
+    Sweep::new(limits, turned, speed)
+}
+
 /// How fast the joints go when the motors turn at their speeds.
 fn first_speeds(design: &Design, joints: &[Position]) -> Vec<Vector> {
     let turns = motor_turns(design, joints);
@@ -117,7 +210,11 @@ fn first_speeds(design: &Design, joints: &[Position]) -> Vec<Vector> {
     let next: Vec<_> = design
         .motors()
         .zip(&turns)
-        .map(|((_, motor), turn)| turn + motor.speed / 60. * TAU * INSTANT)
+        .map(|((joint, motor), turn)| {
+            let speed = motor.speed / 60. * TAU;
+            let sweep = sweep_of(design, joint, *turn, speed);
+            turn + sweep.map_or(speed, |sweep| sweep.state().1) * INSTANT
+        })
         .collect();
     if next.is_empty() || !drive.turn_to(&next) {
         return vec![Vector::ZERO; joints.len()];
@@ -190,11 +287,14 @@ impl Simulation {
             let turning = cross(along, speeds[far] - speeds[origin]) / along.length_squared();
             let body = match motor {
                 Some((joint, motor)) => {
+                    let speed = motor.speed / 60. * TAU;
+                    let sweep = sweep_of(design, joint, turned, speed);
                     drives.push(MotorDrive {
                         joint,
                         link: index,
-                        speed: motor.speed / 60. * TAU,
-                        angle: turned,
+                        speed,
+                        angle: sweep.map_or(turned, |sweep| sweep.state().0),
+                        sweep,
                     });
                     RigidBodyBuilder::kinematic_position_based()
                 }
@@ -220,6 +320,9 @@ impl Simulation {
             places.push(vector(start[origin]));
         }
 
+        let stops: Vec<_> = Hinge::all(design)
+            .filter(|hinge| hinge.limits.is_some() && !hinge.is_driven)
+            .collect();
         let mut pins = Vec::new();
         let mut holders = Vec::new();
         for (index, joint) in design.joints.iter().enumerate() {
@@ -236,11 +339,22 @@ impl Simulation {
                 let turns = |drive: &MotorDrive| drive.link == *link && drive.joint == index;
                 drives.iter().any(turns)
             };
-            let pin = |one: Vector, other: Vector| {
-                RevoluteJointBuilder::new()
+            let turns = stops
+                .iter()
+                .find(|hinge| hinge.joint == index)
+                .and_then(|hinge| Some((hinge.link, hinge.turns(design)?)));
+            // The place of the second link tells whether the limits are for it.
+            let pin = |one: Vector, other: Vector, link: usize| {
+                let pin = RevoluteJointBuilder::new()
                     .local_anchor1(one)
                     .local_anchor2(other)
-                    .contacts_enabled(false)
+                    .contacts_enabled(false);
+                match turns {
+                    Some((limited, turns)) if limited == link => {
+                        pin.limits(turns.map(f64::to_radians))
+                    }
+                    _ => pin,
+                }
             };
             let mut join = |one, other, data: GenericJoint, is_slot| {
                 let handle = world.insert_impulse_joint(one, other, data);
@@ -253,7 +367,7 @@ impl Simulation {
             match joint.ground {
                 Ground::Fixed => {
                     for link in members.iter().filter(|link| !is_driven(link)) {
-                        let pin = pin(at, at - places[*link]);
+                        let pin = pin(at, at - places[*link], *link);
                         join(ground, links[*link].handle, pin.into(), false);
                     }
                     continue;
@@ -269,7 +383,7 @@ impl Simulation {
                 Ground::Free => {}
             }
             for link in others {
-                let pin = pin(at - places[first], at - places[*link]);
+                let pin = pin(at - places[first], at - places[*link], *link);
                 join(links[first].handle, links[*link].handle, pin.into(), false);
             }
         }
@@ -296,6 +410,7 @@ impl Simulation {
             drives,
             hand: None,
             size,
+            stops,
             last_speeds: speeds,
         }
     }
@@ -361,7 +476,13 @@ impl Simulation {
             self.last_speeds[joint] = self.joint_speed(joint);
         }
         for drive in &mut self.drives {
-            drive.angle += drive.speed / RATE;
+            match &mut drive.sweep {
+                Some(sweep) => {
+                    sweep.advance(1. / RATE);
+                    (drive.angle, _) = sweep.state();
+                }
+                None => drive.angle += drive.speed / RATE,
+            }
             let handle = self.links[drive.link].handle;
             self.world.bodies[handle].set_next_kinematic_rotation(Rotation::new(drive.angle));
         }
@@ -393,6 +514,18 @@ impl Simulation {
             self.links[index].turned += turn;
         }
         self.gap() <= LARGEST_GAP * self.size
+    }
+
+    /// The first joint that is farther than this past its limits. With a number
+    /// below zero, it only has to be near them.
+    pub fn joint_past_limits(&self, slack: f64) -> Option<usize> {
+        if self.stops.is_empty() {
+            return None;
+        }
+        let joints = self.positions();
+        let mut stops = self.stops.iter();
+        let forced = stops.find(|hinge| !hinge.is_within(&joints, slack))?;
+        Some(forced.joint)
     }
 
     fn angle_of(&self, link: &Body) -> f64 {

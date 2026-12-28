@@ -334,7 +334,8 @@ mod tests {
                   "motor": { "link": 7, "speed": 60. } },
                 { "id": 2, "name": "B", "at": [0., 30.] },
                 { "id": 3, "name": "C", "at": [80., 60.] },
-                { "id": 4, "name": "D", "at": [100., 0.], "ground": "fixed" },
+                { "id": 4, "name": "D", "at": [100., 0.], "ground": "fixed",
+                  "limits": [10., 170.] },
                 { "id": 5, "name": "E", "at": [40., 90.] },
                 { "id": 6, "name": "F", "at": [170., 120.], "ground": { "slider": { "angle": 20. } } },
             ],
@@ -395,6 +396,15 @@ mod tests {
         let engine = SolidCraft::locate(file.clone());
         let connection = engine.connect(&executor).unwrap();
         engine.open(&connection, &file).await.unwrap();
+        let list = ask(&engine, &connection, "joint.list", json!({})).await;
+        let list = list["joints"].as_array().unwrap();
+        let rocker = list.iter().find(|joint| joint["name"] == "D").unwrap();
+        let limits = &rocker["values"][0]["limits"];
+        // The rocker starts at 108.435° from a level line.
+        for (side, expected) in [-98.435, 61.565].into_iter().enumerate() {
+            let limit = limits[side].as_f64().unwrap();
+            assert!((limit - expected).abs() < 1e-3, "{rocker}");
+        }
         let joints = &source.design.joints;
         let turn = source.poses.len() - 1;
         for index in (0..turn).step_by(turn / 12) {

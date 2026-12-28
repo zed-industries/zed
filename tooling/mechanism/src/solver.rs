@@ -3,7 +3,10 @@
 //! This is geometry without forces. It tells whether a mechanism can be
 //! assembled, how it can move, and where its joints go when a motor turns.
 
-use crate::design::{Design, Ground, Position, distance};
+use crate::{
+    design::{Design, Ground, Position, distance},
+    hinge::{EXACT, Hinge},
+};
 
 const MOST_ROUNDS: usize = 60;
 /// How far joints may be apart, as a share of the size of the mechanism.
@@ -377,6 +380,8 @@ pub struct Drive<'a> {
     pub joints: Vec<Position>,
     last: Vec<Position>,
     turns: Vec<f64>,
+    /// The joints with limits that no motor turns.
+    stops: Vec<Hinge>,
 }
 
 impl<'a> Drive<'a> {
@@ -401,6 +406,9 @@ impl<'a> Drive<'a> {
             fixed_rules: rules.rules.len(),
             rules,
             turns: vec![0.; motors.len()],
+            stops: Hinge::all(design)
+                .filter(|hinge| hinge.limits.is_some() && !hinge.is_driven)
+                .collect(),
             motors,
             last: joints.clone(),
             joints,
@@ -457,6 +465,9 @@ impl<'a> Drive<'a> {
         let Some(next) = found.or_else(|| self.rules.solve(&self.joints)) else {
             return false;
         };
+        if !self.stops.iter().all(|hinge| hinge.is_within(&next, EXACT)) {
+            return false;
+        }
         self.last = std::mem::replace(&mut self.joints, next);
         self.turns = turns;
         true

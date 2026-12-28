@@ -37,6 +37,8 @@ pub struct SolidSource {
     pub motor_range: Option<[f64; 2]>,
     /// How thick each link is.
     thicknesses: Vec<f64>,
+    /// How far each joint may turn from its first position, if it has limits.
+    limits: Vec<Option<[f64; 2]>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -162,6 +164,8 @@ pub struct PlannedJoint {
     at: Position,
     /// The angle of the line on which it slides.
     slides: Option<f64>,
+    /// The angles between which it turns, from the first position.
+    limits: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -522,6 +526,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
             .iter()
             .all(|pose| pose.len() == design.joints.len())
             && source.travels.len() == design.joints.len()
+            && source.limits.len() == design.joints.len()
             && source.thicknesses.len() == design.links.len(),
         "The simulator sent sizes of another mechanism."
     );
@@ -592,6 +597,18 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         };
         let mut base = base;
         let mut slides = slides;
+        // The limits are for the link that a motor turns, for the first link on
+        // the ground, or else for the second link on the first one.
+        let motor = pivot.joint.motor.as_ref();
+        let driven = motor.and_then(|motor| {
+            let mut links = pivot.links.iter();
+            links.position(|link| design.links[*link].id == motor.link)
+        });
+        let limited = match pivot.joint.ground {
+            Ground::Free => 0,
+            Ground::Fixed => driven.unwrap_or(0),
+            Ground::Slider { .. } => 1,
+        };
         for (count, link) in held.enumerate() {
             let name = match count {
                 0 => name.clone(),
@@ -608,6 +625,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
                 parts: [base, link],
                 at,
                 slides: slides.take(),
+                limits: source.limits[pivot.index].filter(|_| count == limited),
             });
             // Only the first link slides on the frame. The others turn on it.
             if matches!(pivot.joint.ground, Ground::Slider { .. }) && count == 0 {
@@ -755,6 +773,12 @@ impl Plan {
             let parameters =
                 json!({ "type": kind, "a": base, "b": part, "name": joint.name, "at": at });
             commands.push(command("joint.as_built", parameters));
+            if let Some([lowest, highest]) = joint.limits {
+                commands.push(command(
+                    "joint.limits",
+                    json!({ "joint": joint.name, "min": lowest, "max": highest }),
+                ));
+            }
         }
         if let Some(motion) = &self.motion {
             let points: Vec<_> = motion
@@ -872,6 +896,7 @@ mod tests {
         let poses = vec![joints.iter().map(|joint| joint.at).collect()];
         SolidSource {
             travels: vec![None; joints.len()],
+            limits: vec![None; joints.len()],
             thicknesses: vec![4.; links.len()],
             design: SourceDesign {
                 joints,

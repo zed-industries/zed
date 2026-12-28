@@ -4,7 +4,8 @@ use std::f64::consts::{PI, TAU};
 
 use crate::{
     design::{Design, Position, Quantity, distance},
-    simulation::{Item, RATE, Simulation},
+    hinge::{Hinge, PUSHED},
+    simulation::{Item, RATE, Simulation, Sweep},
     solver::{Drive, Grip, Rules, with_lengths},
 };
 
@@ -352,4 +353,76 @@ fn test_a_spring_on_a_turning_link_keeps_the_energy() {
         assert!(error < 0.01, "{:.1}% of the energy is gone", error * 100.);
     }
     assert!(most_turned > 10., "it only turned by {most_turned}°");
+}
+
+#[test]
+fn test_a_limited_motor_goes_there_and_back() {
+    for start in [0., 0.2, 1.5, 1.98, 2.] {
+        for speed in [3., -3.] {
+            let mut sweep = Sweep::new([0., 2.], start, speed).unwrap();
+            assert!((sweep.state().0 - start).abs() < 1e-9, "{start} {speed}");
+            let (mut last, mut speeds) = (sweep.state(), Vec::new());
+            for _ in 0..40_000 {
+                sweep.advance(1e-4);
+                let (angle, speed) = sweep.state();
+                assert!((0. ..=2.).contains(&angle));
+                // The speed is the change of the angle, and never jumps.
+                let middle = (speed + last.1) / 2.;
+                assert!(((angle - last.0) / 1e-4 - middle).abs() < 1e-2);
+                assert!((speed - last.1).abs() < 0.01);
+                last = (angle, speed);
+                speeds.push(speed);
+            }
+            let most = speeds.iter().copied().fold(0., f64::max);
+            let least = speeds.iter().copied().fold(0., f64::min);
+            assert!((most - 3.).abs() < 1e-9 && (least + 3.).abs() < 1e-9);
+        }
+    }
+
+    let mut design = four_bar(60.);
+    design.joints[0].limits = Some([-40., 100.]);
+    let mut simulation = Simulation::new(&design, &design.positions());
+    let (mut lowest, mut highest) = (0_f64, 0_f64);
+    for step in 0..(3. * RATE) as usize {
+        assert!(simulation.step(), "locked at step {step}");
+        if step % 100 == 0 {
+            let angle = simulation.motor_angles()[0];
+            let joints = simulation.positions();
+            let [one, other] = exact(angle);
+            close(joints[1], one, 0.01);
+            close(joints[2], other, 0.01);
+            lowest = lowest.min(angle.to_degrees());
+            highest = highest.max(angle.to_degrees());
+        }
+    }
+    assert!((lowest + 40.).abs() < 0.1 && (highest - 100.).abs() < 0.1);
+}
+
+#[test]
+fn test_a_weight_rests_on_its_limit() {
+    // A rod that would fall to -90° stops at the limit, also across the
+    // direction where angles start again.
+    for (at, limits, rest) in [
+        ([50., 0.], [-30., 60.], -30.),
+        ([-50., 0.], [120., 215.], 215.),
+    ] {
+        let design = read(serde_json::json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed", "limits": limits },
+                { "id": 2, "name": "B", "at": at },
+            ],
+            "links": [{ "id": 3, "name": "Rod", "joints": [1, 2] }],
+        }));
+        let mut simulation = Simulation::new(&design, &design.positions());
+        for step in 0..(2. * RATE) as usize {
+            assert!(simulation.step());
+            assert_eq!(simulation.joint_past_limits(PUSHED), None, "at step {step}");
+        }
+        let angle = Hinge::of(&design, 0)
+            .unwrap()
+            .angle(&simulation.positions());
+        assert!((angle - rest).abs() < 0.05, "{angle}° is not {rest}°");
+    }
 }
