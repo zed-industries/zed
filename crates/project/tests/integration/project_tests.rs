@@ -174,10 +174,8 @@ async fn test_default_session_work_dirs_prefers_directory_worktrees_over_single_
 
     assert_eq!(
         ordered_paths,
-        vec![
-            PathBuf::from(path!("/root/dir-project")),
-            PathBuf::from(path!("/root")),
-        ]
+        vec![PathBuf::from(path!("/root/dir-project"))],
+        "opening a file must not expose its parent directory"
     );
 }
 
