@@ -1,11 +1,53 @@
-use gpui::{Pixels, Point, Size, point};
+//! Which part of a flat drawing a canvas shows. Lengths are in millimetres.
 
-use crate::drawing::Extent;
+use gpui::{Pixels, Point, Size, point};
 
 /// How much of the canvas a drawing fills when it is fitted.
 const FITTED_SHARE: f32 = 0.95;
+/// The least distance of two lines of the grid, in points.
+const SMALLEST_GRID_CELL: f32 = 9.;
 const SMALLEST_SCALE: f32 = 0.05;
 const LARGEST_SCALE: f32 = 20_000.;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Extent {
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+
+impl Extent {
+    pub fn of(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
+        let mut extent = Self {
+            min: [f32::INFINITY; 2],
+            max: [f32::NEG_INFINITY; 2],
+        };
+        for [x, y] in points {
+            extent.min = [extent.min[0].min(x), extent.min[1].min(y)];
+            extent.max = [extent.max[0].max(x), extent.max[1].max(y)];
+        }
+        extent
+    }
+
+    pub fn grow(&mut self, by: f32) {
+        self.min = self.min.map(|side| side - by);
+        self.max = self.max.map(|side| side + by);
+    }
+
+    pub fn joined(self, other: Self) -> Self {
+        Self::of([self.min, self.max, other.min, other.max])
+    }
+
+    pub fn middle(&self) -> [f32; 2] {
+        [
+            (self.min[0] + self.max[0]) / 2.,
+            (self.min[1] + self.max[1]) / 2.,
+        ]
+    }
+
+    pub fn size(&self) -> [f32; 2] {
+        [self.max[0] - self.min[0], self.max[1] - self.min[1]]
+    }
+}
 
 /// The part of a drawing that a canvas shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,6 +118,17 @@ pub fn middle(canvas: Size<Pixels>) -> Point<Pixels> {
     point(canvas.width / 2., canvas.height / 2.)
 }
 
+/// The step of the grid, in millimetres, at a scale in points per millimetre: 1, 2 or 5 times a power of ten.
+pub fn grid_step(scale: f32) -> f32 {
+    let least = SMALLEST_GRID_CELL / scale;
+    let power = 10f32.powf(least.log10().floor());
+    [1., 2., 5., 10.]
+        .into_iter()
+        .map(|factor| factor * power)
+        .find(|step| *step >= least)
+        .unwrap_or(10. * power)
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{px, size};
@@ -135,5 +188,14 @@ mod tests {
         let held = viewport.position_at(point(px(10.), px(10.)), canvas());
         viewport.pan(point(px(40.), px(-5.)));
         assert_close(viewport.position_at(point(px(50.), px(5.)), canvas()), held);
+    }
+
+    #[test]
+    fn test_the_grid_has_round_steps_that_can_be_seen() {
+        for (scale, step) in [(9., 1.), (5., 2.), (2., 5.), (1., 10.), (90., 0.1)] {
+            let actual = grid_step(scale);
+            assert!((actual - step).abs() < step * 1e-3, "{scale}: {actual}");
+            assert!(actual * scale >= SMALLEST_GRID_CELL * 0.99);
+        }
     }
 }

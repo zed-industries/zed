@@ -720,6 +720,7 @@ fn main() {
         image_viewer::init(cx);
         electrical_workbench::init(cx);
         mechanical_workbench::init(cx);
+        mechanism_workbench::init(cx);
         circuit_workbench::init(cx);
         repl::notebook::init(cx);
         diagnostics::init(cx);

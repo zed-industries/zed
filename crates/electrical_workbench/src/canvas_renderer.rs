@@ -10,15 +10,15 @@ use objc2_metal::{
     MTLRenderPipelineState, MTLStoreAction, MTLTexture,
 };
 
-use engineering_workbench::native_canvas::{
-    CanvasArea, CanvasRenderer, PIXEL_FORMAT, SAMPLE_COUNT, sampled_texture, upload,
+use engineering_workbench::{
+    Viewport,
+    native_canvas::{
+        CanvasArea, CanvasRenderer, PIXEL_FORMAT, SAMPLE_COUNT, sampled_texture, upload,
+    },
 };
 use gpui::SharedString;
 
-use crate::{
-    drawing::{Drawing, Layer, Shape},
-    viewport::Viewport,
-};
+use crate::drawing::{Drawing, Layer, Shape};
 
 /// Draws a [`Drawing`] with Metal. Shapes smooth their own edges. The samples
 /// smooth the filled polygons.

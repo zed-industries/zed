@@ -1,0 +1,385 @@
+//! Shows the solid parts that a mechanism becomes, and creates them.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use engineering_engine::{EngineAdapter as _, SaveMode, solidcraft::SolidCraft};
+use engineering_workbench::{
+    Applied, Design, FieldEditor, LiveCanvas as _, applied_line, editable_value,
+};
+use gpui::{BackgroundExecutor, Entity, Task, Window};
+use serde::Deserialize;
+use serde_json::json;
+use ui::prelude::*;
+use workspace::WorkbenchKind;
+
+use crate::{
+    MechanismCanvas,
+    mechanism_canvas::ApplyTo3D,
+    solid::{Plan, Sizes, SolidSource, plan},
+};
+
+const SIZE_NAMES: [&str; 3] = ["Thickness", "Link Width", "Pin Diameter"];
+
+/// Solid parts that a person looks at before they are created.
+pub struct Preview {
+    source: SolidSource,
+    pub sizes: Sizes,
+    /// The parts, or why there are none.
+    plan: Result<Arc<Plan>, SharedString>,
+    editing: Option<FieldEditor>,
+    is_creating: bool,
+}
+
+impl Preview {
+    fn new(source: SolidSource) -> Self {
+        let sizes = Sizes::default();
+        Self {
+            plan: planned(&source, sizes),
+            source,
+            sizes,
+            editing: None,
+            is_creating: false,
+        }
+    }
+
+    pub fn is_typing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn sizes(&mut self) -> [&mut f64; 3] {
+        let Sizes {
+            thickness,
+            width,
+            pin,
+        } = &mut self.sizes;
+        [thickness, width, pin]
+    }
+}
+
+fn planned(source: &SolidSource, sizes: Sizes) -> Result<Arc<Plan>, SharedString> {
+    match plan(source, sizes) {
+        Ok(plan) => Ok(Arc::new(plan)),
+        Err(error) => Err(error.to_string().into()),
+    }
+}
+
+/// Creates a design with the parts. The file appears only when it is complete.
+async fn create(plan: Arc<Plan>, file: PathBuf, executor: BackgroundExecutor) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Solved {
+        conflicts: Vec<serde_json::Value>,
+        errors: Vec<serde_json::Value>,
+    }
+
+    ensure!(!file.exists(), "{} already exists.", file.display());
+    let draft = tempfile::tempdir()?;
+    let draft = draft.path().canonicalize()?;
+    let draft_file = draft.join(file.file_name().context("the design has no name")?);
+    let engine = SolidCraft::locate(draft_file.clone());
+    engine.create_design(&executor).await?;
+    let connection = engine.connect(&executor)?;
+    engine.open(&connection, &draft_file).await?;
+    let commands = json!({ "commands": plan.commands() });
+    engine
+        .run_raw(&connection, "batch", commands)
+        .await
+        .context("SolidCraft could not build the parts")?;
+    let solved = engine
+        .run_raw(&connection, "joint.solve", json!({}))
+        .await?;
+    let solved: Solved = serde_json::from_str(&solved)?;
+    ensure!(
+        solved.conflicts.is_empty() && solved.errors.is_empty(),
+        "The joints do not fit together in 3D, so nothing was created."
+    );
+    engine.save(&connection, SaveMode::Unfinished).await?;
+    drop(connection);
+    copy_new(&draft_file, &file)
+}
+
+/// Copies a file, and fails if something took the name in the meantime.
+fn copy_new(from: &Path, to: &Path) -> Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    std::fs::File::create_new(to)
+        .and_then(|mut target| std::io::copy(&mut source, &mut target))
+        .with_context(|| format!("could not create {}", to.display()))?;
+    Ok(())
+}
+
+impl MechanismCanvas {
+    pub(crate) fn preview_solid(&mut self, _: &ApplyTo3D, _: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let source = session.update(cx, |session, cx| {
+            session.query_as::<SolidSource>("solid_source", json!({}), cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let source = source.await;
+            let shown = this.update(cx, |this, cx| {
+                match source {
+                    Ok(source) => this.preview = Some(Preview::new(source)),
+                    Err(error) => this.show_error(&error, cx),
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the mechanism closed before its parts were shown: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn edit_size(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_size(cx);
+        if let Some(preview) = &mut self.preview
+            && !preview.is_creating
+        {
+            let text = preview.sizes()[index].to_string();
+            let editor = FieldEditor::open(index, text, window, cx, Self::commit_size);
+            preview.editing = Some(editor);
+            cx.notify();
+        }
+    }
+
+    fn commit_size(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let Some(editor) = preview.editing.take() else {
+            return;
+        };
+        let text = editor.text(cx);
+        let number = text.trim().trim_end_matches("mm").trim().parse::<f64>();
+        if let Ok(number) = number {
+            *preview.sizes()[editor.index] = number;
+            preview.plan = planned(&preview.source, preview.sizes);
+        }
+        cx.notify();
+    }
+
+    fn cancel_size(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = &mut self.preview {
+            preview.editing = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_preview(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let preview = self.preview.as_mut()?;
+        let sizes = preview.sizes().map(|size| *size);
+        let preview = self.preview.as_ref()?;
+        let mut list = v_flex().w_full().gap_0p5();
+        for (index, (name, size)) in SIZE_NAMES.into_iter().zip(sizes).enumerate() {
+            let editing = preview.editing.as_ref();
+            let field = match editing.filter(|editor| editor.index == index) {
+                Some(editor) => editor.render(cx, Self::commit_size, Self::cancel_size),
+                None => editable_value(("solid-size", index), small(format!("{size} mm")), cx)
+                    .debug_selector(|| format!("solid-size-{index}"))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.edit_size(index, window, cx)),
+                    )
+                    .into_any_element(),
+            };
+            list = list.child(applied_line(name.into(), field));
+        }
+        let plan = match &preview.plan {
+            Ok(plan) => plan,
+            Err(problem) => {
+                let list = list.child(small(problem.clone()).color(Color::Error));
+                return Some(self.render_apply_card(list, false, false, cx));
+            }
+        };
+        list = list.child(Label::new(format!("{} parts", plan.parts.len())).mt_2());
+        for part in &plan.parts {
+            let layer = match part.layer {
+                0 => "at the back".to_owned(),
+                layer => format!("layer {layer}"),
+            };
+            let layer = small(layer).color(Color::Muted);
+            list = list.child(applied_line(part.name.clone().into(), layer));
+        }
+        list = list.child(small(match (plan.joints.len(), plan.motion.is_some()) {
+            (1, false) => "1 joint".to_owned(),
+            (1, true) => "1 joint, and the motion of the motor".to_owned(),
+            (count, false) => format!("{count} joints"),
+            (count, true) => format!("{count} joints, and the motion of the motor"),
+        }));
+        for warning in &plan.warnings {
+            list = list.child(small(warning.clone()).color(Color::Warning));
+        }
+        if !plan.left_out.is_empty() {
+            list = list.child(Label::new("Left out").mt_2());
+        }
+        for spring in &plan.left_out {
+            let reason = small("Springs have no solid part yet").color(Color::Muted);
+            list = list.child(applied_line(spring.clone().into(), reason));
+        }
+        Some(self.render_apply_card(list, preview.is_creating, true, cx))
+    }
+}
+
+impl Applied for MechanismCanvas {
+    const TITLE: &'static str = "Apply to 3D";
+    const NOTE: &'static str =
+        "This creates a new part file with a solid for each link. The mechanism stays as it is.";
+    const CREATE: &'static str = "Create Parts…";
+    const KIND: WorkbenchKind = WorkbenchKind::MechanicalCad;
+
+    fn design(&self) -> &Entity<Design> {
+        &self.live().design
+    }
+
+    fn create_at(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Task<Result<Vec<PathBuf>>> {
+        self.commit_size(cx);
+        let plan = match self.preview.as_mut() {
+            Some(preview) => match &preview.plan {
+                Ok(plan) => {
+                    preview.is_creating = true;
+                    plan.clone()
+                }
+                Err(problem) => return Task::ready(Err(anyhow::anyhow!("{problem}"))),
+            },
+            None => return Task::ready(Err(anyhow::anyhow!("There are no parts to create."))),
+        };
+        cx.notify();
+        let file = path.with_extension("sc");
+        let executor = cx.background_executor().clone();
+        let created = cx.background_spawn(create(plan, file.clone(), executor));
+        cx.spawn(async move |this, cx| {
+            let created = created.await;
+            this.update(cx, |this, cx| {
+                if created.is_ok() {
+                    this.preview = None;
+                } else if let Some(preview) = &mut this.preview {
+                    preview.is_creating = false;
+                }
+                cx.notify();
+            })?;
+            created.map(|()| vec![file])
+        })
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview = None;
+        cx.notify();
+    }
+}
+
+fn small(text: impl Into<SharedString>) -> Label {
+    Label::new(text).size(LabelSize::Small)
+}
+
+#[cfg(test)]
+mod tests {
+    use engineering_engine::{
+        Connection,
+        simulator::{MECHANISMS, Simulator},
+    };
+    use gpui::TestAppContext;
+    use serde_json::Value;
+
+    use super::*;
+
+    /// A crank, a coupler with a third joint, a rocker, and a rod that pushes a
+    /// slider along a sloping line.
+    fn machine() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0., 0.], "ground": "fixed",
+                  "motor": { "link": 7, "speed": 60. } },
+                { "id": 2, "name": "B", "at": [0., 30.] },
+                { "id": 3, "name": "C", "at": [80., 60.] },
+                { "id": 4, "name": "D", "at": [100., 0.], "ground": "fixed" },
+                { "id": 5, "name": "E", "at": [40., 90.] },
+                { "id": 6, "name": "F", "at": [170., 120.], "ground": { "slider": { "angle": 20. } } },
+            ],
+            "links": [
+                { "id": 7, "name": "Crank", "joints": [1, 2] },
+                { "id": 8, "name": "Coupler", "joints": [2, 3, 5] },
+                { "id": 9, "name": "Rocker", "joints": [3, 4] },
+                { "id": 10, "name": "Rod", "joints": [5, 6] },
+            ],
+        })
+    }
+
+    async fn ask(engine: &SolidCraft, connection: &Connection, name: &str, what: Value) -> Value {
+        let reply = engine.run_raw(connection, name, what).await.unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    /// Where a point of a part is now, from its place at the start.
+    fn moved(parts: &Value, part: &str, [x, y]: [f64; 2]) -> [f64; 2] {
+        let children = parts["components"][0]["children"].as_array().unwrap();
+        let name = format!("{part}:1");
+        let child = children.iter().find(|child| child["name"] == name).unwrap();
+        let entry = |row: usize, column: usize| child["transform"][row][column].as_f64().unwrap();
+        [0, 1].map(|axis| x * entry(0, axis) + y * entry(1, axis) + entry(3, axis))
+    }
+
+    #[gpui::test]
+    async fn test_the_solid_parts_move_like_the_mechanism(cx: &mut TestAppContext) {
+        let is_set = |name| std::env::var_os(name).is_some();
+        if !is_set("ZEE_MECHANISM") || !is_set("ZEE_SOLIDCRAFT") {
+            eprintln!("skipped: needs ZEE_MECHANISM and ZEE_SOLIDCRAFT");
+            return;
+        }
+        cx.executor().allow_parking();
+        let executor = cx.executor();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let mechanism = root.join("machine.mechanism");
+        std::fs::write(&mechanism, machine().to_string()).unwrap();
+        let program = std::env::var_os("ZEE_MECHANISM").unwrap();
+        let copies = root.join("copies");
+        let simulator = Simulator::new(&MECHANISMS, program.into(), mechanism.clone(), copies);
+        let connection = simulator.connect(&executor).unwrap();
+        simulator.open(&connection, &mechanism).await.unwrap();
+        let source = simulator.run_raw(&connection, "solid_source", json!({}));
+        let source: SolidSource = serde_json::from_str(&source.await.unwrap()).unwrap();
+        assert_eq!(source.motor_range, Some([0., 360.]));
+        let plan = Arc::new(plan(&source, Sizes::default()).unwrap());
+        assert_eq!(plan.warnings, Vec::<String>::new());
+
+        let file = root.join("machine.sc");
+        create(plan.clone(), file.clone(), executor.clone())
+            .await
+            .unwrap();
+        // What is there already stays as it is.
+        assert!(create(plan, file.clone(), executor.clone()).await.is_err());
+
+        let engine = SolidCraft::locate(file.clone());
+        let connection = engine.connect(&executor).unwrap();
+        engine.open(&connection, &file).await.unwrap();
+        let joints = &source.design.joints;
+        let turn = source.poses.len() - 1;
+        for index in (0..turn).step_by(turn / 12) {
+            let angle = 360. * index as f64 / turn as f64;
+            let drive = json!({ "joint": "A", "value": angle });
+            ask(&engine, &connection, "joint.drive", drive).await;
+            let hits = ask(&engine, &connection, "inspect.interference", json!({})).await;
+            assert_eq!(hits["count"], 0, "at {angle}°: {hits}");
+            let parts = ask(&engine, &connection, "component.list", json!({})).await;
+            for link in &source.design.links {
+                for (joint, expected) in joints.iter().zip(&source.poses[index]) {
+                    if link.joints.contains(&joint.id) {
+                        let [x, y] = moved(&parts, &link.name, joint.at);
+                        let gap = (x - expected[0]).hypot(y - expected[1]);
+                        let place = format!("{} of {} at {angle}°", joint.name, link.name);
+                        assert!(gap < 1e-3, "{place} is off by {gap} mm");
+                    }
+                }
+            }
+        }
+    }
+}

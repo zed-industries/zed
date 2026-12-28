@@ -6018,7 +6018,8 @@ impl Workspace {
             }
             WorkbenchKind::ElectricalCad
             | WorkbenchKind::MechanicalCad
-            | WorkbenchKind::ElectronicsSimulation => {
+            | WorkbenchKind::ElectronicsSimulation
+            | WorkbenchKind::MechanismSimulation => {
                 let project = self.project.read(cx);
                 let Some(abs_path) = project
                     .absolute_path(&path, cx)
@@ -6035,6 +6036,9 @@ impl Workspace {
                         WorkbenchKind::MechanicalCad => "Mechanical CAD opens .sc documents.",
                         WorkbenchKind::ElectronicsSimulation => {
                             "Electronics Simulation opens .circuit documents."
+                        }
+                        WorkbenchKind::MechanismSimulation => {
+                            "Mechanism Simulation opens .mechanism documents."
                         }
                         _ => "Electrical CAD opens .kicad_sch and .kicad_pcb documents.",
                     })));

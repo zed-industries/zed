@@ -5814,6 +5814,7 @@ dependencies = [
  "paths",
  "picker",
  "project",
+ "serde",
  "serde_json",
  "ui",
  "util",
@@ -11120,6 +11121,32 @@ dependencies = [
  "objc2 0.6.3",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "theme",
+ "theme_settings",
+ "ui",
+ "workspace",
+]
+
+[[package]]
+name = "mechanism_workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "db",
+ "editor",
+ "engineering_engine",
+ "engineering_workbench",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "log",
+ "menu",
  "project",
  "serde",
  "serde_json",
@@ -23463,6 +23490,7 @@ dependencies = [
  "markdown",
  "markdown_preview",
  "mechanical_workbench",
+ "mechanism_workbench",
  "menu",
  "migrator",
  "mimalloc",

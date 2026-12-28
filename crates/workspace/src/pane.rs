@@ -4401,6 +4401,7 @@ fn default_render_tab_bar_buttons(
                             let open_file = match kind {
                                 WorkbenchKind::MechanicalCad => "Open Part File",
                                 WorkbenchKind::ElectronicsSimulation => "Open Circuit File",
+                                WorkbenchKind::MechanismSimulation => "Open Mechanism File",
                                 _ => "Open KiCad File",
                             };
                             let new_document = new_document

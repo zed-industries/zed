@@ -2,14 +2,18 @@
 //! engine session, the tab around the canvas, and the controls that work the
 //! same for every engine. Nothing here names an engine or a discipline.
 
+mod apply;
 mod design;
 mod field_editor;
+mod live;
 #[cfg(target_os = "macos")]
 pub mod native_canvas;
 mod persistence;
+mod scope;
 mod search_picker;
 mod slider;
 mod toolbar;
+mod viewport;
 mod workbench_view;
 
 use std::path::{Path, PathBuf};
@@ -26,11 +30,15 @@ use workspace::{
     register_serializable_item, register_workbench,
 };
 
+pub use apply::{Applied, applied_line};
 pub use design::{Design, DesignEvent, Discipline};
 pub use field_editor::{FieldEditor, editable_value};
+pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
+pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use slider::{SliderMove, slider};
 pub use toolbar::{MenuChoice, Tool, ToolButton};
+pub use viewport::{Extent, Viewport, grid_step, middle};
 pub use workbench_view::{
     CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,
     WorkbenchCanvas, WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,

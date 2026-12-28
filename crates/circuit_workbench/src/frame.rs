@@ -1,5 +1,6 @@
 //! What the simulator shows at one moment, and how it is painted.
 
+use engineering_workbench::{LiveFrame, Part, Scope, ValueSlider};
 use gpui::{
     App, Bounds, Font, FontWeight, Hsla, LineCap, PathBuilder, PathStyle, Pixels, Point, Rgba,
     SharedString, StrokeOptions, TextAlign, TextRun, TextSystem, Window, fill, point, px,
@@ -29,72 +30,8 @@ pub struct Frame {
     /// The selected part, if it is the only one.
     pub part: Option<Part>,
     pub scopes: Vec<Scope>,
-    pub sliders: Vec<Slider>,
+    pub sliders: Vec<ValueSlider>,
     pub options: Options,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Part {
-    pub index: usize,
-    pub name: SharedString,
-    pub readings: Vec<SharedString>,
-    pub values: Vec<PartValue>,
-    pub can_scope: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct PartValue {
-    pub row: usize,
-    pub name: SharedString,
-    #[serde(flatten)]
-    pub kind: ValueKind,
-    pub can_slide: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ValueKind {
-    Text {
-        text: SharedString,
-    },
-    Switch {
-        is_on: bool,
-    },
-    Choice {
-        choices: Vec<SharedString>,
-        chosen: i32,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Scope {
-    pub title: SharedString,
-    pub seconds_per_column: f64,
-    /// The time between two lines of the grid.
-    pub grid_step: f64,
-    pub plots: Vec<Plot>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Plot {
-    pub unit: SharedString,
-    /// A value is at `middle - factor * (value + offset)` pixels from the top.
-    pub middle: f32,
-    pub factor: f32,
-    pub offset: f32,
-    /// The lowest and the highest value of each column, or nothing before the
-    /// recording began.
-    pub columns: Vec<[Option<f32>; 2]>,
-    pub highest: SharedString,
-    pub lowest: SharedString,
-    pub frequency: Option<SharedString>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Slider {
-    pub title: SharedString,
-    pub text: SharedString,
-    pub position: f32,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -305,6 +242,28 @@ struct Painter<'a> {
     strokes: Option<Strokes>,
     window: &'a mut Window,
     cx: &'a mut App,
+}
+
+impl LiveFrame for Frame {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn is_running(&self) -> bool {
+        self.is_running
+    }
+
+    fn part(&self) -> Option<&Part> {
+        self.part.as_ref()
+    }
+
+    fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    fn sliders(&self) -> &[ValueSlider] {
+        &self.sliders
+    }
 }
 
 impl Frame {

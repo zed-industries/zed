@@ -1,0 +1,324 @@
+//! Compares the simulation with results that are known exactly.
+
+use std::f64::consts::{PI, TAU};
+
+use crate::{
+    design::{Design, Position, Quantity, distance},
+    simulation::{Item, RATE, Simulation},
+    solver::{Drive, Grip, Rules, with_lengths},
+};
+
+const GROUND: f64 = 100.;
+const CRANK: f64 = 30.;
+const COUPLER: f64 = 90.;
+const ROCKER: f64 = 70.;
+
+/// The ends of the coupler, where two circles meet.
+fn exact(angle: f64) -> [Position; 2] {
+    let (x, y) = (CRANK * angle.cos(), CRANK * angle.sin());
+    let (across, up) = (GROUND - x, -y);
+    let far = across.hypot(up);
+    let along = (far * far + COUPLER * COUPLER - ROCKER * ROCKER) / (2. * far);
+    let side = (COUPLER * COUPLER - along * along).sqrt();
+    let end = [
+        x + (along * across - side * up) / far,
+        y + (along * up + side * across) / far,
+    ];
+    [[x, y], end]
+}
+
+fn four_bar(speed: f64) -> Design {
+    let [one, other] = exact(0.);
+    Design::read(
+        &serde_json::json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed",
+                  "motor": { "link": 5, "speed": speed } },
+                { "id": 2, "name": "B", "at": one },
+                { "id": 3, "name": "C", "at": other },
+                { "id": 4, "name": "D", "at": [GROUND, 0], "ground": "fixed" },
+            ],
+            "links": [
+                { "id": 5, "name": "Crank", "joints": [1, 2], "mass": 30 },
+                { "id": 6, "name": "Coupler", "joints": [2, 3], "mass": 90 },
+                { "id": 7, "name": "Rocker", "joints": [3, 4], "mass": 70 },
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+fn read(design: serde_json::Value) -> Design {
+    Design::read(&design.to_string()).unwrap()
+}
+
+fn close(left: Position, right: Position, tolerance: f64) {
+    assert!(
+        distance(left, right) < tolerance,
+        "{left:?} is not {right:?}"
+    );
+}
+
+/// The kinetic energy and the energy of the heights, in kg·mm²/s².
+fn energy(angle: f64, speed: f64) -> f64 {
+    const STEP: f64 = 1e-5;
+    let bars = |angle: f64| {
+        let [one, other] = exact(angle);
+        [
+            ([0., 0.], one, 0.03),
+            (one, other, 0.09),
+            ([GROUND, 0.], other, 0.07),
+        ]
+    };
+    let state = |(one, other, _): (Position, Position, f64)| {
+        let middle = [(one[0] + other[0]) / 2., (one[1] + other[1]) / 2.];
+        (middle, (other[1] - one[1]).atan2(other[0] - one[0]))
+    };
+    let (before, now, after) = (bars(angle - STEP), bars(angle), bars(angle + STEP));
+    (0..3)
+        .map(|bar| {
+            let mass = now[bar].2;
+            let length = distance(now[bar].0, now[bar].1);
+            let ((one, one_turn), (other, other_turn)) = (state(before[bar]), state(after[bar]));
+            let rate = speed / (2. * STEP);
+            let turn = other_turn - one_turn;
+            let turning = (turn - TAU * (turn / TAU).round()) * rate;
+            let moving = distance(one, other) * rate;
+            let inertia = mass * length * length / 12.;
+            (mass * moving * moving + inertia * turning * turning) / 2.
+                + mass * 9810. * state(now[bar]).0[1]
+        })
+        .sum()
+}
+
+#[test]
+fn test_geometry_follows_a_whole_turn() {
+    let design = four_bar(60.);
+    let mut drive = Drive::new(&design);
+    for degrees in (0..=720).step_by(15) {
+        let angle = f64::from(degrees).to_radians();
+        assert!(drive.turn_to(&[angle]));
+        let [one, other] = exact(angle);
+        close(drive.joints[1], one, 1e-7);
+        close(drive.joints[2], other, 1e-7);
+    }
+    assert_eq!(Rules::of(&design).freedom(&drive.joints, &design), 1);
+}
+
+#[test]
+fn test_geometry_passes_a_position_in_line() {
+    // Both cranks of a parallelogram are in line with the coupler at 0° and
+    // 180°, where it could go on as a crossed one.
+    let design = read(serde_json::json!({
+        "version": 1, "has_gravity": false,
+        "joints": [
+            { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed", "motor": { "link": 5, "speed": 60 } },
+            { "id": 2, "name": "B", "at": [0, 30] },
+            { "id": 3, "name": "C", "at": [80, 30] },
+            { "id": 4, "name": "D", "at": [80, 0], "ground": "fixed" },
+        ],
+        "links": [
+            { "id": 5, "name": "1", "joints": [1, 2] },
+            { "id": 6, "name": "2", "joints": [2, 3] },
+            { "id": 7, "name": "3", "joints": [3, 4] },
+        ],
+    }));
+    let mut drive = Drive::new(&design);
+    assert!(drive.turn_to(&[1.9 * PI]));
+    let (sine, cosine) = (PI / 2. + 1.9 * PI).sin_cos();
+    close(drive.joints[2], [80. + 30. * cosine, 30. * sine], 1e-6);
+}
+
+#[test]
+fn test_simulation_matches_the_exact_positions_and_torque() {
+    for speed in [60., 600.] {
+        let design = four_bar(speed);
+        let turning = speed / 60. * TAU;
+        let mut simulation = Simulation::new(&design, &design.positions());
+        let steps = (RATE * 2. * 60. / speed) as usize;
+        let (mut worst_torque, mut largest_torque) = (0_f64, 0_f64);
+        for step in 1..=steps {
+            assert!(simulation.step(), "locked at step {step}");
+            let angle = turning * step as f64 / RATE;
+            let [one, other] = exact(angle);
+            let joints = simulation.positions();
+            close(joints[1], one, 0.01);
+            close(joints[2], other, 0.01);
+            if step > steps / 2 {
+                const STEP: f64 = 1e-3;
+                let halfway = angle - turning / RATE / 2.;
+                let power = energy(halfway + STEP, turning) - energy(halfway - STEP, turning);
+                let expected = power / (2. * STEP) / 1e6;
+                let torque = simulation
+                    .measure(Item::Joint(0), Quantity::Torque)
+                    .unwrap();
+                worst_torque = worst_torque.max((torque - expected).abs());
+                largest_torque = largest_torque.max(expected.abs());
+            }
+        }
+        let error = worst_torque / largest_torque;
+        assert!(
+            error < 0.02,
+            "the torque is {:.1}% wrong at {speed}",
+            error * 100.
+        );
+    }
+}
+
+#[test]
+fn test_a_crank_moves_a_slider() {
+    let design = read(serde_json::json!({
+        "version": 1, "has_gravity": true,
+        "joints": [
+            { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed", "motor": { "link": 4, "speed": 120 } },
+            { "id": 2, "name": "B", "at": [20, 0] },
+            { "id": 3, "name": "C", "at": [80, 0], "ground": { "slider": { "angle": 0 } } },
+        ],
+        "links": [
+            { "id": 4, "name": "Crank", "joints": [1, 2] },
+            { "id": 5, "name": "Rod", "joints": [2, 3] },
+        ],
+    }));
+    let mut simulation = Simulation::new(&design, &design.positions());
+    for step in 1..=(RATE as usize) {
+        assert!(simulation.step());
+        let angle = 2. * TAU * step as f64 / RATE;
+        let slider = 20. * angle.cos() + (3600. - (20. * angle.sin()).powi(2)).sqrt();
+        close(simulation.positions()[2], [slider, 0.], 0.01);
+    }
+}
+
+#[test]
+fn test_a_weight_swings_and_a_spring_bounces_in_time() {
+    // A rod of 200 mm that hangs from one end has a known period.
+    let pendulum = read(serde_json::json!({
+        "version": 1, "has_gravity": true,
+        "joints": [
+            { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed" },
+            { "id": 2, "name": "B", "at": [200. * 0.02_f64.sin(), -200. * 0.02_f64.cos()] },
+        ],
+        "links": [{ "id": 3, "name": "Rod", "joints": [1, 2] }],
+    }));
+    let period = TAU * (2. * 200. / (3. * 9810_f64)).sqrt();
+    let mut simulation = Simulation::new(&pendulum, &pendulum.positions());
+    for _ in 0..(period * RATE).round() as usize {
+        assert!(simulation.step());
+    }
+    close(simulation.positions()[1], pendulum.joints[1].at, 0.02);
+
+    // 100 g on two sliders between a spring of 1 N/mm: 100 rad/s.
+    let bouncing = read(serde_json::json!({
+        "version": 1, "has_gravity": false,
+        "joints": [
+            { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed" },
+            { "id": 2, "name": "B", "at": [55, 0], "ground": { "slider": { "angle": 0 } } },
+            { "id": 3, "name": "C", "at": [95, 0], "ground": { "slider": { "angle": 0 } } },
+        ],
+        "links": [{ "id": 4, "name": "Weight", "joints": [2, 3], "mass": 100 }],
+        "springs": [{ "id": 5, "name": "Spring", "joints": [1, 2],
+                      "stiffness": 1, "rest_length": 50, "damping": 0 }],
+    }));
+    let mut simulation = Simulation::new(&bouncing, &bouncing.positions());
+    let force = |simulation: &Simulation| {
+        simulation
+            .measure(Item::Spring(0), Quantity::Force)
+            .unwrap()
+    };
+    assert!((force(&simulation) - 5.).abs() < 1e-9);
+    for _ in 0..(PI / 100. * RATE).round() as usize {
+        assert!(simulation.step());
+    }
+    close(simulation.positions()[1], [45., 0.], 0.02);
+    assert!((force(&simulation) - 5.).abs() < 0.02);
+}
+
+#[test]
+fn test_links_that_lock_are_noticed() {
+    // The crank is too long to go all the way round.
+    let mut design = four_bar(60.);
+    let [crank, end] = {
+        let mut drive = Drive::new(&design);
+        assert!(drive.turn_to(&[1.]));
+        [drive.joints[1], drive.joints[2]]
+    };
+    design.joints[1].at = [crank[0] * 2.5, crank[1] * 2.5];
+    design.joints[2].at = end;
+    let mut simulation = Simulation::new(&design, &design.positions());
+    let steps = (1..=RATE as usize).find(|_| !simulation.step());
+    assert!(steps.is_some());
+    let mut drive = Drive::new(&design);
+    assert!(!drive.turn_to(&[TAU]));
+}
+
+#[test]
+fn test_a_link_gets_another_length_alone() {
+    let mut design = four_bar(60.);
+    let joints = with_lengths(&design, 6, &[(1, 2, 100.)]).unwrap();
+    for (joint, at) in design.joints.iter_mut().zip(joints) {
+        joint.at = at;
+    }
+    for (joints, length) in [
+        ([1, 2], CRANK),
+        ([2, 3], 100.),
+        ([3, 4], ROCKER),
+        ([1, 4], GROUND),
+    ] {
+        assert!((design.length_of(joints) - length).abs() < 1e-7);
+    }
+    assert!(with_lengths(&design, 6, &[(1, 2, 500.)]).is_none());
+}
+
+#[test]
+fn test_a_hand_moves_the_links_without_changing_them() {
+    let design = four_bar(60.);
+    let rules = Rules::of(&design);
+    let start = design.positions();
+    let grip = Grip::new([1, 2], start[1], &start);
+    // The mouse is outside the circle of the crank, which goes as near as it can.
+    let pulled = rules.pull(&start, grip, [0., 200.]);
+    close(pulled[1], [0., CRANK], 0.5);
+    let [_, end] = exact(PI / 2.);
+    close(pulled[2], end, 0.5);
+}
+
+#[test]
+fn test_a_spring_on_a_turning_link_keeps_the_energy() {
+    // A rod of 100 g and 100 mm turns against a spring at its end.
+    let design = read(serde_json::json!({
+        "version": 1, "has_gravity": true,
+        "joints": [
+            { "id": 1, "name": "A", "at": [0, 0], "ground": "fixed" },
+            { "id": 2, "name": "B", "at": [100, 0] },
+            { "id": 3, "name": "C", "at": [100, 80], "ground": "fixed" },
+        ],
+        "links": [{ "id": 4, "name": "Rod", "joints": [1, 2], "mass": 100 }],
+        "springs": [{ "id": 5, "name": "Spring", "joints": [2, 3],
+                      "stiffness": 0.05, "rest_length": 40, "damping": 0 }],
+    }));
+    let mut simulation = Simulation::new(&design, &design.positions());
+    let energy = |simulation: &Simulation| {
+        let turning = simulation
+            .measure(Item::Link(0), Quantity::AngularSpeed)
+            .unwrap();
+        let length = simulation
+            .measure(Item::Spring(0), Quantity::Length)
+            .unwrap();
+        let height = simulation.positions()[1][1] / 2. / 1e3;
+        let inertia = 0.1 * 0.1 * 0.1 / 3.;
+        inertia * turning.to_radians().powi(2) / 2.
+            + 50. * (length - 0.04).powi(2) / 2.
+            + 0.1 * 9.81 * height
+    };
+    let (before, mut most_turned) = (energy(&simulation), 0_f64);
+    for _ in 0..(RATE * 3.) as usize {
+        assert!(simulation.step());
+        let turned = simulation.measure(Item::Link(0), Quantity::Angle).unwrap();
+        most_turned = most_turned.max(turned.abs());
+        let error = (energy(&simulation) - before).abs() / before;
+        assert!(error < 0.01, "{:.1}% of the energy is gone", error * 100.);
+    }
+    assert!(most_turned > 10., "it only turned by {most_turned}°");
+}

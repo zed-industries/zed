@@ -1,5 +1,6 @@
 use std::{fmt, ops::Range};
 
+use engineering_workbench::Extent;
 use gpui::SharedString;
 use serde::{
     Deserialize, Deserializer,
@@ -196,46 +197,6 @@ fn is_in_triangle(position: [f32; 2], [a, b, c]: &[[f32; 2]; 3]) -> bool {
     };
     let sides = [side(a, b), side(b, c), side(c, a)];
     sides.iter().all(|side| *side >= 0.) || sides.iter().all(|side| *side <= 0.)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Extent {
-    pub min: [f32; 2],
-    pub max: [f32; 2],
-}
-
-impl Extent {
-    fn of(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
-        let mut extent = Self {
-            min: [f32::INFINITY; 2],
-            max: [f32::NEG_INFINITY; 2],
-        };
-        for [x, y] in points {
-            extent.min = [extent.min[0].min(x), extent.min[1].min(y)];
-            extent.max = [extent.max[0].max(x), extent.max[1].max(y)];
-        }
-        extent
-    }
-
-    fn grow(&mut self, by: f32) {
-        self.min = self.min.map(|side| side - by);
-        self.max = self.max.map(|side| side + by);
-    }
-
-    fn joined(self, other: Self) -> Self {
-        Self::of([self.min, self.max, other.min, other.max])
-    }
-
-    pub fn middle(&self) -> [f32; 2] {
-        [
-            (self.min[0] + self.max[0]) / 2.,
-            (self.min[1] + self.max[1]) / 2.,
-        ]
-    }
-
-    pub fn size(&self) -> [f32; 2] {
-        [self.max[0] - self.min[0], self.max[1] - self.min[1]]
-    }
 }
 
 /// The reply to Kelvin's `scene` command, which describes the format.

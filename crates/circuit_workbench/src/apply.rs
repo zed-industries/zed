@@ -2,17 +2,17 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use engineering_engine::{Connection, EngineAdapter as _, SaveMode, kelvin::Kelvin};
-use engineering_workbench::open_files;
-use gpui::{BackgroundExecutor, Task, Window};
+use engineering_workbench::{Applied, Design, LiveCanvas as _, applied_line};
+use gpui::{BackgroundExecutor, Entity, Task, Window};
 use serde_json::{Value, json};
 use ui::prelude::*;
-use workspace::{WorkbenchKind, Workspace};
+use workspace::WorkbenchKind;
 
 use crate::{
     CircuitCanvas,
@@ -186,43 +186,6 @@ impl CircuitCanvas {
         .detach();
     }
 
-    fn create_schematic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let circuit = self.design.read(cx).abs_path().clone();
-        let folder = circuit.parent().unwrap_or(Path::new("/"));
-        let name = circuit.file_stem().unwrap_or_default().to_string_lossy();
-        let chosen = cx.prompt_for_new_path(folder, Some(&name));
-        let Some(workspace) = Workspace::for_window(window, cx) else {
-            return;
-        };
-        let workspace = workspace.downgrade();
-        cx.spawn_in(window, async move |this, cx| {
-            let created = async {
-                let Some(chosen) = chosen.await?? else {
-                    return Ok(None);
-                };
-                let creating = this.update(cx, |this, cx| {
-                    this.create_schematic_in(chosen.with_extension(""), cx)
-                })?;
-                creating.await.map(Some)
-            }
-            .await;
-            let opened = match created {
-                Ok(Some(files)) => {
-                    open_files(&workspace, WorkbenchKind::ElectricalCad, files, cx).await
-                }
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = opened {
-                let shown = this.update(cx, |this, cx| this.show_error(&error, cx));
-                if let Err(closed) = shown {
-                    log::debug!("the circuit closed before {error:#}: {closed}");
-                }
-            }
-        })
-        .detach();
-    }
-
     /// Creates what the preview shows, and closes the preview.
     pub(crate) fn create_schematic_in(
         &mut self,
@@ -261,31 +224,18 @@ impl CircuitCanvas {
     pub(crate) fn render_preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let preview = self.preview.as_ref()?;
         let plan = &preview.plan;
-        let small = |text: SharedString| Label::new(text).size(LabelSize::Small);
         let line = |name: SharedString, detail: SharedString| {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .items_start()
-                .child(div().w_1_3().flex_none().child(small(name)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(small(detail).color(Color::Muted)),
-                )
+            let detail = Label::new(detail).size(LabelSize::Small);
+            applied_line(name, detail.color(Color::Muted))
         };
         let mut list = v_flex()
-            .id("schematic-preview")
             .w_full()
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            .gap_0p5();
-        list = list.child(Label::new(match plan.symbols.len() {
-            0 => "No parts for the schematic".to_owned(),
-            1 => "1 part".to_owned(),
-            count => format!("{count} parts"),
-        }));
+            .gap_0p5()
+            .child(Label::new(match plan.symbols.len() {
+                0 => "No parts for the schematic".to_owned(),
+                1 => "1 part".to_owned(),
+                count => format!("{count} parts"),
+            }));
         for symbol in &plan.symbols {
             let name = match &symbol.value {
                 Some(value) => format!("{}  {value}", symbol.reference),
@@ -299,54 +249,36 @@ impl CircuitCanvas {
         for left_out in &plan.left_out {
             list = list.child(line(left_out.name.clone(), left_out.reason.clone()));
         }
-        let label = if preview.is_creating {
-            "Creating…"
-        } else {
-            "Create Schematic…"
-        };
-        Some(
-            v_flex()
-                .w(px(420.))
-                .p_3()
-                .gap_2()
-                .occlude()
-                .elevation_3(cx)
-                .child(Headline::new("Apply to Schematic").size(HeadlineSize::Small))
-                .child(
-                    small("This creates a new KiCad project. No existing file changes.".into())
-                        .color(Color::Muted),
-                )
-                .child(list)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("cancel-schematic", "Cancel")
-                                .disabled(preview.is_creating)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.preview = None;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("create-schematic", label)
-                                .style(ButtonStyle::Filled)
-                                .disabled(preview.is_creating || plan.symbols.is_empty())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.create_schematic(window, cx)
-                                })),
-                        ),
-                )
-                .into_any_element(),
-        )
+        let can_create = !plan.symbols.is_empty();
+        Some(self.render_apply_card(list, preview.is_creating, can_create, cx))
+    }
+}
+
+impl Applied for CircuitCanvas {
+    const TITLE: &'static str = "Apply to Schematic";
+    const NOTE: &'static str = "This creates a new KiCad project. No existing file changes.";
+    const CREATE: &'static str = "Create Schematic…";
+    const KIND: WorkbenchKind = WorkbenchKind::ElectricalCad;
+
+    fn design(&self) -> &Entity<Design> {
+        &self.live().design
+    }
+
+    fn create_at(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Task<Result<Vec<PathBuf>>> {
+        self.create_schematic_in(path, cx)
+    }
+
+    fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview = None;
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use engineering_engine::circuitjs::CircuitJs;
+    use std::path::Path;
+
+    use engineering_engine::simulator::{CIRCUITS, Simulator};
     use gpui::TestAppContext;
 
     use super::*;
@@ -384,7 +316,12 @@ O 400 176 464 176 0 0
 
     async fn read_plan(circuit: &Path, copies: &Path, executor: &BackgroundExecutor) -> Plan {
         let program = std::env::var_os("ZEE_CIRCUITJS").unwrap();
-        let engine = CircuitJs::new(program.into(), circuit.to_owned(), copies.to_owned());
+        let engine = Simulator::new(
+            &CIRCUITS,
+            program.into(),
+            circuit.to_owned(),
+            copies.to_owned(),
+        );
         let connection = engine.connect(executor).unwrap();
         engine.open(&connection, circuit).await.unwrap();
         let parts = engine.run_raw(&connection, "netlist", json!({})).await;

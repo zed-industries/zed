@@ -30,11 +30,11 @@ Measured on an M1 with 16 GB of memory:
 ## Test the workbench code
 
 ```sh
-script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench
+script/zee test -p engineering_engine -p engineering_workbench -p electrical_workbench -p mechanical_workbench -p circuit_workbench -p mechanism_workbench
 script/zee test -p workspace -p project -p project_panel -p file_finder --lib --test integration
 ```
 
-The first command includes tests that run the real engines. Without `ZEE_KELVIN`, `ZEE_SOLIDCRAFT`, and `ZEE_CIRCUITJS`, which the script sets, those tests are skipped.
+The first command includes tests that run the real engines. Without `ZEE_KELVIN`, `ZEE_SOLIDCRAFT`, `ZEE_CIRCUITJS`, and `ZEE_MECHANISM`, which the script sets, those tests are skipped.
 
 ## Add a workbench
 
@@ -71,6 +71,16 @@ A rectifier with a 1 kHz source, 1 kΩ, and 1 µF gave the same highest, lowest,
 **Apply to Schematic** never changes the circuit or an existing KiCad file. `schematic.rs` plans the symbols, wires, and names from the simulator's `netlist` reply, and `apply.rs` lets Kelvin draw that plan in a temporary folder. It compares the netlist that Kelvin exports with the plan, and copies the project to its place only when the same pins are connected. The pin positions of the KiCad symbols are written down in `schematic.rs`, so a new symbol needs its pins there, including supply pins that the simulated part does not have.
 
 On 2026-12-28, 296 of Falstad's 330 example circuits became a schematic that way and opened in KiCad 10. The other 34 have no part with a matching symbol.
+
+## Mechanism simulator
+
+Mechanism Simulation runs `zee-mechanism`, a program in `tooling/mechanism` around [Rapier](https://rapier.rs/). `tooling/mechanism/build` tests it and builds it like the circuit simulator, and `ZEE_MECHANISM` names another build. It answers the same kind of requests, but the canvas keeps the view itself and sends positions in millimetres with y up. Mechanisms are saved as `.mechanism` files, which are JSON. Unsaved work is copied to `mechanism_recovery` in Zee's data folder.
+
+`solver.rs` places the links exactly for the paths, the limits of the motor, and moves by hand. Rapier does the motion with forces, in 16,000 steps per second with one solver round each. More rounds with fewer steps were less accurate, and springs gained energy.
+
+What the two simulators share on the side of Zee is in `engineering_workbench`: `live.rs` asks for frames and shows values and sliders, `scope.rs` draws the plots, and `apply.rs` is the card that turns a design into one for another workbench.
+
+**Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link and puts the links in layers, so that no link hits another link or pin in any position of the turn. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
 
 ## Drive the interface from a script
 

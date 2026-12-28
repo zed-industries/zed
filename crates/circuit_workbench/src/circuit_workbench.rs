@@ -6,9 +6,8 @@ mod circuit_canvas;
 mod frame;
 mod panel;
 mod schematic;
-mod scope_view;
 
-use engineering_engine::circuitjs::CircuitJs;
+use engineering_engine::simulator::CIRCUITS;
 use futures::FutureExt as _;
 use gpui::{App, actions};
 
@@ -27,7 +26,7 @@ pub fn init(cx: &mut App) {
         |chosen, _| {
             async move {
                 let file = chosen.with_extension("circuit");
-                CircuitJs::create_design(&file)?;
+                CIRCUITS.create_design(&file)?;
                 Ok(vec![file])
             }
             .boxed()

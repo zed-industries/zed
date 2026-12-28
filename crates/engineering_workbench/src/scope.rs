@@ -1,20 +1,42 @@
-//! The oscilloscopes below a circuit.
+//! The oscilloscopes below the canvas of a simulator.
 
 use std::sync::Arc;
 
 use gpui::{Bounds, Hsla, MouseMoveEvent, PathBuilder, Pixels, Window, canvas, fill, point, size};
+use serde::Deserialize;
 use serde_json::json;
 use ui::{Tooltip, prelude::*};
 
-use crate::{
-    CircuitCanvas,
-    frame::{Frame, Plot, Scope},
-};
+use crate::{LiveCanvas, LiveFrame as _};
 
 /// The height that the traces of a scope have.
 pub const SCOPE_HEIGHT: Pixels = px(110.);
 /// Grid lines closer than this only blur the traces.
 const SMALLEST_GRID_CELL: f64 = 8.;
+
+#[derive(Debug, Deserialize)]
+pub struct Scope {
+    pub title: SharedString,
+    pub seconds_per_column: f64,
+    /// The time between two lines of the grid.
+    pub grid_step: f64,
+    pub plots: Vec<Plot>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Plot {
+    pub unit: SharedString,
+    /// A value is at `middle - factor * (value + offset)` pixels from the top.
+    pub middle: f32,
+    pub factor: f32,
+    pub offset: f32,
+    /// The lowest and the highest value of each column, or nothing before the
+    /// recording began.
+    pub columns: Vec<[Option<f32>; 2]>,
+    pub highest: SharedString,
+    pub lowest: SharedString,
+    pub frequency: Option<SharedString>,
+}
 
 /// The point of a scope that a person looks at.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,135 +117,135 @@ fn plot_color(unit: &str, cx: &App) -> Hsla {
     }
 }
 
-impl CircuitCanvas {
-    pub(crate) fn render_scopes(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let frame = self
-            .frame
-            .clone()
-            .filter(|frame| !frame.scopes.is_empty())?;
-        let border = cx.theme().colors().border;
-        let scopes: Vec<_> = (0..frame.scopes.len())
-            .map(|index| self.render_scope(&frame, index, cx))
-            .collect();
-        Some(
-            h_flex()
-                .flex_none()
-                .w_full()
-                .border_t_1()
-                .border_color(border)
-                .bg(cx.theme().colors().panel_background)
-                .children(scopes),
-        )
-    }
+/// Draws the scopes beside each other, or nothing if there are none.
+pub fn render_scopes<C: LiveCanvas>(canvas: &C, cx: &mut Context<C>) -> Option<AnyElement> {
+    let frame = canvas.live().frame.clone();
+    let frame = frame.filter(|frame| !frame.scopes().is_empty())?;
+    let border = cx.theme().colors().border;
+    let scopes: Vec<_> = (0..frame.scopes().len())
+        .map(|index| render_scope(canvas, &frame, index, cx))
+        .collect();
+    Some(
+        h_flex()
+            .flex_none()
+            .w_full()
+            .border_t_1()
+            .border_color(border)
+            .bg(cx.theme().colors().panel_background)
+            .children(scopes)
+            .into_any_element(),
+    )
+}
 
-    fn render_scope(
-        &self,
-        frame: &Arc<Frame>,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let scope = &frame.scopes[index];
-        let cursor = self
-            .scope_cursor
-            .filter(|cursor| cursor.scope == index)
-            .map(|cursor| cursor.from_right);
-        let mut details = h_flex().flex_1().min_w_0().gap_2().overflow_hidden();
-        match cursor {
-            Some(from_right) => {
-                let columns_ago = f32::from(from_right).max(0.) as usize;
-                details =
-                    details.child(Label::new(scope.reading(columns_ago)).size(LabelSize::XSmall));
-            }
-            None => {
-                for plot in &scope.plots {
-                    let color = Color::Custom(plot_color(&plot.unit, cx));
-                    details = details.child(
-                        Label::new(plot.statistics())
-                            .size(LabelSize::XSmall)
-                            .color(color),
-                    );
-                }
+fn render_scope<C: LiveCanvas>(
+    canvas_view: &C,
+    frame: &Arc<C::Frame>,
+    index: usize,
+    cx: &mut Context<C>,
+) -> impl IntoElement + use<C> {
+    let scope = &frame.scopes()[index];
+    let cursor = canvas_view
+        .live()
+        .scope_cursor
+        .filter(|cursor| cursor.scope == index)
+        .map(|cursor| cursor.from_right);
+    let mut details = h_flex().flex_1().min_w_0().gap_2().overflow_hidden();
+    match cursor {
+        Some(from_right) => {
+            let columns_ago = f32::from(from_right).max(0.) as usize;
+            details = details.child(Label::new(scope.reading(columns_ago)).size(LabelSize::XSmall));
+        }
+        None => {
+            for plot in &scope.plots {
+                let color = Color::Custom(plot_color(&plot.unit, cx));
+                details = details.child(
+                    Label::new(plot.statistics())
+                        .size(LabelSize::XSmall)
+                        .color(color),
+                );
             }
         }
-        let scale = |is_longer: bool| {
-            cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
-                let arguments = json!({ "index": index, "is_longer": is_longer });
-                this.change("scale_scope", arguments, cx);
-            })
-        };
-        let header = h_flex()
-            .w_full()
-            .h_6()
-            .px_1()
-            .gap_1()
-            .child(Label::new(scope.title.clone()).size(LabelSize::XSmall))
-            .child(details)
-            .child(
-                IconButton::new(("scope-shorter", index), IconName::Plus)
-                    .icon_size(IconSize::XSmall)
-                    .tooltip(Tooltip::text("Show Less Time"))
-                    .on_click(scale(false)),
-            )
-            .child(
-                IconButton::new(("scope-longer", index), IconName::Dash)
-                    .icon_size(IconSize::XSmall)
-                    .tooltip(Tooltip::text("Show More Time"))
-                    .on_click(scale(true)),
-            )
-            .child(
-                IconButton::new(("scope-close", index), IconName::Close)
-                    .icon_size(IconSize::XSmall)
-                    .tooltip(Tooltip::text("Remove Scope"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.scope_cursor = None;
-                        this.change("remove_scope", json!({ "index": index }), cx);
-                    })),
-            );
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
-        let traces = canvas(
-            {
-                let bounds = bounds.clone();
-                move |shown, _, _| bounds.set(shown)
-            },
-            {
-                let frame = frame.clone();
-                move |bounds, _, window, cx| {
-                    if let Some(scope) = frame.scopes.get(index) {
-                        scope.paint(bounds, cursor, window, cx);
-                    }
-                }
-            },
+    }
+    let scale = |is_longer: bool| {
+        cx.listener(move |this: &mut C, _: &gpui::ClickEvent, _, cx| {
+            let arguments = json!({ "index": index, "is_longer": is_longer });
+            this.change("scale_scope", arguments, cx);
+        })
+    };
+    let header = h_flex()
+        .w_full()
+        .h_6()
+        .px_1()
+        .gap_1()
+        .child(Label::new(scope.title.clone()).size(LabelSize::XSmall))
+        .child(details)
+        .child(
+            IconButton::new(("scope-shorter", index), IconName::Plus)
+                .icon_size(IconSize::XSmall)
+                .tooltip(Tooltip::text("Show Less Time"))
+                .on_click(scale(false)),
+        )
+        .child(
+            IconButton::new(("scope-longer", index), IconName::Dash)
+                .icon_size(IconSize::XSmall)
+                .tooltip(Tooltip::text("Show More Time"))
+                .on_click(scale(true)),
+        )
+        .child(
+            IconButton::new(("scope-close", index), IconName::Close)
+                .icon_size(IconSize::XSmall)
+                .tooltip(Tooltip::text("Remove Scope"))
+                .on_click(cx.listener(move |this: &mut C, _, _, cx| {
+                    this.live_mut().scope_cursor = None;
+                    this.change("remove_scope", json!({ "index": index }), cx);
+                })),
         );
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .when(index > 0, |scope| {
-                scope.border_l_1().border_color(cx.theme().colors().border)
-            })
-            .child(header)
-            .child(
-                div()
-                    .id(("scope", index))
-                    .w_full()
-                    .h(SCOPE_HEIGHT)
-                    .overflow_hidden()
-                    .child(traces.size_full())
-                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+    let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+    let traces = canvas(
+        {
+            let bounds = bounds.clone();
+            move |shown, _, _| bounds.set(shown)
+        },
+        {
+            let frame = frame.clone();
+            move |bounds, _, window, cx| {
+                if let Some(scope) = frame.scopes().get(index) {
+                    scope.paint(bounds, cursor, window, cx);
+                }
+            }
+        },
+    );
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .when(index > 0, |scope| {
+            scope.border_l_1().border_color(cx.theme().colors().border)
+        })
+        .child(header)
+        .child(
+            div()
+                .id(("scope", index))
+                .w_full()
+                .h(SCOPE_HEIGHT)
+                .overflow_hidden()
+                .child(traces.size_full())
+                .on_mouse_move(
+                    cx.listener(move |this: &mut C, event: &MouseMoveEvent, _, cx| {
                         let from_right = bounds.get().right() - event.position.x;
-                        this.scope_cursor = Some(ScopeCursor {
+                        this.live_mut().scope_cursor = Some(ScopeCursor {
                             scope: index,
                             from_right,
                         });
                         cx.notify();
-                    }))
-                    .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
-                        if !is_hovered {
-                            this.scope_cursor = None;
-                            cx.notify();
-                        }
-                    })),
-            )
-    }
+                    }),
+                )
+                .on_hover(cx.listener(|this: &mut C, is_hovered: &bool, _, cx| {
+                    if !is_hovered {
+                        this.live_mut().scope_cursor = None;
+                        cx.notify();
+                    }
+                })),
+        )
 }
 
 impl Scope {

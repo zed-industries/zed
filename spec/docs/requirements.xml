@@ -163,10 +163,20 @@
       <requirement>Build a mechanism from links, pivots, sliders, gears, cams, springs, and motors, first in 2D. Drive it, drag it by hand, and play it. Trace the path of a point, and plot position, speed, acceleration, force, and torque. Report where it locks, cannot be assembled, or passes a limit.</requirement>
       <requirement>Simulate a mechanism in 2D, in a file of its own. Provide an Apply to 3D command that generates a Mechanical CAD file with a solid part for each link and joints that move as the mechanism does. The person edits that file as any other design. Ask for what 2D does not say, such as thickness, pin size, and which link lies in front.</requirement>
       <requirement>Mechanisms with closed loops, such as a four-bar linkage, are the first case to support, and positions must be accurate enough to design from.</requirement>
-      <candidate href="https://rapier.rs/">Rapier: Rust, Apache-2.0, mature. A 2D and 3D physics library with pivots, sliders, motors, and contact. It has no tools for mechanisms, so Zee would supply them. Prove its accuracy on closed loops against a calculated linkage.</candidate>
+      <engine role="planar-mechanisms" status="selected" href="https://rapier.rs/">Rapier: Rust, Apache-2.0, mature. A 2D and 3D physics library with pivots, sliders, motors, and contact. Zee supplies the tools for mechanisms in a small program around it. On a four-bar linkage at 60 turns per minute, the positions stay within 0.0001 mm of a separate calculation and the motor torque within 0.02%. At 600 turns per minute they stay within 0.0014 mm and 0.8%.</engine>
       <candidate href="https://phyz.dev/">phyz: Rust, MIT. Built for finding the best design values as well as simulating. Its documentation says that it drops the constraints that close a loop, so it cannot be the first engine for linkages.</candidate>
       <candidate href="https://github.com/tangency-labs/solidcraft">SolidCraft's joints and motion studies, for moving an assembly that is already modeled.</candidate>
       <candidate href="https://mujoco.readthedocs.io/">MuJoCo, planned for WB-13, if one engine should serve both workbenches.</candidate>
+      <limits as-of="2026-12-28">
+        <limit>There are no gears, cams, belts, linear actuators, or slots on moving links yet.</limit>
+        <limit>Links pass through each other in 2D. Contact is not simulated.</limit>
+        <limit>There is no friction in the joints.</limit>
+        <limit>Applying a mechanism again always creates a new file. It does not update the parts that an earlier run created.</limit>
+        <limit>Springs are left out of the 3D parts, and pins have no heads or clips that keep them in place.</limit>
+        <limit>The order of the links from back to front is chosen by Zee, so that they do not hit each other. The person cannot choose it.</limit>
+        <limit>Without exactly one motor, only the first position is checked for parts that hit each other.</limit>
+        <limit>The 3D file has a motion study of the motor, but Zee cannot play it yet. Joints are moved with sliders in the Properties panel.</limit>
+      </limits>
       <reference href="https://www.mechsim.app/mechsim.html">MechSim: interaction reference only. No open-source license was found.</reference>
       <reference href="https://decode.mit.edu/links/">MIT linkage designer: interaction reference only. No open-source license was found.</reference>
       <acceptance>Draw a four-bar linkage, drive it through a full turn, and trace a point. The path matches a separate calculation within a stated tolerance. Change a link length with a slider and see the path change. Apply it to 3D: the assembly opens in Mechanical CAD, moves through the same path, and its links can be edited.</acceptance>
@@ -311,6 +321,6 @@
     <question id="Q-13">What does Apply to Schematic do when the schematic already has content: write a new sheet, or update the parts that it created before? How are ideal parts matched to KiCad symbols? For now it always creates a new project and refuses a folder that exists, and a fixed table matches the parts.</question>
     <question id="Q-14">How should manufacturing be organized across circuit boards, 3D printing, laser cutting, and CNC, and which comes first? Deliberately left open.</question>
     <question id="Q-15">Can the OpenModelica compiler run dependably on Apple Silicon? The project offers an unsigned Mac build, and problems with native builds are still being fixed. The alternatives are a Linux container (SIM-03) or Rumoca.</question>
-    <question id="Q-16">Which engine should mechanisms use, and does the mechanism workbench share it with robotics (WB-13)? Can SolidCraft's joints reproduce every 2D mechanism that Apply to 3D must generate?</question>
+    <question id="Q-16">Does the mechanism workbench share its engine with robotics (WB-13)? SolidCraft's joints reproduce pivots and sliders on the ground exactly. Can they also reproduce gears, cams, and slots on moving links when those are added in 2D?</question>
   </review-questions>
 </product-requirements>

@@ -1,0 +1,433 @@
+use std::{fs, path::PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::{answer, mechanism::Mechanism};
+
+const EMPTY: &str = r#"{ "version": 1, "has_gravity": true }"#;
+
+struct Test {
+    folder: tempfile::TempDir,
+    mechanism: Option<Mechanism>,
+}
+
+impl Test {
+    fn new(text: &str) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.mechanism"), text).unwrap();
+        let mut this = Self {
+            folder,
+            mechanism: None,
+        };
+        this.open();
+        this
+    }
+
+    fn open(&mut self) {
+        let folder = self.folder.path();
+        let open = json!({ "path": self.file(), "recovery": folder.join("copies") });
+        answer(&mut self.mechanism, "open", open).unwrap();
+    }
+
+    fn file(&self) -> PathBuf {
+        self.folder.path().join("a.mechanism")
+    }
+
+    fn try_to(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        answer(&mut self.mechanism, method, params)
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.try_to(method, params).unwrap()
+    }
+
+    fn frame(&mut self, elapsed: u32, inputs: Value) -> Value {
+        let request = json!({
+            "elapsed": elapsed, "reach": 3, "grid": 1, "scope_size": [200, 100], "inputs": inputs,
+        });
+        self.ask("frame", request)
+    }
+
+    fn drag(&mut self, from: [f64; 2], to: [f64; 2]) -> Value {
+        let inputs = json!([
+            { "hover": from },
+            { "press": [from[0], from[1], false] },
+            { "drag": to },
+            { "release": to },
+        ]);
+        self.frame(0, inputs)
+    }
+
+    fn click(&mut self, at: [f64; 2]) -> Value {
+        self.drag(at, at)
+    }
+
+    fn take(&mut self, tool: &str) {
+        self.ask("take", json!({ "tool": tool }));
+    }
+
+    fn put_back(&mut self) {
+        self.ask("take", json!({ "tool": null }));
+    }
+
+    /// A crank of 30 mm at A, a coupler, and a rocker at D, drawn by hand.
+    fn four_bar() -> Self {
+        let mut test = Self::new(EMPTY);
+        test.take("link");
+        test.drag([0., 0.], [0., 30.]);
+        test.drag([0.4, 30.2], [80., 60.]);
+        test.drag([80., 60.], [100., 0.]);
+        test.take("ground");
+        test.click([100., 0.]);
+        test.take("motor");
+        let frame = test.click([0., 0.]);
+        assert_eq!(frame["links"].as_array().unwrap().len(), 3);
+        assert_eq!(frame["joints"].as_array().unwrap().len(), 4);
+        assert_eq!(frame["advice"], Value::Null, "{frame}");
+        test.put_back();
+        test
+    }
+
+    /// The position of a joint by its name.
+    fn joint(&mut self, name: &str) -> [f64; 2] {
+        let frame = self.frame(0, json!([]));
+        let joints = frame["joints"].as_array().unwrap();
+        let joint = joints.iter().find(|joint| joint["name"] == name).unwrap();
+        [0, 1].map(|axis| number(&joint["at"][axis]))
+    }
+
+    fn state(&mut self) -> Value {
+        self.ask("state", json!({}))
+    }
+
+    /// The row and the text of a value of the selected item.
+    fn value(&mut self, name: &str) -> (Value, String) {
+        let part = self.frame(0, json!([]))["part"].clone();
+        let values = part["values"].as_array().unwrap();
+        let value = values.iter().find(|value| value["name"] == name);
+        let value = value.unwrap_or_else(|| panic!("no {name} in {part}"));
+        let text = value["text"].as_str().unwrap_or_default().to_owned();
+        (json!({ "part": part["index"], "row": value["row"] }), text)
+    }
+
+    fn set(&mut self, name: &str, text: &str) -> Result<Value, String> {
+        let (mut value, _) = self.value(name);
+        value["text"] = json!(text);
+        self.try_to("set_value", value)
+    }
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap()
+}
+
+fn length([one, other]: [[f64; 2]; 2]) -> f64 {
+    (other[0] - one[0]).hypot(other[1] - one[1])
+}
+
+#[test]
+fn test_draws_runs_and_resets_a_four_bar() {
+    let mut test = Test::four_bar();
+    let coupler = length([test.joint("B"), test.joint("C")]);
+    let frame = test.frame(500, json!([]));
+    assert_eq!(frame["time"], "0.00 s");
+    test.ask("run", json!({ "is_on": true }));
+    // Longer than one frame may work, so in parts: a quarter turn at 60 rpm.
+    for _ in 0..25 {
+        test.frame(10, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    assert_eq!(
+        (&frame["is_running"], &frame["stopped"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(frame["time"], "0.25 s");
+    assert!(length([test.joint("B"), [-30., 0.]]) < 0.05);
+    assert!((length([test.joint("B"), test.joint("C")]) - coupler).abs() < 0.01);
+    test.ask("reset", json!({}));
+    let frame = test.frame(100, json!([]));
+    assert_eq!(
+        (&frame["is_running"], &frame["is_at_start"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(test.joint("B"), [0., 30.]);
+}
+
+#[test]
+fn test_every_edit_is_one_step_to_undo() {
+    let mut test = Test::four_bar();
+    // Three links, one ground, and one motor, which brings its own ground.
+    assert_eq!(test.state()["undo"], 5);
+    test.click([0., 30.]);
+    assert_eq!(test.state()["undo"], 5);
+    test.drag([0., 30.], [0.2, 40.3]);
+    assert_eq!(test.joint("B"), [0., 40.]);
+    assert_eq!(test.state()["undo"], 6);
+    test.ask("undo", json!({}));
+    assert_eq!(test.joint("B"), [0., 30.]);
+    test.ask("redo", json!({}));
+    assert_eq!(test.joint("B"), [0., 40.]);
+    for _ in 0..6 {
+        test.ask("undo", json!({}));
+    }
+    assert_eq!(test.state()["parts"], 0);
+    assert!(test.try_to("undo", json!({})).is_err());
+}
+
+#[test]
+fn test_a_length_changes_one_link_only_also_while_running() {
+    let mut test = Test::four_bar();
+    let sides = |test: &mut Test| {
+        [["A", "B"], ["B", "C"], ["C", "D"]].map(|side| length(side.map(|name| test.joint(name))))
+    };
+    let before = sides(&mut test);
+    test.click([40., 45.]);
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..30 {
+        test.frame(10, json!([]));
+    }
+    test.set("Length B–C", "90 mm").unwrap();
+    let after = sides(&mut test);
+    assert!((after[1] - 90.).abs() < 1e-6, "{after:?}");
+    assert!((after[0] - before[0]).abs() < 1e-6 && (after[2] - before[2]).abs() < 1e-6);
+    let frame = test.frame(0, json!([]));
+    assert_eq!(
+        (&frame["is_running"], &frame["is_at_start"]),
+        (&json!(true), &json!(false))
+    );
+    let refused = test.set("Length B–C", "900").unwrap_err();
+    assert!(refused.contains("cannot be put together"), "{refused}");
+    assert!(test.set("Length B–C", "long").is_err());
+    assert!(test.set("Length B–C", "0").is_err());
+}
+
+#[test]
+fn test_a_slider_is_one_step_and_a_joint_on_a_link_draws_a_path() {
+    let mut test = Test::four_bar();
+    test.take("joint");
+    test.drag([40., 45.], [35., 80.]);
+    test.take("trace");
+    let frame = test.click([35., 80.]);
+    assert_eq!(frame["paths"][0].as_array().unwrap().len(), 181);
+    let ends = [0, 180].map(|index| [0, 1].map(|axis| number(&frame["paths"][0][index][axis])));
+    assert!(length(ends) < 1e-6, "the path is not closed: {ends:?}");
+
+    test.put_back();
+    test.click([90., 30.]);
+    let (value, text) = test.value("Length C–D");
+    assert_eq!(text, "63.246 mm");
+    test.ask("add_slider", value.clone());
+    assert!(test.try_to("add_slider", value).is_err());
+    let undo = number(&test.state()["undo"]);
+    for (step, position) in [0.5, 0.55, 0.6].into_iter().enumerate() {
+        let slide = json!({ "index": 0, "position": position, "is_first": step == 0 });
+        test.ask("slide", slide);
+    }
+    assert_eq!(number(&test.state()["undo"]), undo + 1.);
+    let frame = test.frame(0, json!([]));
+    // Values have three digits behind the point.
+    assert!((number(&frame["sliders"][0]["position"]) - 0.6).abs() < 1e-4);
+    test.ask("undo", json!({}));
+    assert_eq!(test.value("Length C–D").1, "63.246 mm");
+}
+
+#[test]
+fn test_plots_and_readings_tell_the_motion() {
+    let mut test = Test::four_bar();
+    test.click([0., 0.]);
+    let part = test.frame(0, json!([]))["part"].clone();
+    let quantities = part["quantities"].as_array().unwrap();
+    assert!(quantities.iter().any(|quantity| quantity["id"] == "torque"));
+    let id = part["index"].clone();
+    test.ask("add_scope", json!({ "item": id, "quantity": "torque" }));
+    assert!(
+        test.try_to("add_scope", json!({ "item": id, "quantity": "length" }))
+            .is_err()
+    );
+    test.click([0., 30.]);
+    let id = test.frame(0, json!([]))["part"]["index"].clone();
+    test.ask("add_scope", json!({ "item": id, "quantity": "speed" }));
+    test.ask("scale_scope", json!({ "index": 1, "is_longer": false }));
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..100 {
+        test.frame(10, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    let speed = &frame["scopes"][1];
+    assert_eq!(speed["title"], "Joint B: Speed");
+    // 30 mm at one turn a second.
+    let columns = speed["plots"][0]["columns"].as_array().unwrap();
+    assert_eq!(columns.len(), 200);
+    for column in columns {
+        assert!((number(&column[1]) - 0.188_496).abs() < 1e-4, "{column}");
+    }
+    let torque = &frame["scopes"][0]["plots"][0];
+    assert_ne!(torque["highest"], torque["lowest"]);
+    assert!(
+        frame["part"]["readings"]
+            .to_string()
+            .contains("Speed = 188.5 mm/s")
+    );
+    // The values that are left belong to the plot that is left.
+    test.ask("remove_scope", json!({ "index": 0 }));
+    let frame = test.frame(0, json!([]));
+    assert!((number(&frame["scopes"][0]["plots"][0]["columns"][199][1]) - 0.1885).abs() < 1e-3);
+}
+
+#[test]
+fn test_a_hand_moves_and_pulls_without_a_change() {
+    let mut test = Test::four_bar();
+    let undo = test.state()["undo"].clone();
+    test.take("hand");
+    test.drag([0., 30.], [-60., 0.]);
+    assert!(length([test.joint("B"), [-30., 0.]]) < 0.5);
+    assert_eq!(test.state()["undo"], undo);
+    // Motors go on from there.
+    test.ask("run", json!({ "is_on": true }));
+    test.frame(10, json!([]));
+    assert!(length([test.joint("B"), [-30., 0.]]) < 3.);
+
+    // A pendulum follows the mouse while it swings.
+    let mut test = Test::new(EMPTY);
+    test.take("link");
+    test.drag([0., 0.], [0., -50.]);
+    test.take("ground");
+    test.click([0., 0.]);
+    test.put_back();
+    test.ask("run", json!({ "is_on": true }));
+    test.frame(10, json!([]));
+    test.frame(
+        10,
+        json!([{ "press": [0., -50., false] }, { "drag": [50., 0.] }]),
+    );
+    for _ in 0..60 {
+        test.frame(10, json!([]));
+    }
+    let end = test.joint("B");
+    assert!(length([end, [50., 0.]]) < 8., "{end:?}");
+    test.frame(10, json!([{ "release": [50., 0.] }]));
+    for _ in 0..10 {
+        test.frame(10, json!([]));
+    }
+    assert!(test.joint("B")[1] < -5.);
+}
+
+#[test]
+fn test_tells_what_is_wrong_with_a_mechanism() {
+    let mut test = Test::new(EMPTY);
+    test.take("link");
+    let frame = test.drag([0., 0.], [0., 30.]);
+    assert!(
+        frame["advice"]
+            .as_str()
+            .unwrap()
+            .contains("fixed to the ground")
+    );
+    test.take("ground");
+    test.click([0., 0.]);
+    let frame = test.click([0., 30.]);
+    assert!(
+        frame["advice"]
+            .as_str()
+            .unwrap()
+            .contains("nothing can move")
+    );
+
+    // The crank is longer than the other links allow.
+    let mut test = Test::four_bar();
+    test.click([0., 15.]);
+    test.set("Length A–B", "60").unwrap();
+    let frame = test.frame(0, json!([]));
+    assert!(
+        frame["advice"]
+            .as_str()
+            .unwrap()
+            .contains("cannot go all the way"),
+        "{frame}"
+    );
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..110 {
+        test.frame(10, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    assert!(
+        frame["stopped"].as_str().unwrap().contains("lock"),
+        "{frame}"
+    );
+    assert_eq!(frame["is_running"], false);
+}
+
+#[test]
+fn test_deleting_takes_what_cannot_be_alone() {
+    let mut test = Test::four_bar();
+    test.take("spring");
+    test.drag([0., 0.], [80., 60.]);
+    test.put_back();
+    test.click([80., 60.]);
+    test.ask("delete", json!({}));
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["links"].as_array().unwrap().len(), 1);
+    assert_eq!(frame["springs"], json!([]));
+    // D stays, because it is fixed to the ground.
+    assert_eq!(frame["joints"].as_array().unwrap().len(), 3);
+    test.ask("select_all", json!({}));
+    test.ask("delete", json!({}));
+    assert_eq!(test.state()["parts"], 0);
+}
+
+#[test]
+fn test_saves_whole_files_and_keeps_unsaved_work() {
+    let mut test = Test::four_bar();
+    test.ask("save", json!({}));
+    assert_eq!(test.state()["is_modified"], false);
+    let saved = fs::read_to_string(test.file()).unwrap();
+    test.open();
+    assert_eq!(test.joint("B"), [0., 30.]);
+    test.ask("save", json!({}));
+    assert_eq!(fs::read_to_string(test.file()).unwrap(), saved);
+
+    test.drag([0., 30.], [0., 35.]);
+    test.mechanism.as_mut().unwrap().keep_copy(true).unwrap();
+    test.open();
+    assert_eq!(test.state()["has_recovery"], true);
+    assert!(
+        test.try_to("undo", json!({}))
+            .unwrap_err()
+            .contains("recovered")
+    );
+    test.ask("recover", json!({ "is_on": true }));
+    assert_eq!(test.joint("B"), [0., 35.]);
+
+    fs::write(test.file(), "someone else's").unwrap();
+    assert_eq!(test.state()["is_changed_on_disk"], true);
+    assert!(test.try_to("save", json!({})).is_err());
+    assert_eq!(fs::read_to_string(test.file()).unwrap(), "someone else's");
+}
+
+#[test]
+fn test_refuses_files_that_it_would_damage() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.mechanism");
+    let joint = |id: u32| json!({ "id": id, "name": "A", "at": [id, 0] });
+    for (design, reason) in [
+        (json!({ "version": 2, "has_gravity": true }), "version 2"),
+        (
+            json!({ "version": 1, "has_gravity": true, "gears": [] }),
+            "gears",
+        ),
+        (
+            json!({ "version": 1, "has_gravity": true, "joints": [joint(1), joint(1)] }),
+            "number 1",
+        ),
+        (
+            json!({ "version": 1, "has_gravity": true, "joints": [joint(1)],
+                    "links": [{ "id": 2, "name": "Bar", "joints": [1, 9] }] }),
+            "Bar",
+        ),
+    ] {
+        fs::write(&file, design.to_string()).unwrap();
+        let open = json!({ "path": file, "recovery": folder.path() });
+        let error = answer(&mut None, "open", open).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}

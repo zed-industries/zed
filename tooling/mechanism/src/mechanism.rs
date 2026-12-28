@@ -1,0 +1,1590 @@
+//! One open mechanism: its file, its editing, and what a canvas shows of it.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    design::{
+        Design, Ground, Joint, Link, Motor, Plot, Position, Quantity, Result, Slider, Spring,
+        distance,
+    },
+    simulation::{Item, RATE, Simulation, link_angles},
+    solver::{Drive, Grip, Rules, base_of, with_lengths},
+    values::{self, Row, Value},
+};
+
+/// How often unsaved work is copied while it changes.
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+/// The simulation falls behind real time instead of taking longer for a frame.
+const LONGEST_WORK: Duration = Duration::from_millis(10);
+/// Steps of the simulation for each recorded value.
+const STEPS_PER_SAMPLE: usize = 16;
+const SAMPLE_RATE: f64 = RATE / STEPS_PER_SAMPLE as f64;
+/// The time that plots and trails remember at most.
+const LONGEST_MEMORY: f64 = 20.;
+const PLOT_SECONDS: f64 = 2.;
+/// Positions for each turn of the motor in the path of a joint.
+const PATH_POSITIONS: usize = 180;
+const MOTOR_SPEED: f64 = 60.;
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    /// Draws links from joint to joint.
+    Link,
+    /// Adds a joint to a link.
+    Joint,
+    /// Fixes joints to the ground, or frees them.
+    Ground,
+    /// Lets joints slide on the ground.
+    Slider,
+    Motor,
+    Spring,
+    /// Draws the paths of joints.
+    Trace,
+    /// Moves the links without changing them.
+    Hand,
+}
+
+/// What a person does with the mouse, in millimetres.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    Hover(f64, f64),
+    Press(f64, f64, bool),
+    Drag(f64, f64),
+    Release(f64, f64),
+}
+
+#[derive(Deserialize)]
+pub struct FrameRequest {
+    /// The time since the last frame, in milliseconds.
+    elapsed: f64,
+    /// How near the mouse has to be to something, in millimetres.
+    reach: f64,
+    /// Positions are rounded to this many millimetres.
+    grid: f64,
+    #[serde(default)]
+    scope_size: [f64; 2],
+    #[serde(default)]
+    inputs: Vec<Input>,
+}
+
+#[derive(Serialize)]
+pub struct Frame {
+    revision: u64,
+    is_running: bool,
+    is_at_start: bool,
+    time: String,
+    speed: f64,
+    has_gravity: bool,
+    /// Why the mechanism does not move as it should.
+    stopped: Option<String>,
+    advice: Option<String>,
+    tool: Option<Tool>,
+    joints: Vec<ShownJoint>,
+    links: Vec<ShownLink>,
+    springs: Vec<ShownSpring>,
+    paths: Vec<Vec<Position>>,
+    /// The link or the spring that is drawn at the moment.
+    drawn: Option<[Position; 2]>,
+    hovered: Option<u32>,
+    selected: Vec<u32>,
+    part: Option<Part>,
+    scopes: Vec<ScopeFrame>,
+    sliders: Vec<SliderFrame>,
+}
+
+#[derive(Serialize)]
+struct ShownJoint {
+    id: u32,
+    name: String,
+    at: Position,
+    /// The angle of the line on which it slides.
+    slides: Option<f64>,
+    is_fixed: bool,
+    /// Whether the motor at the joint turns counterclockwise.
+    motor: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ShownLink {
+    id: u32,
+    name: String,
+    /// The places of its joints in the list of joints.
+    joints: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct ShownSpring {
+    id: u32,
+    joints: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct Part {
+    index: u32,
+    name: String,
+    readings: Vec<String>,
+    values: Vec<Value>,
+    /// What a plot can show of the item.
+    quantities: Vec<QuantityChoice>,
+}
+
+#[derive(Serialize)]
+struct QuantityChoice {
+    id: Quantity,
+    name: &'static str,
+}
+
+#[derive(Serialize)]
+struct ScopeFrame {
+    title: String,
+    seconds_per_column: f64,
+    grid_step: f64,
+    plots: Vec<PlotFrame>,
+}
+
+#[derive(Serialize)]
+struct PlotFrame {
+    unit: &'static str,
+    /// A value is at `middle - factor * (value + offset)` pixels from the top.
+    middle: f64,
+    factor: f64,
+    offset: f64,
+    columns: Vec<[Option<f64>; 2]>,
+    highest: String,
+    lowest: String,
+    frequency: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SliderFrame {
+    title: String,
+    text: String,
+    /// Between 0 and 1.
+    position: f64,
+}
+
+#[derive(Serialize)]
+pub struct State {
+    revision: u64,
+    undo: usize,
+    redo: usize,
+    is_modified: bool,
+    parts: usize,
+    is_changed_on_disk: bool,
+    has_recovery: bool,
+}
+
+/// What Zee needs to build the mechanism from solid parts.
+#[derive(Serialize)]
+pub struct SolidSource<'a> {
+    design: &'a Design,
+    /// Positions of all joints while the mechanism moves.
+    poses: Vec<Vec<Position>>,
+    /// The smallest and the largest place of each slider on its line, from its
+    /// first position.
+    travels: Vec<Option<[f64; 2]>>,
+    /// The angles between which the motor turns, if there is one motor. It goes
+    /// round if they are 0 and 360.
+    motor_range: Option<[f64; 2]>,
+}
+
+/// What a drag of the mouse does.
+enum Gesture {
+    Nothing,
+    /// Moves joints, by their places in the list, from where they were.
+    Move {
+        from: Position,
+        joints: Vec<(usize, Position)>,
+        before: Box<Design>,
+        /// The place of the joint in `joints` that lands on the grid.
+        lead: usize,
+    },
+    /// Draws a link or a spring.
+    Draw {
+        from: Position,
+        to: Position,
+    },
+    /// Moves the links by hand while time stands still.
+    Hand(Grip),
+    /// Pulls a link while the mechanism runs.
+    Pull,
+    /// Moves a joint that was just added to a link.
+    Place {
+        joint: usize,
+        before: Box<Design>,
+    },
+}
+
+pub struct Mechanism {
+    design: Design,
+    path: PathBuf,
+    recovery: PathBuf,
+    stamp: Option<Stamp>,
+    undo: Vec<Design>,
+    redo: Vec<Design>,
+    revision: u64,
+    saved_revision: u64,
+    has_recovery: bool,
+    copied_revision: u64,
+    copied_at: Option<Instant>,
+
+    /// Where the joints are now.
+    joints: Vec<Position>,
+    simulation: Option<Simulation>,
+    is_running: bool,
+    /// The steps since the start.
+    steps: u64,
+    /// The part of a step that did not fit into the last frame.
+    rest: f64,
+    speed: f64,
+    stopped: Option<String>,
+    /// The recorded values of each plot. The newest is last.
+    records: Vec<Vec<f64>>,
+    /// What the records are of.
+    recorded: Vec<(u32, Quantity)>,
+    trails: Vec<Vec<Position>>,
+
+    analysis: Analysis,
+    tool: Option<Tool>,
+    gesture: Gesture,
+    hovered: Option<u32>,
+    selected: Vec<u32>,
+}
+
+/// What geometry tells about a design, before anything moves.
+#[derive(Default)]
+struct Analysis {
+    freedom: usize,
+    /// Positions of the joints for one turn, if one motor moves everything.
+    turn: Option<Turn>,
+}
+
+struct Turn {
+    poses: Vec<Vec<Position>>,
+    /// The angles between which the motor can turn if it cannot go round.
+    range: Option<[f64; 2]>,
+}
+
+impl Analysis {
+    fn of(design: &Design) -> Self {
+        let rules = Rules::of(design);
+        let start = design.positions();
+        let freedom = rules.freedom(&start, design);
+        let has_one_motor = design.motors().count() == 1;
+        if !has_one_motor {
+            return Self {
+                freedom,
+                turn: None,
+            };
+        }
+        let step = std::f64::consts::TAU / PATH_POSITIONS as f64;
+        let sweep = |direction: f64| {
+            let mut drive = Drive::new(design);
+            let mut poses = Vec::new();
+            for index in 1..=PATH_POSITIONS {
+                if !drive.turn_to(&[direction * step * index as f64]) {
+                    break;
+                }
+                poses.push(drive.joints.clone());
+            }
+            poses
+        };
+        let onward = sweep(1.);
+        // Links that are in line can move in more ways there than elsewhere.
+        let freedom = onward
+            .get(PATH_POSITIONS / 7)
+            .map_or(freedom, |pose| freedom.min(rules.freedom(pose, design)));
+        let is_whole = onward.len() == PATH_POSITIONS;
+        let back = if is_whole { Vec::new() } else { sweep(-1.) };
+        let range = (!is_whole).then(|| {
+            let degrees = step.to_degrees();
+            [-degrees * back.len() as f64, degrees * onward.len() as f64]
+        });
+        let poses = back
+            .into_iter()
+            .rev()
+            .chain(std::iter::once(start))
+            .chain(onward)
+            .collect();
+        Self {
+            freedom,
+            turn: Some(Turn { poses, range }),
+        }
+    }
+
+    fn advice(&self, design: &Design) -> Option<String> {
+        if design.links.is_empty() {
+            return None;
+        }
+        if design
+            .joints
+            .iter()
+            .all(|joint| joint.ground == Ground::Free)
+        {
+            return Some("Nothing is fixed to the ground, so the links fall.".into());
+        }
+        if let Some([lowest, highest]) = self.turn.as_ref().and_then(|turn| turn.range) {
+            return Some(format!(
+                "The motor cannot go all the way round. It can turn from {lowest:.0}° to \
+                 {highest:.0}°."
+            ));
+        }
+        let motors = design.motors().count();
+        match self.freedom {
+            0 => Some("The links hold each other, so nothing can move.".into()),
+            freedom if freedom < motors => Some("The motors work against each other.".into()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp {
+    modified: SystemTime,
+    size: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            size: metadata.len(),
+        })
+    }
+}
+
+impl Mechanism {
+    pub fn open(path: PathBuf, recovery_folder: &Path) -> Result<Self> {
+        let recovery = recovery_folder.join(format!("{:016x}.mechanism", fingerprint(&path)));
+        let mut this = Self {
+            design: Design::default(),
+            has_recovery: recovery.is_file(),
+            path,
+            recovery,
+            stamp: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: 1,
+            saved_revision: 1,
+            copied_revision: 1,
+            copied_at: None,
+            joints: Vec::new(),
+            simulation: None,
+            is_running: false,
+            steps: 0,
+            rest: 0.,
+            speed: 1.,
+            stopped: None,
+            records: Vec::new(),
+            recorded: Vec::new(),
+            trails: Vec::new(),
+            analysis: Analysis::default(),
+            tool: None,
+            gesture: Gesture::Nothing,
+            hovered: None,
+            selected: Vec::new(),
+        };
+        this.read_file()?;
+        Ok(this)
+    }
+
+    fn read_file(&mut self) -> Result<()> {
+        let stamp = Stamp::of(&self.path);
+        let text = fs::read_to_string(&self.path)
+            .map_err(|error| format!("could not read {}: {error}", self.path.display()))?;
+        self.load(&text)?;
+        self.stamp = stamp;
+        Ok(())
+    }
+
+    fn load(&mut self, text: &str) -> Result<()> {
+        self.design = Design::read(text)?;
+        self.undo.clear();
+        self.redo.clear();
+        self.selected.clear();
+        self.renew();
+        Ok(())
+    }
+
+    pub fn state(&self) -> State {
+        State {
+            revision: self.revision,
+            undo: self.undo.len(),
+            redo: self.redo.len(),
+            is_modified: self.is_modified(),
+            parts: self.design.item_count(),
+            is_changed_on_disk: self.stamp != Stamp::of(&self.path),
+            has_recovery: self.has_recovery,
+        }
+    }
+
+    fn is_modified(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        if self.stamp != Stamp::of(&self.path) {
+            return Err(format!(
+                "{} was changed by something else.",
+                self.path.display()
+            ));
+        }
+        write_whole(&self.path, &self.design.write()?)
+            .map_err(|error| format!("could not write {}: {error}", self.path.display()))?;
+        self.stamp = Stamp::of(&self.path);
+        self.saved_revision = self.revision;
+        self.drop_copy()
+    }
+
+    pub fn reopen(&mut self, discard_changes: bool) -> Result<()> {
+        if self.is_modified() && !discard_changes {
+            return Err("The mechanism has unsaved changes.".into());
+        }
+        self.read_file()?;
+        self.revision += 1;
+        self.saved_revision = self.revision;
+        self.drop_copy()
+    }
+
+    pub fn recover(&mut self, restore: bool) -> Result<()> {
+        if !self.has_recovery {
+            return Err("There is no unsaved work to restore.".into());
+        }
+        if !restore {
+            return self.drop_copy();
+        }
+        let text = fs::read_to_string(&self.recovery)
+            .map_err(|error| format!("could not read the unsaved work: {error}"))?;
+        self.load(&text)?;
+        self.revision += 1;
+        self.copied_revision = self.revision;
+        self.has_recovery = false;
+        Ok(())
+    }
+
+    fn drop_copy(&mut self) -> Result<()> {
+        self.copied_revision = self.revision;
+        self.has_recovery = false;
+        match fs::remove_file(&self.recovery) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(format!("could not remove the unsaved work: {error}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Copies unsaved work, so that it outlives a crash. A copy that an earlier
+    /// session left stays until a person decides about it.
+    pub fn keep_copy(&mut self, is_last: bool) -> Result<()> {
+        let is_early = self
+            .copied_at
+            .is_some_and(|copied_at| copied_at.elapsed() < RECOVERY_INTERVAL);
+        let is_needed = self.is_modified() && self.copied_revision != self.revision;
+        if self.has_recovery || !is_needed || (is_early && !is_last) {
+            return Ok(());
+        }
+        let text = self.design.write()?;
+        let copied = self
+            .recovery
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| write_whole(&self.recovery, &text));
+        self.copied_at = Some(Instant::now());
+        self.copied_revision = self.revision;
+        copied.map_err(|error| format!("could not copy the unsaved work: {error}"))
+    }
+
+    fn guard(&self) -> Result<()> {
+        if self.has_recovery {
+            return Err("Restore or discard the recovered work first.".into());
+        }
+        Ok(())
+    }
+
+    /// Notes a change as one step to undo, if there was any.
+    fn record(&mut self, before: Design) {
+        if self.design == before {
+            return;
+        }
+        self.undo.push(before);
+        self.redo.clear();
+        self.revision += 1;
+    }
+
+    /// Changes the design as one step to undo. The mechanism goes on from where
+    /// it is if the new links allow that.
+    fn change(&mut self, change: impl FnOnce(&mut Design) -> Result<()>) -> Result<()> {
+        self.guard()?;
+        let before = self.design.clone();
+        if let Err(error) = change(&mut self.design) {
+            self.design = before;
+            return Err(error);
+        }
+        self.record(before);
+        self.renew();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<()> {
+        self.guard()?;
+        let design = self.undo.pop().ok_or("There is nothing to undo.")?;
+        self.redo.push(std::mem::replace(&mut self.design, design));
+        self.revision += 1;
+        self.renew();
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<()> {
+        self.guard()?;
+        let design = self.redo.pop().ok_or("There is nothing to redo.")?;
+        self.undo.push(std::mem::replace(&mut self.design, design));
+        self.revision += 1;
+        self.renew();
+        Ok(())
+    }
+
+    /// Adapts everything that follows from the design to its new state.
+    fn renew(&mut self) {
+        let turned = self
+            .simulation
+            .as_ref()
+            .and_then(|simulation| simulation.motor_angles().first().copied());
+        self.analysis = Analysis::of(&self.design);
+        self.gesture = Gesture::Nothing;
+        self.selected.retain(|id| self.design.has(*id));
+        self.hovered = None;
+        self.stopped = None;
+        let plots = self.design.plots.iter();
+        let recorded: Vec<_> = plots.map(|plot| (plot.item, plot.quantity)).collect();
+        let kept = recorded.iter().map(|plot| {
+            let before = self.recorded.iter().position(|other| other == plot);
+            before.map_or(Vec::new(), |index| self.records[index].clone())
+        });
+        self.records = kept.collect();
+        self.recorded = recorded;
+        self.trails = vec![Vec::new(); self.design.joints.len()];
+        let mut drive = Drive::new(&self.design);
+        let can_follow = self.design.motors().count() == 1
+            && turned.is_some_and(|turned| drive.turn_to(&[turned % std::f64::consts::TAU]));
+        if can_follow {
+            self.joints = drive.joints;
+            self.simulation = Some(Simulation::new(&self.design, &self.joints));
+        } else {
+            let was_running = self.is_running;
+            self.reset();
+            self.is_running = was_running;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.is_running = false;
+        self.simulation = None;
+        self.steps = 0;
+        self.rest = 0.;
+        self.stopped = None;
+        self.joints = self.design.positions();
+        self.records.iter_mut().for_each(Vec::clear);
+        self.trails.iter_mut().for_each(Vec::clear);
+        if matches!(self.gesture, Gesture::Hand(_) | Gesture::Pull) {
+            self.gesture = Gesture::Nothing;
+        }
+    }
+
+    fn is_at_start(&self) -> bool {
+        self.steps == 0 && self.joints == self.design.positions()
+    }
+
+    pub fn set_running(&mut self, is_running: bool) {
+        if is_running && self.stopped.is_some() {
+            self.reset();
+        }
+        if is_running {
+            self.set_tool(None);
+        }
+        self.is_running = is_running;
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> Result<()> {
+        if !speed.is_finite() || speed <= 0. || speed > 10. {
+            return Err(format!("The speed cannot be {speed}."));
+        }
+        self.speed = speed;
+        Ok(())
+    }
+
+    pub fn set_gravity(&mut self, is_on: bool) -> Result<()> {
+        self.change(|design| {
+            design.has_gravity = is_on;
+            Ok(())
+        })
+    }
+
+    /// Takes a tool. All but the hand work on the first positions.
+    pub fn set_tool(&mut self, tool: Option<Tool>) {
+        if tool.is_some_and(|tool| tool != Tool::Hand) && !self.is_at_start() {
+            self.reset();
+        }
+        if tool == Some(Tool::Hand) {
+            self.is_running = false;
+        }
+        self.gesture = Gesture::Nothing;
+        self.tool = tool;
+    }
+
+    pub fn select(&mut self, items: &[u32]) {
+        self.selected = items.to_vec();
+        self.selected.retain(|id| self.design.has(*id));
+    }
+
+    pub fn select_all(&mut self) {
+        let design = &self.design;
+        let links = design.links.iter().map(|link| link.id);
+        let springs = design.springs.iter().map(|spring| spring.id);
+        let joints = design.joints.iter().map(|joint| joint.id);
+        self.selected = links.chain(springs).chain(joints).collect();
+    }
+
+    pub fn delete(&mut self) -> Result<()> {
+        let selected = self.selected.clone();
+        self.change(|design| {
+            design.remove(&selected);
+            Ok(())
+        })
+    }
+
+    pub fn set_value(&mut self, item: u32, row: usize, text: &str) -> Result<()> {
+        self.change(|design| values::set(design, item, row, text))
+    }
+
+    pub fn add_slider(&mut self, item: u32, row: usize) -> Result<()> {
+        self.change(|design| {
+            let value = values::number(design, item, row).ok_or("The value has no slider.")?;
+            let is_there = |slider: &Slider| slider.item == item && slider.row == row;
+            if design.sliders.iter().any(is_there) {
+                return Err("The value has a slider already.".into());
+            }
+            let [lowest, highest] = values::range(row, value);
+            design.sliders.push(Slider {
+                item,
+                row,
+                lowest,
+                highest,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn remove_slider(&mut self, index: usize) -> Result<()> {
+        self.change(|design| {
+            if index >= design.sliders.len() {
+                return Err("There is no such slider.".into());
+            }
+            design.sliders.remove(index);
+            Ok(())
+        })
+    }
+
+    /// Moves a slider. A drag of it is one step to undo.
+    pub fn slide(&mut self, index: usize, position: f64, is_first: bool) -> Result<()> {
+        let slider = self
+            .design
+            .sliders
+            .get(index)
+            .cloned()
+            .ok_or("There is no such slider.")?;
+        let value = slider.lowest + (slider.highest - slider.lowest) * position.clamp(0., 1.);
+        let undo = self.undo.len();
+        let text = values::rounded(value);
+        self.change(|design| values::set(design, slider.item, slider.row, &text))?;
+        if !is_first && undo > 0 && self.undo.len() > undo {
+            self.undo.pop();
+        }
+        Ok(())
+    }
+
+    pub fn add_scope(&mut self, item: u32, quantity: Quantity) -> Result<()> {
+        if !self.quantities(item).contains(&quantity) {
+            return Err(format!(
+                "The item has no {}.",
+                quantity.name().to_lowercase()
+            ));
+        }
+        self.change(|design| {
+            design.plots.push(Plot {
+                item,
+                quantity,
+                seconds: PLOT_SECONDS,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn remove_scope(&mut self, index: usize) -> Result<()> {
+        if index >= self.design.plots.len() {
+            return Err("There is no such plot.".into());
+        }
+        self.change(|design| {
+            design.plots.remove(index);
+            Ok(())
+        })
+    }
+
+    pub fn scale_scope(&mut self, index: usize, is_longer: bool) -> Result<()> {
+        self.change(|design| {
+            let plot = design
+                .plots
+                .get_mut(index)
+                .ok_or("There is no such plot.")?;
+            let factor = if is_longer { 2. } else { 0.5 };
+            plot.seconds = (plot.seconds * factor).clamp(0.05, LONGEST_MEMORY);
+            Ok(())
+        })
+    }
+
+    fn quantities(&self, item: u32) -> Vec<Quantity> {
+        use Quantity::*;
+        match Item::of(&self.design, item) {
+            Some(Item::Joint(joint)) => {
+                let has_motor = self.design.joints[joint].motor.is_some();
+                let mut quantities = vec![X, Y, Speed, Acceleration, Force];
+                quantities.extend(has_motor.then_some(Torque));
+                quantities
+            }
+            Some(Item::Link(_)) => vec![Angle, AngularSpeed],
+            Some(Item::Spring(_)) => vec![Force, Length],
+            None => Vec::new(),
+        }
+    }
+
+    pub fn solid_source(&self) -> SolidSource<'_> {
+        let poses = match &self.analysis.turn {
+            Some(turn) => turn.poses.clone(),
+            None => vec![self.design.positions()],
+        };
+        let travels = self
+            .design
+            .joints
+            .iter()
+            .enumerate()
+            .map(|(index, joint)| {
+                let Ground::Slider { angle } = joint.ground else {
+                    return None;
+                };
+                let (sine, cosine) = angle.to_radians().sin_cos();
+                let places = poses.iter().map(|pose| {
+                    let at = pose[index];
+                    (at[0] - joint.at[0]) * cosine + (at[1] - joint.at[1]) * sine
+                });
+                let lowest = places.clone().fold(0., f64::min);
+                Some([lowest, places.fold(0., f64::max)])
+            })
+            .collect();
+        SolidSource {
+            design: &self.design,
+            poses,
+            travels,
+            motor_range: self
+                .analysis
+                .turn
+                .as_ref()
+                .map(|turn| turn.range.unwrap_or([0., 360.])),
+        }
+    }
+
+    pub fn frame(&mut self, request: FrameRequest) -> Result<Frame> {
+        for input in &request.inputs {
+            self.handle(*input, &request)?;
+        }
+        if self.is_running && self.stopped.is_none() {
+            self.advance(request.elapsed / 1000. * self.speed);
+        }
+        Ok(self.shown(&request))
+    }
+
+    fn advance(&mut self, seconds: f64) {
+        if self.design.links.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let simulation = self
+            .simulation
+            .get_or_insert_with(|| Simulation::new(&self.design, &self.joints));
+        let wanted = seconds * RATE + self.rest;
+        let steps = wanted.max(0.) as usize;
+        self.rest = wanted - steps as f64;
+        for step in 0..steps {
+            let holds = simulation.step();
+            if !holds {
+                self.is_running = false;
+                self.stopped = Some(match simulation.motor_angles().first() {
+                    Some(angle) => format!(
+                        "The links lock when the motor has turned by {:.0}°. Reset to start again.",
+                        angle.to_degrees() % 360.
+                    ),
+                    None => "The links came apart. Reset to start again.".into(),
+                });
+                break;
+            }
+            self.steps += 1;
+            if self.steps.is_multiple_of(STEPS_PER_SAMPLE as u64) {
+                for (plot, record) in self.design.plots.iter().zip(&mut self.records) {
+                    let value = Item::of(&self.design, plot.item)
+                        .and_then(|item| simulation.measure(item, plot.quantity));
+                    record.push(value.unwrap_or(0.));
+                }
+                // Four positions for each frame are enough for a smooth trail.
+                if self.steps.is_multiple_of(4 * STEPS_PER_SAMPLE as u64) {
+                    let joints = simulation.positions();
+                    for (index, joint) in self.design.joints.iter().enumerate() {
+                        if joint.is_traced {
+                            self.trails[index].push(joints[index]);
+                        }
+                    }
+                }
+            }
+            if step % 256 == 255 && started.elapsed() > LONGEST_WORK {
+                self.rest = 0.;
+                break;
+            }
+        }
+        self.joints = simulation.positions();
+        let most = (LONGEST_MEMORY * SAMPLE_RATE) as usize;
+        for record in &mut self.records {
+            trim(record, most);
+        }
+        for trail in &mut self.trails {
+            trim(trail, most / 4);
+        }
+    }
+
+    fn handle(&mut self, input: Input, request: &FrameRequest) -> Result<()> {
+        match input {
+            Input::Hover(x, y) => {
+                self.hovered = self.item_at([x, y], request.reach);
+                Ok(())
+            }
+            Input::Press(x, y, adds) => self.press([x, y], adds, request),
+            Input::Drag(x, y) => {
+                self.drag([x, y], request);
+                Ok(())
+            }
+            Input::Release(x, y) => {
+                self.drag([x, y], request);
+                self.release(request)
+            }
+        }
+    }
+
+    fn joint_at(&self, at: Position, reach: f64) -> Option<usize> {
+        (0..self.joints.len())
+            .map(|index| (index, distance(self.joints[index], at)))
+            .filter(|(_, far)| *far <= reach)
+            .min_by(|one, other| one.1.total_cmp(&other.1))
+            .map(|(index, _)| index)
+    }
+
+    fn link_at(&self, at: Position, reach: f64) -> Option<usize> {
+        self.design.links.iter().position(|link| {
+            let corners: Vec<_> = self
+                .design
+                .indices(&link.joints)
+                .into_iter()
+                .map(|joint| self.joints[joint])
+                .collect();
+            let sides = (0..corners.len())
+                .map(|index| [corners[index], corners[(index + 1) % corners.len()]]);
+            sides.clone().any(|side| from_side(at, side) <= reach) || is_inside(at, sides)
+        })
+    }
+
+    fn item_at(&self, at: Position, reach: f64) -> Option<u32> {
+        if let Some(joint) = self.joint_at(at, reach) {
+            return Some(self.design.joints[joint].id);
+        }
+        let spring = self.design.springs.iter().find(|spring| {
+            let ends = self.design.indices(&spring.joints);
+            let side = [ends[0], ends[1]].map(|joint| self.joints[joint]);
+            from_side(at, side) <= reach
+        });
+        let link = || Some(self.design.links[self.link_at(at, reach)?].id);
+        spring.map(|spring| spring.id).or_else(link)
+    }
+
+    /// The joint near a position, or else the position on the grid.
+    fn snapped(&self, at: Position, request: &FrameRequest) -> Position {
+        match self.joint_at(at, request.reach) {
+            Some(joint) => self.joints[joint],
+            None => on_grid(at, request.grid),
+        }
+    }
+
+    fn press(&mut self, at: Position, adds: bool, request: &FrameRequest) -> Result<()> {
+        self.guard()?;
+        self.gesture = Gesture::Nothing;
+        let joint = self.joint_at(at, request.reach);
+        match self.tool {
+            None => {
+                self.press_item(at, adds, request);
+                Ok(())
+            }
+            Some(Tool::Hand) => {
+                self.take_by_hand(at, request);
+                Ok(())
+            }
+            Some(Tool::Link | Tool::Spring) => {
+                let from = self.snapped(at, request);
+                self.gesture = Gesture::Draw { from, to: from };
+                Ok(())
+            }
+            Some(Tool::Joint) => {
+                let Some(link) = self.link_at(at, request.reach) else {
+                    return Ok(());
+                };
+                let before = Box::new(self.design.clone());
+                let id = add_joint(&mut self.design, on_grid(at, request.grid));
+                self.design.links[link].joints.push(id);
+                self.joints = self.design.positions();
+                self.selected = vec![id];
+                let joint = self.design.joints.len() - 1;
+                self.gesture = Gesture::Place { joint, before };
+                Ok(())
+            }
+            Some(Tool::Ground) => match joint {
+                Some(joint) => self.change(|design| {
+                    let joint = &mut design.joints[joint];
+                    joint.ground = match joint.ground {
+                        Ground::Fixed => Ground::Free,
+                        Ground::Free | Ground::Slider { .. } => Ground::Fixed,
+                    };
+                    design.drop_loose();
+                    Ok(())
+                }),
+                None => {
+                    let at = on_grid(at, request.grid);
+                    self.change(|design| {
+                        let id = add_joint(design, at);
+                        if let Some(joint) = design.joint_mut(id) {
+                            joint.ground = Ground::Fixed;
+                        }
+                        Ok(())
+                    })
+                }
+            },
+            Some(Tool::Slider) => match joint {
+                Some(joint) => self.change(|design| {
+                    let joint = &mut design.joints[joint];
+                    joint.ground = match joint.ground {
+                        Ground::Slider { .. } => Ground::Free,
+                        Ground::Free | Ground::Fixed => Ground::Slider { angle: 0. },
+                    };
+                    design.drop_loose();
+                    Ok(())
+                }),
+                None => Ok(()),
+            },
+            Some(Tool::Motor) => match joint {
+                Some(joint) => self.change(|design| toggle_motor(design, joint)),
+                None => Ok(()),
+            },
+            Some(Tool::Trace) => match joint {
+                Some(joint) => self.change(|design| {
+                    let joint = &mut design.joints[joint];
+                    joint.is_traced = !joint.is_traced;
+                    Ok(())
+                }),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn press_item(&mut self, at: Position, adds: bool, request: &FrameRequest) {
+        let item = self.item_at(at, request.reach);
+        match item {
+            Some(id) if adds => match self.selected.iter().position(|other| *other == id) {
+                Some(index) => {
+                    self.selected.remove(index);
+                    return;
+                }
+                None => self.selected.push(id),
+            },
+            Some(id) if !self.selected.contains(&id) => self.selected = vec![id],
+            Some(_) => {}
+            None if adds => return,
+            None => self.selected.clear(),
+        }
+        if item.is_none() {
+            return;
+        }
+        if !self.is_at_start() || self.is_running {
+            self.take_by_hand(at, request);
+            return;
+        }
+        // Links and springs move with their joints.
+        let mut moved: Vec<usize> = Vec::new();
+        for id in &self.selected {
+            let joints = match Item::of(&self.design, *id) {
+                Some(Item::Joint(joint)) => vec![joint],
+                Some(Item::Link(link)) => self.design.indices(&self.design.links[link].joints),
+                Some(Item::Spring(spring)) => {
+                    self.design.indices(&self.design.springs[spring].joints)
+                }
+                None => Vec::new(),
+            };
+            for joint in joints {
+                if !moved.contains(&joint) {
+                    moved.push(joint);
+                }
+            }
+        }
+        let pressed = self.joint_at(at, request.reach);
+        let lead = moved
+            .iter()
+            .position(|joint| Some(*joint) == pressed)
+            .unwrap_or(0);
+        self.gesture = Gesture::Move {
+            from: at,
+            joints: moved
+                .into_iter()
+                .map(|joint| (joint, self.joints[joint]))
+                .collect(),
+            before: Box::new(self.design.clone()),
+            lead,
+        };
+    }
+
+    fn take_by_hand(&mut self, at: Position, request: &FrameRequest) {
+        let pressed = self.joint_at(at, request.reach);
+        let of_joint = |joint: usize| {
+            let id = self.design.joints[joint].id;
+            let link = |link: &Link| link.joints.contains(&id);
+            self.design.links.iter().position(link)
+        };
+        let link = pressed
+            .and_then(of_joint)
+            .or_else(|| self.link_at(at, request.reach));
+        let Some(link) = link else {
+            return;
+        };
+        let at = pressed.map_or(at, |joint| self.joints[joint]);
+        if self.is_running {
+            if let Some(simulation) = &mut self.simulation {
+                simulation.hold(link, at);
+                self.gesture = Gesture::Pull;
+            }
+            return;
+        }
+        let members = self.design.indices(&self.design.links[link].joints);
+        if let Some(base) = base_of(&members, &self.design.positions()) {
+            self.gesture = Gesture::Hand(Grip::new(base, at, &self.joints));
+        }
+    }
+
+    fn drag(&mut self, at: Position, request: &FrameRequest) {
+        let snapped = self.snapped(at, request);
+        match &mut self.gesture {
+            Gesture::Nothing => {}
+            Gesture::Move {
+                from, joints, lead, ..
+            } => {
+                let (_, start) = joints[*lead];
+                let moved = [0, 1].map(|axis| start[axis] + at[axis] - from[axis]);
+                // A click that shakes a little moves nothing.
+                let is_click = distance(at, *from) < request.reach / 4.;
+                let to = if is_click {
+                    start
+                } else {
+                    on_grid(moved, request.grid)
+                };
+                let by = [to[0] - start[0], to[1] - start[1]];
+                for (joint, start) in joints.iter() {
+                    self.design.joints[*joint].at = [start[0] + by[0], start[1] + by[1]];
+                }
+                self.joints = self.design.positions();
+                self.analysis = Analysis::of(&self.design);
+            }
+            Gesture::Draw { to, .. } => *to = snapped,
+            Gesture::Hand(grip) => {
+                self.joints = Rules::of(&self.design).pull(&self.joints, *grip, at);
+                // The motors go on from where the hand leaves the links.
+                self.simulation = None;
+                self.stopped = None;
+            }
+            Gesture::Pull => {
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.drag(at);
+                }
+            }
+            Gesture::Place { joint, .. } => {
+                self.design.joints[*joint].at = on_grid(at, request.grid);
+                self.joints = self.design.positions();
+                self.analysis = Analysis::of(&self.design);
+            }
+        }
+    }
+
+    fn release(&mut self, request: &FrameRequest) -> Result<()> {
+        match std::mem::replace(&mut self.gesture, Gesture::Nothing) {
+            Gesture::Nothing | Gesture::Hand(_) => Ok(()),
+            Gesture::Pull => {
+                if let Some(simulation) = &mut self.simulation {
+                    simulation.let_go();
+                }
+                Ok(())
+            }
+            Gesture::Move { before, .. } | Gesture::Place { before, .. } => {
+                self.record(*before);
+                self.renew();
+                Ok(())
+            }
+            Gesture::Draw { from, to } => {
+                if distance(from, to) < request.reach {
+                    return Ok(());
+                }
+                let is_link = self.tool == Some(Tool::Link);
+                let mut added = 0;
+                self.change(|design| {
+                    let ends = [from, to].map(|at| joint_or_new(design, at));
+                    added = if is_link {
+                        add_link(design, ends)?
+                    } else {
+                        add_spring(design, ends)?
+                    };
+                    Ok(())
+                })?;
+                self.selected = vec![added];
+                Ok(())
+            }
+        }
+    }
+
+    fn shown(&self, request: &FrameRequest) -> Frame {
+        let joints = self.design.joints.iter().zip(&self.joints);
+        Frame {
+            revision: self.revision,
+            is_running: self.is_running,
+            is_at_start: self.is_at_start(),
+            time: format!("{:.2} s", self.steps as f64 / RATE),
+            speed: self.speed,
+            has_gravity: self.design.has_gravity,
+            stopped: self.stopped.clone(),
+            advice: self.analysis.advice(&self.design),
+            tool: self.tool,
+            joints: joints
+                .map(|(joint, at)| ShownJoint {
+                    id: joint.id,
+                    name: joint.name.clone(),
+                    at: *at,
+                    slides: match joint.ground {
+                        Ground::Slider { angle } => Some(angle),
+                        Ground::Free | Ground::Fixed => None,
+                    },
+                    is_fixed: joint.ground == Ground::Fixed,
+                    motor: joint.motor.map(|motor| motor.speed >= 0.),
+                })
+                .collect(),
+            links: self
+                .design
+                .links
+                .iter()
+                .map(|link| ShownLink {
+                    id: link.id,
+                    name: link.name.clone(),
+                    joints: self.design.indices(&link.joints),
+                })
+                .collect(),
+            springs: self
+                .design
+                .springs
+                .iter()
+                .map(|spring| ShownSpring {
+                    id: spring.id,
+                    joints: self.design.indices(&spring.joints),
+                })
+                .collect(),
+            paths: self.paths(),
+            drawn: match self.gesture {
+                Gesture::Draw { from, to } => Some([from, to]),
+                _ => None,
+            },
+            hovered: self.hovered,
+            selected: self.selected.clone(),
+            part: match self.selected[..] {
+                [id] => self.part(id),
+                _ => None,
+            },
+            scopes: self.scopes(request.scope_size),
+            sliders: self
+                .design
+                .sliders
+                .iter()
+                .map(|it| self.slider(it))
+                .collect(),
+        }
+    }
+
+    /// The path of each traced joint: for a whole turn if one motor moves
+    /// everything, and else where the joint has been.
+    fn paths(&self) -> Vec<Vec<Position>> {
+        let has_turn = self.analysis.freedom == 1;
+        let turn = self.analysis.turn.as_ref().filter(|_| has_turn);
+        let traced =
+            (0..self.design.joints.len()).filter(|joint| self.design.joints[*joint].is_traced);
+        traced
+            .map(|joint| match turn {
+                Some(turn) => turn.poses.iter().map(|pose| pose[joint]).collect(),
+                None => self.trails[joint].clone(),
+            })
+            .collect()
+    }
+
+    fn part(&self, id: u32) -> Option<Part> {
+        let item = Item::of(&self.design, id)?;
+        let quantities = self.quantities(id);
+        let reading = |quantity: &Quantity| {
+            let value = match &self.simulation {
+                Some(simulation) => simulation.measure(item, *quantity)?,
+                None => self.still(item, *quantity)?,
+            };
+            Some(format!(
+                "{} = {}",
+                quantity.name(),
+                text_of(value, *quantity)
+            ))
+        };
+        Some(Part {
+            index: id,
+            name: values::name(&self.design, id)?,
+            readings: quantities.iter().filter_map(reading).collect(),
+            values: values::of(&self.design, id),
+            quantities: quantities
+                .iter()
+                .map(|quantity| QuantityChoice {
+                    id: *quantity,
+                    name: quantity.name(),
+                })
+                .collect(),
+        })
+    }
+
+    /// What can be told without a simulation.
+    fn still(&self, item: Item, quantity: Quantity) -> Option<f64> {
+        match (item, quantity) {
+            (Item::Joint(joint), Quantity::X) => Some(self.joints[joint][0] / 1e3),
+            (Item::Joint(joint), Quantity::Y) => Some(self.joints[joint][1] / 1e3),
+            (Item::Link(link), Quantity::Angle) => {
+                let angles = link_angles(&self.design, &self.joints);
+                Some(angles[link].to_degrees())
+            }
+            (Item::Spring(spring), Quantity::Length) => {
+                let ends = self.design.indices(&self.design.springs[spring].joints);
+                Some(distance(self.joints[ends[0]], self.joints[ends[1]]) / 1e3)
+            }
+            _ => None,
+        }
+    }
+
+    fn slider(&self, slider: &Slider) -> SliderFrame {
+        let value = values::number(&self.design, slider.item, slider.row).unwrap_or(slider.lowest);
+        let position = (value - slider.lowest) / (slider.highest - slider.lowest);
+        let name = values::name(&self.design, slider.item).unwrap_or_default();
+        let values = values::of(&self.design, slider.item);
+        let row = values.into_iter().find(|value| value.row == slider.row);
+        let (row, text) = match row {
+            Some(Value {
+                name,
+                kind: Row::Text { text },
+                ..
+            }) => (name, text),
+            _ => Default::default(),
+        };
+        SliderFrame {
+            title: format!("{name}: {row}"),
+            text,
+            position: position.clamp(0., 1.),
+        }
+    }
+
+    fn scopes(&self, [width, height]: [f64; 2]) -> Vec<ScopeFrame> {
+        let plots = self.design.plots.iter().zip(&self.records);
+        plots
+            .map(|(plot, record)| {
+                let name = values::name(&self.design, plot.item).unwrap_or_default();
+                let seconds_per_column = plot.seconds / width.max(1.);
+                ScopeFrame {
+                    title: format!("{name}: {}", plot.quantity.name()),
+                    seconds_per_column,
+                    grid_step: grid_step(plot.seconds),
+                    plots: vec![plot_frame(
+                        plot.quantity,
+                        columns(record, seconds_per_column, width as usize),
+                        height,
+                    )],
+                }
+            })
+            .collect()
+    }
+}
+
+/// The lowest and the highest value of each column. The newest is last.
+fn columns(record: &[f64], seconds: f64, count: usize) -> Vec<[Option<f64>; 2]> {
+    let per_column = seconds * SAMPLE_RATE;
+    let mut columns: Vec<_> = (0..count)
+        .map(|ago| {
+            // A column between two values shows the nearest one.
+            let end = record
+                .len()
+                .checked_sub((ago as f64 * per_column) as usize)?;
+            let start = ((ago + 1) as f64 * per_column) as usize;
+            let start = record.len().saturating_sub(start).min(end.checked_sub(1)?);
+            let values = &record[start..end];
+            let lowest = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let highest = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            Some([lowest, highest])
+        })
+        .map(|column| column.map_or([None; 2], |column| column.map(Some)))
+        .collect();
+    columns.reverse();
+    columns
+}
+
+fn plot_frame(quantity: Quantity, columns: Vec<[Option<f64>; 2]>, height: f64) -> PlotFrame {
+    let values = columns.iter().flatten().flatten().copied();
+    let lowest = values.clone().fold(f64::INFINITY, f64::min);
+    let highest = values.fold(f64::NEG_INFINITY, f64::max);
+    let is_empty = lowest > highest;
+    let (low, high) = if is_empty {
+        (0., 0.)
+    } else {
+        (lowest, highest)
+    };
+    let middle = (low + high) / 2.;
+    // A value that stays the same is a line in the middle, not enlarged noise.
+    let range = (high - low).max(middle.abs() * 1e-3).max(1e-9);
+    let text = |value| {
+        if is_empty {
+            "–".to_owned()
+        } else {
+            text_of(value, quantity)
+        }
+    };
+    PlotFrame {
+        unit: quantity.unit(),
+        middle: height / 2.,
+        factor: height * 0.85 / range,
+        offset: -middle,
+        highest: text(high),
+        lowest: text(low),
+        columns,
+        frequency: None,
+    }
+}
+
+/// A round share of a time, for the lines of a grid.
+fn grid_step(seconds: f64) -> f64 {
+    let rough = seconds / 5.;
+    let ten = 10_f64.powf(rough.log10().floor());
+    let steps = [1., 2., 5., 10.].map(|step| step * ten);
+    steps
+        .into_iter()
+        .find(|step| *step >= rough)
+        .unwrap_or(rough)
+}
+
+fn text_of(value: f64, quantity: Quantity) -> String {
+    let (value, unit) = match quantity {
+        Quantity::X | Quantity::Y | Quantity::Length => (value * 1e3, "mm"),
+        Quantity::Speed => (value * 1e3, "mm/s"),
+        Quantity::Torque => (value * 1e3, "mN·m"),
+        _ => (value, quantity.unit()),
+    };
+    let digits = match value.abs() {
+        size if size >= 1000. => 0,
+        size if size >= 100. => 1,
+        size if size >= 1. => 2,
+        _ => 3,
+    };
+    let text = format!("{value:.digits$}");
+    // A value that rounds to nothing has no sign.
+    let is_zero = text
+        .trim_start_matches('-')
+        .chars()
+        .all(|it| "0.".contains(it));
+    let text = if is_zero { "0" } else { &text };
+    match unit {
+        "°" | "°/s" => format!("{text}{unit}"),
+        _ => format!("{text} {unit}"),
+    }
+}
+
+fn trim<T>(record: &mut Vec<T>, most: usize) {
+    if record.len() > most * 2 {
+        record.drain(..record.len() - most);
+    }
+}
+
+fn on_grid(at: Position, grid: f64) -> Position {
+    if grid > 0. {
+        at.map(|side| (side / grid).round() * grid)
+    } else {
+        at
+    }
+}
+
+fn from_side([x, y]: Position, [one, other]: [Position; 2]) -> f64 {
+    let along = [other[0] - one[0], other[1] - one[1]];
+    let square = along[0] * along[0] + along[1] * along[1];
+    let share = if square > 0. {
+        (((x - one[0]) * along[0] + (y - one[1]) * along[1]) / square).clamp(0., 1.)
+    } else {
+        0.
+    };
+    distance(
+        [x, y],
+        [one[0] + share * along[0], one[1] + share * along[1]],
+    )
+}
+
+fn is_inside([x, y]: Position, sides: impl Iterator<Item = [Position; 2]>) -> bool {
+    let crossings = sides.filter(|[one, other]| {
+        (one[1] > y) != (other[1] > y)
+            && x < (other[0] - one[0]) * (y - one[1]) / (other[1] - one[1]) + one[0]
+    });
+    crossings.count() % 2 == 1
+}
+
+fn add_joint(design: &mut Design, at: Position) -> u32 {
+    let id = design.next_id();
+    let is_free = |name: &String| design.joints.iter().all(|joint| joint.name != *name);
+    let letter = |index: usize| {
+        let letter = char::from(b'A' + (index % 26) as u8);
+        match index / 26 {
+            0 => letter.to_string(),
+            round => format!("{letter}{round}"),
+        }
+    };
+    let name = (0..).map(letter).find(is_free).unwrap_or_default();
+    design.joints.push(Joint {
+        id,
+        name,
+        at,
+        ground: Ground::Free,
+        motor: None,
+        is_traced: false,
+    });
+    id
+}
+
+fn joint_or_new(design: &mut Design, at: Position) -> u32 {
+    match design.joints.iter().find(|joint| joint.at == at) {
+        Some(joint) => joint.id,
+        None => add_joint(design, at),
+    }
+}
+
+fn free_name<'a>(kind: &str, names: impl Iterator<Item = &'a String> + Clone) -> String {
+    (1..)
+        .map(|number| format!("{kind} {number}"))
+        .find(|name| names.clone().all(|other| other != name))
+        .unwrap_or_default()
+}
+
+fn add_link(design: &mut Design, joints: [u32; 2]) -> Result<u32> {
+    let is_there = |link: &Link| joints.iter().all(|joint| link.joints.contains(joint));
+    if design.links.iter().any(is_there) {
+        return Err("A link connects these joints already.".into());
+    }
+    let id = design.next_id();
+    let name = free_name("Link", design.links.iter().map(|link| &link.name));
+    design.links.push(Link {
+        id,
+        name,
+        joints: joints.to_vec(),
+        mass: None,
+    });
+    Ok(id)
+}
+
+fn add_spring(design: &mut Design, joints: [u32; 2]) -> Result<u32> {
+    let id = design.next_id();
+    let name = free_name("Spring", design.springs.iter().map(|spring| &spring.name));
+    design.springs.push(Spring {
+        id,
+        name,
+        joints,
+        stiffness: 0.1,
+        rest_length: design.length_of(joints),
+        damping: 0.,
+    });
+    Ok(id)
+}
+
+fn toggle_motor(design: &mut Design, joint: usize) -> Result<()> {
+    let Joint { id, motor, .. } = design.joints[joint];
+    if motor.is_some() {
+        design.joints[joint].motor = None;
+        design.drop_loose();
+        return Ok(());
+    }
+    let taken: Vec<_> = design.motors().map(|(_, motor)| motor.link).collect();
+    let link = design
+        .links_at(id)
+        .find(|link| !taken.contains(&link.id))
+        .ok_or("A motor needs a link to turn.")?
+        .id;
+    design.joints[joint].ground = Ground::Fixed;
+    design.joints[joint].motor = Some(Motor {
+        link,
+        speed: MOTOR_SPEED,
+    });
+    Ok(())
+}
+
+/// Gives a link another length, while all other links keep theirs.
+pub fn set_length(design: &mut Design, link: u32, side: usize, length: f64) -> Result<()> {
+    let link = design.link(link).ok_or("The link does not exist.")?;
+    let joints = design.indices(&link.joints);
+    let sides = values::sides(joints.len());
+    let lengths: Vec<_> = sides
+        .iter()
+        .enumerate()
+        .map(|(index, [one, other])| {
+            let [one, other] = [joints[*one], joints[*other]];
+            let now = distance(design.joints[one].at, design.joints[other].at);
+            (one, other, if index == side { length } else { now })
+        })
+        .collect();
+    let id = link.id;
+    let joints = with_lengths(design, id, &lengths)
+        .ok_or("The links cannot be put together with that length.")?;
+    for (joint, at) in design.joints.iter_mut().zip(joints) {
+        joint.at = at;
+    }
+    Ok(())
+}
+
+fn write_whole(path: &Path, text: &str) -> io::Result<()> {
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    fs::write(&partial, text)?;
+    fs::rename(&partial, path)
+}
+
+/// FNV-1a. The hashes of the standard library can differ between versions,
+/// after which unsaved work would not be found.
+fn fingerprint(path: &Path) -> u64 {
+    path.as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}

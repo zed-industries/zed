@@ -1,12 +1,12 @@
 //! Engineering tools that run as separate processes behind one interface.
 
-pub mod circuitjs;
 mod connection;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
 pub mod kelvin;
 mod mcp;
 mod session;
+pub mod simulator;
 pub mod solidcraft;
 
 use std::{collections::BTreeMap, path::Path};

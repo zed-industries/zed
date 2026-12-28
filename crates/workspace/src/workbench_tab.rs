@@ -23,6 +23,7 @@ pub enum WorkbenchKind {
     ElectricalCad,
     MechanicalCad,
     ElectronicsSimulation,
+    MechanismSimulation,
     Picker,
 }
 
@@ -33,6 +34,7 @@ impl WorkbenchKind {
             Self::ElectricalCad => "Electrical CAD",
             Self::MechanicalCad => "Mechanical CAD",
             Self::ElectronicsSimulation => "Electronics Simulation",
+            Self::MechanismSimulation => "Mechanism Simulation",
             Self::Picker => "New Tab",
         }
     }
@@ -43,6 +45,7 @@ impl WorkbenchKind {
             Self::ElectricalCad => "electrical-cad",
             Self::MechanicalCad => "mechanical-cad",
             Self::ElectronicsSimulation => "electronics-simulation",
+            Self::MechanismSimulation => "mechanism-simulation",
             Self::Picker => "picker",
         }
     }
@@ -53,6 +56,7 @@ impl WorkbenchKind {
             "electrical-cad" => Self::ElectricalCad,
             "mechanical-cad" => Self::MechanicalCad,
             "electronics-simulation" => Self::ElectronicsSimulation,
+            "mechanism-simulation" => Self::MechanismSimulation,
             _ => Self::Picker,
         }
     }
@@ -75,6 +79,9 @@ impl WorkbenchKind {
             Self::ElectronicsSimulation => {
                 extension.is_some_and(|extension| extension.eq_ignore_ascii_case("circuit"))
             }
+            Self::MechanismSimulation => {
+                extension.is_some_and(|extension| extension.eq_ignore_ascii_case("mechanism"))
+            }
             Self::Picker => false,
         }
     }
@@ -83,7 +90,10 @@ impl WorkbenchKind {
     pub(crate) fn is_engineering(self) -> bool {
         matches!(
             self,
-            Self::ElectricalCad | Self::MechanicalCad | Self::ElectronicsSimulation
+            Self::ElectricalCad
+                | Self::MechanicalCad
+                | Self::ElectronicsSimulation
+                | Self::MechanismSimulation
         )
     }
 }
@@ -206,7 +216,7 @@ pub(crate) fn render_empty(
                 .child(Headline::new("Open a Workbench"))
                 .child(Label::new("Choose an environment for this tab.").color(Color::Muted))
                 .child(
-                    h_flex().gap_2().children(
+                    h_flex().flex_wrap().gap_2().children(
                         [
                             (WorkbenchKind::Programming, "open-programming-workbench"),
                             (WorkbenchKind::ElectricalCad, "open-electrical-workbench"),
@@ -214,6 +224,10 @@ pub(crate) fn render_empty(
                             (
                                 WorkbenchKind::ElectronicsSimulation,
                                 "open-simulation-workbench",
+                            ),
+                            (
+                                WorkbenchKind::MechanismSimulation,
+                                "open-mechanism-workbench",
                             ),
                         ]
                         .into_iter()
@@ -249,7 +263,8 @@ pub(crate) fn render_empty(
             WorkbenchKind::Programming
             | WorkbenchKind::ElectricalCad
             | WorkbenchKind::MechanicalCad
-            | WorkbenchKind::ElectronicsSimulation => v_flex()
+            | WorkbenchKind::ElectronicsSimulation
+            | WorkbenchKind::MechanismSimulation => v_flex()
                 .gap_4()
                 .child(Headline::new(kind.title()))
                 .child(
@@ -262,6 +277,9 @@ pub(crate) fn render_empty(
                         }
                         WorkbenchKind::ElectronicsSimulation => {
                             "Open a circuit, or start a new design."
+                        }
+                        WorkbenchKind::MechanismSimulation => {
+                            "Open a mechanism, or start a new design."
                         }
                         _ => "Open a project file or start an untitled file.",
                     })

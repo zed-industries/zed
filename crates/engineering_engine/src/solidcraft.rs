@@ -44,6 +44,8 @@ pub struct SolidCraft {
     /// Going back to a checkpoint would undo a change made in the meantime, so
     /// only one request that takes several steps runs at a time.
     turn: Arc<TurnLock<()>>,
+    /// The revision after a joint was driven, if that made a step to undo.
+    last_drive: Arc<Mutex<Option<u64>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +122,7 @@ impl SolidCraft {
             exchange: OnceLock::new(),
             known_file: Mutex::default(),
             turn: Arc::default(),
+            last_drive: Arc::default(),
         }
     }
 
@@ -175,9 +178,7 @@ impl SolidCraft {
     }
 
     async fn design(&self, connection: &Connection) -> Result<Design> {
-        let arguments = json!({ "measure": false, "bodies": false, "sketches": false });
-        let reply = self.tool(connection, "inspect_design", arguments).await?;
-        Ok(serde_json::from_str(&reply)?)
+        inspect(connection.requests()).await
     }
 
     fn has_visible_body(design: &str) -> Result<bool> {
@@ -456,6 +457,7 @@ impl EngineAdapter for SolidCraft {
     }
 
     /// `batch` takes commands that become one undo step or fail together.
+    /// `joint.drive` replaces the last step if `is_same_drag` is set.
     fn run_raw(
         &self,
         connection: &Connection,
@@ -465,9 +467,13 @@ impl EngineAdapter for SolidCraft {
         let turn = self.turn.clone();
         let requests = connection.requests().clone();
         let command = command.to_owned();
+        let last_drive = self.last_drive.clone();
         async move {
             // A request is under way as soon as it is made, so not before.
             let _turn = turn.lock().await;
+            if command == "joint.drive" {
+                return drive_joint(&requests, arguments, &last_drive).await;
+            }
             let is_batch = command == "batch";
             let reply = if is_batch || TOOLS.contains(&command.as_str()) {
                 mcp::call(&requests, &command, arguments)
@@ -486,6 +492,40 @@ impl EngineAdapter for SolidCraft {
         }
         .boxed()
     }
+}
+
+async fn inspect(requests: &Requests) -> Result<Design> {
+    let arguments = json!({ "measure": false, "bodies": false, "sketches": false });
+    let reply = mcp::call(requests, "inspect_design", arguments).await?;
+    Ok(serde_json::from_str(&reply.into_result()?)?)
+}
+
+/// Every drive is a step to undo. While a person drags, each one takes the
+/// place of the last, but only if nothing else happened in between.
+async fn drive_joint(
+    requests: &Requests,
+    mut arguments: Value,
+    last_drive: &Mutex<Option<u64>>,
+) -> Result<String> {
+    let is_same_drag = arguments
+        .as_object_mut()
+        .and_then(|arguments| arguments.remove("is_same_drag"))
+        == Some(Value::Bool(true));
+    let before = inspect(requests).await?;
+    let mut undo_depth = before.undo;
+    let last = last_drive.lock().take();
+    if is_same_drag && last == Some(before.revision) {
+        mcp::call(requests, "undo", json!({}))
+            .await?
+            .into_result()?;
+        undo_depth = undo_depth.saturating_sub(1);
+    }
+    let reply = execute(requests, "joint.drive", arguments)
+        .await?
+        .into_result()?;
+    let after = inspect(requests).await?;
+    *last_drive.lock() = (after.undo > undo_depth).then_some(after.revision);
+    Ok(reply)
 }
 
 fn execute(

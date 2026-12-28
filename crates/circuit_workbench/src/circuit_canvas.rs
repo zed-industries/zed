@@ -1,20 +1,20 @@
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use anyhow::Result;
-use engineering_engine::{DesignDocument, EngineSession, circuitjs::CircuitJs};
+use engineering_engine::{
+    DesignDocument,
+    simulator::{CIRCUITS, Simulator},
+};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, FieldEditor, SearchChoice, SearchPicker, Tool, ToolButton,
-    WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, search_picker,
+    Design, DesignEvent, Discipline, Live, LiveCanvas, Part, SearchChoice, SearchPicker, Tool,
+    ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, render_scopes, search_picker,
 };
 use gpui::{
-    Bounds, DismissEvent, Entity, FocusHandle, Focusable as _, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, Subscription, Task, Window, actions, canvas, deferred,
+    DismissEvent, Entity, FocusHandle, Focusable as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    Subscription, Task, Window, actions, canvas, deferred,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
 use ui::prelude::*;
@@ -23,12 +23,8 @@ use workspace::WorkbenchKind;
 use crate::{
     apply::Preview,
     frame::{Frame, Palette, character_widths},
-    scope_view::{SCOPE_HEIGHT, ScopeCursor},
 };
 
-/// The simulator catches up with the time between two frames. After a pause,
-/// such as while the tab was hidden, it goes on from where it was instead.
-const LONGEST_STEP: Duration = Duration::from_millis(100);
 const ZOOM_STEP: f32 = 1.25;
 const WHEEL_LINE: Pixels = px(20.);
 /// How far a wheel turns to zoom by a factor of e, in points.
@@ -114,260 +110,70 @@ fn queue(inputs: &mut Vec<Input>, input: Input) {
     }
 }
 
-/// A move of a slider that waits until the simulator has made the last one.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Slide {
-    index: usize,
-    position: f32,
-    is_first: bool,
-}
-
 pub struct CircuitCanvas {
-    pub(crate) design: Entity<Design>,
     pub(crate) focus_handle: FocusHandle,
-    pub(crate) frame: Option<Arc<Frame>>,
+    live: Live<Frame>,
     inputs: Vec<Input>,
-    bounds: Bounds<Pixels>,
-    last_frame_at: Option<Instant>,
-    /// The frame that the simulator works on. It gets one request at a time,
-    /// so that it cannot fall behind.
-    frame_request: Option<Task<()>>,
-    /// Set after a frame failed, so that it is not asked for again and again.
-    has_failed: bool,
     has_sent_widths: bool,
-    is_refreshing: bool,
     is_dragging: bool,
     /// Where the mouse was last while the middle button moves the view.
     panned_from: Option<Point<Pixels>>,
-    /// The part and the row of the value that a person types.
-    pub(crate) editing: Option<(usize, FieldEditor)>,
     search: Option<(Entity<SearchPicker>, Subscription)>,
-    is_sliding: bool,
-    next_slide: Option<Slide>,
-    pub(crate) scope_cursor: Option<ScopeCursor>,
     pub(crate) preview: Option<Preview>,
     _design_events: Subscription,
 }
 
-impl CircuitCanvas {
-    pub(crate) fn session(&self, cx: &App) -> Option<Entity<EngineSession>> {
-        let design = self.design.read(cx);
-        design.session().filter(|_| design.is_ready(cx)).cloned()
+impl LiveCanvas for CircuitCanvas {
+    type Frame = Frame;
+
+    fn live(&self) -> &Live<Frame> {
+        &self.live
     }
 
-    fn handle_design_event(&mut self, _: Entity<Design>, _: &DesignEvent, cx: &mut Context<Self>) {
-        if !self.design.read(cx).is_ready(cx) {
-            // A new process knows nothing of what was sent to the last one.
-            self.frame_request = None;
-            self.has_sent_widths = false;
-            self.has_failed = false;
-            self.is_dragging = false;
-            self.panned_from = None;
-            self.is_sliding = false;
-            self.next_slide = None;
-            self.editing = None;
-            self.inputs.clear();
-        }
+    fn live_mut(&mut self) -> &mut Live<Frame> {
+        &mut self.live
     }
 
-    fn input(&mut self, input: Input, cx: &mut Context<Self>) {
-        queue(&mut self.inputs, input);
-        self.has_failed = false;
-        self.request_frame(cx);
-    }
-
-    /// Lets the simulator go on and asks what it shows then.
-    pub(crate) fn request_frame(&mut self, cx: &mut Context<Self>) {
-        let size = self.bounds.size.map(f32::from);
-        if self.frame_request.is_some() || self.has_failed || size.width <= 0. || size.height <= 0.
-        {
-            return;
-        }
-        let Some(session) = self.session(cx) else {
-            return;
-        };
+    fn frame_arguments(&mut self, cx: &mut Context<Self>) -> Map<String, Value> {
         if !self.has_sent_widths {
             self.has_sent_widths = true;
             let font = &ThemeSettings::get_global(cx).ui_font;
             let widths = character_widths(font, cx.text_system());
             self.send("widths", Value::Object(widths), cx);
         }
-        let now = Instant::now();
-        let elapsed = self
-            .last_frame_at
-            .replace(now)
-            .map_or(Duration::ZERO, |last| (now - last).min(LONGEST_STEP));
+        let size = self.live.bounds.size.map(f32::from);
         let inputs: Vec<_> = self.inputs.drain(..).map(Input::to_json).collect();
-        let scope_count = self.frame.as_ref().map_or(1, |frame| frame.scopes.len());
-        let request = json!({
-            "elapsed": elapsed.as_secs_f64() * 1e3,
-            "size": [size.width, size.height],
-            "scope_size": [
-                (size.width / scope_count.max(1) as f32) as i32,
-                f32::from(SCOPE_HEIGHT) as i32,
-            ],
-            "inputs": inputs,
-        });
-        let frame = session.update(cx, |session, cx| {
-            session.query_as::<Frame>("frame", request, cx)
-        });
-        self.frame_request = Some(cx.spawn(async move |this, cx| {
-            let frame = frame.await;
-            let shown = this.update(cx, |this, cx| {
-                this.frame_request = None;
-                match frame {
-                    Ok(frame) => this.show_frame(frame, cx),
-                    Err(error) => {
-                        this.has_failed = true;
-                        if this.design.read(cx).is_ready(cx) {
-                            this.show_error(&error, cx);
-                        }
-                    }
-                }
-            });
-            if let Err(error) = shown {
-                log::debug!("the circuit closed before it was drawn: {error}");
-            }
-        }));
+        Map::from_iter([
+            ("size".into(), json!([size.width, size.height])),
+            ("inputs".into(), json!(inputs)),
+        ])
     }
 
-    fn show_frame(&mut self, frame: Frame, cx: &mut Context<Self>) {
-        let is_other_count = self
-            .frame
-            .as_ref()
-            .is_none_or(|last| last.scopes.len() != frame.scopes.len());
-        let is_edited_part_shown = self.editing.as_ref().is_none_or(|(part, _)| {
-            frame
-                .part
-                .as_ref()
-                .is_some_and(|shown| shown.index == *part)
-        });
-        if !is_edited_part_shown {
-            self.editing = None;
+    fn has_inputs(&self) -> bool {
+        !self.inputs.is_empty()
+    }
+}
+
+impl CircuitCanvas {
+    fn handle_design_event(&mut self, _: Entity<Design>, _: &DesignEvent, cx: &mut Context<Self>) {
+        if !self.live.design.read(cx).is_ready(cx) {
+            // A new process knows nothing of what was sent to the last one.
+            self.live.forget_requests();
+            self.has_sent_widths = false;
+            self.is_dragging = false;
+            self.panned_from = None;
+            self.inputs.clear();
         }
-        self.refresh_state(frame.revision, cx);
-        self.frame = Some(Arc::new(frame));
-        // The scopes share the width, so they have to be laid out again.
-        if !self.inputs.is_empty() || is_other_count {
-            self.request_frame(cx);
-        }
-        cx.notify();
     }
 
-    /// Drawing changes the circuit without a command, so the session has to be
-    /// told to look at what can be undone and saved.
-    fn refresh_state(&mut self, revision: u64, cx: &mut Context<Self>) {
-        let Some(session) = self.session(cx) else {
-            return;
-        };
-        if self.is_refreshing || session.read(cx).state().revision == revision {
-            return;
-        }
-        self.is_refreshing = true;
-        let refreshed = session.update(cx, |session, cx| session.run("state", json!({}), cx));
-        cx.spawn(async move |this, cx| {
-            let refreshed = refreshed.await;
-            let shown = this.update(cx, |this, cx| {
-                this.is_refreshing = false;
-                if let Err(error) = refreshed {
-                    this.show_error(&error, cx);
-                }
-            });
-            if let Err(error) = shown {
-                log::debug!("the circuit closed before its state was read: {error}");
-            }
-        })
-        .detach();
-    }
-
-    pub(crate) fn show_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
-        self.design
-            .update(cx, |design, cx| design.show_error(error, cx));
-    }
-
-    /// Sends a command that does not change the circuit, then shows the result.
-    pub(crate) fn send(&mut self, command: &'static str, arguments: Value, cx: &mut Context<Self>) {
-        let Some(session) = self.session(cx) else {
-            return;
-        };
-        let sent = session.update(cx, |session, cx| session.query(command, arguments, cx));
-        cx.spawn(async move |this, cx| {
-            let sent = sent.await;
-            let shown = this.update(cx, |this, cx| {
-                if let Err(error) = sent {
-                    this.show_error(&error.context(command), cx);
-                }
-                this.has_failed = false;
-                this.request_frame(cx);
-            });
-            if let Err(error) = shown {
-                log::debug!("the circuit closed before {command} ended: {error}");
-            }
-        })
-        .detach();
-    }
-
-    /// Runs a command that changes the circuit. The view asks for a new scene
-    /// after it, which brings a new frame.
-    pub(crate) fn change(&mut self, command: &str, arguments: Value, cx: &mut Context<Self>) {
-        self.design
-            .update(cx, |design, cx| design.change(command, arguments, cx))
-            .detach();
-    }
-
-    pub(crate) fn slide(
-        &mut self,
-        index: usize,
-        position: f32,
-        is_first: bool,
-        cx: &mut Context<Self>,
-    ) {
-        // The start of a drag makes the step to undo, so it must not be lost
-        // when a later move replaces one that waits.
-        let is_first = is_first || self.next_slide.is_some_and(|slide| slide.is_first);
-        self.next_slide = Some(Slide {
-            index,
-            position,
-            is_first,
-        });
-        self.send_slide(cx);
-    }
-
-    fn send_slide(&mut self, cx: &mut Context<Self>) {
-        if self.is_sliding {
-            return;
-        }
-        let Some(slide) = self.next_slide.take() else {
-            return;
-        };
-        self.is_sliding = true;
-        let arguments = json!({
-            "index": slide.index,
-            "position": slide.position,
-            "is_first": slide.is_first,
-        });
-        let slid = self
-            .design
-            .update(cx, |design, cx| design.change("slide", arguments, cx));
-        cx.spawn(async move |this, cx| {
-            slid.await;
-            let next = this.update(cx, |this, cx| {
-                this.is_sliding = false;
-                this.send_slide(cx);
-            });
-            if let Err(error) = next {
-                log::debug!("the circuit closed while a slider moved: {error}");
-            }
-        })
-        .detach();
-    }
-
-    fn is_running(&self) -> bool {
-        self.frame.as_ref().is_some_and(|frame| frame.is_running)
+    fn input(&mut self, input: Input, cx: &mut Context<Self>) {
+        queue(&mut self.inputs, input);
+        self.live.retry();
+        self.request_frame(cx);
     }
 
     fn toggle_running(&mut self, _: &ToggleRunning, _: &mut Window, cx: &mut Context<Self>) {
-        self.send("run", json!({ "is_on": !self.is_running() }), cx);
+        self.send("run", json!({ "is_on": !self.live.is_running() }), cx);
     }
 
     fn place(&mut self, class: Option<&str>, cx: &mut Context<Self>) {
@@ -381,15 +187,15 @@ impl CircuitCanvas {
     }
 
     fn placing(&self) -> Option<&str> {
-        self.frame.as_ref()?.placing.as_deref()
+        self.live.frame.as_ref()?.placing.as_deref()
     }
 
-    fn selected_part(&self) -> Option<&crate::frame::Part> {
-        self.frame.as_ref()?.part.as_ref()
+    fn selected_part(&self) -> Option<&Part> {
+        self.live.frame.as_ref()?.part.as_ref()
     }
 
     fn has_selection(&self) -> bool {
-        let frame = self.frame.as_ref();
+        let frame = self.live.frame.as_ref();
         frame.is_some_and(|frame| !frame.selected.is_empty())
     }
 
@@ -462,12 +268,12 @@ impl CircuitCanvas {
     }
 
     fn position(&self, position: Point<Pixels>) -> [f32; 2] {
-        let position = position - self.bounds.origin;
+        let position = position - self.live.bounds.origin;
         [position.x.into(), position.y.into()]
     }
 
     fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let middle = self.position(self.bounds.center());
+        let middle = self.position(self.live.bounds.center());
         self.input(Input::Zoom(factor, middle), cx);
     }
 
@@ -501,7 +307,11 @@ impl CircuitCanvas {
             self.panned_from = Some(event.position);
             return;
         }
-        if self.design.update(cx, |design, cx| design.begin_change(cx)) {
+        if self
+            .live
+            .design
+            .update(cx, |design, cx| design.begin_change(cx))
+        {
             self.is_dragging = true;
             let modifiers = modifier_bits(event.modifiers);
             self.input(Input::Press(self.position(event.position), modifiers), cx);
@@ -542,19 +352,9 @@ impl CircuitCanvas {
         }
     }
 
-    /// Notes where the canvas is, and keeps a circuit going that runs. A tab
-    /// that is hidden is not painted, so its circuit waits.
-    fn prepare_paint(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        let is_resized = self.bounds.size != bounds.size;
-        self.bounds = bounds;
-        if is_resized || self.is_running() {
-            self.request_frame(cx);
-        }
-    }
-
     fn hint(&self, cx: &App) -> Option<(SharedString, Color)> {
-        let is_empty = self.design.read(cx).document(cx)?.item_count == 0;
-        let frame = self.frame.as_ref()?;
+        let is_empty = self.live.design.read(cx).document(cx)?.item_count == 0;
+        let frame = self.live.frame.as_ref()?;
         if let Some(stopped) = &frame.stopped {
             return Some((stopped.clone(), Color::Error));
         }
@@ -626,7 +426,7 @@ impl WorkbenchCanvas for CircuitCanvas {
         kind: WorkbenchKind::ElectronicsSimulation,
         engine_for: |design| {
             let file = design.to_path_buf();
-            Ok((Arc::new(CircuitJs::locate(file.clone())), file))
+            Ok((Arc::new(Simulator::locate(&CIRCUITS, file.clone())), file))
         },
         reads_extension: |extension| extension == "circuit",
     };
@@ -636,23 +436,13 @@ impl WorkbenchCanvas for CircuitCanvas {
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, Self::handle_design_event);
         Self {
-            design,
             focus_handle,
-            frame: None,
+            live: Live::new(design),
             inputs: Vec::new(),
-            bounds: Bounds::default(),
-            last_frame_at: None,
-            frame_request: None,
-            has_failed: false,
             has_sent_widths: false,
-            is_refreshing: false,
             is_dragging: false,
             panned_from: None,
-            editing: None,
             search: None,
-            is_sliding: false,
-            next_slide: None,
-            scope_cursor: None,
             preview: None,
             _design_events: design_events,
         }
@@ -667,8 +457,7 @@ impl WorkbenchCanvas for CircuitCanvas {
     }
 
     fn show_scene(&mut self, _: Arc<()>, cx: &mut Context<Self>) {
-        self.has_failed = false;
-        self.request_frame(cx);
+        self.refresh_frame(cx);
         cx.notify();
     }
 
@@ -716,7 +505,7 @@ impl WorkbenchCanvas for CircuitCanvas {
     }
 
     fn tools(&self, _: &Context<Self>) -> Vec<Tool> {
-        let (icon, label) = if self.is_running() {
+        let (icon, label) = if self.live.is_running() {
             (IconName::DebugPause, "Pause")
         } else {
             (IconName::PlayFilled, "Run")
@@ -821,7 +610,7 @@ impl WorkbenchCanvas for CircuitCanvas {
     }
 
     fn is_typing(&self, _: &App) -> bool {
-        self.editing.is_some() || self.search.is_some()
+        self.live.editing.is_some() || self.search.is_some()
     }
 }
 
@@ -853,7 +642,7 @@ impl Render for CircuitCanvas {
             move |bounds, _, window, cx| {
                 let frame = this.update(cx, |this, cx| {
                     this.prepare_paint(bounds, cx);
-                    this.frame.clone()
+                    this.live.frame.clone()
                 });
                 if let Some(frame) = frame {
                     frame.paint(bounds, palette, font, window, cx);
@@ -889,13 +678,13 @@ impl Render for CircuitCanvas {
                     .children(search)
                     .children(preview),
             )
-            .children(self.render_scopes(cx))
+            .children(render_scopes(self, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{path::PathBuf, time::Duration};
 
     use collections::HashSet;
     use engineering_workbench::{Undo, WorkbenchView};
@@ -907,7 +696,7 @@ mod tests {
     use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
     use super::*;
-    use crate::frame::ValueKind;
+    use engineering_workbench::ValueKind;
 
     #[test]
     fn test_only_the_last_of_several_moves_waits() {
@@ -977,7 +766,7 @@ mod tests {
                 let state = canvas
                     .session(cx)
                     .map(|session| session.read(cx).state().clone());
-                let design = canvas.design.read(cx);
+                let design = canvas.live.design.read(cx);
                 let error = design.error();
                 let part = canvas.selected_part();
                 panic!("waited in vain until {what}: {error:?} {part:?} {state:?}");
@@ -986,7 +775,7 @@ mod tests {
 
         fn wait_for_parts(&mut self, count: usize) {
             self.wait_until(&format!("there are {count} parts"), |canvas, cx| {
-                let document = canvas.design.read(cx).document(cx);
+                let document = canvas.live.design.read(cx).document(cx);
                 document.is_some_and(|document| document.item_count == count)
             });
         }
@@ -1009,8 +798,8 @@ mod tests {
 
         fn on_screen(&mut self, [x, y]: [f32; 2]) -> Point<Pixels> {
             self.canvas.read_with(self.cx, |canvas, _| {
-                let [a, b, c, d, e, f] = canvas.frame.as_ref().unwrap().view;
-                canvas.bounds.origin + point(px(a * x + c * y + e), px(b * x + d * y + f))
+                let [a, b, c, d, e, f] = canvas.live.frame.as_ref().unwrap().view;
+                canvas.live.bounds.origin + point(px(a * x + c * y + e), px(b * x + d * y + f))
             })
         }
 
@@ -1069,7 +858,7 @@ mod tests {
             });
             saved.await.unwrap();
             self.wait_until("the circuit is saved", |canvas, cx| {
-                !canvas.design.read(cx).is_dirty(cx)
+                !canvas.live.design.read(cx).is_dirty(cx)
             });
         }
     }
@@ -1091,7 +880,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
         let file = root.join("divider.circuit");
-        CircuitJs::create_design(&file).unwrap();
+        CIRCUITS.create_design(&file).unwrap();
 
         let file_system = fs::RealFs::new(None, cx.executor());
         let project = Project::test_with_worktree_trust(file_system, [root.as_path()], cx).await;
@@ -1123,7 +912,9 @@ mod tests {
             canvas,
             cx,
         };
-        circuit.wait_until("the circuit is shown", |canvas, _| canvas.frame.is_some());
+        circuit.wait_until("the circuit is shown", |canvas, _| {
+            canvas.live.frame.is_some()
+        });
         Some(circuit)
     }
 
@@ -1155,7 +946,7 @@ mod tests {
             canvas.change("add_slider", json!({ "part": part, "row": row }), cx)
         });
         circuit.wait_until("there is a slider", |canvas, _| {
-            canvas.frame.as_ref().unwrap().sliders.len() == 1
+            canvas.live.frame.as_ref().unwrap().sliders.len() == 1
         });
         circuit.cx.run_until_parked();
         // The resistor goes from 100 Ω to 10 kΩ, and the click is at the end.
@@ -1168,13 +959,13 @@ mod tests {
 
         circuit.act(AddScope);
         circuit.wait_until("the scope has recorded", |canvas, _| {
-            let scopes = &canvas.frame.as_ref().unwrap().scopes;
+            let scopes = &canvas.live.frame.as_ref().unwrap().scopes;
             scopes.first().is_some_and(|scope| {
                 scope.plots.len() == 2 && scope.plots.iter().all(|plot| plot.highest != "")
             })
         });
         circuit.act(ToggleRunning);
-        circuit.wait_until("the circuit is held", |canvas, _| !canvas.is_running());
+        circuit.wait_until("the circuit is held", |canvas, _| !canvas.live.is_running());
 
         circuit.save().await;
         let text = std::fs::read_to_string(&circuit.file).unwrap();
@@ -1208,8 +999,8 @@ mod tests {
         circuit.cx.simulate_mouse_move(from + moved, middle, none);
         circuit.cx.simulate_mouse_up(from + moved, middle, none);
         circuit.wait_until("the view has moved", |canvas, _| {
-            let [_, _, _, _, x, y] = canvas.frame.as_ref().unwrap().view;
-            let shown = canvas.bounds.origin + point(px(x), px(y)) - before - moved;
+            let [_, _, _, _, x, y] = canvas.live.frame.as_ref().unwrap().view;
+            let shown = canvas.live.bounds.origin + point(px(x), px(y)) - before - moved;
             shown.x.abs() < px(0.1) && shown.y.abs() < px(0.1)
         });
         circuit.wait_for_parts(4);
@@ -1279,6 +1070,7 @@ mod tests {
         let press = |circuit: &mut TestCircuit, button: &'static str| {
             let is_refused = circuit.canvas.update(circuit.cx, |canvas, cx| {
                 !canvas
+                    .live
                     .design
                     .update(cx, |design, cx| design.begin_change(cx))
             });
@@ -1298,6 +1090,7 @@ mod tests {
         press(&mut circuit, "close-text-file");
         circuit.canvas.update(circuit.cx, |canvas, cx| {
             let can_edit = canvas
+                .live
                 .design
                 .update(cx, |design, cx| design.begin_change(cx));
             assert!(can_edit);
@@ -1324,8 +1117,8 @@ mod tests {
         }
         // Only the second one reached the circuit.
         circuit.wait_until("the view has moved", |canvas, _| {
-            let [_, _, _, _, _, y] = canvas.frame.as_ref().unwrap().view;
-            let moved = canvas.bounds.origin.y + px(y) - before.y;
+            let [_, _, _, _, _, y] = canvas.live.frame.as_ref().unwrap().view;
+            let moved = canvas.live.bounds.origin.y + px(y) - before.y;
             (moved + px(40.)).abs() < px(0.1)
         });
     }
@@ -1343,9 +1136,9 @@ mod tests {
         session.update(circuit.cx, |session, cx| session.restart(cx));
         circuit
             .canvas
-            .update(circuit.cx, |canvas, _| canvas.frame = None);
+            .update(circuit.cx, |canvas, _| canvas.live.frame = None);
         circuit.wait_until("the circuit is shown again", |canvas, _| {
-            canvas.frame.is_some()
+            canvas.live.frame.is_some()
         });
         circuit.select_resistor();
         circuit.wait_for_reading("5 mA");

@@ -5,7 +5,6 @@ mod canvas_renderer;
 mod design_canvas;
 mod drawing;
 mod inspector;
-mod viewport;
 
 use engineering_engine::kelvin::Kelvin;
 use futures::FutureExt as _;

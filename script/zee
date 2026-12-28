@@ -37,6 +37,9 @@ use_engines() {
     tooling/circuitjs/build
     ZEE_CIRCUITJS="${ZEE_CIRCUITJS:-$(tooling/circuitjs/build --path)}"
     export ZEE_CIRCUITJS
+    tooling/mechanism/build
+    ZEE_MECHANISM="${ZEE_MECHANISM:-$(tooling/mechanism/build --path)}"
+    export ZEE_MECHANISM
 }
 
 command="${1:-}"

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+
+# Builds the mechanism simulator, outside Zee's own target folder so that Zee
+# builds never compile it. Does nothing when the result is current.
+
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
+sources="$(cd "$here" && cat Cargo.toml Cargo.lock src/*.rs | shasum -a 256 | cut -c1-12)"
+output="$root/bin/zee-mechanism-$sources"
+
+if [[ "${1:-}" == "--path" ]]; then
+    echo "$output"
+    exit 0
+fi
+
+if [[ -x "$output" ]]; then
+    echo "The mechanism simulator is current: $output"
+    exit 0
+fi
+
+mkdir -p "$root/bin"
+export CARGO_TARGET_DIR="$root/zee-mechanism"
+cd "$here"
+cargo test --locked --release
+cargo build --locked --release
+
+cp "$CARGO_TARGET_DIR/release/zee-mechanism" "$output.partial"
+mv "$output.partial" "$output"
+echo "Built $output"

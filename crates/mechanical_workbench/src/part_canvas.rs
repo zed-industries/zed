@@ -6,7 +6,7 @@ use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft:
 use engineering_workbench::native_canvas::NativeCanvas;
 use engineering_workbench::{
     Design, DesignEvent, Discipline, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
-    canvas_error,
+    canvas_error, grid_step,
 };
 use gpui::{
     Bounds, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent,
@@ -22,6 +22,7 @@ use workspace::WorkbenchKind;
 use crate::part_renderer::{Frame, Lines, PartRenderer};
 use crate::{
     camera::{Camera, Extent, Plane, Vector, add},
+    joints::Joints,
     part::{Part, Segment},
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
 };
@@ -32,8 +33,6 @@ const SCROLL_PER_ZOOM: f32 = 300.;
 const WHEEL_LINE: Pixels = px(20.);
 /// How far the mouse moves before a press becomes a drag, in points.
 const DRAG_THRESHOLD: f32 = 3.;
-/// The least distance of two lines of the grid, in points.
-const SMALLEST_GRID_CELL: f32 = 9.;
 const GRID_LINES: i32 = 40;
 /// The height of a new extrusion, in millimetres, until a person changes it.
 const FIRST_DISTANCE: f32 = 10.;
@@ -59,7 +58,7 @@ actions!(
 
 /// The drawing area of a part.
 pub struct PartCanvas {
-    design: Entity<Design>,
+    pub(crate) design: Entity<Design>,
     focus_handle: FocusHandle,
     part: Option<Arc<Part>>,
     /// An earlier step of the part, while its history is played.
@@ -78,6 +77,7 @@ pub struct PartCanvas {
     sketch_on_body: Option<u64>,
     selected_step: Option<SharedString>,
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
+    pub(crate) joints: Joints,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
     _load_step: Task<()>,
@@ -127,17 +127,6 @@ struct PickedFace {
     point: [f64; 3],
 }
 
-/// The step of the grid at a zoom: 1, 2 or 5 times a power of ten.
-fn grid_step(scale: f32) -> f32 {
-    let least = SMALLEST_GRID_CELL / scale;
-    let power = 10f32.powf(least.log10().floor());
-    [1., 2., 5., 10.]
-        .into_iter()
-        .map(|factor| factor * power)
-        .find(|step| *step >= least)
-        .unwrap_or(10. * power)
-}
-
 fn snapped(position: [f32; 2], step: f32) -> [f32; 2] {
     position.map(|side| (side / step).round() * step)
 }
@@ -167,7 +156,7 @@ fn color(color: Hsla) -> [f32; 4] {
 }
 
 impl PartCanvas {
-    fn session(&self, cx: &App) -> Option<Entity<EngineSession>> {
+    pub(crate) fn session(&self, cx: &App) -> Option<Entity<EngineSession>> {
         self.design.read(cx).session().cloned()
     }
 
@@ -178,12 +167,12 @@ impl PartCanvas {
         unavailable.get(command).cloned()
     }
 
-    fn active_plane(&self) -> Option<Plane> {
+    pub(crate) fn active_plane(&self) -> Option<Plane> {
         let sketch = self.part.as_ref()?.active_sketch.as_ref()?;
         Some(sketch.plane)
     }
 
-    fn change(&mut self, command: &str, arguments: Value, cx: &mut Context<Self>) {
+    pub(crate) fn change(&mut self, command: &str, arguments: Value, cx: &mut Context<Self>) {
         self.design
             .update(cx, |design, cx| design.change(command, arguments, cx))
             .detach();
@@ -799,6 +788,7 @@ impl WorkbenchCanvas for PartCanvas {
             sketch_on_body: None,
             selected_step: None,
             inspector: None,
+            joints: Joints::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             _load_step: Task::ready(()),
@@ -819,6 +809,7 @@ impl WorkbenchCanvas for PartCanvas {
         let previous = self.active_plane();
         self.part = Some(scene);
         self.pending_rectangle = None;
+        self.load_joints(cx);
         // The faces of the new part have other numbers.
         self.selected_face = None;
         match (previous, self.active_plane()) {
@@ -917,7 +908,7 @@ impl WorkbenchCanvas for PartCanvas {
             .w_full()
             .gap_1()
             .child(Label::new(step.unwrap_or_else(|| "Properties".into())));
-        match &self.inspector {
+        let panel = match &self.inspector {
             Some(Ok(inspector)) => panel.child(inspector.clone()),
             Some(Err(error)) => panel.child(Label::new(error.clone()).color(Color::Error)),
             None => panel.child(
@@ -925,8 +916,8 @@ impl WorkbenchCanvas for PartCanvas {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             ),
-        }
-        .into_any_element()
+        };
+        panel.children(self.render_joints(cx)).into_any_element()
     }
 
     fn is_typing(&self, cx: &App) -> bool {
@@ -1008,17 +999,6 @@ mod tests {
     use workspace::{Item as _, Workspace, item::SaveOptions};
 
     use super::*;
-
-    #[test]
-    fn test_the_grid_has_round_steps_that_can_be_seen() {
-        for (scale, step) in [(9., 1.), (5., 2.), (2., 5.), (1., 10.), (90., 0.1)] {
-            let actual = grid_step(scale);
-            assert!((actual - step).abs() < step * 1e-3, "{scale}: {actual}");
-            assert!(actual * scale >= SMALLEST_GRID_CELL * 0.99);
-        }
-        assert_eq!(snapped([1.2, -3.7], 0.5), [1., -3.5]);
-        assert_eq!(millimetres(0.1 + 0.2), 0.3);
-    }
 
     struct TestPart<'a> {
         _folder: tempfile::TempDir,
@@ -1143,6 +1123,85 @@ mod tests {
         };
         part.wait_until("the part is shown", |canvas, _| canvas.camera.is_some());
         Some(part)
+    }
+
+    #[test]
+    fn test_positions_are_rounded() {
+        assert_eq!(snapped([1.2, -3.7], 0.5), [1., -3.5]);
+        assert_eq!(millimetres(0.1 + 0.2), 0.3);
+    }
+
+    #[gpui::test]
+    async fn test_moves_a_joint_in_one_undo_step(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let mut commands = Vec::new();
+        for name in ["Frame", "Arm"] {
+            for (command, parameters) in [
+                ("component.create", json!({ "name": name, "parent": 0 })),
+                (
+                    "sketch.create",
+                    json!({ "plane": "XY", "name": format!("{name} Disc") }),
+                ),
+                (
+                    "sketch.circle.center",
+                    json!({ "center": [0, 0], "radius": 5 }),
+                ),
+                ("sketch.finish", json!({})),
+                (
+                    "solid.extrude",
+                    json!({ "distance": 4, "operation": "new_body" }),
+                ),
+            ] {
+                commands.push(json!({ "command": command, "params": parameters }));
+            }
+        }
+        let at =
+            json!({ "point": [0, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0], "occurrence": "Arm:1" });
+        let joint = json!({ "type": "revolute", "a": "Frame:1", "b": "Arm:1", "at": at });
+        commands.push(json!({ "command": "component.activate", "params": { "component": 0 } }));
+        commands.push(json!({ "command": "joint.as_built", "params": joint }));
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.change("batch", json!({ "commands": commands }), cx)
+        });
+        part.wait_until("there is a joint", |canvas, _| {
+            canvas.joint_values() == [0.]
+        });
+        part.cx.run_until_parked();
+        let undo_depth = |part: &mut TestPart| {
+            part.canvas.read_with(part.cx, |canvas, cx| {
+                let session = canvas.session(cx).unwrap();
+                session.read(cx).state().undo_depth
+            })
+        };
+        let before = undo_depth(&mut part);
+
+        let track = part.cx.debug_bounds("joint-0").unwrap();
+        let at = |share: f32| point(track.left() + track.size.width * share, track.center().y);
+        let (left, none) = (MouseButton::Left, gpui::Modifiers::default());
+        part.cx.simulate_mouse_down(at(0.6), left, none);
+        part.wait_until("the joint has turned", |canvas, _| {
+            canvas.joint_values().iter().any(|angle| *angle > 10.)
+        });
+        let first = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.joint_values()[0]);
+        // The first move only starts the drag.
+        part.cx.simulate_mouse_move(at(0.7), left, none);
+        part.cx.simulate_mouse_move(at(0.8), left, none);
+        part.wait_until("the joint has turned further", |canvas, _| {
+            canvas
+                .joint_values()
+                .iter()
+                .any(|angle| *angle > first + 10.)
+        });
+        part.cx.simulate_mouse_up(at(0.8), left, none);
+        assert_eq!(undo_depth(&mut part), before + 1);
+        part.act(Undo);
+        part.wait_until("the joint is back", |canvas, _| {
+            canvas.joint_values() == [0.]
+        });
     }
 
     #[gpui::test]

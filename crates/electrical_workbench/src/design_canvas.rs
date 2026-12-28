@@ -6,8 +6,8 @@ use std::{
 use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineSession, Problem, kelvin::Kelvin};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, MenuChoice, Tool, ToolButton, WorkbenchCanvas, ZoomIn,
-    ZoomOut, ZoomToFit, canvas_error,
+    Design, DesignEvent, Discipline, Extent, MenuChoice, Tool, ToolButton, Viewport,
+    WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit, canvas_error, middle,
 };
 use gpui::{
     Bounds, ClickEvent, DismissEvent, Entity, FocusHandle, Focusable, MouseButton, MouseMoveEvent,
@@ -25,9 +25,8 @@ use crate::canvas_renderer::{DrawingRenderer, Frame};
 use engineering_workbench::native_canvas::NativeCanvas;
 
 use crate::{
-    drawing::{Drawing, Extent, Layer},
+    drawing::{Drawing, Layer},
     inspector::{Inspector, InspectorEvent, ItemProperties, ItemText},
-    viewport::{Viewport, middle},
 };
 
 mod authoring;
