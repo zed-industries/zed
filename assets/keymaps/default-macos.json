@@ -1671,6 +1671,16 @@
     },
   },
   {
+    "context": "DesignView",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-=": "electrical_workbench::ZoomIn",
+      "cmd-+": "electrical_workbench::ZoomIn",
+      "cmd--": "electrical_workbench::ZoomOut",
+      "cmd-0": "electrical_workbench::ZoomToFit",
+    },
+  },
+  {
     "context": "ImageViewer",
     "use_key_equivalents": true,
     "bindings": {

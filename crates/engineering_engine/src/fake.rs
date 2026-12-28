@@ -95,13 +95,13 @@ impl EngineAdapter for FakeEngine {
         .boxed()
     }
 
-    fn run(
+    fn run_raw(
         &self,
         connection: &Connection,
         command: &str,
         arguments: Value,
-    ) -> BoxFuture<'static, Result<Value>> {
+    ) -> BoxFuture<'static, Result<String>> {
         let reply = connection.request(command, arguments);
-        async move { Ok(serde_json::from_str(reply.await?.get())?) }.boxed()
+        async move { Ok(reply.await?.get().to_owned()) }.boxed()
     }
 }

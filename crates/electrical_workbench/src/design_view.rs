@@ -7,14 +7,40 @@ use anyhow::{Context as _, Result, ensure};
 use engineering_engine::{
     DesignDocument, EngineSession, EngineStatus, SessionEvent, kelvin::Kelvin,
 };
-use gpui::{Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task};
+use gpui::{
+    Bounds, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, MouseMoveEvent, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription, Task, actions, canvas,
+};
 use language::Capability;
 use project::{Project, ProjectPath, trusted_worktrees::TrustedWorktrees};
-use ui::prelude::*;
+use serde_json::json;
+use ui::{Tooltip, prelude::*};
 use workspace::{
     Item, ItemNavHistory,
     item::{ItemBufferKind, ItemEvent},
 };
+
+use crate::{
+    drawing::Drawing,
+    viewport::{Viewport, middle},
+};
+
+const ZOOM_STEP: f32 = 1.25;
+/// How far a scroll has to go to zoom by a factor of e.
+const SCROLL_PER_ZOOM: f32 = 300.;
+const WHEEL_LINE: Pixels = px(20.);
+
+actions!(
+    electrical_workbench,
+    [
+        /// Zooms in on the design.
+        ZoomIn,
+        /// Zooms out of the design.
+        ZoomOut,
+        /// Shows the whole design.
+        ZoomToFit,
+    ]
+);
 
 /// A schematic or board, shown from the engine session of its project.
 pub struct DesignView {
@@ -26,6 +52,16 @@ pub struct DesignView {
     nav_history: Option<ItemNavHistory>,
     session: Option<Entity<EngineSession>>,
     error: Option<SharedString>,
+    drawing: Option<Arc<Drawing>>,
+    drawing_error: Option<SharedString>,
+    /// The revision of the drawing, or of the one that is being loaded.
+    drawing_revision: Option<u64>,
+    viewport: Option<Viewport>,
+    canvas_bounds: Bounds<Pixels>,
+    drag_position: Option<Point<Pixels>>,
+    #[cfg(target_os = "macos")]
+    canvas: Option<Result<crate::canvas::Canvas, SharedString>>,
+    _load_drawing: Task<()>,
     _connect: Task<()>,
     _session_events: Option<Subscription>,
 }
@@ -56,6 +92,15 @@ impl DesignView {
             nav_history: None,
             session: None,
             error: None,
+            drawing: None,
+            drawing_error: None,
+            drawing_revision: None,
+            viewport: None,
+            canvas_bounds: Bounds::default(),
+            drag_position: None,
+            #[cfg(target_os = "macos")]
+            canvas: None,
+            _load_drawing: Task::ready(()),
             _connect: Task::ready(()),
             _session_events: None,
         };
@@ -86,6 +131,7 @@ impl DesignView {
                         this._session_events =
                             Some(cx.subscribe(&session, Self::handle_session_event));
                         this.session = Some(session);
+                        this.load_drawing(cx);
                     }
                     Err(error) => this.error = Some(format!("{error:#}").into()),
                 }
@@ -125,9 +171,14 @@ impl DesignView {
     fn handle_session_event(
         &mut self,
         _: Entity<EngineSession>,
-        _: &SessionEvent,
+        event: &SessionEvent,
         cx: &mut Context<Self>,
     ) {
+        match event {
+            // A restarted engine counts its revisions from zero again.
+            SessionEvent::StatusChanged => self.drawing_revision = None,
+            SessionEvent::DesignChanged => self.load_drawing(cx),
+        }
         cx.emit(DesignViewEvent::UpdateTab);
         cx.notify();
     }
@@ -140,6 +191,284 @@ impl DesignView {
             .documents
             .iter()
             .find(|document| folder.join(document.path.as_ref()) == *self.abs_path)
+    }
+
+    fn load_drawing(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Some(document) = self.document(cx) else {
+            return;
+        };
+        let page = document.pages.first().cloned();
+        let revision = session.read(cx).state().revision;
+        if self.drawing_revision == Some(revision) {
+            return;
+        }
+        self.drawing_revision = Some(revision);
+        let is_board = self
+            .abs_path
+            .extension()
+            .is_some_and(|extension| extension == "kicad_pcb");
+        let arguments = match page {
+            _ if is_board => json!({ "view": "board" }),
+            Some(page) => json!({ "view": "schematic", "sheet": page }),
+            None => json!({ "view": "schematic" }),
+        };
+        let drawing = session.update(cx, |session, cx| {
+            session.query_as::<Drawing>("scene", arguments, cx)
+        });
+        self._load_drawing = cx.spawn(async move |this, cx| {
+            let drawing = drawing.await;
+            if let Err(error) = this.update(cx, |this, cx| {
+                match drawing {
+                    Ok(drawing) => {
+                        this.drawing = Some(Arc::new(drawing));
+                        this.drawing_error = None;
+                    }
+                    Err(error) => {
+                        log::error!("could not draw {}: {error:#}", this.abs_path.display());
+                        this.drawing_error = Some(format!("{error:#}").into());
+                    }
+                }
+                cx.notify();
+            }) {
+                log::debug!("the design closed before it was drawn: {error}");
+            }
+        });
+    }
+
+    fn change_viewport(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Viewport, Size<Pixels>),
+    ) {
+        if let Some(viewport) = &mut self.viewport {
+            change(viewport, self.canvas_bounds.size);
+            cx.notify();
+        }
+    }
+
+    fn zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_viewport(cx, |viewport, size| {
+            viewport.zoom(ZOOM_STEP, middle(size), size)
+        });
+    }
+
+    fn zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.change_viewport(cx, |viewport, size| {
+            viewport.zoom(1. / ZOOM_STEP, middle(size), size)
+        });
+    }
+
+    fn zoom_to_fit(&mut self, _: &ZoomToFit, _: &mut Window, cx: &mut Context<Self>) {
+        self.viewport = None;
+        cx.notify();
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(WHEEL_LINE);
+        let position = event.position - self.canvas_bounds.origin;
+        // As in KiCad, a trackpad pans and a wheel zooms.
+        let is_wheel = matches!(event.delta, ScrollDelta::Lines(_));
+        self.change_viewport(cx, |viewport, size| {
+            if is_wheel || event.modifiers.platform || event.modifiers.control {
+                let factor = (delta.y.as_f32() / SCROLL_PER_ZOOM).exp();
+                viewport.zoom(factor, position, size);
+            } else {
+                viewport.pan(delta);
+            }
+        });
+        cx.stop_propagation();
+    }
+
+    fn handle_pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let position = event.position - self.canvas_bounds.origin;
+        self.change_viewport(cx, |viewport, size| {
+            viewport.zoom(1. + event.delta, position, size)
+        });
+        cx.stop_propagation();
+    }
+
+    fn handle_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(previous) = self.drag_position else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Middle) {
+            self.drag_position = None;
+            return;
+        }
+        self.drag_position = Some(event.position);
+        self.change_viewport(cx, |viewport, _| viewport.pan(event.position - previous));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<gpui::NativeView, SharedString> {
+        use crate::canvas::Canvas;
+
+        // A native view cannot follow its tab into another window.
+        if let Some(Ok(canvas)) = &self.canvas
+            && canvas.window() != window.window_handle()
+        {
+            self.canvas = None;
+        }
+        self.canvas
+            .get_or_insert_with(|| {
+                Canvas::new(window, cx).map_err(|error| {
+                    log::error!("could not create a canvas: {error:#}");
+                    format!("{error:#}").into()
+                })
+            })
+            .as_ref()
+            .map(|canvas| canvas.view())
+            .map_err(Clone::clone)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn native_canvas(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Result<gpui::Empty, SharedString> {
+        Err("Zee draws designs only on macOS for now.".into())
+    }
+
+    fn paint_drawing(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.canvas_bounds = bounds;
+        let Some(drawing) = self.drawing.clone() else {
+            return;
+        };
+        let Some(extent) = drawing.extent else {
+            return;
+        };
+        let viewport = *self
+            .viewport
+            .get_or_insert_with(|| Viewport::fitting(extent, bounds.size));
+        #[cfg(target_os = "macos")]
+        if let Some(Ok(canvas)) = &mut self.canvas {
+            let shown = canvas.show(crate::canvas::Frame {
+                drawing,
+                viewport,
+                size: bounds.size,
+                scale_factor: window.scale_factor(),
+            });
+            match shown {
+                Ok(true) => {}
+                Ok(false) => {
+                    let this = cx.weak_entity();
+                    window.on_next_frame(move |_, cx| {
+                        if let Err(error) = this.update(cx, |_, cx| cx.notify()) {
+                            log::debug!("the design closed before its next frame: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    log::error!("{error:#}");
+                    self.canvas = Some(Err(format!("{error:#}").into()));
+                    cx.notify();
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (viewport, window, cx);
+    }
+
+    fn render_drawing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(error) = &self.drawing_error {
+            return self.render_message("Could not draw this design", error.clone(), None, cx);
+        }
+        if self.drawing.is_none() {
+            return self.render_message("Drawing design…", "", None, cx);
+        }
+        let native_canvas = match self.native_canvas(window, cx) {
+            Ok(native_canvas) => native_canvas,
+            Err(error) => {
+                return self.render_message("Could not draw this design", error, None, cx);
+            }
+        };
+        let this = cx.entity();
+        div()
+            .relative()
+            .size_full()
+            .child(native_canvas)
+            .child(
+                // The canvas would keep the mouse from this view, so an
+                // element in front of it takes all input.
+                div()
+                    .id("design-canvas")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_scroll(cx.listener(Self::handle_scroll))
+                    .on_pinch(cx.listener(Self::handle_pinch))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                            this.drag_position = Some(event.position);
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                    .child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                this.update(cx, |this, cx| this.paint_drawing(bounds, window, cx))
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(self.render_zoom_controls(cx))
+            .into_any_element()
+    }
+
+    fn render_zoom_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        h_flex()
+            .absolute()
+            .right_2()
+            .bottom_2()
+            .p_0p5()
+            .gap_0p5()
+            .occlude()
+            .elevation_2(cx)
+            .child(
+                IconButton::new("zoom-out", IconName::Dash)
+                    .icon_size(IconSize::Small)
+                    .tooltip(|_, cx| Tooltip::for_action("Zoom Out", &ZoomOut, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.zoom_out(&ZoomOut, window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("zoom-in", IconName::Plus)
+                    .icon_size(IconSize::Small)
+                    .tooltip(|_, cx| Tooltip::for_action("Zoom In", &ZoomIn, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.zoom_in(&ZoomIn, window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("zoom-to-fit", IconName::Maximize)
+                    .icon_size(IconSize::Small)
+                    .tooltip(|_, cx| Tooltip::for_action("Zoom to Fit", &ZoomToFit, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.zoom_to_fit(&ZoomToFit, window, cx);
+                    })),
+            )
     }
 
     fn render_message(
@@ -169,7 +498,7 @@ impl DesignView {
             .into_any_element()
     }
 
-    fn render_body(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if let Some(error) = &self.error {
             return self.render_message(
                 "Could not open this design",
@@ -196,16 +525,7 @@ impl DesignView {
                 cx,
             ),
             EngineStatus::Ready => match self.document(cx) {
-                Some(document) => self.render_message(
-                    self.file_name.clone(),
-                    format!(
-                        "{} items · revision {}",
-                        document.item_count,
-                        session.state().revision
-                    ),
-                    None,
-                    cx,
-                ),
+                Some(_) => self.render_drawing(window, cx),
                 None => self.render_message(
                     "This file is not part of the open project",
                     format!(
@@ -270,15 +590,18 @@ impl Item for DesignView {
 }
 
 impl Render for DesignView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .key_context("DesignView")
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_to_fit))
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_body(cx))
+            .child(self.render_body(window, cx))
     }
 }
 

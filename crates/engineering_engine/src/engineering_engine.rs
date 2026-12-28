@@ -9,7 +9,7 @@ mod session;
 use std::path::Path;
 
 use anyhow::Result;
-use futures::future::BoxFuture;
+use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde_json::Value;
 
@@ -31,12 +31,28 @@ pub trait EngineAdapter: Send + Sync + 'static {
 
     fn state<'a>(&'a self, connection: &'a Connection) -> BoxFuture<'a, Result<DesignState>>;
 
+    /// Runs a command and returns its reply as the engine wrote it. Large
+    /// replies are parsed straight into their own type from this.
+    fn run_raw(
+        &self,
+        connection: &Connection,
+        command: &str,
+        arguments: Value,
+    ) -> BoxFuture<'static, Result<String>>;
+
     fn run(
         &self,
         connection: &Connection,
         command: &str,
         arguments: Value,
-    ) -> BoxFuture<'static, Result<Value>>;
+    ) -> BoxFuture<'static, Result<Value>> {
+        let reply = self.run_raw(connection, command, arguments);
+        async move {
+            let reply = reply.await?;
+            Ok(serde_json::from_str(&reply).unwrap_or(Value::String(reply)))
+        }
+        .boxed()
+    }
 }
 
 pub struct OpenedProject {
@@ -71,4 +87,7 @@ pub struct DesignDocument {
     pub kind: SharedString,
     pub item_count: usize,
     pub is_modified: bool,
+    /// The pages that show this file. A schematic can use one file for
+    /// several sheets.
+    pub pages: Vec<SharedString>,
 }

@@ -6,6 +6,7 @@ use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
     WeakEntity,
 };
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{CommandDefinition, Connection, DesignState, EngineAdapter};
@@ -183,6 +184,23 @@ impl EngineSession {
         match self.connection() {
             Ok(connection) => {
                 cx.background_spawn(self.adapter.run(&connection, command, arguments))
+            }
+            Err(error) => Task::ready(Err(error)),
+        }
+    }
+
+    /// Like [`Self::query`], for replies that are too large to go through
+    /// [`Value`].
+    pub fn query_as<T: DeserializeOwned + Send + 'static>(
+        &self,
+        command: &str,
+        arguments: Value,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<T>> {
+        match self.connection() {
+            Ok(connection) => {
+                let reply = self.adapter.run_raw(&connection, command, arguments);
+                cx.background_spawn(async move { Ok(serde_json::from_str(&reply.await?)?) })
             }
             Err(error) => Task::ready(Err(error)),
         }

@@ -162,7 +162,21 @@ async fn test_recovers_work_after_the_engine_is_killed(cx: &mut TestAppContext) 
     let session = open(&executable, design.project(), cx).await;
     retitle(&session, "left behind", cx).await.unwrap();
     // A thread writes the recovery copy, and no reply waits for it.
-    std::thread::sleep(Duration::from_millis(500));
+    let mut is_kept = false;
+    for _ in 0..500 {
+        let state = session
+            .update(cx, |session, cx| {
+                session.query("recovery_state", json!({}), cx)
+            })
+            .await
+            .unwrap();
+        if state["kept_revision"] == 1 {
+            is_kept = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(is_kept, "the engine kept no recovery copy");
 
     let process = session.read_with(cx, |session, _| session.process_id().unwrap());
     smol::process::Command::new("kill")
@@ -192,4 +206,54 @@ async fn test_recovers_work_after_the_engine_is_killed(cx: &mut TestAppContext) 
             .unwrap();
     }
     assert!(design.board().contains("left behind"));
+}
+
+#[gpui::test]
+async fn test_names_the_pages_of_each_sheet_file(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    cx.executor().allow_parking();
+    const ROOT: &str = "00000000-0000-4000-8000-00000000000a";
+    let sheet = |number: u32| {
+        format!(
+            r#"(sheet (at {number}0 10) (size 5 5) (uuid "00000000-0000-4000-8000-00000000001{number}")
+	(property "Sheetname" "part{number}" (at 10 9 0)) (property "Sheetfile" "part.kicad_sch" (at 10 16 0))
+	(instances (project "a" (path "/{ROOT}" (page "{number}")))))"#
+        )
+    };
+    let schematic = |uuid: &str, content: &str| {
+        format!(
+            r#"(kicad_sch (version 20250114) (generator "eeschema") (generator_version "9.0") (uuid "{uuid}") (paper "A4") (lib_symbols) {content})"#
+        )
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let write = |name: &str, content: String| {
+        std::fs::write(folder.path().join(name), content).unwrap();
+    };
+    write("a.kicad_pro", "{}".into());
+    let sheets = format!(
+        r#"{} {} (sheet_instances (path "/" (page "1")))"#,
+        sheet(2),
+        sheet(3)
+    );
+    write("a.kicad_sch", schematic(ROOT, &sheets));
+    write(
+        "part.kicad_sch",
+        schematic("00000000-0000-4000-8000-00000000000b", ""),
+    );
+
+    let session = open(&executable, folder.path().join("a.kicad_pro").into(), cx).await;
+    session.read_with(cx, |session, _| {
+        let pages = |path: &str| {
+            let document = session
+                .state()
+                .documents
+                .iter()
+                .find(|document| document.path == path);
+            document.unwrap().pages.clone()
+        };
+        assert_eq!(pages("a.kicad_sch"), ["1"]);
+        assert_eq!(pages("part.kicad_sch"), ["2", "3"]);
+    });
 }

@@ -67,7 +67,15 @@ struct Summary {
     redo: usize,
     documents: Vec<SummaryDocument>,
     #[serde(default)]
+    sheets: Vec<SummarySheet>,
+    #[serde(default)]
     load_errors: Vec<Value>,
+}
+
+#[derive(Deserialize)]
+struct SummarySheet {
+    document: String,
+    page: String,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +212,12 @@ impl EngineAdapter for Kelvin {
                     .documents
                     .into_iter()
                     .map(|document| DesignDocument {
+                        pages: summary
+                            .sheets
+                            .iter()
+                            .filter(|sheet| sheet.document == document.document)
+                            .map(|sheet| sheet.page.clone().into())
+                            .collect(),
                         path: document.document.into(),
                         kind: document.kind.into(),
                         item_count: document.items,
@@ -223,12 +237,12 @@ impl EngineAdapter for Kelvin {
         .boxed()
     }
 
-    fn run(
+    fn run_raw(
         &self,
         connection: &Connection,
         command: &str,
         arguments: Value,
-    ) -> BoxFuture<'static, Result<Value>> {
+    ) -> BoxFuture<'static, Result<String>> {
         let reply = connection.request(
             "tools/call",
             json!({ "name": command, "arguments": arguments }),
@@ -244,7 +258,7 @@ impl EngineAdapter for Kelvin {
             if reply.is_error {
                 return Err(anyhow!(text));
             }
-            Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+            Ok(text)
         }
         .boxed()
     }

@@ -15,6 +15,8 @@ Tests on Kelvin 0.2.7 (small demo board, headless): open 30–50 ms, list 464 it
 - **One Kelvin process per open project**, shared by board view, schematic view and agents. Kelvin locks a project to one process, so agents must go through zee.
 - **Controls come from Kelvin's 722 typed commands**, arranged by a hand-written layout file. Commands not yet in the layout are reported as coverage gaps.
 - **Zee draws from Kelvin's item data**, not from its PNG renderer. PNGs are used only as references in tests.
+- **The canvas is a Metal view, on macOS only.** GPUI's own drawing calls rebuild every shape on every frame, which took 228 ms for a common board (KiCad's `video` demo) at 3440×1440. With the shapes kept on the graphics card, the same frame took 8 ms. Other platforms need their own renderer, after v1.
+- **The canvas uses KiCad's layer colours.** Controls and panels use the zee theme.
 - **Generic parts stay separate from Kelvin-specific parts**, so SolidCraft can be added later (requirements ENG-01 to ENG-08). No speculative SolidCraft code in v1.
 
 ### New crates
@@ -33,7 +35,7 @@ Tests on Kelvin 0.2.7 (small demo board, headless): open 30–50 ms, list 464 it
 - `context_server::listener::McpServer` to expose the live session to agents
 - `ContextServerDescriptorRegistry` (`crates/project/src/context_server_store/registry.rs`) so zee's agents find that session; external agents already receive configured servers via `agent_servers/src/acp.rs`
 - `Project::reserve_local_edit` to stop a text buffer and a canvas editing one file
-- `PathBuilder` and `Window::paint_*` in GPUI for drawing
+- `NativeView` in GPUI to host the canvas in a window
 - `WorkbenchKind`, workbench tabs and split behaviour already on the branch
 
 ## Kelvin patch

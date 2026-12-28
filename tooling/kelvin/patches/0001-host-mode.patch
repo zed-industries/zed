@@ -71,7 +71,7 @@ index 8be1295..7e7a9f5 100644
 +pub use kelvin_plugins::{board_inputs, publish_package, rebuilt_inputs, this_program_is_kelvin};
 diff --git a/crates/cli/src/host.rs b/crates/cli/src/host.rs
 new file mode 100644
-index 0000000..4a987a6
+index 0000000..c5539a0
 --- /dev/null
 +++ b/crates/cli/src/host.rs
 @@ -0,0 +1,190 @@
@@ -104,7 +104,7 @@ index 0000000..4a987a6
 +        tool(
 +            "recovery_state",
 +            "Recovery state",
-+            "Returns the unsaved work that an earlier session left, or null.",
++            "Returns the unsaved work that an earlier session left, or null, and the revision that the last finished recovery copy of this session holds, or null.",
 +            Hints { read_only: true, ..Hints::unspecified() },
 +            recovery_state,
 +        ),
@@ -139,7 +139,7 @@ index 0000000..4a987a6
 +fn recovery_state(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
 +    engine(session)?;
 +    let offer = session.engine.as_ref().map(|engine| session.recovery.offered(engine));
-+    output(json!({ "recovery": offer }))
++    output(json!({ "recovery": offer, "kept_revision": session.recovery.kept_revision() }))
 +}
 +
 +fn recovery_load(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
@@ -259,7 +259,7 @@ index 0000000..4a987a6
 +            drop(next);
 +            let mut last = opened(&dir);
 +            let nothing = call(&mut last, "recovery_state", json!({})).unwrap();
-+            assert!(nothing.contains("null"), "{nothing}");
++            assert!(nothing.contains("\"recovery\":null"), "{nothing}");
 +            drop(last);
 +            std::fs::remove_dir_all(dir).unwrap();
 +        }
@@ -542,13 +542,22 @@ index e475afa..584ef41 100644
  }
  
 diff --git a/crates/cli/src/recovery.rs b/crates/cli/src/recovery.rs
-index 4c0add9..ffc9b79 100644
+index 4c0add9..d59cc49 100644
 --- a/crates/cli/src/recovery.rs
 +++ b/crates/cli/src/recovery.rs
-@@ -108,6 +108,22 @@ impl Session {
+@@ -108,6 +108,31 @@ impl Session {
  }
  
  impl Recovery {
++    /// The revision that a finished copy holds. A copy cut short can lack the note of what it started from.
++    pub(crate) fn kept_revision(&mut self) -> Option<u64> {
++        if self.writing.as_ref().is_some_and(|writing| !writing.is_finished()) {
++            return None;
++        }
++        self.wait();
++        self.copied
++    }
++
 +    pub(crate) fn offered(&self, engine: &Engine) -> Value {
 +        let Some(offer) = &self.offer else { return Value::Null };
 +        let (autosaved, draft) = self.state(engine, offer);
@@ -568,7 +577,7 @@ index 4c0add9..ffc9b79 100644
      pub(crate) fn of(engine: &Engine) -> Recovery {
          let (history, config) = history(engine);
          let offer = if config.enabled {
-@@ -128,13 +144,7 @@ impl Recovery {
+@@ -128,13 +153,7 @@ impl Recovery {
          if self.said {
              return None;
          }
@@ -583,7 +592,7 @@ index 4c0add9..ffc9b79 100644
          self.said = true;
          let mut recovery = json!({ "autosaved": autosaved.map_or(Value::Null, |time| json!(stamp(time))), "files": draft.files });
          let next = if !draft.changed.is_empty() {
-@@ -219,7 +229,7 @@ impl Recovery {
+@@ -219,7 +238,7 @@ impl Recovery {
          Ok(())
      }
  
