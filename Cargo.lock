@@ -5620,6 +5620,7 @@ dependencies = [
  "collections",
  "db",
  "earcutr",
+ "editor",
  "engineering_engine",
  "fs",
  "futures 0.3.34",
@@ -5634,6 +5635,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "paths",
  "project",
  "serde",
  "serde_json",
@@ -5643,6 +5645,7 @@ dependencies = [
  "theme",
  "theme_settings",
  "ui",
+ "util",
  "workspace",
 ]
 
@@ -22755,7 +22758,6 @@ dependencies = [
  "serde_json",
  "session",
  "settings",
- "sha2 0.10.9",
  "smallvec",
  "sqlez",
  "strum 0.28.0",

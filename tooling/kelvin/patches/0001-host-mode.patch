@@ -71,10 +71,10 @@ index 8be1295..7e7a9f5 100644
 +pub use kelvin_plugins::{board_inputs, publish_package, rebuilt_inputs, this_program_is_kelvin};
 diff --git a/crates/cli/src/host.rs b/crates/cli/src/host.rs
 new file mode 100644
-index 0000000..c5539a0
+index 0000000..21f37f7
 --- /dev/null
 +++ b/crates/cli/src/host.rs
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,193 @@
 +//! The calls that `kelvin mcp --full-tools --host` adds for an application in which a person edits the design.
 +
 +use serde_json::{Value, json};
@@ -104,7 +104,7 @@ index 0000000..c5539a0
 +        tool(
 +            "recovery_state",
 +            "Recovery state",
-+            "Returns the unsaved work that an earlier session left, or null, and the revision that the last finished recovery copy of this session holds, or null.",
++            "Returns the unsaved work that an earlier session left, or null, and the revision that the last finished recovery copy of this session holds, or null. `disk_changes` names the files that something else changed since they were read or saved.",
 +            Hints { read_only: true, ..Hints::unspecified() },
 +            recovery_state,
 +        ),
@@ -139,7 +139,8 @@ index 0000000..c5539a0
 +fn recovery_state(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
 +    engine(session)?;
 +    let offer = session.engine.as_ref().map(|engine| session.recovery.offered(engine));
-+    output(json!({ "recovery": offer, "kept_revision": session.recovery.kept_revision() }))
++    let disk_changes = session.engine.as_ref().map(|engine| engine.disk_changes());
++    output(json!({ "recovery": offer, "kept_revision": session.recovery.kept_revision(), "disk_changes": disk_changes }))
 +}
 +
 +fn recovery_load(session: &mut Session, _: &str, _: Value) -> Result<ToolOutput, String> {
@@ -219,6 +220,8 @@ index 0000000..c5539a0
 +        std::fs::write(dir.join("t.kicad_pcb"), &theirs).unwrap();
 +        assert!(call(&mut session, "save_unfinished", json!({})).is_err());
 +        assert_eq!(board(&dir), theirs);
++        let state: Value = serde_json::from_str(&call(&mut session, "recovery_state", json!({})).unwrap()).unwrap();
++        assert!(state["disk_changes"][0].as_str().unwrap().ends_with("t.kicad_pcb"), "{state}");
 +        drop(session);
 +        std::fs::remove_dir_all(dir).unwrap();
 +    }

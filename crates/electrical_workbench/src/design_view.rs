@@ -9,25 +9,31 @@ use engineering_engine::{
     DesignDocument, EngineSession, EngineStatus, SessionEvent, kelvin::Kelvin,
 };
 use gpui::{
-    Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
-    MouseMoveEvent, PinchEvent, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, Size, Subscription,
-    Task, actions, anchored, canvas, deferred,
+    Bounds, ClickEvent, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    KeyContext, MouseButton, MouseMoveEvent, PinchEvent, Pixels, Point, Rgba, ScrollDelta,
+    ScrollEvent, Size, Subscription, Task, actions, anchored, canvas, deferred,
 };
 use language::Capability;
-use project::{Project, ProjectPath, trusted_worktrees::TrustedWorktrees};
+use project::{
+    LocalEditReservation, Project, ProjectEntryId, ProjectPath, trusted_worktrees::TrustedWorktrees,
+};
 use serde::Deserialize;
 use serde_json::json;
 use ui::{CommonAnimationExt as _, ContextMenu, Tooltip, prelude::*};
 use workspace::{
     Item, ItemNavHistory,
-    item::{ItemBufferKind, ItemEvent},
+    item::{ItemBufferKind, ItemEvent, SaveOptions},
 };
 
 use crate::{
     drawing::Drawing,
-    inspector::ItemProperties,
+    inspector::{Inspector, InspectorEvent, ItemProperties},
     viewport::{Viewport, middle},
 };
+
+mod editing;
+
+use editing::{Drag, Notice};
 
 const ZOOM_STEP: f32 = 1.25;
 /// How far a scroll has to go to zoom by a factor of e.
@@ -86,8 +92,9 @@ pub struct DesignView {
     error: Option<SharedString>,
     drawing: Option<Arc<Drawing>>,
     drawing_error: Option<SharedString>,
-    /// The revision of the drawing, or of the one that is being loaded.
-    drawing_revision: Option<u64>,
+    /// The version of the design that the drawing shows.
+    drawing_version: Option<u64>,
+    is_loading_drawing: bool,
     viewport: Option<Viewport>,
     canvas_bounds: Bounds<Pixels>,
     drag_position: Option<Point<Pixels>>,
@@ -95,8 +102,20 @@ pub struct DesignView {
     is_panel_open: bool,
     selection: Vec<SharedString>,
     highlight: Option<Arc<Drawing>>,
-    /// Those of the selected item, when there is only one.
-    properties: Option<Result<ItemProperties, SharedString>>,
+    /// How far the highlight is from its items while they are dragged, in
+    /// millimetres.
+    highlight_offset: [f32; 2],
+    /// Shows the selected item, when there is only one.
+    inspector: Option<Result<Entity<Inspector>, SharedString>>,
+    drag: Option<Drag>,
+    press: Option<Point<Pixels>>,
+    pointer: Option<Point<Pixels>>,
+    /// Whether the last press ended a drag, and so is not a click.
+    has_dragged: bool,
+    board_grid: f32,
+    notice: Option<Notice>,
+    /// Keeps the file out of text editors while the design has changes.
+    reservation: Option<LocalEditReservation>,
     selection_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     #[cfg(target_os = "macos")]
     canvas: Option<Result<crate::canvas::Canvas, SharedString>>,
@@ -105,6 +124,45 @@ pub struct DesignView {
     _load_selection: Task<()>,
     _connect: Task<()>,
     _session_events: Option<Subscription>,
+    _inspector_events: Option<Subscription>,
+    _project_events: Subscription,
+}
+
+/// What to do with the items under a point.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Select { extend: bool },
+    Drag,
+}
+
+/// Tells the workspace which file a design is and that all files of a project
+/// are saved together.
+struct DesignFile {
+    entry_id: Option<ProjectEntryId>,
+    project_path: ProjectPath,
+    is_dirty: bool,
+}
+
+impl project::ProjectItem for DesignFile {
+    fn try_open(
+        _: &Entity<Project>,
+        _: &ProjectPath,
+        _: &mut App,
+    ) -> Option<Task<Result<Entity<Self>>>> {
+        None
+    }
+
+    fn entry_id(&self, _: &App) -> Option<ProjectEntryId> {
+        self.entry_id
+    }
+
+    fn project_path(&self, _: &App) -> Option<ProjectPath> {
+        Some(self.project_path.clone())
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.is_dirty
+    }
 }
 
 /// The reply to Kelvin's `board_select_point` command.
@@ -148,6 +206,7 @@ impl DesignView {
                 .unwrap_or(abs_path.as_os_str())
                 .to_string_lossy(),
         );
+        let project_events = cx.subscribe(&project, Self::handle_project_event);
         let mut this = Self {
             project,
             abs_path: abs_path.into(),
@@ -159,7 +218,8 @@ impl DesignView {
             error: None,
             drawing: None,
             drawing_error: None,
-            drawing_revision: None,
+            drawing_version: None,
+            is_loading_drawing: false,
             viewport: None,
             canvas_bounds: Bounds::default(),
             drag_position: None,
@@ -167,7 +227,15 @@ impl DesignView {
             is_panel_open: true,
             selection: Vec::new(),
             highlight: None,
-            properties: None,
+            highlight_offset: [0.; 2],
+            inspector: None,
+            drag: None,
+            press: None,
+            pointer: None,
+            has_dragged: false,
+            board_grid: 0.25,
+            notice: None,
+            reservation: None,
             selection_menu: None,
             #[cfg(target_os = "macos")]
             canvas: None,
@@ -176,6 +244,8 @@ impl DesignView {
             _load_selection: Task::ready(()),
             _connect: Task::ready(()),
             _session_events: None,
+            _inspector_events: None,
+            _project_events: project_events,
         };
         this.connect(cx);
         this
@@ -248,12 +318,14 @@ impl DesignView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            // A restarted engine counts its revisions from zero again.
-            SessionEvent::StatusChanged => self.drawing_revision = None,
+            SessionEvent::StatusChanged | SessionEvent::StateChanged => {}
             SessionEvent::DesignChanged => {
                 self.load_drawing(cx);
                 self.load_selection(cx);
             }
+        }
+        if !self.is_dirty(cx) {
+            self.reservation = None;
         }
         cx.emit(DesignViewEvent::UpdateTab);
         cx.notify();
@@ -277,11 +349,13 @@ impl DesignView {
             return;
         };
         let page = document.pages.first().cloned();
-        let revision = session.read(cx).state().revision;
-        if self.drawing_revision == Some(revision) {
+        let version = session.read(cx).design_version();
+        // The engine answers in order, so asking again before it has drawn the
+        // last version would only delay the edits that follow.
+        if self.is_loading_drawing || self.drawing_version == Some(version) {
             return;
         }
-        self.drawing_revision = Some(revision);
+        self.is_loading_drawing = true;
         let arguments = self.scene_arguments(page);
         let drawing = session.update(cx, |session, cx| {
             session.query_as::<Drawing>("scene", arguments, cx)
@@ -289,6 +363,8 @@ impl DesignView {
         self._load_drawing = cx.spawn(async move |this, cx| {
             let drawing = drawing.await;
             if let Err(error) = this.update(cx, |this, cx| {
+                this.is_loading_drawing = false;
+                this.drawing_version = Some(version);
                 match drawing {
                     Ok(drawing) => {
                         this.drawing = Some(Arc::new(drawing));
@@ -299,6 +375,7 @@ impl DesignView {
                         this.drawing_error = Some(format!("{error:#}").into());
                     }
                 }
+                this.load_drawing(cx);
                 cx.notify();
             }) {
                 log::debug!("the design closed before it was drawn: {error}");
@@ -322,19 +399,32 @@ impl DesignView {
 
     fn handle_click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if self.has_dragged || self.drag.is_some() {
+            return;
+        }
+        let extend = event.modifiers().shift;
+        self.find_items(event.position(), Purpose::Select { extend }, window, cx);
+    }
+
+    /// Finds the items under a point of the window.
+    fn find_items(
+        &mut self,
+        click: Point<Pixels>,
+        purpose: Purpose,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(viewport), Some(session), Some(drawing)) =
             (self.viewport, self.session.clone(), self.drawing.clone())
         else {
             return;
         };
-        let click = event.position();
         let position =
             viewport.position_at(click - self.canvas_bounds.origin, self.canvas_bounds.size);
-        let extend = event.modifiers().shift;
         if !self.is_board() {
             let ids = drawing.sheet_items_at(position, CLICK_REACH / viewport.scale());
             // The items of a sheet rarely overlap, and the best match is clear.
-            self.select(ids.into_iter().take(1).collect(), extend, cx);
+            self.items_found(ids.into_iter().take(1).collect(), purpose, cx);
             return;
         }
         let point = position.map(|side| (side * NANOMETRES).round() as i64);
@@ -342,6 +432,7 @@ impl DesignView {
             "point": point,
             "pixel": NANOMETRES / viewport.scale(),
             "hidden_layers": *self.hidden_layers,
+            "on_drag": purpose == Purpose::Drag,
         });
         self._find_items = cx.spawn_in(window, async move |this, cx| {
             let found = async {
@@ -350,7 +441,7 @@ impl DesignView {
                         session.query_as::<ItemsAtPoint>("board_select_point", arguments, cx)
                     })
                     .await?;
-                if found.ids.len() < 2 {
+                if found.ids.len() < 2 || purpose == Purpose::Drag {
                     return anyhow::Ok((found.ids, Vec::new()));
                 }
                 let candidates = session.update(cx, |session, cx| {
@@ -369,9 +460,11 @@ impl DesignView {
             }
             .await;
             let shown = this.update_in(cx, |this, window, cx| match found {
-                Ok((ids, candidates)) if candidates.is_empty() => this.select(ids, extend, cx),
+                Ok((ids, candidates)) if candidates.is_empty() => {
+                    this.items_found(ids, purpose, cx)
+                }
                 Ok((_, candidates)) => {
-                    this.open_selection_menu(candidates, click, extend, window, cx)
+                    this.open_selection_menu(candidates, click, purpose, window, cx)
                 }
                 Err(error) => log::error!("could not select at a point: {error:#}"),
             });
@@ -381,12 +474,19 @@ impl DesignView {
         });
     }
 
+    fn items_found(&mut self, ids: Vec<SharedString>, purpose: Purpose, cx: &mut Context<Self>) {
+        match purpose {
+            Purpose::Select { extend } => self.select(ids, extend, cx),
+            Purpose::Drag => self.drag_found(ids, cx),
+        }
+    }
+
     /// Lets the user choose between items that a click hits equally well.
     fn open_selection_menu(
         &mut self,
         candidates: Vec<(SharedString, String)>,
         position: Point<Pixels>,
-        extend: bool,
+        purpose: Purpose,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -396,7 +496,7 @@ impl DesignView {
                 let this = this.clone();
                 menu = menu.entry(title, None, move |_, cx| {
                     let selected = this.update(cx, |this, cx| {
-                        this.select(vec![id.clone()], extend, cx);
+                        this.items_found(vec![id.clone()], purpose, cx);
                     });
                     if let Err(error) = selected {
                         log::debug!("the design closed before the selection: {error}");
@@ -427,11 +527,9 @@ impl DesignView {
         } else {
             self.selection = ids;
         }
+        self.highlight_offset = [0.; 2];
+        self.inspector = None;
         self.load_selection(cx);
-    }
-
-    fn clear_selection(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        self.select(Vec::new(), false, cx);
     }
 
     /// Reads the outlines and the properties of the selected items.
@@ -440,7 +538,8 @@ impl DesignView {
         let (Some(session), Some(document)) = (session, self.document(cx)) else {
             self.selection.clear();
             self.highlight = None;
-            self.properties = None;
+            self.highlight_offset = [0.; 2];
+            self.inspector = None;
             self._load_selection = Task::ready(());
             cx.notify();
             return;
@@ -459,14 +558,22 @@ impl DesignView {
         self._load_selection = cx.spawn(async move |this, cx| {
             let highlight = highlight.await;
             let shown = this.update(cx, |this, cx| {
-                this.highlight = match highlight {
-                    Ok(highlight) => Some(Arc::new(highlight.into_highlight())),
+                match highlight {
+                    // An undo or a deletion can take the selected items away.
+                    Ok(highlight) if highlight.content.is_none() && this.inspector.is_some() => {
+                        this.select(Vec::new(), false, cx);
+                    }
+                    Ok(highlight) => {
+                        this.highlight = Some(Arc::new(highlight.into_highlight()));
+                        if this.drag.is_none() {
+                            this.highlight_offset = [0.; 2];
+                        }
+                    }
                     Err(error) => {
                         log::error!("could not draw the selection: {error:#}");
-                        None
+                        this.highlight = None;
                     }
-                };
-                this.properties = None;
+                }
                 cx.notify();
             });
             // The properties can take longer than the outlines, which show
@@ -477,8 +584,7 @@ impl DesignView {
             };
             let shown = shown.and_then(|()| {
                 this.update(cx, |this, cx| {
-                    this.properties = properties
-                        .map(|properties| properties.map_err(|error| format!("{error:#}").into()));
+                    this.inspect(properties, cx);
                     cx.notify();
                 })
             });
@@ -487,6 +593,38 @@ impl DesignView {
             }
         });
         cx.notify();
+    }
+
+    fn inspect(&mut self, properties: Option<Result<ItemProperties>>, cx: &mut Context<Self>) {
+        self._inspector_events = None;
+        self.inspector = properties.map(|properties| {
+            let is_on_sheet = !self.is_board();
+            let properties = properties.map_err(|error| format!("{error:#}"))?;
+            let inspector = cx.new(|_| Inspector::new(properties, is_on_sheet));
+            self._inspector_events = Some(cx.subscribe(&inspector, Self::handle_inspector_event));
+            Ok(inspector)
+        });
+    }
+
+    fn handle_inspector_event(
+        &mut self,
+        _: Entity<Inspector>,
+        event: &InspectorEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InspectorEvent::Set { property, value } => {
+                let Some(id) = self.selection.first() else {
+                    return;
+                };
+                let arguments = json!({ "id": id, "property": property, "value": value });
+                self.change_design("item_set", arguments, cx);
+            }
+            InspectorEvent::Refused(reason) => {
+                self.show_error(&anyhow::anyhow!("{reason}"), cx);
+            }
+            InspectorEvent::FinishedEditing => cx.notify(),
+        }
     }
 
     fn toggle_layer(&mut self, name: SharedString, cx: &mut Context<Self>) {
@@ -557,9 +695,12 @@ impl DesignView {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_drag(event, window, cx) {
+            return;
+        }
         let Some(previous) = self.drag_position else {
             return;
         };
@@ -627,6 +768,7 @@ impl DesignView {
             let shown = canvas.show(crate::canvas::Frame {
                 drawing,
                 highlight: self.highlight.clone(),
+                highlight_offset: self.highlight_offset,
                 hidden_layers: self.hidden_layers.clone(),
                 viewport,
                 size: bounds.size,
@@ -690,6 +832,18 @@ impl DesignView {
                             this.drag_position = Some(event.position);
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event, _, cx| this.handle_press(event, cx)),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.handle_release(cx)),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.handle_release(cx)),
+                    )
                     .on_mouse_move(cx.listener(Self::handle_mouse_move))
                     .child(
                         canvas(
@@ -705,10 +859,18 @@ impl DesignView {
             .children(self.selection_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
             }));
-        h_flex()
+        v_flex()
             .size_full()
-            .child(canvas)
-            .when(self.is_panel_open, |view| view.child(self.render_panel(cx)))
+            .child(self.render_toolbar(cx))
+            .children(self.render_notices(cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(canvas)
+                    .when(self.is_panel_open, |view| view.child(self.render_panel(cx))),
+            )
             .into_any_element()
     }
 
@@ -724,14 +886,14 @@ impl DesignView {
             .border_l_1()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().panel_background);
-        let title = match (self.selection.len(), &self.properties) {
-            (1, Some(Ok(properties))) => properties.title(),
+        let title = match (self.selection.len(), &self.inspector) {
+            (1, Some(Ok(inspector))) => inspector.read(cx).title(),
             (0 | 1, _) => "Properties".into(),
             (count, _) => format!("{count} items selected"),
         };
         panel = panel.child(Label::new(title));
-        panel = match &self.properties {
-            Some(Ok(properties)) => panel.child(properties.render(cx)),
+        panel = match &self.inspector {
+            Some(Ok(inspector)) => panel.child(inspector.clone()),
             Some(Err(error)) => panel.child(Label::new(error.clone()).color(Color::Error)),
             None if self.selection.is_empty() => panel.child(
                 Label::new("Click an item to see its properties.")
@@ -964,7 +1126,58 @@ impl Item for DesignView {
     }
 
     fn capability(&self, _: &App) -> Capability {
-        Capability::ReadOnly
+        Capability::ReadWrite
+    }
+
+    fn for_each_project_item(
+        &self,
+        cx: &App,
+        visit: &mut dyn FnMut(EntityId, &dyn project::ProjectItem),
+    ) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let entry = self.project.read(cx).entry_for_path(&self.project_path, cx);
+        let file = DesignFile {
+            entry_id: entry.map(|entry| entry.id),
+            project_path: self.project_path.clone(),
+            is_dirty: self.is_dirty(cx),
+        };
+        visit(session.entity_id(), &file);
+    }
+
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.read(cx).has_unsaved_changes())
+    }
+
+    fn can_save(&self, cx: &App) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| *session.read(cx).status() == EngineStatus::Ready)
+    }
+
+    fn save(
+        &mut self,
+        options: SaveOptions,
+        _: Entity<Project>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.save_design(options, cx)
+    }
+
+    fn reload(
+        &mut self,
+        _: Entity<Project>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        match &self.session {
+            Some(session) => session.update(cx, |session, cx| session.discard_changes(cx)),
+            None => Task::ready(Ok(())),
+        }
     }
 
     fn to_item_events(event: &Self::Event, emit: &mut dyn FnMut(ItemEvent)) {
@@ -986,17 +1199,26 @@ impl Item for DesignView {
 
 impl Render for DesignView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
+        key_context.add("DesignView");
+        // Single letters are commands, except where a person types.
+        key_context.add(if self.is_inspecting(cx) {
+            "editing"
+        } else {
+            "not_editing"
+        });
+        let view = v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .track_focus(&self.focus_handle)
-            .key_context("DesignView")
+            .key_context(key_context);
+        self.edit_actions(view, cx)
             .on_action(cx.listener(Self::zoom_in))
             .on_action(cx.listener(Self::zoom_out))
             .on_action(cx.listener(Self::zoom_to_fit))
             .on_action(cx.listener(Self::toggle_panel))
-            .on_action(cx.listener(Self::clear_selection))
+            .on_action(cx.listener(Self::cancel))
             .bg(cx.theme().colors().editor_background)
             .child(self.render_body(window, cx))
     }
@@ -1109,12 +1331,14 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.handle_click(&event, window, cx));
     }
 
-    #[gpui::test]
-    async fn test_selects_items_and_restarts_a_killed_engine(cx: &mut TestAppContext) {
-        if std::env::var_os("ZEE_KELVIN").is_none() {
-            eprintln!("skipped: ZEE_KELVIN is not set");
-            return;
-        }
+    async fn open_untrusted_board(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Project>,
+        Entity<DesignView>,
+        &mut VisualTestContext,
+    ) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
@@ -1142,38 +1366,66 @@ mod tests {
             workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
             view
         });
-        view.read_with(cx, |view, _| {
-            assert!(view.error.as_ref().unwrap().contains("restricted"));
-            assert!(view.session.is_none());
-        });
+        (folder, project, view, cx)
+    }
 
+    fn trust(project: &Entity<Project>, view: &Entity<DesignView>, cx: &mut VisualTestContext) {
+        let worktree_id = view.read_with(cx, |view, _| view.project_path.worktree_id);
         cx.update(|_, cx| {
             let store = project.read(cx).worktree_store();
             TrustedWorktrees::try_get_global(cx)
                 .unwrap()
                 .update(cx, |trust, cx| {
-                    let worktree = PathTrust::Worktree(project_path.worktree_id);
+                    let worktree = PathTrust::Worktree(worktree_id);
                     trust.trust(&store, HashSet::from_iter([worktree]), cx);
                 });
         });
         click_retry(cx);
-        wait_until(&view, cx, has_opened);
-
+        wait_until(view, cx, has_opened);
         // Test windows have no graphics card, so the canvas has no place here.
-        wait_until(&view, cx, |view, _| view.drawing.is_some());
-        let track = view.update(cx, |view, _| {
+        wait_until(view, cx, |view, _| view.drawing.is_some());
+        view.update(cx, |view, _| {
             let size = gpui::size(px(500.), px(500.));
             view.canvas_bounds = Bounds::new(gpui::point(px(100.), px(50.)), size);
             let extent = view.drawing.as_ref().unwrap().extent.unwrap();
             view.viewport = Some(Viewport::fitting(extent, size));
-            view.canvas_bounds.center()
         });
-        click_at(&view, cx, track, Modifiers::default());
-        wait_until(&view, cx, |view, _| view.properties.is_some());
+    }
+
+    /// Where a point of the board is in the window.
+    fn on_screen(
+        view: &Entity<DesignView>,
+        cx: &mut VisualTestContext,
+        [x, y]: [f32; 2],
+    ) -> Point<Pixels> {
         view.read_with(cx, |view, _| {
+            let viewport = view.viewport.unwrap();
+            let [left, top] = viewport.origin(view.canvas_bounds.size);
+            let offset = [x - left, y - top].map(|side| px(side * viewport.scale()));
+            view.canvas_bounds.origin + gpui::point(offset[0], offset[1])
+        })
+    }
+
+    #[gpui::test]
+    async fn test_selects_items_and_restarts_a_killed_engine(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let (_folder, project, view, cx) = open_untrusted_board(cx).await;
+        view.read_with(cx, |view, _| {
+            assert!(view.error.as_ref().unwrap().contains("restricted"));
+            assert!(view.session.is_none());
+        });
+
+        trust(&project, &view, cx);
+        let track = on_screen(&view, cx, [12., 10.]);
+        click_at(&view, cx, track, Modifiers::default());
+        wait_until(&view, cx, |view, _| view.inspector.is_some());
+        view.read_with(cx, |view, cx| {
             assert_eq!(view.selection, ["00000000-0000-4000-8000-000000000001"]);
-            let properties = view.properties.as_ref().unwrap().as_ref().unwrap();
-            assert_eq!(properties.title(), "Track");
+            let inspector = view.inspector.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(inspector.read(cx).title(), "Track");
             assert!(!view.highlight.as_ref().unwrap().shapes.is_empty());
             let layers = view.board_layers();
             let (_, [red, green, blue, _]) =
@@ -1192,12 +1444,7 @@ mod tests {
 
         // Two tracks end on the pad of a footprint, so the click is ambiguous.
         view.update(cx, |view, cx| view.toggle_layer("F.Cu".into(), cx));
-        let pad = view.read_with(cx, |view, _| {
-            let viewport = view.viewport.unwrap();
-            let [x, y] = viewport.origin(view.canvas_bounds.size);
-            let offset = [15. - x, 12. - y].map(|side| px(side * viewport.scale()));
-            view.canvas_bounds.origin + gpui::point(offset[0], offset[1])
-        });
+        let pad = on_screen(&view, cx, [15., 12.]);
         click_at(&view, cx, pad, Modifiers::default());
         wait_until(&view, cx, |view, _| view.selection_menu.is_some());
 
@@ -1218,5 +1465,109 @@ mod tests {
         wait_until(&view, cx, has_opened);
         let restarted = session.read_with(cx, |session, _| session.process_id().unwrap());
         assert_ne!(process, restarted);
+    }
+
+    fn drag(
+        view: &Entity<DesignView>,
+        cx: &mut VisualTestContext,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+    ) {
+        let press = gpui::MouseDownEvent {
+            position: from,
+            ..Default::default()
+        };
+        view.update_in(cx, |view, _, cx| view.handle_press(&press, cx));
+        let step = |position| MouseMoveEvent {
+            position,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        };
+        let first = from + (to - from) * 0.5;
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.handle_drag(&step(first), window, cx));
+        });
+        // The engine finds the item under the press while the mouse moves on.
+        wait_until(view, cx, |view, _| view.highlight.is_some());
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.handle_drag(&step(to), window, cx));
+            view.handle_release(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_edits_and_saves_a_board(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let (folder, project, view, cx) = open_untrusted_board(cx).await;
+        let board = folder.path().join("a.kicad_pcb");
+        let saved = || std::fs::read_to_string(&board).unwrap();
+        trust(&project, &view, cx);
+        let undo_depth = |view: &DesignView, cx: &App| {
+            let session = view.session.as_ref().unwrap().read(cx);
+            session.state().undo_depth
+        };
+
+        let from = on_screen(&view, cx, [12., 10.]);
+        let to = on_screen(&view, cx, [13.02, 8.]);
+        drag(&view, cx, from, to);
+        wait_until(&view, cx, |view, cx| {
+            undo_depth(view, cx) == 1 && view.highlight_offset == [0.; 2]
+        });
+        view.read_with(cx, |view, cx| {
+            assert!(view.is_dirty(cx));
+            let content = view.highlight.as_ref().unwrap().content.unwrap();
+            assert_eq!(content.middle(), [16., 8.]);
+        });
+        assert_eq!(saved(), BOARD);
+
+        view.update_in(cx, |view, window, cx| view.undo(&editing::Undo, window, cx));
+        wait_until(&view, cx, |view, cx| {
+            undo_depth(view, cx) == 0
+                && view.highlight.as_ref().unwrap().content.unwrap().middle() == [15., 10.]
+        });
+        // The engine counts an undo as a change, so the file may be saved needlessly
+        // but never lost.
+        view.read_with(cx, |view, cx| assert!(view.is_dirty(cx)));
+
+        let set = InspectorEvent::Set {
+            property: "Width".into(),
+            value: json!(300_000),
+        };
+        wait_until(&view, cx, |view, _| view.inspector.is_some());
+        view.update(cx, |view, cx| {
+            let inspector = view.inspector.as_ref().unwrap().as_ref().unwrap().clone();
+            view.handle_inspector_event(inspector, &set, cx);
+        });
+        wait_until(&view, cx, |view, cx| undo_depth(view, cx) == 1);
+        let save = view.update_in(cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project.clone(), window, cx)
+        });
+        save.await.unwrap();
+        view.read_with(cx, |view, cx| assert!(!view.is_dirty(cx)));
+        let content = saved();
+        assert!(content.contains("(width 0.3)"), "{content}");
+
+        // Another program writes the file while there is unsaved work.
+        view.update(cx, |view, cx| view.change_design("undo", json!({}), cx));
+        wait_until(&view, cx, |view, cx| view.is_dirty(cx));
+        let theirs = content.replace("(width 0.3)", "(width 0.45)");
+        std::fs::write(&board, &theirs).unwrap();
+        let save = view.update_in(cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project.clone(), window, cx)
+        });
+        assert!(save.await.is_err());
+        assert_eq!(saved(), theirs);
+        view.read_with(cx, |view, cx| {
+            let session = view.session.as_ref().unwrap().read(cx);
+            assert_eq!(session.state().changed_on_disk, ["a.kicad_pcb"]);
+        });
+        let reload = view.update_in(cx, |view, window, cx| {
+            view.reload(project.clone(), window, cx)
+        });
+        reload.await.unwrap();
+        view.read_with(cx, |view, cx| assert!(!view.is_dirty(cx)));
     }
 }

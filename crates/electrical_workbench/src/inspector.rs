@@ -1,9 +1,14 @@
-use gpui::SharedString;
+use anyhow::{Context as _, Result, bail};
+use editor::{Editor, EditorEvent};
+use gpui::{Entity, EventEmitter, Focusable as _, SharedString, Subscription};
 use serde::Deserialize;
-use serde_json::Value;
-use ui::prelude::*;
+use serde_json::{Value, json};
+use ui::{Checkbox, ContextMenu, PopoverMenu, prelude::*};
 
 const NIL_ID: &str = "00000000-0000-0000-0000-000000000000";
+const NANOMETRES: f64 = 1_000_000.;
+/// KiCad stores the lengths of a schematic in steps of this many nanometres.
+const SHEET_STEP: f64 = 100.;
 
 /// The reply to Kelvin's `item_properties` command.
 #[derive(Clone, Debug, Deserialize)]
@@ -17,9 +22,21 @@ struct Property {
     name: SharedString,
     #[serde(default)]
     group: SharedString,
+    #[serde(default, rename = "type")]
+    value_type: String,
     #[serde(default)]
     unit: Option<String>,
     #[serde(default)]
+    choices: Vec<Choice>,
+    #[serde(default)]
+    value: Value,
+    #[serde(default)]
+    writable: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct Choice {
+    name: SharedString,
     value: Value,
 }
 
@@ -50,6 +67,57 @@ impl Property {
 
     fn is_shown(&self) -> bool {
         self.value.as_str() != Some(NIL_ID)
+    }
+
+    /// The text that a person edits, which [`Self::parse`] reads back.
+    fn editable_text(&self) -> String {
+        match &self.value {
+            Value::Null => String::new(),
+            Value::String(text) => text.clone(),
+            _ => self.display_value().trim_end_matches('°').to_owned(),
+        }
+    }
+
+    fn parse(&self, text: &str, is_on_sheet: bool) -> Result<Value> {
+        if self.value_type == "string" {
+            return Ok(json!(text));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            if self.value_type.ends_with("or null") {
+                return Ok(Value::Null);
+            }
+            bail!("{} needs a value.", self.name);
+        }
+        let is_length = self.unit.as_deref() == Some("nm");
+        let digits = text.trim_end_matches(|letter: char| {
+            letter.is_alphabetic() || letter.is_whitespace() || matches!(letter, '°' | '"')
+        });
+        let number: f64 = digits
+            .replace(',', ".")
+            .parse()
+            .ok()
+            .filter(|number: &f64| number.is_finite())
+            .with_context(|| format!("“{text}” is not a number."))?;
+        let unit = text.get(digits.len()..).unwrap_or_default().trim();
+        let number = match unit {
+            "" | "mm" if is_length => number * NANOMETRES,
+            "um" | "µm" | "μm" if is_length => number * 1_000.,
+            "mil" | "mils" if is_length => number * 25_400.,
+            "in" | "\"" if is_length => number * 25_400_000.,
+            "" => number,
+            "°" | "deg" if self.unit.as_deref() == Some("deg") => number,
+            _ => bail!("“{unit}” is not a unit of {}.", self.name),
+        };
+        if !self.value_type.starts_with("integer") {
+            return Ok(json!(number));
+        }
+        let step = if is_length && is_on_sheet {
+            SHEET_STEP
+        } else {
+            1.
+        };
+        Ok(json!(((number / step).round() * step) as i64))
     }
 }
 
@@ -87,15 +155,200 @@ impl ItemProperties {
             None => name,
         }
     }
+}
 
-    pub fn render(&self, cx: &App) -> impl IntoElement + use<> {
-        let mut rows = v_flex().w_full().gap_0p5();
-        let mut group: Option<&SharedString> = None;
-        for property in self
-            .properties
-            .iter()
-            .filter(|property| property.is_shown())
+/// Shows the properties of the selected item, and edits those that the engine
+/// lets a person set.
+pub struct Inspector {
+    item: ItemProperties,
+    is_on_sheet: bool,
+    editing: Option<EditedProperty>,
+}
+
+struct EditedProperty {
+    index: usize,
+    editor: Entity<Editor>,
+    _events: Subscription,
+}
+
+pub enum InspectorEvent {
+    Set {
+        property: SharedString,
+        value: Value,
+    },
+    Refused(SharedString),
+    FinishedEditing,
+}
+
+impl EventEmitter<InspectorEvent> for Inspector {}
+
+impl Inspector {
+    pub fn new(item: ItemProperties, is_on_sheet: bool) -> Self {
+        Self {
+            item,
+            is_on_sheet,
+            editing: None,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.item.title()
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit(cx);
+        let Some(property) = self.item.properties.get(index) else {
+            return;
+        };
+        let text = property.editable_text();
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_text(text, window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor
+        });
+        window.focus(&editor.focus_handle(cx), cx);
+        let events = cx.subscribe(&editor, |this, _, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::Blurred) {
+                this.commit(cx);
+            }
+        });
+        self.editing = Some(EditedProperty {
+            index,
+            editor,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn commit(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        cx.notify();
+        cx.emit(InspectorEvent::FinishedEditing);
+        let Some(property) = self.item.properties.get(editing.index) else {
+            return;
+        };
+        let text = editing.editor.read(cx).text(cx);
+        if text == property.editable_text() {
+            return;
+        }
+        match property.parse(&text, self.is_on_sheet) {
+            Ok(value) => cx.emit(InspectorEvent::Set {
+                property: property.name.clone(),
+                value,
+            }),
+            Err(error) => cx.emit(InspectorEvent::Refused(error.to_string().into())),
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            cx.emit(InspectorEvent::FinishedEditing);
+            cx.notify();
+        }
+    }
+
+    fn render_value(
+        &self,
+        index: usize,
+        property: &Property,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(editing) = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.index == index)
         {
+            return div()
+                .w_full()
+                .px_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(cx.theme().colors().border_focused)
+                .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.commit(cx)))
+                .on_action(cx.listener(|this, _: &menu::Cancel, _, cx| this.cancel(cx)))
+                .child(editing.editor.clone())
+                .into_any_element();
+        }
+        let value = property.display_value();
+        let label = Label::new(value.clone()).size(LabelSize::Small);
+        let id = SharedString::from(format!("property-{index}"));
+        if !property.writable {
+            return label.color(Color::Muted).into_any_element();
+        }
+        let name = property.name.clone();
+        match property.value_type.as_str() {
+            "enum" => {
+                let choices = property.choices.clone();
+                let this = cx.weak_entity();
+                PopoverMenu::new(id.clone())
+                    .trigger(
+                        Button::new((id, 0usize), value)
+                            .label_size(LabelSize::Small)
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                    )
+                    .menu(move |window, cx| {
+                        let (choices, this, name) = (choices.clone(), this.clone(), name.clone());
+                        Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                            choices.into_iter().fold(menu, |menu, choice| {
+                                let (this, name) = (this.clone(), name.clone());
+                                menu.entry(choice.name, None, move |_, cx| {
+                                    let (property, value) = (name.clone(), choice.value.clone());
+                                    let set = this.update(cx, |_, cx| {
+                                        cx.emit(InspectorEvent::Set { property, value });
+                                    });
+                                    if let Err(error) = set {
+                                        log::debug!("the selection closed: {error}");
+                                    }
+                                })
+                            })
+                        }))
+                    })
+                    .into_any_element()
+            }
+            "boolean" => {
+                let value = json!(property.value != json!(true));
+                Checkbox::new(id, (property.value == json!(true)).into())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(InspectorEvent::Set {
+                            property: name.clone(),
+                            value: value.clone(),
+                        });
+                    }))
+                    .into_any_element()
+            }
+            "string" | "integer" | "number" | "integer or null" | "number or null" => div()
+                .id(id)
+                .w_full()
+                .min_h_5()
+                .px_1()
+                .rounded_sm()
+                .cursor_text()
+                .bg(cx.theme().colors().element_background)
+                .hover(|value| value.bg(cx.theme().colors().element_hover))
+                .on_click(cx.listener(move |this, _, window, cx| this.edit(index, window, cx)))
+                .child(label)
+                .into_any_element(),
+            _ => label.color(Color::Muted).into_any_element(),
+        }
+    }
+}
+
+impl Render for Inspector {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut rows = v_flex().w_full().gap_0p5();
+        let properties = self.item.properties.clone();
+        let mut group: Option<&SharedString> = None;
+        for (index, property) in properties.iter().enumerate() {
+            if !property.is_shown() {
+                continue;
+            }
             if group != Some(&property.group) && !property.group.is_empty() {
                 rows = rows.child(
                     div().pt_2().child(
@@ -115,17 +368,16 @@ impl ItemProperties {
                     .border_b_1()
                     .border_color(cx.theme().colors().border_variant)
                     .child(
-                        div().w_1_2().min_w_0().child(
-                            Label::new(property.name.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
-                        ),
+                        div()
+                            .w_1_2()
+                            .min_w_0()
+                            .child(Label::new(property.name.clone()).size(LabelSize::Small)),
                     )
                     .child(
                         div()
                             .w_1_2()
                             .min_w_0()
-                            .child(Label::new(property.display_value()).size(LabelSize::Small)),
+                            .child(self.render_value(index, property, cx)),
                     ),
             );
         }
@@ -138,6 +390,46 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_edited_values_go_back_in_the_units_of_the_engine() {
+        let property = |value_type: &str, unit: Option<&str>, value: Value| Property {
+            name: "Width".into(),
+            group: SharedString::default(),
+            value_type: value_type.into(),
+            unit: unit.map(Into::into),
+            choices: Vec::new(),
+            value,
+            writable: true,
+        };
+        let width = property("integer", Some("nm"), json!(800_000));
+        assert_eq!(width.editable_text(), "0.8 mm");
+        for (text, nanometres) in [
+            ("0.8 mm", 800_000),
+            ("0,25", 250_000),
+            ("10mil", 254_000),
+            ("0.1 in", 2_540_000),
+            ("-3 um", -3_000),
+        ] {
+            assert_eq!(
+                width.parse(text, false).unwrap(),
+                json!(nanometres),
+                "{text}"
+            );
+        }
+        assert_eq!(width.parse("1.23456 mm", true).unwrap(), json!(1_234_600));
+        for text in ["", "wide", "3 kg", "3 deg"] {
+            assert!(width.parse(text, false).is_err(), "{text}");
+        }
+        let clearance = property("integer or null", Some("nm"), Value::Null);
+        assert_eq!(clearance.editable_text(), "");
+        assert_eq!(clearance.parse("", false).unwrap(), Value::Null);
+        let angle = property("number", Some("deg"), json!(180.0));
+        assert_eq!(angle.editable_text(), "180");
+        assert_eq!(angle.parse("45°", false).unwrap(), json!(45.0));
+        let text = property("string", None, json!("R1"));
+        assert_eq!(text.parse(" 10 k ", false).unwrap(), json!(" 10 k "));
+    }
 
     #[test]
     fn test_titles_tell_items_apart() {

@@ -31,6 +31,30 @@ pub trait EngineAdapter: Send + Sync + 'static {
 
     fn state<'a>(&'a self, connection: &'a Connection) -> BoxFuture<'a, Result<DesignState>>;
 
+    /// Reads the project from disk again. Refuses while there are unsaved
+    /// changes, unless they are to be discarded.
+    fn reopen<'a>(
+        &'a self,
+        connection: &'a Connection,
+        project: &'a Path,
+        discard_changes: bool,
+    ) -> BoxFuture<'a, Result<()>>;
+
+    /// Writes all changed files of the project. Never writes over a file that
+    /// something else changed.
+    fn save<'a>(
+        &'a self,
+        connection: &'a Connection,
+        mode: SaveMode,
+    ) -> BoxFuture<'a, Result<SaveOutcome>>;
+
+    /// Loads the unsaved work that an earlier session left, or drops it.
+    fn recover<'a>(
+        &'a self,
+        connection: &'a Connection,
+        recovery: Recovery,
+    ) -> BoxFuture<'a, Result<()>>;
+
     /// Runs a command and returns its reply as the engine wrote it. Large
     /// replies are parsed straight into their own type from this.
     fn run_raw(
@@ -53,6 +77,26 @@ pub trait EngineAdapter: Send + Sync + 'static {
         }
         .boxed()
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SaveMode {
+    /// Refuses to save when the checks of the engine find new errors.
+    Checked,
+    /// Saves work that a person has not finished, and reports the errors.
+    Unfinished,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SaveOutcome {
+    /// What a checked save would have refused, in short.
+    pub unfinished: Vec<SharedString>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Recovery {
+    Restore,
+    Discard,
 }
 
 pub struct OpenedProject {
@@ -78,6 +122,10 @@ pub struct DesignState {
     pub documents: Vec<DesignDocument>,
     /// Files that the engine could not read completely.
     pub problems: Vec<SharedString>,
+    /// Files that something else changed after the engine read them.
+    pub changed_on_disk: Vec<SharedString>,
+    /// Files with unsaved work that an earlier session left.
+    pub recoverable: Vec<SharedString>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

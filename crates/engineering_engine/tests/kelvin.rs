@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use engineering_engine::{EngineSession, EngineStatus, kelvin::Kelvin};
+use engineering_engine::{EngineSession, EngineStatus, Recovery, SaveMode, kelvin::Kelvin};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::json;
 
@@ -96,6 +96,88 @@ fn retitle(
     })
 }
 
+fn save(
+    session: &Entity<EngineSession>,
+    cx: &mut TestAppContext,
+) -> gpui::Task<anyhow::Result<engineering_engine::SaveOutcome>> {
+    session.update(cx, |session, cx| session.save(SaveMode::Unfinished, cx))
+}
+
+#[gpui::test]
+async fn test_never_loses_what_something_else_wrote(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    let design = Design::new();
+    let session = open(&executable, design.project(), cx).await;
+    let write = |title: &str| {
+        let title = format!(r#"(paper "A4") (title_block (title "{title}"))"#);
+        let content = BOARD.replace(r#"(paper "A4")"#, &title);
+        std::fs::write(design.folder.path().join("a.kicad_pcb"), content).unwrap();
+    };
+    let check_disk =
+        |cx: &mut TestAppContext| session.update(cx, |session, cx| session.check_disk(cx));
+    let version =
+        |cx: &mut TestAppContext| session.read_with(cx, |session, _| session.design_version());
+
+    let first = version(cx);
+    check_disk(cx).await.unwrap();
+    assert_eq!(version(cx), first);
+    write("theirs");
+    check_disk(cx).await.unwrap();
+    assert!(version(cx) > first);
+    session.read_with(cx, |session, _| {
+        assert!(session.state().changed_on_disk.is_empty())
+    });
+
+    retitle(&session, "mine", cx).await.unwrap();
+    write("theirs again");
+    check_disk(cx).await.unwrap();
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.state().changed_on_disk, ["a.kicad_pcb"]);
+        assert!(session.has_unsaved_changes());
+    });
+    assert!(save(&session, cx).await.is_err());
+    assert!(design.board().contains("theirs again"));
+
+    let edited = version(cx);
+    session
+        .update(cx, |session, cx| session.discard_changes(cx))
+        .await
+        .unwrap();
+    assert!(version(cx) > edited);
+    session.read_with(cx, |session, _| {
+        assert!(!session.has_unsaved_changes());
+        assert!(session.state().changed_on_disk.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn test_creates_a_project_and_never_replaces_one(cx: &mut TestAppContext) {
+    let Some(executable) = executable() else {
+        return;
+    };
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let kelvin = Kelvin::new(executable.clone());
+    let executor = cx.executor();
+    let blinky = folder.path().join("blinky");
+    let project = kelvin.create_project(&blinky, &executor).await.unwrap();
+    assert_eq!(project, blinky.join("blinky.kicad_pro"));
+    let board = blinky.join("blinky.kicad_pcb");
+    let content = std::fs::read(&board).unwrap();
+    assert!(blinky.join("blinky.kicad_sch").is_file());
+    assert!(kelvin.create_project(&blinky, &executor).await.is_err());
+    assert_eq!(std::fs::read(&board).unwrap(), content);
+
+    let session = open(&executable, project.into(), cx).await;
+    session.read_with(cx, |session, _| {
+        let documents = &session.state().documents;
+        assert_eq!(documents.len(), 2);
+        assert!(documents.iter().all(|document| document.item_count == 0));
+    });
+}
+
 #[gpui::test]
 async fn test_edits_undoes_and_saves(cx: &mut TestAppContext) {
     let Some(executable) = executable() else {
@@ -123,13 +205,9 @@ async fn test_edits_undoes_and_saves(cx: &mut TestAppContext) {
     });
 
     retitle(&session, "second", cx).await.unwrap();
-    session
-        .update(cx, |session, cx| {
-            session.run("save_unfinished", json!({}), cx)
-        })
-        .await
-        .unwrap();
+    save(&session, cx).await.unwrap();
     assert!(design.board().contains("second"));
+    session.read_with(cx, |session, _| assert!(!session.has_unsaved_changes()));
 }
 
 #[gpui::test]
@@ -192,19 +270,18 @@ async fn test_recovers_work_after_the_engine_is_killed(cx: &mut TestAppContext) 
 
     session.update(cx, |session, cx| session.restart(cx));
     wait_for(&session, cx, |status| *status == EngineStatus::Ready).await;
-    let recovery = session
-        .update(cx, |session, cx| {
-            session.query("recovery_state", json!({}), cx)
-        })
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.state().recoverable, ["a.kicad_pcb"])
+    });
+    session
+        .update(cx, |session, cx| session.recover(Recovery::Restore, cx))
         .await
         .unwrap();
-    assert_eq!(recovery["recovery"]["files"], json!(["a.kicad_pcb"]));
-    for command in ["recovery_load", "save_unfinished"] {
-        session
-            .update(cx, |session, cx| session.run(command, json!({}), cx))
-            .await
-            .unwrap();
-    }
+    session.read_with(cx, |session, _| {
+        assert!(session.state().recoverable.is_empty());
+        assert!(session.has_unsaved_changes());
+    });
+    save(&session, cx).await.unwrap();
     assert!(design.board().contains("left behind"));
 }
 

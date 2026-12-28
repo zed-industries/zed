@@ -48,8 +48,6 @@ git add --all && git diff --cached --binary > /path/to/zee/tooling/kelvin/patche
 
 Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checkout with and without the patch.
 
-The earlier KiCad code in `crates/workspace/src/kicad_document` is no longer used by the app. It is removed once Kelvin covers editing.
-
 ## Drive the interface from a script
 
 [`drive-macos-ui.swift`](../../script/drive-macos-ui.swift) lists Zed windows and sends clicks, keys, and text to one of them. Your terminal needs Accessibility permission.

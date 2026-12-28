@@ -177,6 +177,8 @@ pub(crate) fn render_empty(
     pane: WeakEntity<Pane>,
     cx: &App,
 ) -> AnyElement {
+    let new_document =
+        crate::registered_workbench(kind, cx).and_then(|workbench| workbench.new_document);
     let body = match kind {
         WorkbenchKind::Picker => v_flex()
             .gap_4()
@@ -229,7 +231,7 @@ pub(crate) fn render_empty(
                 Label::new(if kind == WorkbenchKind::Programming {
                     "Open a project file or start an untitled file."
                 } else {
-                    "Open a KiCad schematic or PCB to inspect it and run design checks."
+                    "Open a KiCad schematic or board, or start a new design."
                 })
                 .color(Color::Muted),
             )
@@ -253,6 +255,19 @@ pub(crate) fn render_empty(
                                 }
                             }),
                     )
+                    .when_some(new_document, |row, (label, action)| {
+                        let pane = pane.clone();
+                        row.child(
+                            Button::new("workbench-new-document", label)
+                                .tab_index(1isize)
+                                .on_click(move |_, window, cx| {
+                                    if let Some(pane) = pane.upgrade() {
+                                        window.focus(&pane.focus_handle(cx), cx);
+                                        window.dispatch_action(action(), cx);
+                                    }
+                                }),
+                        )
+                    })
                     .when(kind == WorkbenchKind::Programming, |row| {
                         row.child(
                             Button::new("workbench-new-file", "New File")

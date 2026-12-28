@@ -1942,13 +1942,6 @@ impl Pane {
     ) -> String {
         let mut file_names = BTreeSet::default();
         for item in items {
-            if item
-                .downcast::<crate::kicad_document::KiCadDocument>()
-                .is_some()
-            {
-                file_names.insert(item.tab_content_text(0, cx).to_string());
-                continue;
-            }
             item.for_each_project_item(cx, &mut |_, project_item| {
                 if !project_item.is_dirty() {
                     return;
@@ -2267,13 +2260,6 @@ impl Pane {
 
         const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
 
-        let native = item.downcast::<crate::kicad_document::KiCadDocument>();
-        if let Some(document) = &native
-            && document.read_with(cx, |document, _| document.saving())
-        {
-            // A commit already in progress cannot be discarded or closed underneath.
-            return Ok(false);
-        }
         let path_style = project.read_with(cx, |project, cx| project.path_style(cx));
         if save_intent == SaveIntent::Skip {
             let is_saveable_singleton = cx.update(|_window, cx| {
@@ -2481,10 +2467,6 @@ impl Pane {
                     )
                 })?
                 .await?;
-                if native.is_some() && cx.update(|_, cx| item.is_dirty(cx))? {
-                    // The user declined a native format upgrade.
-                    return Ok(false);
-                }
             } else if can_save_as && is_singleton {
                 let suggested_name =
                     cx.update(|_window, cx| item.suggested_filename(cx).to_string())?;
@@ -4386,6 +4368,10 @@ fn default_render_tab_bar_buttons(
         return (None, None);
     }
     let workbench = pane.workbench;
+    let new_document = workbench
+        .and_then(|kind| crate::registered_workbench(kind, cx))
+        .and_then(|workbench| workbench.new_document)
+        .map(|(label, action)| (label, action()));
     let (new_menu_icon, new_menu_tooltip) = if workbench.is_some() {
         (IconName::ChevronDown, "New or Open…")
     } else {
@@ -4412,10 +4398,17 @@ fn default_render_tab_bar_buttons(
                 .menu(move |window, cx| {
                     Some(ContextMenu::build(window, cx, |menu, _, _| {
                         if workbench == Some(WorkbenchKind::ElectricalCad) {
-                            return menu.action(
-                                "Open KiCad File",
-                                ToggleFileFinder::default().boxed_clone(),
-                            );
+                            let new_document = new_document
+                                .as_ref()
+                                .map(|(label, action)| (*label, action.boxed_clone()));
+                            return menu
+                                .when_some(new_document, |menu, (label, action)| {
+                                    menu.action(label, action)
+                                })
+                                .action(
+                                    "Open KiCad File",
+                                    ToggleFileFinder::default().boxed_clone(),
+                                );
                         }
                         menu.action("New File", NewFile.boxed_clone())
                             .action("Open File", ToggleFileFinder::default().boxed_clone())

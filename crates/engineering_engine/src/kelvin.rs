@@ -9,6 +9,7 @@ use util::command::new_command;
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
+    Recovery, SaveMode, SaveOutcome,
 };
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
@@ -73,6 +74,28 @@ struct Summary {
 }
 
 #[derive(Deserialize)]
+struct RecoveryState {
+    recovery: Option<RecoverableWork>,
+    disk_changes: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct RecoverableWork {
+    files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct SaveReply {
+    #[serde(default)]
+    unfinished: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NewProject {
+    project: PathBuf,
+}
+
+#[derive(Deserialize)]
 struct SummarySheet {
     document: String,
     page: String,
@@ -124,6 +147,40 @@ impl Kelvin {
         })
     }
 
+    /// Creates a project with an empty schematic and board, in a new folder of
+    /// its name, and returns the project file.
+    pub async fn create_project(
+        &self,
+        folder_and_name: &Path,
+        executor: &BackgroundExecutor,
+    ) -> Result<PathBuf> {
+        let folder = folder_and_name.with_extension("");
+        ensure!(!folder.exists(), "{} already exists.", folder.display());
+        // Only this process may write outside a project, and it ends here.
+        let connection = self.start(&["--level", "all"], executor)?;
+        Self::handshake(&connection).await?;
+        let created = self
+            .run(
+                &connection,
+                "project_new",
+                json!({ "path": folder, "create_folder": true }),
+            )
+            .await?;
+        Ok(serde_json::from_value::<NewProject>(created)?.project)
+    }
+
+    fn start(&self, arguments: &[&str], executor: &BackgroundExecutor) -> Result<Connection> {
+        ensure!(
+            self.executable.is_file(),
+            "Kelvin is not installed at {}. Build it with tooling/kelvin/build.",
+            self.executable.display()
+        );
+        let mut command = new_command(&self.executable);
+        command.args(["mcp", "--full-tools", "--host"]);
+        command.args(arguments);
+        Connection::spawn(command, executor)
+    }
+
     async fn handshake(connection: &Connection) -> Result<()> {
         connection
             .request(
@@ -173,14 +230,7 @@ impl EngineAdapter for Kelvin {
     }
 
     fn connect(&self, executor: &BackgroundExecutor) -> Result<Connection> {
-        ensure!(
-            self.executable.is_file(),
-            "Kelvin is not installed at {}. Build it with tooling/kelvin/build.",
-            self.executable.display()
-        );
-        let mut command = new_command(&self.executable);
-        command.args(["mcp", "--full-tools", "--host"]);
-        Connection::spawn(command, executor)
+        self.start(&[], executor)
     }
 
     fn open<'a>(
@@ -204,7 +254,23 @@ impl EngineAdapter for Kelvin {
         async move {
             let summary = self.run(connection, "summary", json!({})).await?;
             let summary: Summary = serde_json::from_value(summary)?;
+            let recovery = self.run(connection, "recovery_state", json!({})).await?;
+            let recovery: RecoveryState = serde_json::from_value(recovery)?;
             Ok(DesignState {
+                changed_on_disk: recovery
+                    .disk_changes
+                    .iter()
+                    .map(|file| {
+                        let name = file.file_name().unwrap_or(file.as_os_str());
+                        SharedString::new(name.to_string_lossy())
+                    })
+                    .collect(),
+                recoverable: recovery
+                    .recovery
+                    .into_iter()
+                    .flat_map(|work| work.files)
+                    .map(Into::into)
+                    .collect(),
                 revision: summary.revision,
                 undo_depth: summary.undo,
                 redo_depth: summary.redo,
@@ -237,6 +303,59 @@ impl EngineAdapter for Kelvin {
         .boxed()
     }
 
+    fn reopen<'a>(
+        &'a self,
+        connection: &'a Connection,
+        project: &'a Path,
+        discard_changes: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            let arguments = json!({ "path": project, "discard": discard_changes });
+            self.run(connection, "open", arguments).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn save<'a>(
+        &'a self,
+        connection: &'a Connection,
+        mode: SaveMode,
+    ) -> BoxFuture<'a, Result<SaveOutcome>> {
+        async move {
+            let command = match mode {
+                SaveMode::Checked => "save",
+                SaveMode::Unfinished => "save_unfinished",
+            };
+            let reply = self.run(connection, command, json!({})).await?;
+            let reply: SaveReply = serde_json::from_value(reply)?;
+            Ok(SaveOutcome {
+                unfinished: reply
+                    .unfinished
+                    .as_deref()
+                    .map(unfinished_checks)
+                    .unwrap_or_default(),
+            })
+        }
+        .boxed()
+    }
+
+    fn recover<'a>(
+        &'a self,
+        connection: &'a Connection,
+        recovery: Recovery,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            let command = match recovery {
+                Recovery::Restore => "recovery_load",
+                Recovery::Discard => "recovery_discard",
+            };
+            self.run(connection, command, json!({})).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn run_raw(
         &self,
         connection: &Connection,
@@ -261,6 +380,22 @@ impl EngineAdapter for Kelvin {
             Ok(text)
         }
         .boxed()
+    }
+}
+
+/// Kelvin explains a refused save to an agent at length. The quoted parts
+/// name the checks with new errors, such as `"clearance: 3 more"`.
+fn unfinished_checks(refusal: &str) -> Vec<SharedString> {
+    let checks: Vec<_> = refusal
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|check| SharedString::from(check.replace('_', " ")))
+        .collect();
+    if checks.is_empty() {
+        vec!["The design rule checks did not pass".into()]
+    } else {
+        checks
     }
 }
 

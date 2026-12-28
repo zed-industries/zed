@@ -2,6 +2,7 @@ use std::{path::Path, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use collections::HashMap;
+use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{
     App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, Global, SharedString, Task,
     WeakEntity,
@@ -9,7 +10,9 @@ use gpui::{
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::{CommandDefinition, Connection, DesignState, EngineAdapter};
+use crate::{
+    CommandDefinition, Connection, DesignState, EngineAdapter, Recovery, SaveMode, SaveOutcome,
+};
 
 /// One engine process with one open project. Every view of the project, and
 /// every agent that works on it, shares this session.
@@ -20,6 +23,7 @@ pub struct EngineSession {
     connection: Option<Arc<Connection>>,
     commands: Arc<[CommandDefinition]>,
     state: DesignState,
+    design_version: u64,
     _lifecycle: Task<()>,
 }
 
@@ -33,7 +37,10 @@ pub enum EngineStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionEvent {
     StatusChanged,
+    /// The content of the design is another one.
     DesignChanged,
+    /// Only something about the design changed, such as whether it is saved.
+    StateChanged,
 }
 
 impl EventEmitter<SessionEvent> for EngineSession {}
@@ -77,6 +84,7 @@ impl EngineSession {
             connection: None,
             commands: Arc::default(),
             state: DesignState::default(),
+            design_version: 0,
             _lifecycle: Task::ready(()),
         };
         this.start(cx);
@@ -101,6 +109,20 @@ impl EngineSession {
 
     pub fn state(&self) -> &DesignState {
         &self.state
+    }
+
+    /// Differs for every content that the design has had in this session. The
+    /// revision does not: engines count it from zero after they read the files
+    /// again.
+    pub fn design_version(&self) -> u64 {
+        self.design_version
+    }
+
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.state
+            .documents
+            .iter()
+            .any(|document| document.is_modified)
     }
 
     pub fn process_id(&self) -> Option<u32> {
@@ -149,6 +171,7 @@ impl EngineSession {
             this.connection = Some(connection);
             this.commands = opened.commands.into();
             this.state = opened.state;
+            this.design_version += 1;
             this.set_status(EngineStatus::Ready, cx);
             cx.emit(SessionEvent::DesignChanged);
         })?;
@@ -213,18 +236,79 @@ impl EngineSession {
         arguments: Value,
         cx: &mut Context<Self>,
     ) -> Task<Result<Value>> {
+        let command = command.to_owned();
+        self.change(Reread::No, cx, move |adapter, connection, _| {
+            adapter.run(connection, &command, arguments)
+        })
+    }
+
+    pub fn save(&self, mode: SaveMode, cx: &mut Context<Self>) -> Task<Result<SaveOutcome>> {
+        self.change(Reread::No, cx, move |adapter, connection, _| {
+            adapter.save(connection, mode)
+        })
+    }
+
+    pub fn recover(&self, recovery: Recovery, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.change(Reread::Yes, cx, move |adapter, connection, _| {
+            adapter.recover(connection, recovery)
+        })
+    }
+
+    /// Reads the project from disk again and gives up all unsaved changes.
+    pub fn discard_changes(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.change(Reread::Yes, cx, |adapter, connection, project| {
+            adapter.reopen(connection, project, true)
+        })
+    }
+
+    /// Looks for files that something else changed, and reads them again
+    /// unless that would lose unsaved changes.
+    pub fn check_disk(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let checked = self.change(Reread::No, cx, |_, _, _| {
+            futures::future::ready(Ok(())).boxed()
+        });
+        cx.spawn(async move |this, cx| {
+            checked.await?;
+            let reread = this.update(cx, |this, cx| {
+                let is_needed =
+                    !this.state.changed_on_disk.is_empty() && !this.has_unsaved_changes();
+                is_needed.then(|| {
+                    this.change(Reread::Yes, cx, |adapter, connection, project| {
+                        adapter.reopen(connection, project, false)
+                    })
+                })
+            })?;
+            match reread {
+                Some(reread) => reread.await,
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn change<T: Send + 'static>(
+        &self,
+        reread: Reread,
+        cx: &mut Context<Self>,
+        change: impl for<'a> FnOnce(
+            &'a dyn EngineAdapter,
+            &'a Connection,
+            &'a Path,
+        ) -> BoxFuture<'a, Result<T>>
+        + Send
+        + 'static,
+    ) -> Task<Result<T>> {
         let connection = match self.connection() {
             Ok(connection) => connection,
             Err(error) => return Task::ready(Err(error)),
         };
         let adapter = self.adapter.clone();
-        let reply = adapter.run(&connection, command, arguments);
+        let project = self.project.clone();
         cx.spawn(async move |this, cx| {
             let (reply, state) = cx
                 .background_spawn({
                     let connection = connection.clone();
                     async move {
-                        let reply = reply.await;
+                        let reply = change(&*adapter, &connection, &project).await;
                         (reply, adapter.state(&connection).await)
                     }
                 })
@@ -234,19 +318,37 @@ impl EngineSession {
                     .connection
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &connection));
+                if !is_current {
+                    return;
+                }
                 match state {
-                    Ok(state) if is_current && state != this.state => {
+                    Ok(state) => {
+                        let was_reread = reread == Reread::Yes && reply.is_ok();
+                        let is_changed = was_reread || state.revision != this.state.revision;
+                        let is_other_state = state != this.state;
                         this.state = state;
-                        cx.emit(SessionEvent::DesignChanged);
+                        if is_changed {
+                            this.design_version += 1;
+                            cx.emit(SessionEvent::DesignChanged);
+                        } else if is_other_state {
+                            cx.emit(SessionEvent::StateChanged);
+                        }
                         cx.notify();
                     }
-                    Ok(_) => {}
                     Err(error) => log::error!("could not read the design state: {error:#}"),
                 }
             })?;
             reply
         })
     }
+}
+
+/// Whether a change makes the engine read the design again, after which its
+/// revision does not tell whether the design differs.
+#[derive(Clone, Copy, PartialEq)]
+enum Reread {
+    Yes,
+    No,
 }
 
 #[cfg(test)]

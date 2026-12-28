@@ -3,7 +3,6 @@ pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
-mod kicad_document;
 mod modal_layer;
 mod multi_workspace;
 #[cfg(test)]
@@ -1050,7 +1049,6 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
     toast_layer::init(cx);
-    register_serializable_item::<kicad_document::KiCadDocument>(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
     cx.on_app_quit(flush_windows_serialization_on_quit).detach();
@@ -1243,17 +1241,28 @@ pub fn register_project_item<I: ProjectItem>(cx: &mut App) {
 type BuildWorkbenchItem =
     fn(Entity<Project>, PathBuf, ProjectPath, &mut Context<Pane>) -> Box<dyn ItemHandle>;
 
+/// What a crate provides for a workbench.
+#[derive(Clone, Copy)]
+pub struct Workbench {
+    /// Opens a file. It is local and has an extension that the workbench accepts.
+    pub open: BuildWorkbenchItem,
+    /// The action that starts a new document, and its label.
+    pub new_document: Option<(&'static str, fn() -> Box<dyn Action>)>,
+}
+
 #[derive(Default)]
-struct WorkbenchRegistry(HashMap<WorkbenchKind, BuildWorkbenchItem>);
+struct WorkbenchRegistry(HashMap<WorkbenchKind, Workbench>);
 
 impl Global for WorkbenchRegistry {}
 
-/// Registers how a workbench opens the files that it accepts. The file is
-/// local and has an extension that the workbench accepts.
-pub fn register_workbench(kind: WorkbenchKind, build: BuildWorkbenchItem, cx: &mut App) {
+pub fn register_workbench(kind: WorkbenchKind, workbench: Workbench, cx: &mut App) {
     cx.default_global::<WorkbenchRegistry>()
         .0
-        .insert(kind, build);
+        .insert(kind, workbench);
+}
+
+pub(crate) fn registered_workbench(kind: WorkbenchKind, cx: &App) -> Option<Workbench> {
+    cx.try_global::<WorkbenchRegistry>()?.0.get(&kind).copied()
 }
 
 #[derive(Default)]
@@ -4217,7 +4226,9 @@ impl Workspace {
             for (pane, item) in dirty_items {
                 if save_intent == SaveIntent::Close
                     || (save_intent != SaveIntent::Skip
-                        && item.downcast::<kicad_document::KiCadDocument>().is_some())
+                        && pane.read_with(cx, |pane, _| {
+                            pane.workbench_kind() == WorkbenchKind::ElectricalCad
+                        }))
                 {
                     workspace.update_in(cx, |workspace, window, cx| {
                         let active = workspace
@@ -5269,7 +5280,7 @@ impl Workspace {
             .unwrap_or_else(|| std::slice::from_ref(pane))
     }
 
-    pub(crate) fn open_workbench_tab(
+    pub fn open_workbench_tab(
         &mut self,
         pane: &Entity<Pane>,
         window: &mut Window,
@@ -5318,7 +5329,7 @@ impl Workspace {
         self.serialize_workspace(window, cx);
     }
 
-    pub(crate) fn choose_workbench(
+    pub fn choose_workbench(
         &mut self,
         pane: &Entity<Pane>,
         kind: WorkbenchKind,
@@ -6006,16 +6017,11 @@ impl Workspace {
                     )));
                 }
                 let project = self.project.clone();
-                let registered = cx
-                    .try_global::<WorkbenchRegistry>()
-                    .and_then(|registry| registry.0.get(&kind).copied());
+                let Some(workbench) = registered_workbench(kind, cx) else {
+                    return Task::ready(Err(anyhow!("{} is not available.", kind.title())));
+                };
                 let build: WorkspaceItemBuilder =
-                    Box::new(move |_, _, cx| match registered {
-                        Some(build) => build(project, abs_path, path, cx),
-                        None => Box::new(cx.new(|cx| {
-                            kicad_document::KiCadDocument::new(project, abs_path, path, cx)
-                        })),
-                    });
+                    Box::new(move |_, _, cx| (workbench.open)(project, abs_path, path, cx));
                 Task::ready(Ok((None, build)))
             }
         }
@@ -20990,7 +20996,12 @@ mod tests {
             cx.update(|cx| {
                 register_workbench(
                     WorkbenchKind::ElectricalCad,
-                    |_, _, _, cx| Box::new(cx.new(|cx| TestItem::new(cx).with_label("registered"))),
+                    Workbench {
+                        open: |_, _, _, cx| {
+                            Box::new(cx.new(|cx| TestItem::new(cx).with_label("registered")))
+                        },
+                        new_document: None,
+                    },
                     cx,
                 )
             });

@@ -9,10 +9,13 @@ use gpui::{BackgroundExecutor, SharedString};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crate::{CommandDefinition, Connection, DesignState, EngineAdapter, OpenedProject};
+use crate::{
+    CommandDefinition, Connection, DesignState, EngineAdapter, OpenedProject, Recovery, SaveMode,
+    SaveOutcome,
+};
 
 /// An engine inside the test process. Its one command, `edit`, raises the
-/// revision.
+/// revision, which starts at zero again when the project is reopened.
 #[derive(Clone, Default)]
 pub struct FakeEngine {
     stop: Arc<Mutex<Option<async_channel::Sender<()>>>>,
@@ -51,6 +54,10 @@ impl EngineAdapter for FakeEngine {
                         Some("edit") => {
                             revision += 1;
                             json!({ "id": id, "result": { "revision": revision } })
+                        }
+                        Some("reopen") => {
+                            revision = 0;
+                            json!({ "id": id, "result": {} })
                         }
                         method => {
                             json!({ "id": id, "error": { "message": format!("unknown command {method:?}") } })
@@ -93,6 +100,27 @@ impl EngineAdapter for FakeEngine {
             })
         }
         .boxed()
+    }
+
+    fn reopen<'a>(
+        &'a self,
+        connection: &'a Connection,
+        _: &'a Path,
+        _: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        async move {
+            self.run(connection, "reopen", json!({})).await?;
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn save<'a>(&'a self, _: &'a Connection, _: SaveMode) -> BoxFuture<'a, Result<SaveOutcome>> {
+        futures::future::ready(Ok(SaveOutcome::default())).boxed()
+    }
+
+    fn recover<'a>(&'a self, _: &'a Connection, _: Recovery) -> BoxFuture<'a, Result<()>> {
+        futures::future::ready(Ok(())).boxed()
     }
 
     fn run_raw(

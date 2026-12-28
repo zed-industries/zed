@@ -26,6 +26,8 @@ pub struct Drawing {
     pub corners: Vec<[f32; 2]>,
     /// The part of the drawing that a view shows first.
     pub extent: Option<Extent>,
+    /// The part of the drawing that holds something.
+    pub content: Option<Extent>,
     /// The items of a schematic sheet. The engine finds those of a board.
     sheet_items: Vec<SheetItem>,
 }
@@ -220,6 +222,13 @@ impl Extent {
 
     fn joined(self, other: Self) -> Self {
         Self::of([self.min, self.max, other.min, other.max])
+    }
+
+    pub fn middle(&self) -> [f32; 2] {
+        [
+            (self.min[0] + self.max[0]) / 2.,
+            (self.min[1] + self.max[1]) / 2.,
+        ]
     }
 
     pub fn size(&self) -> [f32; 2] {
@@ -507,16 +516,15 @@ impl From<Scene> for Drawing {
             min: [0.; 2],
             max: point(width, height),
         });
-        let everything = || {
-            layers
-                .iter()
-                .filter_map(|layer| layer.extent)
-                .reduce(Extent::joined)
-        };
+        let content = layers
+            .iter()
+            .filter_map(|layer| layer.extent)
+            .reduce(Extent::joined);
 
         let mut drawing = Drawing {
             background: scene.background,
-            extent: page.or(outline).or_else(everything),
+            extent: page.or(outline).or(content),
+            content,
             sheet_items,
             ..Drawing::default()
         };
@@ -546,6 +554,17 @@ impl Drawing {
         let shapes = self.shapes.get(layer.shapes.clone()).unwrap_or_default();
         let count = shapes.partition_point(|shape| shape.shown_from <= pixels_per_millimetre);
         layer.shapes.start..layer.shapes.start + count
+    }
+
+    /// Whether a point is on something that the drawing shows.
+    pub fn is_hit(&self, position: [f32; 2], reach: f32) -> bool {
+        let (triangles, _) = self.corners.as_chunks::<3>();
+        self.shapes
+            .iter()
+            .any(|shape| shape.distance(position) <= reach)
+            || triangles
+                .iter()
+                .any(|triangle| is_in_triangle(position, triangle))
     }
 
     /// The items of a sheet that a click hits, with the best match first: the

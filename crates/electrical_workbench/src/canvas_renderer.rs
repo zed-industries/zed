@@ -78,20 +78,18 @@ impl CanvasRenderer {
     }
 
     /// Encodes a frame into a new command buffer, for the caller to commit.
-    /// The first drawing gives the background, and the next ones cover it.
+    /// The first drawing gives the background, and the next ones cover it. Each
+    /// comes with its offset in millimetres.
     pub fn draw(
         &mut self,
-        drawings: &[&Arc<Drawing>],
+        drawings: &[(&Arc<Drawing>, [f32; 2])],
         is_visible: impl Fn(&Layer) -> bool,
         camera: Camera,
         target: &ProtocolObject<dyn MTLTexture>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         self.upload(drawings)?;
         let samples = self.samples_for(target)?;
-        let background = drawings
-            .first()
-            .context("there is nothing to draw")?
-            .background;
+        let (first, _) = drawings.first().context("there is nothing to draw")?;
         let commands = self
             .queue
             .commandBuffer()
@@ -104,7 +102,7 @@ impl CanvasRenderer {
         attachment.setResolveTexture(Some(target));
         attachment.setLoadAction(MTLLoadAction::Clear);
         attachment.setStoreAction(MTLStoreAction::MultisampleResolve);
-        let [red, green, blue, alpha] = background.map(f64::from);
+        let [red, green, blue, alpha] = first.background.map(f64::from);
         attachment.setClearColor(MTLClearColor {
             red,
             green,
@@ -115,20 +113,29 @@ impl CanvasRenderer {
             .renderCommandEncoderWithDescriptor(&pass)
             .context("could not create a Metal encoder")?;
 
-        // SAFETY: Metal copies the bytes, and `Camera` matches its shader type.
-        unsafe {
-            encoder.setVertexBytes_length_atIndex(
-                NonNull::from(&camera).cast(),
-                mem::size_of::<Camera>(),
-                1,
-            );
-        }
-        for (uploaded, layer) in self.uploaded.iter().flat_map(|uploaded| {
-            let layers = uploaded.drawing.layers.iter();
-            layers.map(move |layer| (uploaded, layer))
-        }) {
+        let layers = self
+            .uploaded
+            .iter()
+            .zip(drawings)
+            .flat_map(|(uploaded, (_, offset))| {
+                let layers = uploaded.drawing.layers.iter();
+                layers.map(move |layer| (uploaded, layer, offset))
+            });
+        for (uploaded, layer, offset) in layers {
             if !is_visible(layer) {
                 continue;
+            }
+            let camera = Camera {
+                origin: [camera.origin[0] - offset[0], camera.origin[1] - offset[1]],
+                ..camera
+            };
+            // SAFETY: Metal copies the bytes, and `Camera` matches its shader type.
+            unsafe {
+                encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&camera).cast(),
+                    mem::size_of::<Camera>(),
+                    1,
+                );
             }
             let visible = uploaded.drawing.visible_shapes(layer, camera.scale);
             // SAFETY: The color matches its shader type. The ranges of a layer
@@ -168,9 +175,9 @@ impl CanvasRenderer {
         Ok(commands)
     }
 
-    fn upload(&mut self, drawings: &[&Arc<Drawing>]) -> Result<()> {
+    fn upload(&mut self, drawings: &[(&Arc<Drawing>, [f32; 2])]) -> Result<()> {
         let mut previous = mem::take(&mut self.uploaded);
-        for &drawing in drawings {
+        for &(drawing, _) in drawings {
             let existing = previous
                 .iter()
                 .position(|uploaded| Arc::ptr_eq(&uploaded.drawing, drawing));
@@ -276,7 +283,7 @@ mod tests {
     const SIDE: usize = 100;
 
     fn picture(shapes: serde_json::Value) -> Vec<[u8; 4]> {
-        picture_of(&[&drawing(shapes)], |_| true)
+        picture_of(&[(&drawing(shapes), [0.; 2])], |_| true)
     }
 
     fn drawing(shapes: serde_json::Value) -> Arc<Drawing> {
@@ -292,7 +299,10 @@ mod tests {
         Arc::new(serde_json::from_str(&scene.to_string()).unwrap())
     }
 
-    fn picture_of(drawings: &[&Arc<Drawing>], is_visible: impl Fn(&Layer) -> bool) -> Vec<[u8; 4]> {
+    fn picture_of(
+        drawings: &[(&Arc<Drawing>, [f32; 2])],
+        is_visible: impl Fn(&Layer) -> bool,
+    ) -> Vec<[u8; 4]> {
         let mut renderer = CanvasRenderer::new().unwrap();
         let descriptor = MTLTextureDescriptor::new();
         unsafe {
@@ -393,9 +403,13 @@ mod tests {
         let below = drawing(json!([[1, 0.0, "disc", 5, 5, 4]]));
         let above = drawing(json!([[0, 0.0, "disc", 5, 5, 1]]));
         let center = 50 * SIDE + 50;
-        let pixels = picture_of(&[&below, &above], |_| true);
+        let pixels = picture_of(&[(&below, [0.; 2]), (&above, [0.; 2])], |_| true);
         assert_eq!((pixels[center], pixels[center + 20]), (BLUE, RED));
-        let pixels = picture_of(&[&below, &above], |layer| layer.name.is_none());
+        let pixels = picture_of(&[(&below, [0.; 2]), (&above, [2., 0.])], |_| true);
+        assert_eq!((pixels[center], pixels[center + 20]), (RED, BLUE));
+        let pixels = picture_of(&[(&below, [0.; 2]), (&above, [0.; 2])], |layer| {
+            layer.name.is_none()
+        });
         assert_eq!((pixels[center], pixels[center + 20]), (BLUE, BLACK));
     }
 }

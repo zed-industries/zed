@@ -40,6 +40,8 @@ pub struct Frame {
     pub drawing: Arc<Drawing>,
     /// Drawn over the drawing.
     pub highlight: Option<Arc<Drawing>>,
+    /// How far the highlight is dragged, in millimetres.
+    pub highlight_offset: [f32; 2],
     pub hidden_layers: Arc<BTreeSet<SharedString>>,
     pub viewport: Viewport,
     pub size: Size<Pixels>,
@@ -55,6 +57,7 @@ impl PartialEq for Frame {
         };
         Arc::ptr_eq(&self.drawing, &other.drawing)
             && is_same_highlight
+            && self.highlight_offset == other.highlight_offset
             && self.hidden_layers == other.hidden_layers
             && self.viewport == other.viewport
             && self.size == other.size
@@ -127,10 +130,13 @@ impl Canvas {
             let Some(drawable) = self.layer.nextDrawable() else {
                 return Ok(false);
             };
-            let drawings: Vec<_> = [Some(&frame.drawing), frame.highlight.as_ref()]
-                .into_iter()
-                .flatten()
-                .collect();
+            let mut drawings = vec![(&frame.drawing, [0.; 2])];
+            drawings.extend(
+                frame
+                    .highlight
+                    .as_ref()
+                    .map(|highlight| (highlight, frame.highlight_offset)),
+            );
             let is_visible = |layer: &Layer| {
                 let name = layer.name.as_ref();
                 name.is_none_or(|name| !frame.hidden_layers.contains(name))
