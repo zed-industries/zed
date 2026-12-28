@@ -3368,7 +3368,7 @@ mod tests {
             search_options: Some(SearchOptions::REGEX),
             replacement_text: "BAZ",
             replace_all: true,
-            expected_text: "Xfoo\nbar\n".to_string(),
+            expected_text: "XBAZ\n".to_string(),
         })
         .await;
 
@@ -3409,6 +3409,118 @@ mod tests {
             Some Additional text with the term SOME expression in it.
             There two lines."#
                 .unindent(),
+        })
+        .await;
+
+        // The second excerpt ends before the last newline of its buffer.
+        run_replacement_test(ReplacementTestParams {
+            editor: &editor,
+            search_bar: &search_bar,
+            cx,
+            search_text: r"lines\.(?!\n)",
+            search_options: Some(SearchOptions::REGEX),
+            replacement_text: "rows.",
+            replace_all: true,
+            expected_text: r#"
+            A SOME expression (shortened as regex or regexp;[1] also referred to as
+            SOME expression[2][3]) is a sequence of characters that specifies a search
+            pattern in text. Usually such patterns are used by string-searching algorithms
+            for "find" or "find and replace" operations on strings, or for input validation.
+            Some Additional text with the term SOME expression in it.
+            There two rows."#
+                .unindent(),
+        })
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_replace_matches_that_depend_on_surrounding_text(cx: &mut TestAppContext) {
+        let (editor, search_bar, cx) = init_test(cx);
+
+        for (text, search_text, replacement_text, replace_all, expected_text) in [
+            (
+                "foo:\nbar\nbar\nfoo:\nbar\n",
+                r"(?<=foo:\n)bar",
+                "X",
+                true,
+                "foo:\nX\nbar\nfoo:\nX\n",
+            ),
+            (
+                "foo:\nbar\nbar\nfoo:\nbar\n",
+                r"(?<=foo:\n)bar",
+                "X",
+                false,
+                "foo:\nX\nbar\nfoo:\nbar\n",
+            ),
+            (
+                "{\n  a,\n  b,\n}\n",
+                r",(?=\s*\})",
+                "",
+                true,
+                "{\n  a,\n  b\n}\n",
+            ),
+            ("a\nb\nc\n", r"(\w)(?=\n(\w))", "$1$2", true, "ab\nbc\nc\n"),
+            // On its own, the text of the first match only matches the second alternative.
+            ("foo\nb", r"\w+(?=\n)|\w", "X", true, "X\nX"),
+            ("foo: bar\n", r"foo: \Kbar", "X", true, "foo: X\n"),
+            (
+                "foo: bar\nbaz: bar\n",
+                r"(\w+): \Kbar",
+                "$1",
+                false,
+                "foo: foo\nbaz: bar\n",
+            ),
+        ] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_text(text, window, cx);
+                editor.move_to_beginning(&Default::default(), window, cx);
+            });
+            run_replacement_test(ReplacementTestParams {
+                editor: &editor,
+                search_bar: &search_bar,
+                cx,
+                search_text,
+                search_options: Some(SearchOptions::REGEX),
+                replacement_text,
+                replace_all,
+                expected_text: expected_text.to_string(),
+            })
+            .await;
+        }
+    }
+
+    #[gpui::test]
+    async fn test_replace_in_selection_ignores_text_outside_of_it(cx: &mut TestAppContext) {
+        let (editor, search_bar, cx) = init_test(cx);
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("foo: bar\nfoo: bar\n", window, cx);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
+                s.select_ranges([Point::new(0, 5)..Point::new(0, 8)])
+            });
+        });
+        search_bar.update_in(cx, |search_bar, window, cx| {
+            search_bar.deploy(
+                &Deploy {
+                    focus: true,
+                    replace_enabled: true,
+                    selection_search_enabled: true,
+                },
+                None,
+                window,
+                cx,
+            );
+        });
+
+        run_replacement_test(ReplacementTestParams {
+            editor: &editor,
+            search_bar: &search_bar,
+            cx,
+            search_text: r"(?<!foo: )bar",
+            search_options: Some(SearchOptions::REGEX),
+            replacement_text: "X",
+            replace_all: true,
+            expected_text: "foo: X\nfoo: bar\n".to_string(),
         })
         .await;
     }

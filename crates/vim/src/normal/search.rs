@@ -1564,6 +1564,17 @@ mod test {
     }
 
     #[gpui::test]
+    async fn test_replace_with_lookaround_across_lines(cx: &mut gpui::TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.set_state("ˇfoo:\nbar\nbar\nfoo:\nbar", Mode::Normal);
+
+        cx.simulate_keystrokes(&r":%s/\(?<=foo:\n\)bar/baz/g".chars().join(" "));
+        cx.simulate_keystrokes("enter");
+
+        cx.assert_state("foo:\nbaz\nbar\nfoo:\nˇbaz", Mode::Normal);
+    }
+
+    #[gpui::test]
     async fn test_replace_gdefault(cx: &mut gpui::TestAppContext) {
         let mut cx = NeovimBackedTestContext::new(cx).await;
 

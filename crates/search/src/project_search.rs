@@ -1427,9 +1427,7 @@ impl ProjectSearchView {
 
             let mat = self.entity.read(cx).match_ranges.get(active_index).cloned();
             self.results_editor.update(cx, |editor, cx| {
-                if let Some(mat) = mat.as_ref() {
-                    editor.replace(mat, &query, SearchToken::default(), window, cx);
-                }
+                editor.replace_project_search_matches(&mut mat.iter(), &query, window, cx);
             });
             self.select_match(Direction::Next, window, cx)
         }
@@ -1466,13 +1464,7 @@ impl ProjectSearchView {
         }
 
         self.results_editor.update(cx, |editor, cx| {
-            editor.replace_all(
-                &mut match_ranges.iter(),
-                &query,
-                SearchToken::default(),
-                window,
-                cx,
-            );
+            editor.replace_project_search_matches(&mut match_ranges.iter(), &query, window, cx);
         });
 
         self.entity.update(cx, |model, _cx| {
@@ -6798,6 +6790,94 @@ pub mod tests {
         assert_eq!(
             buffer_b.read_with(cx, |buffer, _| buffer.text()),
             file_b_after
+        );
+    }
+
+    #[gpui::test]
+    async fn test_replace_with_lookaround_outside_of_excerpt(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "a.txt": "a\n\n\n\n\nvalue\n",
+                "b.txt": "b\n\n\n\n\nvalue\n",
+                "c.txt": "c\n\n\n\n\nvalue\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let search = cx.new(|cx| ProjectSearch::new(project.clone(), workspace.downgrade(), cx));
+        let search_view = cx.add_window(|window, cx| {
+            ProjectSearchView::new(workspace.downgrade(), search.clone(), window, cx, None)
+        });
+
+        search_view
+            .update(cx, |search_view, window, cx| {
+                search_view.toggle_search_option(SearchOptions::REGEX, cx);
+                search_view.replacement_editor.update(cx, |editor, cx| {
+                    editor.set_text("$1", window, cx);
+                });
+            })
+            .unwrap();
+        perform_search(search_view, r"(?<=(\w)\n\n\n\n\n)value", cx);
+        assert_eq!(match_count(&search, cx), 3);
+
+        let buffers = search.read_with(cx, |search, cx| {
+            let mut buffers = search
+                .excerpts
+                .read(cx)
+                .all_buffers_iter()
+                .collect::<Vec<_>>();
+            buffers.sort_by_key(|buffer| buffer.read(cx).text());
+            buffers
+        });
+        let buffer_texts = |cx: &mut TestAppContext| {
+            buffers
+                .iter()
+                .map(|buffer| buffer.read_with(cx, |buffer, _| buffer.text()))
+                .collect::<Vec<_>>()
+        };
+
+        search_view
+            .update(cx, |search_view, window, cx| {
+                search_view.replace_next(&ReplaceNext, window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            buffer_texts(cx),
+            ["a\n\n\n\n\na\n", "b\n\n\n\n\nvalue\n", "c\n\n\n\n\nvalue\n"]
+        );
+
+        // Editing the results doesn't update them, so they can contain other text than the match.
+        buffers[1].update(cx, |buffer, cx| {
+            buffer.edit(
+                [(BufferPoint::new(5, 0)..BufferPoint::new(5, 5), "edited")],
+                None,
+                cx,
+            )
+        });
+        buffers[2].update(cx, |buffer, cx| {
+            buffer.edit(
+                [(BufferPoint::new(5, 5)..BufferPoint::new(5, 5), "s")],
+                None,
+                cx,
+            )
+        });
+        search_view
+            .update(cx, |search_view, window, cx| {
+                search_view.replace_all(&ReplaceAll, window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            buffer_texts(cx),
+            ["a\n\n\n\n\na\n", "b\n\n\n\n\nedited\n", "c\n\n\n\n\ncs\n"]
         );
     }
 

@@ -1,7 +1,7 @@
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use anyhow::{Ok, Result};
 use client::proto;
-use fancy_regex::{Captures, Expander, Regex, RegexBuilder};
+use fancy_regex::{Captures, Expander, Regex, RegexBuilder, RegexInput};
 use gpui::Entity;
 use itertools::Itertools as _;
 use language::{Buffer, BufferSnapshot, CharKind};
@@ -15,6 +15,7 @@ use std::{
 };
 use text::Anchor;
 use util::{
+    ResultExt as _,
     paths::{PathMatcher, PathStyle},
     rel_path::RelPath,
 };
@@ -401,7 +402,7 @@ impl SearchQuery {
                 escaped,
                 ..
             } => {
-                // Prepared here rather than in `replacement_for`, which runs for every hit.
+                // Prepared here rather than in `replacements_for`, which runs for every searched range.
                 *replacement_template =
                     (!*escaped).then(|| prepare_replacement_template(regex, &new_replacement));
                 *replacement = Some(new_replacement);
@@ -470,43 +471,56 @@ impl SearchQuery {
             }
         }
     }
-    /// Expands `hit` against its line so lookaround assertions retain context.
-    pub fn replacement_for<'a>(&self, line: &'a str, hit: Range<usize>) -> Option<Cow<'a, str>> {
-        match self {
-            SearchQuery::Text { replacement, .. }
-            | SearchQuery::Regex {
-                replacement,
-                escaped: true,
-                ..
-            } => replacement.clone().map(Cow::from),
+    /// Returns the range and the replacement of the first match in each of the `hits`, which have to
+    /// be in ascending order. Hits that the regex doesn't match (anymore) are left out.
+    ///
+    /// Lookaround can inspect all of the text that was searched, so `text` has to be exactly that.
+    pub fn replacements_for(
+        &self,
+        text: &str,
+        hits: impl IntoIterator<Item = Range<usize>>,
+    ) -> Vec<(Range<usize>, String)> {
+        let Self::Regex {
+            regex,
+            replacement_template: Some(template),
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
 
-            SearchQuery::Regex {
-                regex,
-                replacement_template: Some(replacement),
-                escaped: false,
-                ..
-            } => {
-                let captures = regex
-                    .captures_from_pos(line, hit.start)
-                    .ok()
-                    .flatten()
+        // Matching right at a hit is enough to find what the search found there, without going
+        // through all of the text again. That fails if the hit was edited since, and it can capture
+        // something else if the pattern contains `\K`, which moves the start of a match, or `\G`,
+        // which depends on where the previous match ended.
+        let pattern = regex.as_str();
+        let can_match_at_hit = !pattern.contains(r"\K") && !pattern.contains(r"\G");
+        let mut all_matches = regex
+            .captures_iter(text)
+            .filter_map(|captures| captures.log_err())
+            .filter_map(|captures| Some((captures.get(0)?.range(), captures)))
+            .peekable();
+
+        hits.into_iter()
+            .filter_map(|hit| {
+                let match_at_hit = can_match_at_hit
+                    .then(|| RegexInput::new(text).from_pos(hit.start).anchored(true))
+                    .and_then(|input| regex.captures_input(input).log_err().flatten())
                     .filter(|captures| captures.get(0).is_some_and(|m| m.range() == hit));
-                let Some(captures) = captures else {
-                    // The pattern is not guaranteed to match the whole line, for instance when
-                    // searching within a selection that starts or ends mid-line, so fall back to
-                    // matching the hit on its own.
-                    return Some(regex.replace(line.get(hit)?, replacement));
+                let (range, captures) = if let Some(captures) = match_at_hit {
+                    (hit, captures)
+                } else {
+                    while all_matches
+                        .next_if(|(range, _)| range.start < hit.start)
+                        .is_some()
+                    {}
+                    all_matches.next_if(|(range, _)| range.end <= hit.end)?
                 };
-                let mut replaced = String::new();
-                captures.expand(replacement, &mut replaced);
-                Some(Cow::Owned(replaced))
-            }
-
-            SearchQuery::Regex {
-                replacement_template: None,
-                ..
-            } => None,
-        }
+                let mut replacement = String::new();
+                captures.expand(template, &mut replacement);
+                Some((range, replacement))
+            })
+            .collect()
     }
 
     pub async fn search(
@@ -975,9 +989,8 @@ mod tests {
     fn replace_first_hit(pattern: &str, replacement: &str, line: &str) -> Option<String> {
         let query = regex_query(pattern, replacement);
         let hit = query.search_str(line).into_iter().next()?;
-        query
-            .replacement_for(line, hit)
-            .map(|replacement| replacement.into_owned())
+        let (_, replacement) = query.replacements_for(line, [hit]).pop()?;
+        Some(replacement)
     }
 
     #[test]
@@ -997,24 +1010,50 @@ mod tests {
     }
 
     #[test]
-    fn test_replacement_for_capture_reference_when_hit_does_not_match_in_line() {
-        // The lookbehind keeps the pattern from matching at the hit within the line, which
-        // exercises the fallback that matches the hit on its own.
-        let query = regex_query(r"(?<!x)(\d+)e", "$1ème");
-        let line = "x2e";
-        let hit = 1..line.len();
-        assert_eq!(query.replacement_for(line, hit).as_deref(), Some("2ème"));
+    fn test_replacements_for_hits_that_differ_from_the_matches() {
+        let text = "a1: b\na2: c\na3: b a4: b\na5: xbx\na6: b";
+        // Nothing matches in the second hit, and the match at 16..17 is not among the hits. The
+        // text around the match in the fourth hit was inserted after the search.
+        let hits = [4..5, 10..11, 22..23, 28..31, 36..37];
+        for pattern in [r"(?<=(\w\d): x?)b", r"(\w\d): x?\Kb"] {
+            assert_eq!(
+                regex_query(pattern, "$1").replacements_for(text, hits.clone()),
+                [(4..5, "a1"), (22..23, "a4"), (29..30, "a5"), (36..37, "a6")]
+                    .map(|(range, replacement)| (range, replacement.to_string())),
+                "replacing {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_replacements_for_matches_that_depend_on_where_matching_started() {
+        for (pattern, replacement, text, expected) in [
+            (r"(\w*)\K\d", "$1", "ab12", "ab1"),
+            (r"x|(?:\G(\w)|(\w))", "[$1|$2]", ",a", "[|a]"),
+        ] {
+            assert_eq!(
+                replace_first_hit(pattern, replacement, text).as_deref(),
+                Some(expected),
+                "replacing {pattern:?} with {replacement:?} in {text:?}"
+            );
+        }
     }
 
     #[test]
     fn test_with_replacement_prepares_the_replacement_again() {
         let query = regex_query(r"(\d+)e", "$1ème");
         assert_eq!(query.replacement(), Some("$1ème"));
-        assert_eq!(query.replacement_for("2e", 0..2).as_deref(), Some("2ème"));
+        assert_eq!(
+            query.replacements_for("2e", [0..2]),
+            [(0..2, "2ème".to_string())]
+        );
 
         let query = query.with_replacement(r"$1è\t".to_string());
         assert_eq!(query.replacement(), Some(r"$1è\t"));
-        assert_eq!(query.replacement_for("2e", 0..2).as_deref(), Some("2è\t"));
+        assert_eq!(
+            query.replacements_for("2e", [0..2]),
+            [(0..2, "2è\t".to_string())]
+        );
     }
 
     #[test]
