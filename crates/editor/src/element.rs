@@ -86,7 +86,7 @@ use std::{
     ops::{Deref, Range},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use sum_tree::Bias;
 use text::{BufferId, ToPoint as _};
@@ -1217,7 +1217,7 @@ impl EditorElement {
                         em_advance,
                         window.scale_factor(),
                     ),
-                    Instant::now(),
+                    cx.background_executor().now(),
                 )
             });
 
