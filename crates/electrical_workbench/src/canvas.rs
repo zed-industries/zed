@@ -1,7 +1,11 @@
-use std::{collections::VecDeque, ptr::NonNull, sync::Arc};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ptr::NonNull,
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{AnyWindowHandle, App, NativeView, Pixels, Size, Window};
+use gpui::{AnyWindowHandle, App, NativeView, Pixels, SharedString, Size, Window};
 use objc2::{
     MainThreadMarker, MainThreadOnly as _, rc::Retained, rc::autoreleasepool,
     runtime::ProtocolObject,
@@ -14,7 +18,7 @@ use objc2_quartz_core::{CAMetalDrawable as _, CAMetalLayer};
 
 use crate::{
     canvas_renderer::{Camera, CanvasRenderer, PIXEL_FORMAT},
-    drawing::Drawing,
+    drawing::{Drawing, Layer},
     viewport::Viewport,
 };
 
@@ -34,6 +38,9 @@ pub struct Canvas {
 #[derive(Clone)]
 pub struct Frame {
     pub drawing: Arc<Drawing>,
+    /// Drawn over the drawing.
+    pub highlight: Option<Arc<Drawing>>,
+    pub hidden_layers: Arc<BTreeSet<SharedString>>,
     pub viewport: Viewport,
     pub size: Size<Pixels>,
     pub scale_factor: f32,
@@ -41,7 +48,14 @@ pub struct Frame {
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
+        let is_same_highlight = match (&self.highlight, &other.highlight) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        };
         Arc::ptr_eq(&self.drawing, &other.drawing)
+            && is_same_highlight
+            && self.hidden_layers == other.hidden_layers
             && self.viewport == other.viewport
             && self.size == other.size
             && self.scale_factor == other.scale_factor
@@ -113,9 +127,17 @@ impl Canvas {
             let Some(drawable) = self.layer.nextDrawable() else {
                 return Ok(false);
             };
-            let commands = self
-                .renderer
-                .draw(&frame.drawing, camera, &drawable.texture())?;
+            let drawings: Vec<_> = [Some(&frame.drawing), frame.highlight.as_ref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            let is_visible = |layer: &Layer| {
+                let name = layer.name.as_ref();
+                name.is_none_or(|name| !frame.hidden_layers.contains(name))
+            };
+            let commands =
+                self.renderer
+                    .draw(&drawings, is_visible, camera, &drawable.texture())?;
             commands.presentDrawable(ProtocolObject::from_ref(&*drawable));
             commands.commit();
             self.frames.push_back(commands);

@@ -6,6 +6,7 @@ mod canvas;
 mod canvas_renderer;
 mod design_view;
 mod drawing;
+mod inspector;
 mod persistence;
 mod viewport;
 

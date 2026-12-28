@@ -1,5 +1,6 @@
 use std::{fmt, ops::Range};
 
+use gpui::SharedString;
 use serde::{
     Deserialize, Deserializer,
     de::{Error as _, IgnoredAny, SeqAccess, Visitor},
@@ -25,10 +26,41 @@ pub struct Drawing {
     pub corners: Vec<[f32; 2]>,
     /// The part of the drawing that a view shows first.
     pub extent: Option<Extent>,
+    /// The items of a schematic sheet. The engine finds those of a board.
+    sheet_items: Vec<SheetItem>,
+}
+
+#[derive(Debug)]
+struct SheetItem {
+    id: SharedString,
+    shapes: Vec<Shape>,
+    corners: Vec<[f32; 2]>,
+    extent: Extent,
+}
+
+impl SheetItem {
+    fn distance(&self, position: [f32; 2]) -> f32 {
+        let (triangles, _) = self.corners.as_chunks::<3>();
+        if triangles
+            .iter()
+            .any(|triangle| is_in_triangle(position, triangle))
+        {
+            return 0.;
+        }
+        self.shapes
+            .iter()
+            .map(|shape| shape.distance(position))
+            .fold(f32::INFINITY, f32::min)
+    }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Layer {
+    /// The board layer, unless the shapes belong to no single one.
+    pub name: Option<SharedString>,
+    /// Whether it holds only the names of nets and pads, whose color is not
+    /// that of the board layer.
+    pub is_names: bool,
     pub color: [f32; 4],
     /// In the order in which they appear while zooming in.
     pub shapes: Range<usize>,
@@ -74,6 +106,46 @@ impl Shape {
         }
     }
 
+    /// How far a point is from the shape, or zero inside it. `canvas.metal`
+    /// draws the same outlines.
+    fn distance(&self, position: [f32; 2]) -> f32 {
+        let offset = minus(position, self.origin);
+        let distance = match self.kind {
+            Self::LINE => {
+                let along = minus(self.first, self.origin);
+                let squared = along[0] * along[0] + along[1] * along[1];
+                let share = if squared > 0. {
+                    ((offset[0] * along[0] + offset[1] * along[1]) / squared).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                length(minus(offset, along.map(|side| side * share))) - self.radius / 2.
+            }
+            Self::RECTANGLE => {
+                let (sin, cos) = self.extra.sin_cos();
+                let past_x = (offset[0] * cos + offset[1] * sin).abs() - self.first[0] / 2.;
+                let past_y = (offset[1] * cos - offset[0] * sin).abs() - self.first[1] / 2.;
+                length([past_x.max(0.), past_y.max(0.)])
+            }
+            Self::DISC => length(offset) - self.radius,
+            Self::CROSS => length(offset),
+            _ => {
+                let turn = |from: [f32; 2], to: [f32; 2]| {
+                    (to[1].atan2(to[0]) - from[1].atan2(from[0])).rem_euclid(std::f32::consts::TAU)
+                };
+                let is_beside = self.kind == Self::RING
+                    || turn(self.first, offset) <= turn(self.first, self.second);
+                let from_middle = if is_beside {
+                    (length(offset) - self.radius).abs()
+                } else {
+                    length(minus(offset, self.first)).min(length(minus(offset, self.second)))
+                };
+                from_middle - self.extra / 2.
+            }
+        };
+        distance.max(0.)
+    }
+
     fn extent(&self) -> Extent {
         let [x, y] = self.origin;
         match self.kind {
@@ -103,6 +175,23 @@ impl Shape {
             }
         }
     }
+}
+
+fn minus(left: [f32; 2], right: [f32; 2]) -> [f32; 2] {
+    [left[0] - right[0], left[1] - right[1]]
+}
+
+fn length([x, y]: [f32; 2]) -> f32 {
+    x.hypot(y)
+}
+
+fn is_in_triangle(position: [f32; 2], [a, b, c]: &[[f32; 2]; 3]) -> bool {
+    let side = |from: &[f32; 2], to: &[f32; 2]| {
+        let (along, offset) = (minus(*to, *from), minus(position, *from));
+        along[0] * offset[1] - along[1] * offset[0]
+    };
+    let sides = [side(a, b), side(b, c), side(c, a)];
+    sides.iter().all(|side| *side >= 0.) || sides.iter().all(|side| *side <= 0.)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -158,6 +247,7 @@ struct SceneLayer {
 
 #[derive(Deserialize)]
 struct SceneItem {
+    id: Option<String>,
     shapes: Vec<SceneShape>,
 }
 
@@ -241,10 +331,11 @@ struct LayerShapes {
     shapes: Vec<Shape>,
     corners: Vec<[f32; 2]>,
     extent: Option<Extent>,
+    has_always_shown: bool,
 }
 
 impl LayerShapes {
-    fn push(&mut self, mut shape: Shape, shown_from: f32, is_text: bool) {
+    fn push(&mut self, mut shape: Shape, shown_from: f32, is_text: bool) -> Shape {
         let extent = shape.extent();
         self.include(extent);
         let smallest = if shape.kind == Shape::CROSS {
@@ -257,6 +348,7 @@ impl LayerShapes {
         };
         shape.shown_from = shown_from.max(smallest);
         self.shapes.push(shape);
+        shape
     }
 
     fn include(&mut self, extent: Extent) {
@@ -301,70 +393,106 @@ impl From<Scene> for Drawing {
 
         let mut layers: Vec<LayerShapes> = Vec::new();
         layers.resize_with(scene.layers.len(), LayerShapes::default);
-        for shape in scene.items.iter().flat_map(|item| &item.shapes) {
-            let (Some(layer), Some(description)) =
-                (layers.get_mut(shape.layer), scene.layers.get(shape.layer))
-            else {
-                log::warn!("a shape names the missing layer {}", shape.layer);
-                continue;
-            };
-            // The engine gives a zoom only to the names of nets and pads.
-            let is_text =
-                shape.shown_from > 0. || matches!(description.class.as_str(), "Text" | "Field");
-            let mut push = |geometry| layer.push(geometry, shape.shown_from, is_text);
-            match &shape.geometry {
-                &Geometry::Line([start_x, start_y, end_x, end_y, width]) => push(Shape::line(
-                    point(start_x, start_y),
-                    point(end_x, end_y),
-                    millimetres(width),
-                )),
-                &Geometry::Arc([x, y, radius, start_x, start_y, end_x, end_y, width]) => {
-                    push(Shape {
+        let mut sheet_items = Vec::new();
+        for item in &scene.items {
+            let is_on_sheet = scene.page.is_some() && item.id.is_some();
+            let mut item_shapes = Vec::new();
+            let mut item_corners = Vec::new();
+            for shape in &item.shapes {
+                let (Some(layer), Some(description)) =
+                    (layers.get_mut(shape.layer), scene.layers.get(shape.layer))
+                else {
+                    log::warn!("a shape names the missing layer {}", shape.layer);
+                    continue;
+                };
+                layer.has_always_shown |= shape.shown_from <= 0.;
+                // The engine gives a zoom only to the names of nets and pads.
+                let is_text =
+                    shape.shown_from > 0. || matches!(description.class.as_str(), "Text" | "Field");
+                let mut push = |geometry| {
+                    let pushed = layer.push(geometry, shape.shown_from, is_text);
+                    if is_on_sheet {
+                        item_shapes.push(pushed);
+                    }
+                };
+                match &shape.geometry {
+                    &Geometry::Line([start_x, start_y, end_x, end_y, width]) => push(Shape::line(
+                        point(start_x, start_y),
+                        point(end_x, end_y),
+                        millimetres(width),
+                    )),
+                    &Geometry::Arc([x, y, radius, start_x, start_y, end_x, end_y, width]) => {
+                        push(Shape {
+                            origin: point(x, y),
+                            first: point(start_x - x, start_y - y),
+                            second: point(end_x - x, end_y - y),
+                            radius: millimetres(radius),
+                            extra: millimetres(width),
+                            kind: Shape::ARC,
+                            ..Shape::default()
+                        })
+                    }
+                    &Geometry::Disc([x, y, radius]) => push(Shape {
                         origin: point(x, y),
-                        first: point(start_x - x, start_y - y),
-                        second: point(end_x - x, end_y - y),
+                        radius: millimetres(radius),
+                        kind: Shape::DISC,
+                        ..Shape::default()
+                    }),
+                    &Geometry::Ring([x, y, radius, width]) => push(Shape {
+                        origin: point(x, y),
                         radius: millimetres(radius),
                         extra: millimetres(width),
-                        kind: Shape::ARC,
+                        kind: Shape::RING,
                         ..Shape::default()
-                    })
-                }
-                &Geometry::Disc([x, y, radius]) => push(Shape {
-                    origin: point(x, y),
-                    radius: millimetres(radius),
-                    kind: Shape::DISC,
-                    ..Shape::default()
-                }),
-                &Geometry::Ring([x, y, radius, width]) => push(Shape {
-                    origin: point(x, y),
-                    radius: millimetres(radius),
-                    extra: millimetres(width),
-                    kind: Shape::RING,
-                    ..Shape::default()
-                }),
-                &Geometry::Rectangle([x, y, width, height, radius, angle]) => push(Shape {
-                    origin: point(x, y),
-                    first: point(width, height),
-                    radius: millimetres(radius),
-                    extra: angle as f32,
-                    kind: Shape::RECTANGLE,
-                    ..Shape::default()
-                }),
-                Geometry::Polygon(rings) => {
-                    let rings: Vec<_> = rings.iter().map(|ring| points(ring)).collect();
-                    layer.fill(&rings);
-                }
-                Geometry::Polyline(numbers, width) => {
-                    for &[start, end] in points(numbers).array_windows::<2>() {
-                        push(Shape::line(start, end, millimetres(*width)));
+                    }),
+                    &Geometry::Rectangle([x, y, width, height, radius, angle]) => push(Shape {
+                        origin: point(x, y),
+                        first: point(width, height),
+                        radius: millimetres(radius),
+                        extra: angle as f32,
+                        kind: Shape::RECTANGLE,
+                        ..Shape::default()
+                    }),
+                    Geometry::Polygon(rings) => {
+                        let rings: Vec<_> = rings.iter().map(|ring| points(ring)).collect();
+                        let first_corner = layer.corners.len();
+                        layer.fill(&rings);
+                        if is_on_sheet {
+                            item_corners.extend_from_slice(
+                                layer.corners.get(first_corner..).unwrap_or_default(),
+                            );
+                        }
                     }
+                    Geometry::Polyline(numbers, width) => {
+                        for &[start, end] in points(numbers).array_windows::<2>() {
+                            push(Shape::line(start, end, millimetres(*width)));
+                        }
+                    }
+                    &Geometry::Cross([x, y]) => push(Shape {
+                        origin: point(x, y),
+                        kind: Shape::CROSS,
+                        ..Shape::default()
+                    }),
+                    Geometry::Unsupported => {}
                 }
-                &Geometry::Cross([x, y]) => push(Shape {
-                    origin: point(x, y),
-                    kind: Shape::CROSS,
-                    ..Shape::default()
-                }),
-                Geometry::Unsupported => {}
+            }
+            if let Some(id) = &item.id
+                && is_on_sheet
+                && let Some(extent) = item_shapes
+                    .iter()
+                    .map(Shape::extent)
+                    .chain(
+                        (!item_corners.is_empty())
+                            .then(|| Extent::of(item_corners.iter().copied())),
+                    )
+                    .reduce(Extent::joined)
+            {
+                sheet_items.push(SheetItem {
+                    id: id.clone().into(),
+                    shapes: item_shapes,
+                    corners: item_corners,
+                    extent,
+                });
             }
         }
 
@@ -389,6 +517,7 @@ impl From<Scene> for Drawing {
         let mut drawing = Drawing {
             background: scene.background,
             extent: page.or(outline).or_else(everything),
+            sheet_items,
             ..Drawing::default()
         };
         for (layer, mut shapes) in scene.layers.iter().zip(layers) {
@@ -400,6 +529,8 @@ impl From<Scene> for Drawing {
             drawing.shapes.append(&mut shapes.shapes);
             drawing.corners.append(&mut shapes.corners);
             drawing.layers.push(Layer {
+                name: layer.board_layer.clone().map(Into::into),
+                is_names: !shapes.has_always_shown,
                 color: layer.color,
                 shapes: first_shape..drawing.shapes.len(),
                 corners: first_corner..drawing.corners.len(),
@@ -415,6 +546,40 @@ impl Drawing {
         let shapes = self.shapes.get(layer.shapes.clone()).unwrap_or_default();
         let count = shapes.partition_point(|shape| shape.shown_from <= pixels_per_millimetre);
         layer.shapes.start..layer.shapes.start + count
+    }
+
+    /// The items of a sheet that a click hits, with the best match first: the
+    /// closest, and among equals the smallest.
+    pub fn sheet_items_at(&self, position: [f32; 2], reach: f32) -> Vec<SharedString> {
+        let mut hits: Vec<_> = self
+            .sheet_items
+            .iter()
+            .filter_map(|item| {
+                let distance = item.distance(position);
+                let [width, height] = item.extent.size();
+                (distance <= reach).then_some((distance, width * height, &item.id))
+            })
+            .collect();
+        hits.sort_by(|left, right| left.0.total_cmp(&right.0).then(left.1.total_cmp(&right.1)));
+        hits.into_iter().map(|(_, _, id)| id.clone()).collect()
+    }
+
+    /// Recolors the drawing of selected items so that they stand out.
+    pub fn into_highlight(mut self) -> Self {
+        const ON_DARK: ([f32; 3], f32) = ([1., 1., 1.], 0.6);
+        const ON_LIGHT: ([f32; 3], f32) = ([0.1, 0.45, 1.], 1.);
+        let [red, green, blue, _] = self.background;
+        let (tint, share) = if red + green + blue > 1.5 {
+            ON_LIGHT
+        } else {
+            ON_DARK
+        };
+        for layer in &mut self.layers {
+            for (channel, tint) in layer.color.iter_mut().zip(tint) {
+                *channel += (tint - *channel) * share;
+            }
+        }
+        self
     }
 }
 
@@ -455,6 +620,28 @@ mod tests {
         assert_eq!(drawing.visible_shapes(tracks, 60.).len(), 2);
         assert_eq!(drawing.visible_shapes(text, 2.9).len(), 0);
         assert_eq!(drawing.visible_shapes(text, 3.1).len(), 1);
+    }
+
+    #[test]
+    fn test_a_click_on_a_sheet_finds_the_closest_and_smallest_item() {
+        let scene = json!({
+            "units_per_mm": 1.0,
+            "background": [1.0, 1.0, 1.0, 1.0],
+            "page": [100, 100],
+            "layers": [{ "color": [0.0, 0.0, 0.0, 1.0] }],
+            "items": [
+                { "id": null, "shapes": [[0, 0.0, "line", 0, 5, 100, 5, 1]] },
+                { "id": "sheet", "shapes": [[0, 0.0, "polygon", [[0, 0, 50, 0, 50, 50, 0, 50]]]] },
+                { "id": "wire", "shapes": [[0, 0.0, "line", 10, 10, 20, 10, 0]] },
+                { "id": "arc", "shapes": [[0, 0.0, "arc", 80, 80, 10, 90, 80, 70, 80, 0]] },
+            ],
+        });
+        let drawing: Drawing = serde_json::from_str(&scene.to_string()).unwrap();
+        assert_eq!(drawing.sheet_items_at([15., 10.], 1.), ["wire", "sheet"]);
+        assert_eq!(drawing.sheet_items_at([15., 10.5], 1.), ["sheet", "wire"]);
+        assert_eq!(drawing.sheet_items_at([80., 90.5], 1.), ["arc"]);
+        assert!(drawing.sheet_items_at([80., 70.], 1.).is_empty());
+        assert!(drawing.sheet_items_at([60., 5.], 1.).is_empty());
     }
 
     #[test]

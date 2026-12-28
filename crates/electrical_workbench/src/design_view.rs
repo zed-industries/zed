@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -8,13 +9,15 @@ use engineering_engine::{
     DesignDocument, EngineSession, EngineStatus, SessionEvent, kelvin::Kelvin,
 };
 use gpui::{
-    Bounds, Entity, EventEmitter, FocusHandle, Focusable, MouseButton, MouseMoveEvent, PinchEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription, Task, actions, canvas,
+    Bounds, ClickEvent, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, MouseButton,
+    MouseMoveEvent, PinchEvent, Pixels, Point, Rgba, ScrollDelta, ScrollEvent, Size, Subscription,
+    Task, actions, anchored, canvas, deferred,
 };
 use language::Capability;
 use project::{Project, ProjectPath, trusted_worktrees::TrustedWorktrees};
+use serde::Deserialize;
 use serde_json::json;
-use ui::{Tooltip, prelude::*};
+use ui::{ContextMenu, Tooltip, prelude::*};
 use workspace::{
     Item, ItemNavHistory,
     item::{ItemBufferKind, ItemEvent},
@@ -22,6 +25,7 @@ use workspace::{
 
 use crate::{
     drawing::Drawing,
+    inspector::ItemProperties,
     viewport::{Viewport, middle},
 };
 
@@ -29,6 +33,32 @@ const ZOOM_STEP: f32 = 1.25;
 /// How far a scroll has to go to zoom by a factor of e.
 const SCROLL_PER_ZOOM: f32 = 300.;
 const WHEEL_LINE: Pixels = px(20.);
+/// How far from an item a click still hits it, in points, as in KiCad.
+const CLICK_REACH: f32 = 5.;
+const NANOMETRES: f32 = 1_000_000.;
+const PANEL_WIDTH: Pixels = px(260.);
+
+/// The layers in the order of KiCad's panel, after the copper.
+const LAYER_ORDER: [&str; 18] = [
+    "F.Adhes",
+    "B.Adhes",
+    "F.Paste",
+    "B.Paste",
+    "F.SilkS",
+    "B.SilkS",
+    "F.Mask",
+    "B.Mask",
+    "Dwgs.User",
+    "Cmts.User",
+    "Eco1.User",
+    "Eco2.User",
+    "Edge.Cuts",
+    "Margin",
+    "F.CrtYd",
+    "B.CrtYd",
+    "F.Fab",
+    "B.Fab",
+];
 
 actions!(
     electrical_workbench,
@@ -39,6 +69,8 @@ actions!(
         ZoomOut,
         /// Shows the whole design.
         ZoomToFit,
+        /// Shows or hides the layers and properties of the design.
+        TogglePanel,
     ]
 );
 
@@ -59,11 +91,80 @@ pub struct DesignView {
     viewport: Option<Viewport>,
     canvas_bounds: Bounds<Pixels>,
     drag_position: Option<Point<Pixels>>,
+    hidden_layers: Arc<BTreeSet<SharedString>>,
+    is_panel_open: bool,
+    selection: Vec<SharedString>,
+    highlight: Option<Arc<Drawing>>,
+    /// Those of the selected item, when there is only one.
+    properties: Option<Result<ItemProperties, SharedString>>,
+    selection_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     #[cfg(target_os = "macos")]
     canvas: Option<Result<crate::canvas::Canvas, SharedString>>,
     _load_drawing: Task<()>,
+    _find_items: Task<()>,
+    _load_selection: Task<()>,
     _connect: Task<()>,
     _session_events: Option<Subscription>,
+}
+
+/// The reply to Kelvin's `board_select_point` command.
+#[derive(Deserialize)]
+struct ItemsAtPoint {
+    ids: Vec<SharedString>,
+}
+
+/// The reply to Kelvin's `items` command.
+#[derive(Deserialize)]
+struct ItemList {
+    items: Vec<ItemSummary>,
+}
+
+#[derive(Deserialize)]
+struct ItemSummary {
+    id: SharedString,
+    kind: String,
+    label: String,
+}
+
+impl ItemSummary {
+    fn title(&self) -> String {
+        let kind = item_kind_name(&self.kind);
+        if self.label.is_empty() {
+            kind
+        } else {
+            format!("{kind} {}", self.label)
+        }
+    }
+}
+
+fn item_kind_name(kind: &str) -> String {
+    let name = kind
+        .trim_start_matches("gr_")
+        .trim_start_matches("fp_")
+        .replace('_', " ");
+    let mut letters = name.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
+}
+
+fn layer_order(name: &str) -> (usize, usize) {
+    if name == "F.Cu" {
+        return (0, 0);
+    }
+    if let Some(number) = name
+        .strip_prefix("In")
+        .and_then(|name| name.strip_suffix(".Cu"))
+        .and_then(|number| number.parse().ok())
+    {
+        return (1, number);
+    }
+    if name == "B.Cu" {
+        return (2, 0);
+    }
+    let known = LAYER_ORDER.iter().position(|layer| *layer == name);
+    (3, known.unwrap_or(LAYER_ORDER.len()))
 }
 
 pub enum DesignViewEvent {
@@ -98,9 +199,17 @@ impl DesignView {
             viewport: None,
             canvas_bounds: Bounds::default(),
             drag_position: None,
+            hidden_layers: Arc::default(),
+            is_panel_open: true,
+            selection: Vec::new(),
+            highlight: None,
+            properties: None,
+            selection_menu: None,
             #[cfg(target_os = "macos")]
             canvas: None,
             _load_drawing: Task::ready(()),
+            _find_items: Task::ready(()),
+            _load_selection: Task::ready(()),
             _connect: Task::ready(()),
             _session_events: None,
         };
@@ -177,7 +286,10 @@ impl DesignView {
         match event {
             // A restarted engine counts its revisions from zero again.
             SessionEvent::StatusChanged => self.drawing_revision = None,
-            SessionEvent::DesignChanged => self.load_drawing(cx),
+            SessionEvent::DesignChanged => {
+                self.load_drawing(cx);
+                self.load_selection(cx);
+            }
         }
         cx.emit(DesignViewEvent::UpdateTab);
         cx.notify();
@@ -206,15 +318,7 @@ impl DesignView {
             return;
         }
         self.drawing_revision = Some(revision);
-        let is_board = self
-            .abs_path
-            .extension()
-            .is_some_and(|extension| extension == "kicad_pcb");
-        let arguments = match page {
-            _ if is_board => json!({ "view": "board" }),
-            Some(page) => json!({ "view": "schematic", "sheet": page }),
-            None => json!({ "view": "schematic" }),
-        };
+        let arguments = self.scene_arguments(page);
         let drawing = session.update(cx, |session, cx| {
             session.query_as::<Drawing>("scene", arguments, cx)
         });
@@ -236,6 +340,195 @@ impl DesignView {
                 log::debug!("the design closed before it was drawn: {error}");
             }
         });
+    }
+
+    fn is_board(&self) -> bool {
+        self.abs_path
+            .extension()
+            .is_some_and(|extension| extension == "kicad_pcb")
+    }
+
+    fn scene_arguments(&self, page: Option<SharedString>) -> serde_json::Value {
+        match page {
+            _ if self.is_board() => json!({ "view": "board" }),
+            Some(page) => json!({ "view": "schematic", "sheet": page }),
+            None => json!({ "view": "schematic" }),
+        }
+    }
+
+    fn handle_click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        let (Some(viewport), Some(session), Some(drawing)) =
+            (self.viewport, self.session.clone(), self.drawing.clone())
+        else {
+            return;
+        };
+        let click = event.position();
+        let position =
+            viewport.position_at(click - self.canvas_bounds.origin, self.canvas_bounds.size);
+        let extend = event.modifiers().shift;
+        if !self.is_board() {
+            let ids = drawing.sheet_items_at(position, CLICK_REACH / viewport.scale());
+            // The items of a sheet rarely overlap, and the best match is clear.
+            self.select(ids.into_iter().take(1).collect(), extend, cx);
+            return;
+        }
+        let point = position.map(|side| (side * NANOMETRES).round() as i64);
+        let arguments = json!({
+            "point": point,
+            "pixel": NANOMETRES / viewport.scale(),
+            "hidden_layers": *self.hidden_layers,
+        });
+        self._find_items = cx.spawn_in(window, async move |this, cx| {
+            let found = async {
+                let found = session
+                    .update(cx, |session, cx| {
+                        session.query_as::<ItemsAtPoint>("board_select_point", arguments, cx)
+                    })
+                    .await?;
+                if found.ids.len() < 2 {
+                    return anyhow::Ok((found.ids, Vec::new()));
+                }
+                let arguments = json!({ "ids": found.ids });
+                let list = session
+                    .update(cx, |session, cx| {
+                        session.query_as::<ItemList>("items", arguments, cx)
+                    })
+                    .await?;
+                Ok((found.ids, list.items))
+            }
+            .await;
+            let shown = this.update_in(cx, |this, window, cx| match found {
+                Ok((ids, items)) if items.len() < 2 => this.select(ids, extend, cx),
+                Ok((_, items)) => this.open_selection_menu(items, click, extend, window, cx),
+                Err(error) => log::error!("could not select at a point: {error:#}"),
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before the selection: {error}");
+            }
+        });
+    }
+
+    /// Lets the user choose between items that a click hits equally well.
+    fn open_selection_menu(
+        &mut self,
+        items: Vec<ItemSummary>,
+        position: Point<Pixels>,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            for item in items {
+                let this = this.clone();
+                let title = item.title();
+                menu = menu.entry(title, None, move |_, cx| {
+                    let selected = this.update(cx, |this, cx| {
+                        this.select(vec![item.id.clone()], extend, cx);
+                    });
+                    if let Err(error) = selected {
+                        log::debug!("the design closed before the selection: {error}");
+                    }
+                });
+            }
+            menu
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                this.selection_menu = None;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            });
+        self.selection_menu = Some((menu, position, subscription));
+        cx.notify();
+    }
+
+    fn select(&mut self, ids: Vec<SharedString>, extend: bool, cx: &mut Context<Self>) {
+        if extend {
+            for id in ids {
+                match self.selection.iter().position(|selected| *selected == id) {
+                    Some(index) => drop(self.selection.remove(index)),
+                    None => self.selection.push(id),
+                }
+            }
+        } else {
+            self.selection = ids;
+        }
+        self.load_selection(cx);
+    }
+
+    fn clear_selection(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(Vec::new(), false, cx);
+    }
+
+    /// Reads the outlines and the properties of the selected items.
+    fn load_selection(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.clone().filter(|_| !self.selection.is_empty());
+        let (Some(session), Some(document)) = (session, self.document(cx)) else {
+            self.selection.clear();
+            self.highlight = None;
+            self.properties = None;
+            self._load_selection = Task::ready(());
+            cx.notify();
+            return;
+        };
+        let mut arguments = self.scene_arguments(document.pages.first().cloned());
+        arguments["ids"] = json!(self.selection);
+        let highlight = session.update(cx, |session, cx| {
+            session.query_as::<Drawing>("scene", arguments, cx)
+        });
+        let properties = match self.selection.as_slice() {
+            [id] => Some(session.update(cx, |session, cx| {
+                session.query_as::<ItemProperties>("item_properties", json!({ "id": id }), cx)
+            })),
+            _ => None,
+        };
+        self._load_selection = cx.spawn(async move |this, cx| {
+            let highlight = highlight.await;
+            let shown = this.update(cx, |this, cx| {
+                this.highlight = match highlight {
+                    Ok(highlight) => Some(Arc::new(highlight.into_highlight())),
+                    Err(error) => {
+                        log::error!("could not draw the selection: {error:#}");
+                        None
+                    }
+                };
+                this.properties = None;
+                cx.notify();
+            });
+            // The properties can take longer than the outlines, which show
+            // that the click arrived.
+            let properties = match properties {
+                Some(properties) => Some(properties.await),
+                None => None,
+            };
+            let shown = shown.and_then(|()| {
+                this.update(cx, |this, cx| {
+                    this.properties = properties
+                        .map(|properties| properties.map_err(|error| format!("{error:#}").into()));
+                    cx.notify();
+                })
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its selection was read: {error}");
+            }
+        });
+        cx.notify();
+    }
+
+    fn toggle_layer(&mut self, name: SharedString, cx: &mut Context<Self>) {
+        let hidden_layers = Arc::make_mut(&mut self.hidden_layers);
+        if !hidden_layers.remove(&name) {
+            hidden_layers.insert(name);
+        }
+        cx.notify();
+    }
+
+    fn toggle_panel(&mut self, _: &TogglePanel, _: &mut Window, cx: &mut Context<Self>) {
+        self.is_panel_open = !self.is_panel_open;
+        cx.notify();
     }
 
     fn change_viewport(
@@ -362,6 +655,8 @@ impl DesignView {
         if let Some(Ok(canvas)) = &mut self.canvas {
             let shown = canvas.show(crate::canvas::Frame {
                 drawing,
+                highlight: self.highlight.clone(),
+                hidden_layers: self.hidden_layers.clone(),
                 viewport,
                 size: bounds.size,
                 scale_factor: window.scale_factor(),
@@ -401,9 +696,11 @@ impl DesignView {
             }
         };
         let this = cx.entity();
-        div()
+        let canvas = div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .child(native_canvas)
             .child(
                 // The canvas would keep the mouse from this view, so an
@@ -415,6 +712,7 @@ impl DesignView {
                     .occlude()
                     .on_scroll(cx.listener(Self::handle_scroll))
                     .on_pinch(cx.listener(Self::handle_pinch))
+                    .on_click(cx.listener(Self::handle_click))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
@@ -433,7 +731,110 @@ impl DesignView {
                     ),
             )
             .child(self.render_zoom_controls(cx))
+            .children(self.selection_menu.as_ref().map(|(menu, position, _)| {
+                deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
+            }));
+        h_flex()
+            .size_full()
+            .child(canvas)
+            .when(self.is_panel_open, |view| view.child(self.render_panel(cx)))
             .into_any_element()
+    }
+
+    fn render_panel(&self, cx: &Context<Self>) -> impl IntoElement {
+        let mut panel = v_flex()
+            .id("design-panel")
+            .w(PANEL_WIDTH)
+            .h_full()
+            .flex_none()
+            .p_2()
+            .gap_1()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(cx.theme().colors().border)
+            .bg(cx.theme().colors().panel_background);
+        let title = match (self.selection.len(), &self.properties) {
+            (1, Some(Ok(properties))) => item_kind_name(&properties.kind),
+            (0 | 1, _) => "Properties".into(),
+            (count, _) => format!("{count} items selected"),
+        };
+        panel = panel.child(Label::new(title));
+        panel = match &self.properties {
+            Some(Ok(properties)) => panel.child(properties.render(cx)),
+            Some(Err(error)) => panel.child(Label::new(error.clone()).color(Color::Error)),
+            None if self.selection.is_empty() => panel.child(
+                Label::new("Click an item to see its properties.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            ),
+            None => panel,
+        };
+        let layers = self.board_layers();
+        panel.when(!layers.is_empty(), |panel| {
+            panel
+                .child(div().pt_3().child(Label::new("Layers")))
+                .children(layers.into_iter().map(|(name, [red, green, blue, _])| {
+                    let is_hidden = self.hidden_layers.contains(&name);
+                    h_flex()
+                        .id(SharedString::from(format!("layer-{name}")))
+                        .w_full()
+                        .gap_2()
+                        .px_1()
+                        .py_0p5()
+                        .rounded_sm()
+                        .hover(|row| row.bg(cx.theme().colors().element_hover))
+                        .child(div().size_3().rounded_xs().bg(Rgba {
+                            r: red,
+                            g: green,
+                            b: blue,
+                            a: 1.,
+                        }))
+                        .child(
+                            div().flex_1().child(
+                                Label::new(name.clone())
+                                    .size(LabelSize::Small)
+                                    .when(is_hidden, |label| label.color(Color::Disabled)),
+                            ),
+                        )
+                        .child(
+                            Icon::new(if is_hidden {
+                                IconName::EyeOff
+                            } else {
+                                IconName::Eye
+                            })
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_layer(name.clone(), cx);
+                        }))
+                }))
+        })
+    }
+
+    /// The layers that hold something, each with its color.
+    fn board_layers(&self) -> Vec<(SharedString, [f32; 4])> {
+        let Some(drawing) = &self.drawing else {
+            return Vec::new();
+        };
+        // The parts of a layer can differ in color. The largest has the usual one.
+        let mut largest_parts: BTreeMap<&SharedString, (usize, [f32; 4])> = BTreeMap::new();
+        for layer in drawing.layers.iter().filter(|layer| !layer.is_names) {
+            let Some(name) = &layer.name else {
+                continue;
+            };
+            let size = layer.shapes.len() + layer.corners.len();
+            let largest = largest_parts.entry(name).or_insert((size, layer.color));
+            if size > largest.0 {
+                *largest = (size, layer.color);
+            }
+        }
+        let mut layers: Vec<_> = largest_parts
+            .into_iter()
+            .map(|(name, (_, color))| (name.clone(), color))
+            .collect();
+        layers.sort_by_key(|(name, _)| layer_order(name));
+        layers
     }
 
     fn render_zoom_controls(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -467,6 +868,15 @@ impl DesignView {
                     .tooltip(|_, cx| Tooltip::for_action("Zoom to Fit", &ZoomToFit, cx))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_to_fit(&ZoomToFit, window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("toggle-panel", IconName::ListTree)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(self.is_panel_open)
+                    .tooltip(|_, cx| Tooltip::for_action("Layers and Properties", &TogglePanel, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_panel(&TogglePanel, window, cx);
                     })),
             )
     }
@@ -600,6 +1010,8 @@ impl Render for DesignView {
             .on_action(cx.listener(Self::zoom_in))
             .on_action(cx.listener(Self::zoom_out))
             .on_action(cx.listener(Self::zoom_to_fit))
+            .on_action(cx.listener(Self::toggle_panel))
+            .on_action(cx.listener(Self::clear_selection))
             .bg(cx.theme().colors().editor_background)
             .child(self.render_body(window, cx))
     }
@@ -664,8 +1076,51 @@ mod tests {
                 .is_some_and(|session| *session.read(cx).status() == EngineStatus::Ready)
     }
 
+    #[test]
+    fn test_layers_are_ordered_as_in_kicad() {
+        let mut layers = [
+            "User.1",
+            "F.SilkS",
+            "B.Cu",
+            "In10.Cu",
+            "Edge.Cuts",
+            "In2.Cu",
+            "F.Cu",
+        ];
+        layers.sort_by_key(|name| layer_order(name));
+        assert_eq!(
+            layers,
+            [
+                "F.Cu",
+                "In2.Cu",
+                "In10.Cu",
+                "B.Cu",
+                "F.SilkS",
+                "Edge.Cuts",
+                "User.1"
+            ]
+        );
+    }
+
+    fn click_at(
+        view: &Entity<DesignView>,
+        cx: &mut VisualTestContext,
+        position: Point<Pixels>,
+        modifiers: Modifiers,
+    ) {
+        let event = ClickEvent::Mouse(gpui::MouseClickEvent {
+            down: Default::default(),
+            up: gpui::MouseUpEvent {
+                position,
+                modifiers,
+                ..Default::default()
+            },
+        });
+        view.update_in(cx, |view, window, cx| view.handle_click(&event, window, cx));
+    }
+
     #[gpui::test]
-    async fn test_restarts_a_killed_engine(cx: &mut TestAppContext) {
+    async fn test_selects_items_and_restarts_a_killed_engine(cx: &mut TestAppContext) {
         if std::env::var_os("ZEE_KELVIN").is_none() {
             eprintln!("skipped: ZEE_KELVIN is not set");
             return;
@@ -713,6 +1168,37 @@ mod tests {
         });
         click_retry(cx);
         wait_until(&view, cx, has_opened);
+
+        // Test windows have no graphics card, so the canvas has no place here.
+        wait_until(&view, cx, |view, _| view.drawing.is_some());
+        let track = view.update(cx, |view, _| {
+            let size = gpui::size(px(500.), px(500.));
+            view.canvas_bounds = Bounds::new(gpui::point(px(100.), px(50.)), size);
+            let extent = view.drawing.as_ref().unwrap().extent.unwrap();
+            view.viewport = Some(Viewport::fitting(extent, size));
+            view.canvas_bounds.center()
+        });
+        click_at(&view, cx, track, Modifiers::default());
+        wait_until(&view, cx, |view, _| view.properties.is_some());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selection, ["00000000-0000-4000-8000-000000000001"]);
+            let properties = view.properties.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(properties.kind, "segment");
+            assert!(!view.highlight.as_ref().unwrap().shapes.is_empty());
+            let layers = view.board_layers();
+            let (_, [red, green, blue, _]) =
+                layers.iter().find(|(name, _)| name == "F.Cu").unwrap();
+            assert!(red > green && red > blue, "{layers:?}");
+        });
+        click_at(&view, cx, track, Modifiers::shift());
+        wait_until(&view, cx, |view, _| view.selection.is_empty());
+
+        click_at(&view, cx, track, Modifiers::default());
+        wait_until(&view, cx, |view, _| !view.selection.is_empty());
+        view.update(cx, |view, cx| view.toggle_layer("F.Cu".into(), cx));
+        click_at(&view, cx, track, Modifiers::default());
+        wait_until(&view, cx, |view, _| view.selection.is_empty());
+        view.read_with(cx, |view, _| assert!(view.highlight.is_none()));
 
         let session = view.read_with(cx, |view, _| view.session.clone().unwrap());
         let process = session.read_with(cx, |session, _| session.process_id().unwrap());
