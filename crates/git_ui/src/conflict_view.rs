@@ -162,6 +162,14 @@ pub(crate) fn buffers_removed(
     editor.remove_blocks(removed_block_ids, None, cx);
 }
 
+#[cfg(test)]
+pub(crate) fn conflict_block_count(editor: &Editor, buffer_id: BufferId, cx: &App) -> usize {
+    editor
+        .addon::<ConflictAddon>()
+        .and_then(|addon| addon.buffers.get(&buffer_id))
+        .map_or(0, |buffer_conflicts| buffer_conflicts.block_ids.len())
+}
+
 #[ztracing::instrument(skip_all)]
 fn conflicts_updated(
     editor: &mut Editor,
