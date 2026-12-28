@@ -2232,13 +2232,16 @@ mod tests {
             .expect("long jump should animate");
         assert_eq!(first_frame, rectangle(4.0, 0.0, 2.0, 8.0));
         let mut previous_x = first_frame.origin.x;
+        let mut saw_tick = false;
         for _ in 0..30 {
             if let Some(frame) = harness.tick(16) {
+                saw_tick = true;
                 assert_eq!(frame.size, size(px(2.0), px(8.0)));
                 assert!(frame.origin.x >= previous_x && frame.right() <= px(3800.0));
                 previous_x = frame.origin.x;
             }
         }
+        assert!(saw_tick && previous_x > first_frame.origin.x);
         assert!(!harness.state.active);
 
         // Width change (8 -> 16) on horizontal jump never inverts.
@@ -2256,14 +2259,17 @@ mod tests {
                 0,
             )
             .expect("should animate");
+        let mut saw_tick = false;
         for _ in 0..10 {
             if let Some(frame) = harness.tick(16) {
+                saw_tick = true;
                 assert!(
                     frame.size.width >= px(8.0) - px(GEOMETRY_EPSILON)
                         && frame.size.width <= px(16.0) + px(GEOMETRY_EPSILON)
                 );
             }
         }
+        assert!(saw_tick);
 
         // Size retargeting (both reversing direction and continuing toward a closer target)
         // approaches the new size monotonically without overshooting or undershooting.
@@ -2295,17 +2301,23 @@ mod tests {
                 logical_position(0, 0),
                 make_rect(0.0, start),
             );
-            harness.move_to(logical_position(0, 1), make_rect(32.0, mid), 0);
+            harness
+                .move_to(logical_position(0, 1), make_rect(32.0, mid), 0)
+                .expect("should animate");
             let mut previous = measure(harness.tick(retarget_ms).unwrap());
-            harness.move_to(logical_position(0, 2), make_rect(40.0, final_size), 0);
+            harness
+                .move_to(logical_position(0, 2), make_rect(40.0, final_size), 0)
+                .expect("should animate");
             let growing = px(final_size) >= previous;
             let (min_bound, max_bound) = if growing {
                 (previous, px(final_size))
             } else {
                 (px(final_size), previous)
             };
+            let mut saw_tick = false;
             for _ in 0..10 {
                 if let Some(frame) = harness.tick(16) {
+                    saw_tick = true;
                     let current = measure(frame);
                     let monotonic = if growing {
                         current >= previous - px(GEOMETRY_EPSILON)
@@ -2321,6 +2333,7 @@ mod tests {
                     previous = current;
                 }
             }
+            assert!(saw_tick);
         }
     }
 
@@ -2347,6 +2360,73 @@ mod tests {
         ];
 
         for horizontal_offset in [16.0_f32, 17.0, 200.0] {
+            for single_call_elapsed in [false, true] {
+                let mut harness = NoTrailHarness::new(
+                    (800.0, 800.0),
+                    23.0,
+                    1.0,
+                    logical_position(0, 2),
+                    rectangle(16.0, 0.0, 2.0, 23.0),
+                );
+                harness
+                    .move_to(
+                        logical_position(26, 2),
+                        rectangle(16.0, 598.0, 2.0, 23.0),
+                        0,
+                    )
+                    .expect("should animate");
+                if single_call_elapsed {
+                    let retargeted = harness
+                        .move_to(
+                            logical_position(26, 4),
+                            rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
+                            33,
+                        )
+                        .expect("should animate");
+                    assert_eq!(
+                        retargeted.origin.y, baseline_y_positions[0],
+                        "single-call retarget horizontal_offset={horizontal_offset}"
+                    );
+                } else {
+                    assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
+                    harness
+                        .move_to(
+                            logical_position(26, 4),
+                            rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
+                            0,
+                        )
+                        .expect("should animate");
+                }
+                assert_eq!(
+                    harness.tick(33).unwrap().origin.y,
+                    baseline_y_positions[1],
+                    "horizontal_offset={horizontal_offset} single_call={single_call_elapsed}"
+                );
+                assert_eq!(
+                    harness.tick(33).unwrap().origin.y,
+                    baseline_y_positions[2],
+                    "horizontal_offset={horizontal_offset} single_call={single_call_elapsed}"
+                );
+            }
+        }
+
+        // Symmetric case: retargeting Y mid-flight preserves an active short-duration X trajectory.
+        let mut x_baseline = NoTrailHarness::new(
+            (800.0, 800.0),
+            23.0,
+            1.0,
+            logical_position(0, 2),
+            rectangle(16.0, 0.0, 2.0, 23.0),
+        );
+        x_baseline
+            .move_to(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0), 0)
+            .expect("should animate");
+        let baseline_x_positions = [
+            x_baseline.tick(16).unwrap().origin.x,
+            x_baseline.tick(16).unwrap().origin.x,
+        ];
+
+        for vertical_offset in [23.0_f32, 598.0] {
             let mut harness = NoTrailHarness::new(
                 (800.0, 800.0),
                 23.0,
@@ -2354,26 +2434,24 @@ mod tests {
                 logical_position(0, 2),
                 rectangle(16.0, 0.0, 2.0, 23.0),
             );
-            harness.move_to(
-                logical_position(26, 2),
-                rectangle(16.0, 598.0, 2.0, 23.0),
-                0,
-            );
-            assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
-            harness.move_to(
-                logical_position(26, 4),
-                rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
-                0,
+            harness
+                .move_to(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0), 0)
+                .expect("should animate");
+            let retargeted = harness
+                .move_to(
+                    logical_position(26, 8),
+                    rectangle(64.0, vertical_offset, 2.0, 23.0),
+                    16,
+                )
+                .expect("should animate");
+            assert_eq!(
+                retargeted.origin.x, baseline_x_positions[0],
+                "vertical_offset={vertical_offset}"
             );
             assert_eq!(
-                harness.tick(33).unwrap().origin.y,
-                baseline_y_positions[1],
-                "horizontal_offset={horizontal_offset}"
-            );
-            assert_eq!(
-                harness.tick(33).unwrap().origin.y,
-                baseline_y_positions[2],
-                "horizontal_offset={horizontal_offset}"
+                harness.tick(16).unwrap().origin.x,
+                baseline_x_positions[1],
+                "vertical_offset={vertical_offset}"
             );
         }
     }
@@ -2577,7 +2655,8 @@ mod tests {
 
     #[test]
     fn no_trail_occluders_merge_handle_clipped_edges_and_diagonal_escapes() {
-        // Stacked adjacent occluders (even in unsorted input order) merge into one covering band.
+        // Stacked adjacent occluders (even in unsorted input order) merge into one covering band
+        // both vertically and horizontally.
         let mut stacked = NoTrailHarness::new(
             (800.0, 400.0),
             20.0,
@@ -2589,12 +2668,45 @@ mod tests {
             rectangle(0.0, 60.0, 800.0, 40.0),
             rectangle(0.0, 20.0, 800.0, 40.0),
         ];
-        stacked.move_to(logical_position(6, 0), bounds(10.0, 120.0), 0);
+        stacked
+            .move_to(logical_position(6, 0), bounds(10.0, 120.0), 0)
+            .expect("should animate");
+        let mut saw_tick = false;
         for step in 1..15 {
             if let Some(frame) = stacked.tick(16) {
+                saw_tick = true;
                 stacked.assert_not_covered(frame, &format!("stacked step {step}"));
             }
         }
+        assert!(saw_tick);
+
+        let mut horizontal_stacked = NoTrailHarness::new(
+            (800.0, 400.0),
+            20.0,
+            1.0,
+            logical_position(0, 0),
+            rectangle(100.0, 50.0, 8.0, 20.0),
+        );
+        horizontal_stacked.occluders = vec![
+            rectangle(160.0, 0.0, 40.0, 300.0),
+            rectangle(120.0, 0.0, 40.0, 300.0),
+        ];
+        horizontal_stacked
+            .move_to(
+                logical_position(0, 15),
+                rectangle(220.0, 50.0, 8.0, 20.0),
+                0,
+            )
+            .expect("should animate");
+        let mut saw_tick = false;
+        for step in 1..15 {
+            if let Some(frame) = horizontal_stacked.tick(16) {
+                saw_tick = true;
+                horizontal_stacked
+                    .assert_not_covered(frame, &format!("horizontal stacked step {step}"));
+            }
+        }
+        assert!(saw_tick);
 
         // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible.
         let mut right_clipped = NoTrailHarness::new(
@@ -2606,16 +2718,21 @@ mod tests {
         );
         right_clipped.viewport.visible_bounds = rectangle(40.0, 42.0, 360.0, 258.0);
         right_clipped.occluders = vec![rectangle(0.0, 100.0, 400.0, 80.0)];
-        right_clipped.move_to(
-            logical_position(8, 0),
-            rectangle(387.0, 200.0, 16.0, 23.0),
-            0,
-        );
+        right_clipped
+            .move_to(
+                logical_position(8, 0),
+                rectangle(387.0, 200.0, 16.0, 23.0),
+                0,
+            )
+            .expect("should animate");
+        let mut saw_tick = false;
         for step in 1..15 {
             if let Some(frame) = right_clipped.tick(16) {
+                saw_tick = true;
                 right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
             }
         }
+        assert!(saw_tick);
 
         let mut bottom_clipped = NoTrailHarness::new(
             (400.0, 300.0),

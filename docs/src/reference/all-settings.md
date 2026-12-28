@@ -1395,6 +1395,11 @@ Numbers from `0` to `106`, with `0` disabling contrast adjustment.
 }
 ```
 
+**Options**
+
+- `enabled`: Whether cursor movement animation is enabled
+- `trail`: Whether cursor movement animation stretches into a smear trail. When `false`, the cursor glides smoothly at its normal width without stretching
+
 ## Gutter
 
 - Description: Settings for the editor gutter
