@@ -4179,7 +4179,6 @@ mod tests {
         });
         cx.run_until_parked();
 
-        // The spacer stays below the whole last line. It must not split the line where it wraps.
         assert_split_content_with_widths(
             &editor,
             px(400.0),
