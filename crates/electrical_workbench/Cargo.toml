@@ -50,8 +50,10 @@ objc2-metal = { workspace = true, features = [
 [dev-dependencies]
 collections.workspace = true
 db = { workspace = true, features = ["test-support"] }
+editor.workspace = true
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+picker.workspace = true
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 smol.workspace = true

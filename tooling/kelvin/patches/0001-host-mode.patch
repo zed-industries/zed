@@ -71,10 +71,10 @@ index 8be1295..7e7a9f5 100644
 +pub use kelvin_plugins::{board_inputs, publish_package, rebuilt_inputs, this_program_is_kelvin};
 diff --git a/crates/cli/src/host.rs b/crates/cli/src/host.rs
 new file mode 100644
-index 0000000..21f37f7
+index 0000000..fed0f88
 --- /dev/null
 +++ b/crates/cli/src/host.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,194 @@
 +//! The calls that `kelvin mcp --full-tools --host` adds for an application in which a person edits the design.
 +
 +use serde_json::{Value, json};
@@ -109,6 +109,7 @@ index 0000000..21f37f7
 +            recovery_state,
 +        ),
 +        Tool { input_schema: crate::host_scene::schema(), ..tool("scene", "Scene", crate::host_scene::DESCRIPTION, Hints { read_only: true, ..Hints::unspecified() }, crate::host_scene::scene) },
++        Tool { input_schema: crate::host_scene::preview_schema(), ..tool("preview", "Preview", crate::host_scene::PREVIEW_DESCRIPTION, Hints { read_only: true, ..Hints::unspecified() }, crate::host_scene::preview) },
 +        tool("recovery_load", "Load recovered work", "Loads the unsaved work that an earlier session left. Writes nothing.", Hints::unspecified(), recovery_load),
 +        tool("recovery_discard", "Discard recovered work", "Drops the unsaved work that an earlier session left and keeps the files on disk.", Hints::unspecified(), recovery_discard),
 +    ]);
@@ -270,15 +271,16 @@ index 0000000..21f37f7
 +}
 diff --git a/crates/cli/src/host_scene.rs b/crates/cli/src/host_scene.rs
 new file mode 100644
-index 0000000..8a998ba
+index 0000000..cb4baf0
 --- /dev/null
 +++ b/crates/cli/src/host_scene.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,280 @@
 +//! The shapes of a board or a schematic sheet, for a host that draws them itself.
 +
 +use std::collections::HashSet;
 +
-+use kelvin_engine::core::Engine;
++use kelvin_ax::attach::tool_name;
++use kelvin_engine::core::{COMMANDS, Call, Design, DocId, Engine};
 +use kelvin_engine::geom::V2;
 +use kelvin_engine::kiid::Kiid;
 +use kelvin_engine::pcb::board::Board;
@@ -325,6 +327,57 @@ index 0000000..8a998ba
 +    }?;
 +    scene["revision"] = json!(engine.revision());
 +    output(scene)
++}
++
++pub const PREVIEW_DESCRIPTION: &str = "Returns the scene of the items that an editing command would add or change, and leaves the design, its revision and its undo history as they are. `command` is the name of an editing tool, and `args` are its arguments.";
++
++pub fn preview_schema() -> Value {
++    json!({
++        "type": "object",
++        "properties": {
++            "command": { "type": "string" },
++            "args": { "type": "object" },
++        },
++        "required": ["command", "args"],
++        "additionalProperties": false,
++    })
++}
++
++pub fn preview(session: &mut Session, _: &str, mut args: Value) -> Result<ToolOutput, String> {
++    let name = args["command"].as_str().unwrap_or_default();
++    let command = COMMANDS.iter().find(|def| tool_name(def.name) == name).ok_or_else(|| format!("argument `command`: {name:?} is not an editing tool"))?;
++    let mut batch = json!({ "calls": [Call { command: command.name.to_owned(), args: args["args"].take() }], "preview": true });
++    session.admit("edit", &mut batch)?;
++    let calls: Vec<Call> = serde_json::from_value(batch["calls"].take()).map_err(|error| error.to_string())?;
++    let engine = engine(session)?;
++    let mut draft = engine.begin_draft().map_err(|busy| busy.to_string())?;
++    let drawn = match engine.extend_draft(&mut draft, &calls) {
++        Ok(applied) => {
++            let changed = || applied.diff.added.iter().chain(&applied.diff.modified);
++            let ids: HashSet<Kiid> = changed().filter_map(|item| Kiid::parse(&item.id)).collect();
++            match changed().next().map(|item| page_of(engine.design(), &item.document)) {
++                Some(Ok(Some(page))) => sheet(engine, Some(&page), Some(&ids)),
++                Some(Ok(None)) => board(engine, Some(&ids)),
++                Some(Err(error)) => Err(error),
++                None => Err("the command would change nothing".to_owned()),
++            }
++        }
++        Err(error) => Err(error.error.to_string()),
++    };
++    engine.abort_draft(draft);
++    output(drawn?)
++}
++
++/// The page of a schematic document, or nothing for the board.
++fn page_of(design: &Design, document: &str) -> Result<Option<String>, String> {
++    match design.document(document).map_err(|error| error.to_string())? {
++        DocId::Board => Ok(None),
++        DocId::Screen(screen) => {
++            let path = design.schematic.iter().flat_map(|schematic| &schematic.hierarchy).find(|path| path.screen == screen);
++            path.map(|path| Some(path.page_number.clone())).ok_or_else(|| format!("no sheet shows {document}"))
++        }
++        _ => Err(format!("{document} is neither a sheet nor the board")),
++    }
 +}
 +
 +fn board(engine: &Engine, ids: Option<&HashSet<Kiid>>) -> Result<Value, String> {
@@ -481,6 +534,23 @@ index 0000000..8a998ba
 +        let shape = one["items"][0]["shapes"].as_array().unwrap().iter().find(|shape| shape[2] == "line" && shape[7] == 200_000).unwrap();
 +        assert_eq!(shape.as_array().unwrap()[3..7], [json!(0), json!(1_000_000), json!(1_000_000), json!(1_000_000)]);
 +        assert_eq!(one["layers"][shape[0].as_u64().unwrap() as usize]["board_layer"], "F.Cu");
++        drop(session);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn a_preview_draws_the_new_item_and_leaves_the_design_alone() {
++        let dir = crate::replay::scratch("host-preview");
++        let engine = Engine::open(&crate::replay::empty_board(&dir)).unwrap();
++        let mut session = Session::new(Some(engine));
++        let track = |width: i32| json!({ "command": "board_add_track", "args": { "start": [0, 0], "end": [1_000_000, 0], "width": width, "layer": "F.Cu" } });
++        let drawn: Value = serde_json::from_str(&preview(&mut session, "preview", track(200_000)).unwrap().text).unwrap();
++        assert_eq!(drawn["items"].as_array().unwrap().len(), 1);
++        assert!(preview(&mut session, "preview", json!({ "command": "board_add_track", "args": {} })).is_err());
++        assert!(preview(&mut session, "preview", json!({ "command": "save", "args": {} })).is_err());
++        let engine = session.engine.as_ref().unwrap();
++        assert!(engine.design().board.as_ref().unwrap().1.tracks.is_empty() && !engine.drafting());
++        assert_eq!((engine.undo_depth(), engine.revision(), session.has_unsaved()), (0, 0, false));
 +        drop(session);
 +        std::fs::remove_dir_all(dir).unwrap();
 +    }

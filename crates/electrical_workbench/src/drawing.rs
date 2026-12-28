@@ -570,6 +570,15 @@ impl Drawing {
                 .any(|triangle| is_in_triangle(position, triangle))
     }
 
+    #[cfg(test)]
+    pub fn sheet_item_count(&self) -> usize {
+        self.sheet_items.len()
+    }
+
+    pub fn has_sheet_item(&self, id: &SharedString) -> bool {
+        self.sheet_items.iter().any(|item| item.id == *id)
+    }
+
     /// The items of a sheet that a click hits, with the best match first: the
     /// closest, and among equals the smallest.
     pub fn sheet_items_at(&self, position: [f32; 2], reach: f32) -> Vec<SharedString> {

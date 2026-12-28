@@ -103,17 +103,17 @@ pub(super) struct Drag {
     follows_mouse: bool,
 }
 
-fn snapped(offset: [f32; 2], grid: f32) -> [f32; 2] {
+pub(super) fn snapped(offset: [f32; 2], grid: f32) -> [f32; 2] {
     offset.map(|side| (side / grid).round() * grid)
 }
 
-fn nanometres(position: [f32; 2]) -> [i64; 2] {
+pub(super) fn nanometres(position: [f32; 2]) -> [i64; 2] {
     // Millimetres in single precision end in digits that nobody chose.
     position.map(|side| (f64::from(side) * 10_000.).round() as i64 * 100)
 }
 
 impl DesignCanvas {
-    fn grid(&self, cx: &App) -> f32 {
+    pub(super) fn grid(&self, cx: &App) -> f32 {
         if self.is_board(cx) {
             self.board_grid
         } else {
@@ -146,6 +146,10 @@ impl DesignCanvas {
     }
 
     fn edit_selection(&mut self, edit: Edit, cx: &mut Context<Self>) {
+        if self.tool.is_some() {
+            self.turn_tool(edit, cx);
+            return;
+        }
         if self.selection.is_empty() || self.drag.is_some() {
             return;
         }
@@ -194,7 +198,8 @@ impl DesignCanvas {
     }
 
     pub(super) fn edit_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
-        let needs = self.selection.is_empty().then_some("Select an item first");
+        let has_target = !self.selection.is_empty() || self.tool.is_some();
+        let needs = (!has_target).then_some("Select an item first");
         let mut buttons = vec![
             ToolButton::new("move", IconName::Crosshair, "Move", Move),
             ToolButton::new(
@@ -265,7 +270,7 @@ impl DesignCanvas {
         tools
     }
 
-    fn position_of(&self, point: Point<Pixels>) -> Option<[f32; 2]> {
+    pub(super) fn position_of(&self, point: Point<Pixels>) -> Option<[f32; 2]> {
         let bounds = self.canvas_bounds;
         Some(
             self.viewport?
@@ -288,6 +293,9 @@ impl DesignCanvas {
 
     pub(super) fn handle_press(&mut self, event: &gpui::MouseDownEvent, cx: &mut Context<Self>) {
         self.has_dragged = false;
+        if self.tool.is_some() {
+            return;
+        }
         if self.drag.as_ref().is_some_and(|drag| drag.follows_mouse) {
             self.finish_drag(cx);
             return;
@@ -303,6 +311,10 @@ impl DesignCanvas {
         cx: &mut Context<Self>,
     ) -> bool {
         self.pointer = Some(event.position);
+        if self.tool.is_some() {
+            self.move_tool(cx);
+            return false;
+        }
         let is_pressed = event.pressed_button == Some(MouseButton::Left);
         if self.drag.is_none() {
             let Some(press) = self.press.filter(|_| is_pressed) else {
@@ -395,7 +407,9 @@ impl DesignCanvas {
     }
 
     pub(super) fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag.is_some() {
+        if self.tool.is_some() {
+            self.cancel_tool(cx);
+        } else if self.drag.is_some() {
             self.has_dragged = true;
             self.cancel_drag(cx);
         } else {

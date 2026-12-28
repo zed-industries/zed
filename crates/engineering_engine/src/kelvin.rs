@@ -9,15 +9,27 @@ use util::command::new_command;
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
-    Recovery, SaveMode, SaveOutcome, mcp,
+    Problem, ProblemItem, Recovery, SaveMode, SaveOutcome, mcp,
 };
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_KELVIN";
+/// Names the folder of KiCad's settings, which has one folder per version.
+const SETTINGS_VARIABLE: &str = "KICAD_CONFIG_HOME";
+const SETTINGS_VERSION: &str = "10.0";
+const BOARD_UNITS_PER_MM: f64 = 1_000_000.;
+const SHEET_UNITS_PER_MM: f64 = 10_000.;
 
 /// Kelvin edits KiCad schematics and boards. See `tooling/kelvin` for the
 /// pinned version and the patches that `--host` needs.
 pub struct Kelvin {
     executable: PathBuf,
+    settings: Option<Settings>,
+}
+
+/// Where KiCad keeps its settings, and where Kelvin gets its own copy.
+struct Settings {
+    kicad: PathBuf,
+    copy: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +96,67 @@ struct NewProject {
 struct SummarySheet {
     document: String,
     page: String,
+    path: String,
+}
+
+/// The reply to `erc_markers` and `drc_markers`.
+#[derive(Deserialize)]
+struct Markers {
+    pages: Vec<MarkerPage>,
+}
+
+#[derive(Deserialize)]
+struct MarkerPage {
+    markers: Vec<Marker>,
+}
+
+#[derive(Deserialize)]
+struct Marker {
+    /// The check, the position in file units, the items, and on a schematic
+    /// the paths of the sheets, all separated by bars.
+    key: String,
+    severity: String,
+    text: String,
+    items: Vec<MarkerItem>,
+}
+
+#[derive(Deserialize)]
+struct MarkerItem {
+    id: String,
+    text: String,
+}
+
+/// The place of the sheet's path in the key of a schematic marker.
+const MARKER_SHEET: usize = 5;
+
+impl Marker {
+    fn into_problem(self, units_per_mm: f64, document: Option<SharedString>) -> Problem {
+        let mut position = self
+            .key
+            .split('|')
+            .skip(1)
+            .map(|part| part.parse::<f64>().ok());
+        let mut side = || Some((position.next()?? / units_per_mm) as f32);
+        let position = side().zip(side()).map(|(x, y)| [x, y]);
+        let text = match self.text.split_once(": ") {
+            Some((severity, text)) if severity.eq_ignore_ascii_case(&self.severity) => text,
+            _ => &self.text,
+        };
+        Problem {
+            is_error: self.severity == "error",
+            text: SharedString::new(text),
+            items: self
+                .items
+                .into_iter()
+                .map(|item| ProblemItem {
+                    id: item.id.into(),
+                    text: item.text.into(),
+                })
+                .collect(),
+            document,
+            position,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -96,15 +169,30 @@ struct SummaryDocument {
 
 impl Kelvin {
     pub fn new(executable: PathBuf) -> Self {
-        Self { executable }
+        Self {
+            executable,
+            settings: None,
+        }
     }
 
     /// Uses the executable named by `ZEE_KELVIN`, or else the installed one.
     pub fn locate() -> Self {
-        Self::new(match std::env::var_os(EXECUTABLE_VARIABLE) {
+        let engines = paths::data_dir().join("engines");
+        let kelvin = Self::new(match std::env::var_os(EXECUTABLE_VARIABLE) {
             Some(executable) => executable.into(),
-            None => paths::data_dir().join("engines").join("kelvin"),
-        })
+            None => engines.join("kelvin"),
+        });
+        // Tests must not depend on the libraries that a person has installed.
+        if cfg!(any(test, feature = "test-support")) {
+            return kelvin;
+        }
+        Self {
+            settings: Some(Settings {
+                kicad: paths::home_dir().join("Library/Preferences/kicad"),
+                copy: engines.join("kelvin-settings"),
+            }),
+            ..kelvin
+        }
     }
 
     /// The file to open for a design: the project that a schematic or board
@@ -163,6 +251,11 @@ impl Kelvin {
         let mut command = new_command(&self.executable);
         command.args(["mcp", "--full-tools", "--host"]);
         command.args(arguments);
+        if let Some(settings) = &self.settings
+            && settings.refresh()?
+        {
+            command.env(SETTINGS_VARIABLE, &settings.copy);
+        }
         Connection::spawn(command, executor)
     }
 
@@ -350,6 +443,86 @@ impl EngineAdapter for Kelvin {
         }
         .boxed()
     }
+
+    fn preview<'a>(
+        &'a self,
+        connection: &'a Connection,
+        command: &'a str,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        async move {
+            let arguments = json!({ "command": command, "args": arguments });
+            let scene = self.run_raw(connection, "preview", arguments).await?;
+            Ok(scene.into_bytes())
+        }
+        .boxed()
+    }
+
+    fn can_check(&self) -> bool {
+        true
+    }
+
+    fn check<'a>(
+        &'a self,
+        connection: &'a Connection,
+        document: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Problem>>> {
+        async move {
+            let summary = self.run(connection, "summary", json!({})).await?;
+            let summary: Summary = serde_json::from_value(summary)?;
+            let is_board = document.ends_with(".kicad_pcb");
+            let (command, arguments, units_per_mm) = if is_board {
+                let has_schematic = !summary.sheets.is_empty();
+                let arguments = json!({ "parity": has_schematic });
+                ("drc_markers", arguments, BOARD_UNITS_PER_MM)
+            } else {
+                ("erc_markers", json!({}), SHEET_UNITS_PER_MM)
+            };
+            let markers = self.run_raw(connection, command, arguments).await?;
+            let markers: Markers = serde_json::from_str(&markers)?;
+            let markers = markers.pages.into_iter().flat_map(|page| page.markers);
+            Ok(markers
+                .map(|marker| {
+                    let sheet = marker.key.split('|').nth(MARKER_SHEET);
+                    let document = if is_board {
+                        Some(SharedString::new(document))
+                    } else {
+                        summary
+                            .sheets
+                            .iter()
+                            .find(|known| Some(known.path.as_str()) == sheet)
+                            .map(|known| known.document.clone().into())
+                    };
+                    marker.into_problem(units_per_mm, document)
+                })
+                .collect())
+        }
+        .boxed()
+    }
+}
+
+impl Settings {
+    /// Copies the library tables and the folders that they name from KiCad.
+    /// Returns whether there are any. Kelvin rewrites the tables it reads, so
+    /// it must not get the originals.
+    fn refresh(&self) -> Result<bool> {
+        let (from, to) = (
+            self.kicad.join(SETTINGS_VERSION),
+            self.copy.join(SETTINGS_VERSION),
+        );
+        let mut has_tables = false;
+        for name in ["sym-lib-table", "fp-lib-table", "kicad_common.json"] {
+            let file = from.join(name);
+            if !file.is_file() {
+                continue;
+            }
+            has_tables |= name.ends_with("-table");
+            std::fs::create_dir_all(&to)?;
+            std::fs::copy(&file, to.join(name))
+                .with_context(|| format!("could not copy {}", file.display()))?;
+        }
+        Ok(has_tables)
+    }
 }
 
 /// Kelvin explains a refused save to an agent at length. The quoted parts
@@ -371,6 +544,48 @@ fn unfinished_checks(refusal: &str) -> Vec<SharedString> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_kelvin_gets_a_copy_of_the_library_tables() {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            kicad: folder.path().join("kicad"),
+            copy: folder.path().join("copy"),
+        };
+        assert!(!settings.refresh().unwrap());
+        assert!(!settings.copy.exists());
+        let table = |root: &Path| root.join(SETTINGS_VERSION).join("sym-lib-table");
+        std::fs::create_dir_all(settings.kicad.join(SETTINGS_VERSION)).unwrap();
+        for content in ["first", "second"] {
+            std::fs::write(table(&settings.kicad), content).unwrap();
+            assert!(settings.refresh().unwrap());
+            assert_eq!(
+                std::fs::read_to_string(table(&settings.copy)).unwrap(),
+                content
+            );
+        }
+    }
+
+    #[test]
+    fn test_markers_become_problems() {
+        let marker = |key: &str, text: &str| Marker {
+            key: key.into(),
+            severity: "error".into(),
+            text: text.into(),
+            items: Vec::new(),
+        };
+        let problem = marker(
+            "pin_not_connected|762000|-381000|a|b|/c|/c|",
+            "Error: Loose",
+        )
+        .into_problem(SHEET_UNITS_PER_MM, None);
+        assert_eq!(problem.position, Some([76.2, -38.1]));
+        assert_eq!(problem.text, "Loose");
+        assert!(problem.is_error);
+        let problem = marker("other", "Net a: b").into_problem(BOARD_UNITS_PER_MM, None);
+        assert_eq!(problem.position, None);
+        assert_eq!(problem.text, "Net a: b");
+    }
 
     #[test]
     fn test_designs_of_one_folder_share_their_project() {

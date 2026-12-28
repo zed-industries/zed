@@ -51,6 +51,12 @@ impl Viewport {
         ]
     }
 
+    /// Moves to a point, and closer to it if the scale is less than this.
+    pub fn show(&mut self, point: [f32; 2], least_scale: f32) {
+        self.center = point;
+        self.scale = self.scale.max(least_scale);
+    }
+
     pub fn pan(&mut self, by: Point<Pixels>) {
         self.center[0] -= by.x.as_f32() / self.scale;
         self.center[1] -= by.y.as_f32() / self.scale;

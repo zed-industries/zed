@@ -80,6 +80,21 @@ pub trait EngineAdapter: Send + Sync + 'static {
         async move { bail!("{name} has no previews") }.boxed()
     }
 
+    /// Whether the engine can look for mistakes in a design.
+    fn can_check(&self) -> bool {
+        false
+    }
+
+    /// Looks for mistakes in a file of the design and in what belongs to it.
+    fn check<'a>(
+        &'a self,
+        _connection: &'a Connection,
+        _document: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Problem>>> {
+        let name = self.name();
+        async move { bail!("{name} cannot check designs") }.boxed()
+    }
+
     /// The scene after each step of the history, from an empty design to all
     /// steps. The design stays as it is.
     fn history_scenes<'a>(
@@ -136,6 +151,24 @@ pub enum SaveMode {
 pub struct SaveOutcome {
     /// What a checked save would have refused, in short.
     pub unfinished: Vec<SharedString>,
+}
+
+/// A mistake that an engine found in a design.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub is_error: bool,
+    pub text: SharedString,
+    pub items: Vec<ProblemItem>,
+    /// The file with the problem, as the design names it.
+    pub document: Option<SharedString>,
+    /// In millimetres.
+    pub position: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProblemItem {
+    pub id: SharedString,
+    pub text: SharedString,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

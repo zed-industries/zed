@@ -1692,6 +1692,13 @@
     "context": "DesignView && not_editing",
     "use_key_equivalents": true,
     "bindings": {
+      "a": "electrical_workbench::PlacePart",
+      "p": "electrical_workbench::PlacePower",
+      "w": "electrical_workbench::DrawWire",
+      "l": "electrical_workbench::PlaceLabel",
+      "q": "electrical_workbench::PlaceNoConnect",
+      "f8": "electrical_workbench::UpdateFromSchematic",
+      "enter": "menu::Confirm",
       "backspace": "electrical_workbench::Delete",
       "delete": "electrical_workbench::Delete",
       "f": "electrical_workbench::FlipSide",

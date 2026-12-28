@@ -11,7 +11,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-    CommandDefinition, Connection, DesignState, EngineAdapter, Recovery, SaveMode, SaveOutcome,
+    CommandDefinition, Connection, DesignState, EngineAdapter, Problem, Recovery, SaveMode,
+    SaveOutcome,
 };
 
 /// One engine process with one open project. Every view of the project, and
@@ -270,6 +271,20 @@ impl EngineSession {
             },
             cx,
         )
+    }
+
+    pub fn can_check(&self) -> bool {
+        self.adapter.can_check()
+    }
+
+    /// Looks for mistakes in a file of the design.
+    pub fn check(
+        &self,
+        document: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Problem>>> {
+        let (adapter, connection) = (self.adapter.clone(), self.connection());
+        cx.background_spawn(async move { adapter.check(&*connection?, &document).await })
     }
 
     /// Reads what a canvas draws after each step of the history.

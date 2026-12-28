@@ -44,11 +44,13 @@ The first command includes tests that run the real Kelvin and the real SolidCraf
 
 Electrical CAD runs [Kelvin](https://github.com/hridaya423/kelvin) as a separate process. `tooling/kelvin/build` checks out a pinned release in `~/Library/Caches/zee-tooling`, applies the patches in `tooling/kelvin/patches`, and builds it there. It does nothing when the result is current. To use another build, set `ZEE_KELVIN` to its path.
 
-The patch adds `kelvin mcp --full-tools --host`, which gives Zee what a person needs and an agent must not have: saving unfinished work, recovery copies, and the shapes to draw. To change it, edit the checkout, then write the patch again from there:
+The patch adds `kelvin mcp --full-tools --host`, which gives Zee what a person needs and an agent must not have: saving unfinished work, recovery copies, the shapes to draw, and the shapes of an item before it is placed. To change it, edit the checkout, then write the patch again from there:
 
 ```sh
 git add --all && git diff --cached --binary > /path/to/zee/tooling/kelvin/patches/0001-host-mode.patch
 ```
+
+Kelvin rewrites the KiCad library tables that it reads. Zee therefore copies the tables of KiCad 10 to `engines/kelvin-settings` in its data folder whenever Kelvin starts, and points Kelvin there with `KICAD_CONFIG_HOME`. KiCad's own settings are never changed.
 
 Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checkout with and without the patch.
 

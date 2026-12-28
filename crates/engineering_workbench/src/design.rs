@@ -220,6 +220,14 @@ impl Design {
         cx.notify();
     }
 
+    pub fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            is_error: false,
+        });
+        cx.notify();
+    }
+
     /// Runs a command that changes the design. Shows why it was refused, and
     /// then resolves with nothing.
     pub fn change(

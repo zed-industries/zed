@@ -1,7 +1,7 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Recovery};
+use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Problem, Recovery};
 use gpui::{
     AnyElement, App, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
     Subscription, Task, actions,
@@ -11,13 +11,14 @@ use project::{Project, ProjectEntryId, ProjectPath};
 use serde_json::Value;
 use ui::{CommonAnimationExt as _, Tooltip, prelude::*};
 use workspace::{
-    Item, ItemNavHistory,
+    Item, ItemNavHistory, OpenOptions, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions},
 };
 
 use crate::{Design, DesignEvent, Discipline, Tool, ToolButton};
 
 const PANEL_WIDTH: Pixels = px(260.);
+const PROBLEMS_HEIGHT: Pixels = px(180.);
 const PLAYBACK_STEP: Duration = Duration::from_millis(500);
 
 actions!(
@@ -35,6 +36,8 @@ actions!(
         ZoomToFit,
         /// Shows or hides the properties of the design.
         TogglePanel,
+        /// Looks for mistakes in the design and lists them.
+        CheckDesign,
         /// Shows how the design was built, step by step, or stops showing it.
         TogglePlayback,
         /// Rolls the history of the design back by one step.
@@ -87,6 +90,9 @@ pub trait WorkbenchCanvas: Render + Sized {
     fn is_step_selected(&self, _step: &HistoryStep) -> bool {
         false
     }
+
+    /// Shows where a problem is, which can be before the first scene.
+    fn show_problem(&mut self, _problem: &Problem, _cx: &mut Context<Self>) {}
 }
 
 /// Shown in place of a canvas that cannot draw.
@@ -115,6 +121,7 @@ pub struct WorkbenchView<C: WorkbenchCanvas> {
     scene_version: Option<u64>,
     is_loading_scene: bool,
     playback: Option<Playback>,
+    check: Option<Check>,
     _load_scene: Task<()>,
     _subscriptions: [Subscription; 3],
 }
@@ -123,6 +130,35 @@ struct Playback {
     /// The steps that the canvas shows, once it shows any.
     position: Option<usize>,
     _play: Task<()>,
+}
+
+/// What the engine found when it last looked for mistakes.
+struct Check {
+    problems: Option<Vec<Problem>>,
+    /// The version of the design that was checked.
+    version: u64,
+    _run: Task<()>,
+}
+
+impl Check {
+    fn summary(&self) -> String {
+        let Some(problems) = &self.problems else {
+            return "Checking…".into();
+        };
+        let errors = problems.iter().filter(|problem| problem.is_error).count();
+        let count = |count: usize, name: &str| match count {
+            1 => format!("1 {name}"),
+            count => format!("{count} {name}s"),
+        };
+        match (errors, problems.len() - errors) {
+            (0, 0) => "No problems found".into(),
+            (errors, 0) => count(errors, "error"),
+            (0, warnings) => count(warnings, "warning"),
+            (errors, warnings) => {
+                format!("{}, {}", count(errors, "error"), count(warnings, "warning"))
+            }
+        }
+    }
 }
 
 /// Tells the workspace which file a design is and that all files of a project
@@ -185,6 +221,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             scene_version: None,
             is_loading_scene: false,
             playback: None,
+            check: None,
             _load_scene: Task::ready(()),
             _subscriptions: subscriptions,
         }
@@ -255,6 +292,104 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             }) {
                 log::debug!("the design closed before it was drawn: {error}");
             }
+        });
+    }
+
+    fn check_design(&mut self, _: &CheckDesign, _: &mut Window, cx: &mut Context<Self>) {
+        let design = self.design.read(cx);
+        let (Some(session), Some(document)) = (design.session().cloned(), design.document(cx))
+        else {
+            return;
+        };
+        let document = document.path.clone();
+        if !session.read(cx).can_check() {
+            return;
+        }
+        let version = session.read(cx).design_version();
+        let found = session.update(cx, |session, cx| session.check(document, cx));
+        let run = cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let shown = this.update(cx, |this, cx| {
+                match found {
+                    Ok(problems) => {
+                        if let Some(check) = &mut this.check {
+                            check.problems = Some(problems);
+                        }
+                    }
+                    Err(error) => {
+                        this.check = None;
+                        this.design
+                            .update(cx, |design, cx| design.show_error(&error, cx));
+                    }
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed while it was checked: {error}");
+            }
+        });
+        self.check = Some(Check {
+            problems: None,
+            version,
+            _run: run,
+        });
+        cx.notify();
+    }
+
+    /// Shows where a problem is, in this file or in another one.
+    fn show_problem(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let problem = self
+            .check
+            .as_ref()
+            .and_then(|check| check.problems.as_ref()?.get(index))
+            .cloned();
+        let Some(problem) = problem else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
+        let design = self.design.read(cx);
+        let is_here = match (&problem.document, design.document(cx)) {
+            (Some(document), Some(shown)) => *document == shown.path,
+            _ => true,
+        };
+        if is_here {
+            self.canvas
+                .update(cx, |canvas, cx| canvas.show_problem(&problem, cx));
+            return;
+        }
+        let folder = design
+            .session()
+            .and_then(|session| session.read(cx).project().parent().map(PathBuf::from));
+        let (Some(folder), Some(document), Some(workspace)) =
+            (folder, &problem.document, Workspace::for_window(window, cx))
+        else {
+            return;
+        };
+        let path = folder.join(document.as_ref());
+        let this = cx.weak_entity();
+        // The workspace can ask this view about its file while it opens another.
+        window.defer(cx, move |window, cx| {
+            let opened = workspace.update(cx, |workspace, cx| {
+                workspace.open_abs_path(path, OpenOptions::default(), window, cx)
+            });
+            cx.spawn(async move |cx| match opened.await {
+                Ok(item) => cx.update(|cx| {
+                    if let Some(view) = item.downcast::<Self>() {
+                        let canvas = view.read(cx).canvas.clone();
+                        canvas.update(cx, |canvas, cx| canvas.show_problem(&problem, cx));
+                    }
+                }),
+                Err(error) => {
+                    let shown = this.update(cx, |this, cx| {
+                        this.design
+                            .update(cx, |design, cx| design.show_error(&error, cx))
+                    });
+                    if let Err(closed) = shown {
+                        log::debug!("the design closed before another opened: {closed}");
+                    }
+                }
+            })
+            .detach();
         });
     }
 
@@ -334,7 +469,17 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         let redo = ToolButton::new("redo", IconName::Redo, "Redo", Redo)
             .unavailable((!design.can_redo(cx)).then_some("Nothing to redo"));
         let mut tools = vec![Tool::Button(undo), Tool::Button(redo), Tool::Separator];
+        let can_check = design
+            .session()
+            .is_some_and(|session| session.read(cx).can_check());
         tools.extend(self.canvas.update(cx, |canvas, cx| canvas.tools(cx)));
+        if can_check {
+            let check = ToolButton::new("check", IconName::ListTodo, "Check Design", CheckDesign);
+            tools.extend([
+                Tool::Separator,
+                Tool::Button(check.active(self.check.is_some())),
+            ]);
+        }
         h_flex()
             .flex_none()
             .w_full()
@@ -448,6 +593,98 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             );
         }
         notices
+    }
+
+    fn render_problems(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<C>> {
+        let check = self.check.as_ref()?;
+        let design = self.design.read(cx);
+        let version = design.session()?.read(cx).design_version();
+        let shown = design.document(cx).map(|document| document.path.clone());
+        let is_outdated = check.problems.is_some() && check.version != version;
+        let problems = check.problems.iter().flatten().enumerate();
+        let rows = problems.map(|(index, problem)| {
+            let (icon, color) = if problem.is_error {
+                (IconName::XCircle, Color::Error)
+            } else {
+                (IconName::Warning, Color::Warning)
+            };
+            let mut detail: Vec<_> = problem.items.iter().map(|item| item.text.clone()).collect();
+            if problem.document.is_some() && problem.document != shown {
+                detail.extend(problem.document.clone());
+            }
+            h_flex()
+                .id(("problem", index))
+                .debug_selector(|| format!("problem-{index}"))
+                .w_full()
+                .px_2()
+                .py_0p5()
+                .gap_2()
+                .hover(|row| row.bg(cx.theme().colors().element_hover))
+                .child(Icon::new(icon).size(IconSize::Small).color(color))
+                .child(Label::new(problem.text.clone()).size(LabelSize::Small))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new(detail.join(" · "))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.show_problem(index, window, cx)),
+                )
+        });
+        Some(
+            v_flex()
+                .flex_none()
+                .w_full()
+                .max_h(PROBLEMS_HEIGHT)
+                .border_t_1()
+                .border_color(cx.theme().colors().border)
+                .bg(cx.theme().colors().panel_background)
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .child(Label::new(check.summary()).size(LabelSize::Small))
+                        .when(is_outdated, |header| {
+                            header.child(
+                                Label::new("before the last change")
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            Button::new("check-again", "Check Again")
+                                .label_size(LabelSize::Small)
+                                .disabled(check.problems.is_none())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.check_design(&CheckDesign, window, cx)
+                                })),
+                        )
+                        .child(
+                            IconButton::new("close-check", IconName::Close)
+                                .icon_size(IconSize::Small)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .id("problems")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .children(rows),
+                ),
+        )
     }
 
     /// The steps that built the design, for engines that keep them.
@@ -696,6 +933,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                     )
                     .children(panel),
             )
+            .children(self.render_problems(cx))
             .children(self.render_history(cx))
             .into_any_element()
     }
@@ -826,6 +1064,7 @@ impl<C: WorkbenchCanvas> Render for WorkbenchView<C> {
             }))
             .on_action(cx.listener(Self::toggle_panel))
             .on_action(cx.listener(Self::toggle_playback))
+            .on_action(cx.listener(Self::check_design))
             .on_action(cx.listener(|this, _: &StepHistoryBack, _, cx| this.step_history(-1, cx)))
             .on_action(cx.listener(|this, _: &StepHistoryForward, _, cx| this.step_history(1, cx)))
             .bg(cx.theme().colors().editor_background)

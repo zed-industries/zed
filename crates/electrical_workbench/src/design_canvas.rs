@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::Result;
-use engineering_engine::{DesignDocument, EngineSession, kelvin::Kelvin};
+use engineering_engine::{DesignDocument, EngineSession, Problem, kelvin::Kelvin};
 use engineering_workbench::{
     Design, DesignEvent, Discipline, MenuChoice, Tool, ToolButton, WorkbenchCanvas, ZoomIn,
     ZoomOut, ZoomToFit, canvas_error,
@@ -25,13 +25,15 @@ use crate::canvas_renderer::{DrawingRenderer, Frame};
 use engineering_workbench::native_canvas::NativeCanvas;
 
 use crate::{
-    drawing::{Drawing, Layer},
+    drawing::{Drawing, Extent, Layer},
     inspector::{Inspector, InspectorEvent, ItemProperties},
     viewport::{Viewport, middle},
 };
 
+mod authoring;
 mod editing;
 
+use authoring::{ActiveTool, OpenSearch};
 use editing::Drag;
 
 const ZOOM_STEP: f32 = 1.25;
@@ -41,6 +43,17 @@ const WHEEL_LINE: Pixels = px(20.);
 /// How far from an item a click still hits it, in points, as in KiCad.
 const CLICK_REACH: f32 = 5.;
 const NANOMETRES: f32 = 1_000_000.;
+
+/// What an empty board shows, in millimetres: the size of its A4 page.
+const EMPTY_EXTENT: Extent = Extent {
+    min: [0., 0.],
+    max: [297., 210.],
+};
+/// The least zoom at which a problem is shown, in pixels per millimetre.
+const PROBLEM_SCALE_ON_SHEET: f32 = 8.;
+const PROBLEM_SCALE_ON_BOARD: f32 = 30.;
+/// How far from the place of a problem its item can be, in millimetres.
+const PROBLEM_REACH: f32 = 0.1;
 
 /// The layers in the order of KiCad's panel, after the copper.
 const LAYER_ORDER: [&str; 18] = [
@@ -81,6 +94,12 @@ pub struct DesignCanvas {
     /// Shows the selected item, when there is only one.
     inspector: Option<Result<Entity<Inspector>, SharedString>>,
     drag: Option<Drag>,
+    tool: Option<ActiveTool>,
+    search: Option<OpenSearch>,
+    /// Whether the next fitted view shows everything, not only the board.
+    fits_content: bool,
+    /// The place to show once there is a viewport.
+    problem_place: Option<[f32; 2]>,
     press: Option<Point<Pixels>>,
     pointer: Option<Point<Pixels>>,
     /// Whether the last press ended a drag, and so is not a click.
@@ -159,6 +178,10 @@ impl DesignCanvas {
 
     fn handle_click(&mut self, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
+        if self.tool.is_some() {
+            self.click_tool(event.position(), cx);
+            return;
+        }
         if self.has_dragged || self.drag.is_some() {
             return;
         }
@@ -321,7 +344,7 @@ impl DesignCanvas {
             let shown = this.update(cx, |this, cx| {
                 match highlight {
                     // An undo or a deletion can take the selected items away.
-                    Ok(highlight) if highlight.content.is_none() && this.inspector.is_some() => {
+                    Ok(highlight) if highlight.content.is_none() => {
                         this.select(Vec::new(), false, cx);
                     }
                     Ok(highlight) => {
@@ -498,12 +521,19 @@ impl DesignCanvas {
         let Some(drawing) = self.drawing.clone() else {
             return;
         };
-        let Some(extent) = drawing.extent else {
+        if self.viewport.is_none() {
+            let extent = if std::mem::take(&mut self.fits_content) {
+                drawing.content
+            } else {
+                drawing.extent
+            };
+            let extent = extent.unwrap_or(EMPTY_EXTENT);
+            self.viewport = Some(Viewport::fitting(extent, bounds.size));
+        }
+        self.show_problem_place(cx);
+        let Some(viewport) = self.viewport else {
             return;
         };
-        let viewport = *self
-            .viewport
-            .get_or_insert_with(|| Viewport::fitting(extent, bounds.size));
         #[cfg(target_os = "macos")]
         {
             let frame = Frame {
@@ -517,6 +547,32 @@ impl DesignCanvas {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (viewport, window, cx);
+    }
+
+    fn show_problem_place(&mut self, cx: &App) {
+        let least_scale = if self.is_board(cx) {
+            PROBLEM_SCALE_ON_BOARD
+        } else {
+            PROBLEM_SCALE_ON_SHEET
+        };
+        if let Some(viewport) = &mut self.viewport
+            && let Some(place) = self.problem_place.take()
+        {
+            viewport.show(place, least_scale);
+        }
+    }
+
+    fn render_hint(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        Some(
+            div()
+                .absolute()
+                .top_2()
+                .left_2()
+                .px_2()
+                .py_0p5()
+                .elevation_2(cx)
+                .child(Label::new(self.hint(cx)?).size(LabelSize::Small)),
+        )
     }
 
     fn render_properties(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -604,7 +660,12 @@ impl WorkbenchCanvas for DesignCanvas {
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, |this, _, event, cx| {
-            if *event == DesignEvent::Changed {
+            if *event != DesignEvent::Changed {
+                return;
+            }
+            if this.tool.is_some() {
+                this.refresh_preview(cx);
+            } else {
                 this.load_selection(cx);
             }
         });
@@ -621,6 +682,10 @@ impl WorkbenchCanvas for DesignCanvas {
             highlight_offset: [0.; 2],
             inspector: None,
             drag: None,
+            tool: None,
+            search: None,
+            fits_content: false,
+            problem_place: None,
             press: None,
             pointer: None,
             has_dragged: false,
@@ -655,7 +720,8 @@ impl WorkbenchCanvas for DesignCanvas {
     }
 
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
-        Self::edit_actions(canvas, view, window)
+        let view = Self::edit_actions(canvas, view, window);
+        Self::authoring_actions(canvas, view, window)
             .on_action(window.listener_for(canvas, Self::zoom_in))
             .on_action(window.listener_for(canvas, Self::zoom_out))
             .on_action(window.listener_for(canvas, Self::zoom_to_fit))
@@ -663,14 +729,37 @@ impl WorkbenchCanvas for DesignCanvas {
     }
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
-        self.edit_tools(cx)
+        let mut tools = self.authoring_tools(cx);
+        tools.extend(self.edit_tools(cx));
+        tools
     }
 
     fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.render_properties(cx).into_any_element()
     }
 
+    fn show_problem(&mut self, problem: &Problem, cx: &mut Context<Self>) {
+        self.tool = None;
+        self.problem_place = problem.position;
+        self.show_problem_place(cx);
+        let mut ids: Vec<_> = problem.items.iter().map(|item| item.id.clone()).collect();
+        if !self.is_board(cx)
+            && let (Some(drawing), Some(position)) = (&self.drawing, problem.position)
+        {
+            // The items can be pins, which are drawn as a part of their symbol.
+            let here = drawing.sheet_items_at(position, PROBLEM_REACH);
+            ids.retain(|id| drawing.has_sheet_item(id));
+            if ids.is_empty() {
+                ids.extend(here.into_iter().next());
+            }
+        }
+        self.select(ids, false, cx);
+    }
+
     fn is_typing(&self, cx: &App) -> bool {
+        if self.search.is_some() {
+            return true;
+        }
         match &self.inspector {
             Some(Ok(inspector)) => inspector.read(cx).is_editing(),
             _ => false,
@@ -729,6 +818,10 @@ impl Render for DesignCanvas {
                         .size_full(),
                     ),
             )
+            .children(self.render_hint(cx))
+            .children(self.search.as_ref().map(|(search, _)| {
+                deferred(div().absolute().top_2().left_2().child(search.clone())).with_priority(1)
+            }))
             .children(self.selection_menu.as_ref().map(|(menu, position, _)| {
                 deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
             }))
@@ -750,7 +843,13 @@ mod tests {
     };
     use workspace::{Item as _, Workspace, item::SaveOptions};
 
-    use super::*;
+    use super::{
+        authoring::{
+            ChooseFootprint, PlaceLabel, PlacePart, PlacedItem, Placement, ToolKind,
+            UpdateFromSchematic,
+        },
+        *,
+    };
 
     type DesignView = WorkbenchView<DesignCanvas>;
 
@@ -777,6 +876,7 @@ mod tests {
         cx.simulate_click(button.center(), Modifiers::default());
     }
 
+    #[track_caller]
     fn wait_until(
         canvas: &Entity<DesignCanvas>,
         cx: &mut VisualTestContext,
@@ -790,12 +890,15 @@ mod tests {
             // The engine is a real process, so the test clock cannot stand in.
             std::thread::sleep(Duration::from_millis(20));
         }
+        let caller = std::panic::Location::caller();
         canvas.read_with(cx, |canvas, cx| {
             let status = canvas
                 .session(cx)
                 .map(|session| session.read(cx).status().clone());
             let error = canvas.design.read(cx).error();
-            panic!("the design stayed at {status:?}, error {error:?}");
+            let hint = canvas.hint(cx);
+            let selection = &canvas.selection;
+            panic!("the design stayed at {status:?}, error {error:?}, {hint:?}, {selection:?} at {caller}");
         });
     }
 
@@ -882,30 +985,48 @@ mod tests {
         Entity<DesignView>,
         &mut VisualTestContext,
     ) {
+        open_untrusted(&[("a.kicad_pcb", BOARD)], cx).await
+    }
+
+    /// Opens the first of the files, which are all in one project.
+    async fn open_untrusted<'a>(
+        files: &[(&str, &str)],
+        cx: &'a mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Project>,
+        Entity<DesignView>,
+        &'a mut VisualTestContext,
+    ) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
             cx.set_global(db::AppDatabase::test_new());
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
             trusted_worktrees::init(Default::default(), cx);
         });
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
-        let board = root.join("a.kicad_pcb");
-        std::fs::write(&board, BOARD).unwrap();
+        for (name, content) in files {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+        let shown = root.join(files[0].0);
         std::fs::write(root.join("a.kicad_pro"), "{}").unwrap();
 
         let file_system = fs::RealFs::new(None, cx.executor());
         let project = Project::test_with_worktree_trust(file_system, [root.as_path()], cx).await;
         let project_path = project.read_with(cx, |project, cx| {
-            project.project_path_for_absolute_path(&board, cx).unwrap()
+            project.project_path_for_absolute_path(&shown, cx).unwrap()
         });
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
         let view = workspace.update_in(cx, |workspace, window, cx| {
             let view =
-                cx.new(|cx| DesignView::new(project.clone(), board, project_path.clone(), cx));
+                cx.new(|cx| DesignView::new(project.clone(), shown, project_path.clone(), cx));
             workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
             view
         });
@@ -926,14 +1047,18 @@ mod tests {
                 });
         });
         click_retry(cx);
+        show(canvas, cx);
+    }
+
+    fn show(canvas: &Entity<DesignCanvas>, cx: &mut VisualTestContext) {
         wait_until(canvas, cx, has_opened);
         // Test windows have no graphics card, so the canvas has no place here.
         wait_until(canvas, cx, |canvas, _| canvas.drawing.is_some());
         canvas.update(cx, |canvas, _| {
             let size = gpui::size(px(500.), px(500.));
             canvas.canvas_bounds = Bounds::new(gpui::point(px(100.), px(50.)), size);
-            let extent = canvas.drawing.as_ref().unwrap().extent.unwrap();
-            canvas.viewport = Some(Viewport::fitting(extent, size));
+            let extent = canvas.drawing.as_ref().unwrap().extent;
+            canvas.viewport = Some(Viewport::fitting(extent.unwrap_or(EMPTY_EXTENT), size));
         });
     }
 
@@ -1127,5 +1252,239 @@ mod tests {
         canvas.read_with(cx, |canvas, cx| {
             assert!(!canvas.design.read(cx).is_dirty(cx))
         });
+    }
+
+    const SHEET: &str = r#"(kicad_sch
+	(version 20250114)
+	(generator "eeschema")
+	(generator_version "9.0")
+	(uuid "00000000-0000-4000-8000-00000000000a")
+	(paper "A4")
+	(lib_symbols)
+	(sheet_instances (path "/" (page "1")))
+)
+"#;
+    const EMPTY_BOARD: &str = r#"(kicad_pcb
+	(version 20241229)
+	(generator "pcbnew")
+	(generator_version "9.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (5 "F.SilkS" user) (25 "Edge.Cuts" user) (31 "F.CrtYd" user) (35 "F.Fab" user))
+	(net 0 "")
+)
+"#;
+    const SYMBOLS: &str = r#"(kicad_symbol_lib
+	(version 20241209)
+	(generator "kicad_symbol_editor")
+	(generator_version "9.0")
+	(symbol "Resistor"
+		(pin_numbers (hide yes))
+		(in_bom yes)
+		(on_board yes)
+		(property "Reference" "R" (at 2 0 90) (effects (font (size 1.27 1.27))))
+		(property "Value" "Resistor" (at 0 0 90) (effects (font (size 1.27 1.27))))
+		(property "Footprint" "" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+		(property "ki_fp_filters" "R_*" (at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes)))
+		(symbol "Resistor_0_1"
+			(rectangle (start -1.016 -2.54) (end 1.016 2.54) (stroke (width 0.254) (type default)) (fill (type none))))
+		(symbol "Resistor_1_1"
+			(pin passive line (at 0 3.81 270) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+			(pin passive line (at 0 -3.81 90) (length 1.27) (name "~" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))))
+	)
+)
+"#;
+    const SYMBOL_TABLE: &str = r#"(sym_lib_table (version 7)
+	(lib (name "zee_test") (type "KiCad") (uri "${KIPRJMOD}/parts.kicad_sym") (options "") (descr "")))"#;
+    const FOOTPRINT_TABLE: &str = r#"(fp_lib_table (version 7)
+	(lib (name "zee_test") (type "KiCad") (uri "${KIPRJMOD}/parts.pretty") (options "") (descr "")))"#;
+    const FOOTPRINT: &str = r#"(footprint "R_Small"
+	(version 20241229)
+	(generator "pcbnew")
+	(layer "F.Cu")
+	(property "Reference" "REF**" (at 0 -2 0) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+	(property "Value" "R_Small" (at 0 2 0) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+	(attr smd)
+	(pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu"))
+	(pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
+)
+"#;
+
+    fn move_to(canvas: &Entity<DesignCanvas>, cx: &mut VisualTestContext, to: [f32; 2]) {
+        let event = MouseMoveEvent {
+            position: on_screen(canvas, cx, to),
+            pressed_button: None,
+            modifiers: Modifiers::default(),
+        };
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.handle_mouse_move(&event, window, cx)
+        });
+    }
+
+    fn click(canvas: &Entity<DesignCanvas>, cx: &mut VisualTestContext, at: [f32; 2]) {
+        let position = on_screen(canvas, cx, at);
+        click_at(canvas, cx, position, Modifiers::default());
+    }
+
+    /// Types into the open search and takes the first result.
+    fn choose(
+        canvas: &Entity<DesignCanvas>,
+        cx: &mut VisualTestContext,
+        text: &str,
+        expected: &str,
+    ) {
+        let search = canvas.read_with(cx, |canvas, _| canvas.search.as_ref().unwrap().0.clone());
+        search.update_in(cx, |search, window, cx| search.set_query(text, window, cx));
+        wait_until(canvas, cx, |_, cx| {
+            let choice = search.read(cx).delegate.selected_choice();
+            choice.is_some_and(|choice| choice.id == expected)
+        });
+        search.update_in(cx, |search, window, cx| {
+            picker::PickerDelegate::confirm(&mut search.delegate, false, window, cx)
+        });
+        wait_until(canvas, cx, |canvas, _| canvas.search.is_none());
+    }
+
+    fn item_count(canvas: &DesignCanvas, cx: &App) -> usize {
+        canvas.design.read(cx).document(cx).unwrap().item_count
+    }
+
+    /// Waits until the engine has the items and the canvas shows them.
+    #[track_caller]
+    fn wait_for_items(canvas: &Entity<DesignCanvas>, cx: &mut VisualTestContext, count: usize) {
+        wait_until(canvas, cx, |canvas, cx| {
+            let drawing = canvas.drawing.as_ref();
+            item_count(canvas, cx) == count
+                && drawing.is_some_and(|drawing| drawing.sheet_item_count() == count)
+        });
+    }
+
+    #[gpui::test]
+    async fn test_draws_a_circuit_and_brings_it_to_the_board(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let files = [
+            ("a.kicad_sch", SHEET),
+            ("a.kicad_pcb", EMPTY_BOARD),
+            ("parts.kicad_sym", SYMBOLS),
+            ("parts.pretty/R_Small.kicad_mod", FOOTPRINT),
+            ("sym-lib-table", SYMBOL_TABLE),
+            ("fp-lib-table", FOOTPRINT_TABLE),
+        ];
+        let (folder, project, view, cx) = open_untrusted(&files, cx).await;
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        trust(&project, &canvas, cx);
+
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.place_part(&PlacePart, window, cx)
+        });
+        choose(&canvas, cx, "zee_test resistor", "zee_test:Resistor");
+        let has_preview = |canvas: &DesignCanvas, _: &App| canvas.highlight.is_some();
+        move_to(&canvas, cx, [50.8, 50.8]);
+        wait_until(&canvas, cx, has_preview);
+        canvas.read_with(cx, |canvas, cx| {
+            assert_eq!(item_count(canvas, cx), 0);
+            assert!(!canvas.design.read(cx).is_dirty(cx));
+        });
+        // The preview follows the mouse without the engine.
+        move_to(&canvas, cx, [63.5, 50.8]);
+        canvas.read_with(cx, |canvas, _| {
+            assert!((canvas.highlight_offset[0] - 12.7).abs() < 0.001);
+        });
+        click(&canvas, cx, [50.8, 50.8]);
+        wait_for_items(&canvas, cx, 1);
+        click(&canvas, cx, [76.2, 50.8]);
+        wait_for_items(&canvas, cx, 2);
+        cx.dispatch_action(menu::Cancel);
+        canvas.read_with(cx, |canvas, _| assert!(canvas.tool.is_none()));
+
+        // From the top pin of one resistor over two corners to the other.
+        canvas.update(cx, |canvas, cx| {
+            canvas.start_tool(ToolKind::Wire(Vec::new()), cx)
+        });
+        for point in [[50.8, 46.99], [50.8, 38.1], [76.2, 38.1]] {
+            click(&canvas, cx, point);
+        }
+        canvas.read_with(cx, |canvas, cx| assert_eq!(item_count(canvas, cx), 2));
+        click(&canvas, cx, [76.2, 46.99]);
+        wait_for_items(&canvas, cx, 5);
+        canvas.update(cx, |canvas, cx| canvas.cancel_tool(cx));
+
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.place_label(&PlaceLabel, window, cx)
+        });
+        choose(&canvas, cx, "SENSE", "SENSE");
+        click(&canvas, cx, [63.5, 38.1]);
+        wait_for_items(&canvas, cx, 6);
+
+        let session = canvas.read_with(cx, |canvas, cx| canvas.session(cx).unwrap());
+        let check = |cx: &mut VisualTestContext, document: &'static str| {
+            session.update(cx, |session, cx| session.check(document.into(), cx))
+        };
+        let problems = check(cx, "a.kicad_sch").await.unwrap();
+        let loose: Vec<_> = problems.iter().filter(|problem| problem.is_error).collect();
+        assert_eq!(loose.len(), 2, "{problems:?}");
+        assert!(loose[0].text.contains("not connected"), "{problems:?}");
+        assert_eq!(loose[0].document.as_deref(), Some("a.kicad_sch"));
+        canvas.update(cx, |canvas, cx| canvas.show_problem(loose[0], cx));
+        wait_until(&canvas, cx, |canvas, cx| canvas.selected_part(cx).is_some());
+
+        canvas.update(cx, |canvas, cx| {
+            canvas.start_tool(ToolKind::Place(Placement::new(PlacedItem::NoConnect)), cx)
+        });
+        show(&canvas, cx);
+        for pin in [[50.8, 54.61], [76.2, 54.61]] {
+            click(&canvas, cx, pin);
+        }
+        wait_for_items(&canvas, cx, 8);
+        canvas.update(cx, |canvas, cx| canvas.cancel_tool(cx));
+        let problems = check(cx, "a.kicad_sch").await.unwrap();
+        assert!(
+            problems.iter().all(|problem| !problem.is_error),
+            "{problems:?}"
+        );
+
+        for (part, reference) in [([50.8, 50.8], "R1"), ([76.2, 50.8], "R2")] {
+            click(&canvas, cx, [part[0] + 1.016, part[1]]);
+            wait_until(&canvas, cx, |canvas, cx| {
+                canvas.selected_part(cx).as_deref() == Some(reference)
+            });
+            canvas.update_in(cx, |canvas, window, cx| {
+                canvas.choose_footprint(&ChooseFootprint, window, cx)
+            });
+            choose(&canvas, cx, "R_Small", "zee_test:R_Small");
+        }
+
+        let root = folder.path().canonicalize().unwrap();
+        let board = view.update_in(cx, |_, _, cx| {
+            let path = root.join("a.kicad_pcb");
+            let project_path = project.read(cx).project_path_for_absolute_path(&path, cx);
+            cx.new(|cx| DesignView::new(project.clone(), path, project_path.unwrap(), cx))
+        });
+        let board_canvas = board.read_with(cx, |board, _| board.canvas().clone());
+        show(&board_canvas, cx);
+        board_canvas.update_in(cx, |canvas, window, cx| {
+            canvas.update_from_schematic(&UpdateFromSchematic, window, cx)
+        });
+        wait_until(&board_canvas, cx, |canvas, cx| {
+            item_count(canvas, cx) == 2 && canvas.fits_content
+        });
+        show(&board_canvas, cx);
+        board_canvas.update(cx, |canvas, cx| {
+            canvas.start_tool(ToolKind::Outline(None), cx)
+        });
+        click(&board_canvas, cx, [0., 0.]);
+        click(&board_canvas, cx, [40., 30.]);
+        wait_until(&board_canvas, cx, |canvas, cx| item_count(canvas, cx) == 3);
+
+        let save = view.update_in(cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project.clone(), window, cx)
+        });
+        save.await.unwrap();
+        let saved = std::fs::read_to_string(root.join("a.kicad_pcb")).unwrap();
+        assert_eq!(saved.matches("(footprint \"zee_test:R_Small\"").count(), 2);
+        assert!(saved.matches("\"/SENSE\"").count() >= 2, "{saved}");
     }
 }

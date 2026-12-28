@@ -7,6 +7,7 @@ mod field_editor;
 #[cfg(target_os = "macos")]
 pub mod native_canvas;
 mod persistence;
+mod search_picker;
 mod toolbar;
 mod workbench_view;
 
@@ -23,10 +24,11 @@ use workspace::{
 
 pub use design::{Design, DesignEvent, Discipline};
 pub use field_editor::{FieldEditor, editable_value};
+pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use toolbar::{MenuChoice, Tool, ToolButton};
 pub use workbench_view::{
-    Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo, WorkbenchCanvas,
-    WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,
+    CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,
+    WorkbenchCanvas, WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,
 };
 
 /// Creates the files of a new design at a path without an extension, and

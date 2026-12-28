@@ -122,6 +122,17 @@ impl Property {
 }
 
 impl ItemProperties {
+    /// The reference of a symbol that stands for a real part.
+    fn part_reference(&self) -> Option<SharedString> {
+        let reference = self
+            .properties
+            .iter()
+            .find(|property| property.name == "Reference")?;
+        let reference = reference.value.as_str()?;
+        // Power symbols have references that start with a hash.
+        (self.kind == "symbol" && !reference.starts_with('#')).then(|| SharedString::new(reference))
+    }
+
     /// The kind of the item with what tells it from others, such as `Pad 1 · VCC`.
     pub fn title(&self) -> String {
         let text = |name: &str| {
@@ -187,6 +198,10 @@ impl Inspector {
 
     pub fn title(&self) -> String {
         self.item.title()
+    }
+
+    pub fn part_reference(&self) -> Option<SharedString> {
+        self.item.part_reference()
     }
 
     pub fn is_editing(&self) -> bool {
