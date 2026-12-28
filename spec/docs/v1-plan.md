@@ -55,18 +55,18 @@ Offering the patch upstream is public, so it waits for the project owner's go-ah
 *Done when:* zee launches, opens the demo project through Kelvin, and killing Kelvin shows an error with a working restart rather than crashing zee.
 
 **2. View.** Board and schematic canvases: pan, zoom, layers, selection, inspector. Cache geometry by revision and draw only what is visible. Test a large board early in this milestone, before finishing details.
-*Done when:* the demo matches Kelvin's reference images on review, and panning a large board stays smooth (target 60 fps; record the measured figure).
+*Done when:* the demo matches Kelvin's reference images on review, and panning a large board feels smooth. *Reviewed by the user on the 6 MB `video` board: opening is fast and needs no more work beyond a loading screen.*
 
-**3. Edit.** Move, rotate, delete, change values, undo, redo, save, save unfinished, recovery, external-change warning. Remove the old KiCad/Python code.
-*Done when:* saved files open in KiCad with only the intended changes, and edits survive a killed engine up to the last recovery copy. **Small working version: ask, then push.**
+**3. Edit.** Create a new design, and open it ready to edit. Move, rotate, delete, change values, undo, redo, save, save unfinished, recovery, external-change warning. Remove the old KiCad/Python code.
+*Done when:* a new design can be created, edited and saved, saved files open in KiCad with only the intended changes, and edits survive a killed engine up to the last recovery copy. **Small working version: ask, then push.**
 
-**4. Author.** Place symbols and footprints, draw wires, labels, command search, ERC and DRC with click-to-find.
+**4. Author.** Place symbols and footprints from the libraries that the project already uses, draw wires, labels, command search, ERC and DRC with click-to-find.
 *Done when:* a small schematic can be drawn from scratch, passes ERC, and its parts reach the board.
 
 **5. Agent.** Agents use the same live session through zee; their edits appear immediately, are marked as theirs in history, and can be undone.
 *Done when:* an agent changes an open design while the user watches, and one undo reverses it. **v1 complete.**
 
-After v1: routing, 3D, library editors, Gerbers, simulation, then SolidCraft. v1 is macOS only.
+After v1: adding KiCad libraries and importing parts from catalogues (Kelvin has commands for both), routing, 3D, library editors, Gerbers, simulation, then SolidCraft. v1 is macOS only.
 
 ## Risks
 - **Drawing accuracy and speed** (text, pad shapes, filled copper) is the largest piece of work. If the large-board test fails, stop and revisit the canvas approach before continuing milestone 2.
