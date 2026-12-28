@@ -4530,6 +4530,10 @@ async fn test_cursor_animation_no_trail_multibuffer_headers_and_scales(cx: &mut 
         (14.0, 1.0, 72.0, 1, 33, CursorShape::Block),
         (14.0, 1.0, 72.0, 1, 33, CursorShape::Bar),
         (14.0, 2.0, 72.0, 1, 33, CursorShape::Bar),
+        (14.0, 1.0, 72.0, 2, 30, CursorShape::Bar),
+        (14.0, 1.25, 72.0, 2, 30, CursorShape::Bar),
+        (14.0, 1.75, 72.0, 2, 30, CursorShape::Bar),
+        (14.0, 2.0, 72.0, 2, 30, CursorShape::Bar),
         (14.0, 1.0, 30.0, 4, 16, CursorShape::Block),
     ] {
         let mut editor_cx = EditorTestContext::new_multibuffer(cx, ["«line text»"; 40]);

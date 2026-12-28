@@ -161,6 +161,12 @@ impl DeviceRect {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BandCoverage {
+    Full,
+    MoreThanHalf,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Occluders {
     visible_device: DeviceRect,
@@ -207,12 +213,18 @@ impl Occluders {
         self.by_top.is_empty()
     }
 
-    fn covering_band(&self, rect: DeviceRect, vertical: bool) -> Option<(f32, f32)> {
+    fn covering_band(
+        &self,
+        rect: DeviceRect,
+        vertical: bool,
+        coverage: BandCoverage,
+    ) -> Option<(f32, f32)> {
         if vertical {
             covering_band_sorted(
                 &self.by_top,
                 rect.top,
                 rect.bottom,
+                coverage,
                 |occluder| occluder.left <= rect.left && occluder.right >= rect.right,
                 |occluder| (occluder.top, occluder.bottom),
             )
@@ -221,6 +233,7 @@ impl Occluders {
                 &self.by_left,
                 rect.left,
                 rect.right,
+                coverage,
                 |occluder| occluder.top <= rect.top && occluder.bottom >= rect.bottom,
                 |occluder| (occluder.left, occluder.right),
             )
@@ -663,7 +676,9 @@ impl RectangleAnimation {
                 if current_visible.is_empty() {
                     return;
                 }
-                let Some(band) = occluders.covering_band(current_visible, vertical) else {
+                let Some(band) =
+                    occluders.covering_band(current_visible, vertical, BandCoverage::MoreThanHalf)
+                else {
                     continue;
                 };
                 let target = match target_visible {
@@ -673,8 +688,12 @@ impl RectangleAnimation {
                             DeviceRect::from_geometry(self.target_geometry(), scale_factor)
                                 .intersect(visible_device);
                         if target.is_empty()
-                            || occluders.covering_band(target, true).is_some()
-                            || occluders.covering_band(target, false).is_some()
+                            || occluders
+                                .covering_band(target, true, BandCoverage::Full)
+                                .is_some()
+                            || occluders
+                                .covering_band(target, false, BandCoverage::Full)
+                                .is_some()
                         {
                             return;
                         }
@@ -792,9 +811,23 @@ fn covering_band_sorted(
     rects: &[DeviceRect],
     target_start: f32,
     target_end: f32,
+    coverage: BandCoverage,
     cross_contains: impl Fn(DeviceRect) -> bool,
     span: impl Fn(DeviceRect) -> (f32, f32),
 ) -> Option<(f32, f32)> {
+    let target_length = target_end - target_start;
+    let band_matches = |band_start: f32, band_end: f32| match coverage {
+        BandCoverage::Full => band_start <= target_start && band_end >= target_end,
+        BandCoverage::MoreThanHalf => {
+            let covered = band_end.min(target_end) - band_start.max(target_start);
+            covered * 2.0 > target_length
+        }
+    };
+    let can_start_matching_band = |start: f32| match coverage {
+        BandCoverage::Full => start <= target_start,
+        BandCoverage::MoreThanHalf => (target_end - start) * 2.0 > target_length,
+    };
+
     let mut band: Option<(f32, f32)> = None;
     for &occluder in rects {
         if !cross_contains(occluder) {
@@ -806,24 +839,24 @@ fn covering_band_sorted(
                 *band_end = (*band_end).max(end);
             }
             Some((band_start, band_end)) => {
-                if *band_start <= target_start && *band_end >= target_end {
+                if band_matches(*band_start, *band_end) {
                     return Some((*band_start, *band_end));
                 }
-                if start > target_start {
+                if !can_start_matching_band(start) {
                     return None;
                 }
                 *band_start = start;
                 *band_end = end;
             }
             None => {
-                if start > target_start {
+                if !can_start_matching_band(start) {
                     return None;
                 }
                 band = Some((start, end));
             }
         }
     }
-    band.filter(|&(start, end)| start <= target_start && end >= target_end)
+    band.filter(|&(start, end)| band_matches(start, end))
 }
 
 #[derive(Clone)]
@@ -2495,7 +2528,7 @@ mod tests {
         );
 
         // Exiting a covering band moves the full cursor past the band in all 4 directions
-        // when there is room before the destination.
+        // when more than half of the moving cursor is covered, without moving at <= 50% coverage.
         for (start, target, occluder, expected_origin) in [
             (
                 rectangle(50.0, 110.0, 2.0, 23.0),
@@ -2504,7 +2537,25 @@ mod tests {
                 point(px(50.0), px(150.0)),
             ),
             (
+                rectangle(50.0, 89.0, 2.0, 23.0),
+                rectangle(50.0, 220.0, 2.0, 23.0),
+                rectangle(0.0, 100.0, 400.0, 50.0),
+                point(px(50.0), px(150.0)),
+            ),
+            (
+                rectangle(50.0, 88.0, 2.0, 23.0),
+                rectangle(50.0, 220.0, 2.0, 23.0),
+                rectangle(0.0, 100.0, 400.0, 50.0),
+                point(px(50.0), px(88.0)),
+            ),
+            (
                 rectangle(50.0, 110.0, 2.0, 23.0),
+                rectangle(50.0, 20.0, 2.0, 23.0),
+                rectangle(0.0, 100.0, 400.0, 50.0),
+                point(px(50.0), px(77.0)),
+            ),
+            (
+                rectangle(50.0, 138.0, 2.0, 23.0),
                 rectangle(50.0, 20.0, 2.0, 23.0),
                 rectangle(0.0, 100.0, 400.0, 50.0),
                 point(px(50.0), px(77.0)),
@@ -2516,7 +2567,25 @@ mod tests {
                 point(px(150.0), px(50.0)),
             ),
             (
+                rectangle(97.0, 50.0, 8.0, 23.0),
+                rectangle(240.0, 50.0, 8.0, 23.0),
+                rectangle(100.0, 0.0, 50.0, 300.0),
+                point(px(150.0), px(50.0)),
+            ),
+            (
+                rectangle(96.0, 50.0, 8.0, 23.0),
+                rectangle(240.0, 50.0, 8.0, 23.0),
+                rectangle(100.0, 0.0, 50.0, 300.0),
+                point(px(96.0), px(50.0)),
+            ),
+            (
                 rectangle(110.0, 50.0, 8.0, 23.0),
+                rectangle(20.0, 50.0, 8.0, 23.0),
+                rectangle(100.0, 0.0, 50.0, 300.0),
+                point(px(92.0), px(50.0)),
+            ),
+            (
+                rectangle(145.0, 50.0, 8.0, 23.0),
                 rectangle(20.0, 50.0, 8.0, 23.0),
                 rectangle(100.0, 0.0, 50.0, 300.0),
                 point(px(92.0), px(50.0)),
