@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use ui::prelude::*;
 use workspace::WorkbenchKind;
 
+use crate::motion_graph::CurveEdit;
 use crate::{
     apply::Preview,
     frame::{Frame, flipped},
@@ -118,6 +119,7 @@ pub struct MechanismCanvas {
     pub(crate) shows_lengths: bool,
     pub(crate) shows_angles: bool,
     pub(crate) typed_length: Option<TypedLength>,
+    pub(crate) curve_edit: Option<CurveEdit>,
     /// Set when the field for a length closes, so that the keys work again.
     pub(crate) wants_focus: bool,
     _design_events: Subscription,
@@ -169,6 +171,7 @@ impl MechanismCanvas {
             self.panned_from = None;
             self.inputs.clear();
             self.typed_length = None;
+            self.curve_edit = None;
         }
     }
 
@@ -409,6 +412,7 @@ impl WorkbenchCanvas for MechanismCanvas {
             shows_lengths: true,
             shows_angles: true,
             typed_length: None,
+            curve_edit: None,
             wants_focus: false,
             _design_events: design_events,
         }
@@ -947,6 +951,64 @@ mod tests {
         });
         mechanism.wait_until("Escape leaves it", is_long(1, "70 mm"));
         mechanism.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_the_curve_of_a_motor_is_dragged(cx: &mut TestAppContext) {
+        let Some(mut mechanism) = open_mechanism(cx).await else {
+            return;
+        };
+        mechanism.draw_four_bar();
+        mechanism.drag([-50., 0.], [-50., 0.]);
+        mechanism.wait_until("the motor is selected", |frame| {
+            frame
+                .part
+                .as_ref()
+                .is_some_and(|part| part.motion.is_none())
+        });
+        mechanism.canvas.update(mechanism.cx, |canvas, cx| {
+            let part = canvas.live.frame.as_ref().unwrap().part.as_ref().unwrap();
+            let values = part.part.values.iter();
+            let row = values
+                .clone()
+                .find(|value| value.name == "Limit Angle")
+                .unwrap()
+                .row;
+            let arguments = json!({ "part": part.part.index, "row": row, "text": "1" });
+            canvas.change("set_value", arguments, cx);
+        });
+        let has_points = |count: usize| {
+            move |frame: &Frame| {
+                let motion = frame.part.as_ref().and_then(|part| part.motion.as_ref());
+                motion.is_some_and(|motion| motion.points.len() == count)
+            }
+        };
+        mechanism.wait_until("it has a curve", has_points(4));
+        mechanism.cx.run_until_parked();
+        let graph = mechanism.cx.debug_bounds("motion-graph").unwrap();
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        // A new point in the middle, which is dragged down.
+        let (from, to) = (graph.center(), graph.center() + point(px(0.), px(20.)));
+        mechanism.cx.simulate_mouse_move(from, None, none);
+        mechanism.cx.simulate_mouse_down(from, left, none);
+        for step in [0.5, 1.] {
+            let at = from + (to - from) * step;
+            mechanism.cx.simulate_mouse_move(at, left, none);
+        }
+        mechanism.cx.simulate_mouse_up(to, left, none);
+        mechanism.wait_until("the point is where it was dropped", |frame| {
+            let motion = frame.part.as_ref().and_then(|part| part.motion.as_ref());
+            motion.is_some_and(|motion| {
+                motion.points.len() == 5
+                    && (motion.points[2][0] - 0.5).abs() < 0.02
+                    && motion.points[2][1] < 0.4
+            })
+        });
+        mechanism.canvas.read_with(mechanism.cx, |canvas, _| {
+            assert!(canvas.curve_edit.is_none());
+        });
+        mechanism.act(Undo);
+        mechanism.wait_until("one undo takes the point away", has_points(4));
     }
 
     #[gpui::test]

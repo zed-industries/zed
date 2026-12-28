@@ -7,6 +7,7 @@ use rapier2d_f64::prelude::*;
 use crate::{
     design::{Design, Ground, Position, Quantity, distance},
     hinge::Hinge,
+    motion::Sweep,
     solver::{Drive, base_of, size_of},
 };
 
@@ -18,8 +19,6 @@ const GRAVITY: f64 = 9810.;
 const LARGEST_GAP: f64 = 5e-4;
 /// How fast a held link follows the mouse, in radians for each second.
 const HAND_RATE: f64 = 60.;
-/// The share of its way in which a motor slows down before a limit.
-const SLOWING_SHARE: f64 = 0.05;
 /// The time over which the first speeds are measured.
 const INSTANT: f64 = 1e-6;
 
@@ -73,83 +72,6 @@ struct MotorDrive {
     sweep: Option<Sweep>,
 }
 
-/// How a motor goes there and back between two angles, in radians. It slows
-/// down before each of them, because turning back at once would need an endless
-/// force.
-#[derive(Clone, Copy, Debug)]
-pub struct Sweep {
-    lowest: f64,
-    span: f64,
-    /// Always positive.
-    speed: f64,
-    /// The time since it was at the lowest angle.
-    time: f64,
-}
-
-impl Sweep {
-    /// Goes on from an angle between the limits, in the direction of the speed.
-    pub fn new([lowest, highest]: [f64; 2], angle: f64, speed: f64) -> Option<Self> {
-        if speed == 0. {
-            return None;
-        }
-        let mut sweep = Self {
-            lowest,
-            span: highest - lowest,
-            speed: speed.abs(),
-            time: 0.,
-        };
-        let passed = (angle - lowest).clamp(0., sweep.span);
-        let (slowing, half) = (sweep.slowing(), sweep.half());
-        let ramp = |way: f64| (2. * way * slowing / sweep.speed).sqrt();
-        let slow = sweep.speed * slowing / 2.;
-        let time = if passed < slow {
-            ramp(passed)
-        } else if passed > sweep.span - slow {
-            half - ramp(sweep.span - passed)
-        } else {
-            slowing + (passed - slow) / sweep.speed
-        };
-        sweep.time = if speed > 0. { time } else { 2. * half - time };
-        Some(sweep)
-    }
-
-    /// The time that it takes to stop.
-    fn slowing(&self) -> f64 {
-        2. * SLOWING_SHARE * self.span / self.speed
-    }
-
-    /// The time from one limit to the other.
-    fn half(&self) -> f64 {
-        self.slowing() + self.span / self.speed
-    }
-
-    pub fn advance(&mut self, time: f64) {
-        self.time = (self.time + time).rem_euclid(2. * self.half());
-    }
-
-    /// The angle and the speed.
-    pub fn state(&self) -> (f64, f64) {
-        let (half, slowing) = (self.half(), self.slowing());
-        let (time, direction) = if self.time <= half {
-            (self.time, 1.)
-        } else {
-            (2. * half - self.time, -1.)
-        };
-        let slow = self.speed * slowing / 2.;
-        let (passed, speed) = if time < slowing {
-            let speed = self.speed * time / slowing;
-            (speed * time / 2., speed)
-        } else if time > half - slowing {
-            let left = half - time;
-            let speed = self.speed * left / slowing;
-            (self.span - speed * left / 2., speed)
-        } else {
-            (slow + self.speed * (time - slowing), self.speed)
-        };
-        (self.lowest + passed, speed * direction)
-    }
-}
-
 struct Hand {
     link: usize,
     place: Vector,
@@ -193,14 +115,15 @@ pub fn motor_turns(design: &Design, joints: &[Position]) -> Vec<f64> {
 }
 
 /// The way of a motor that has limits, from a turn since the first position.
-fn sweep_of(design: &Design, joint: usize, turned: f64, speed: f64) -> Option<Sweep> {
+pub fn sweep_of(design: &Design, joint: usize, turned: f64, speed: f64) -> Option<Sweep> {
     let limits = Hinge::of(design, joint)?
         .turns(design)?
         .map(f64::to_radians);
     let middle = (limits[0] + limits[1]) / 2.;
     // The turn that has the limits in it.
     let turned = turned - TAU * ((turned - middle) / TAU).round();
-    Sweep::new(limits, turned, speed)
+    let motion = design.joints[joint].motion.clone().unwrap_or_default();
+    Sweep::new(limits, turned, speed, &motion)
 }
 
 /// How fast the joints go when the motors turn at their speeds.
@@ -293,7 +216,7 @@ impl Simulation {
                         joint,
                         link: index,
                         speed,
-                        angle: sweep.map_or(turned, |sweep| sweep.state().0),
+                        angle: sweep.as_ref().map_or(turned, |sweep| sweep.state().0),
                         sweep,
                     });
                     RigidBodyBuilder::kinematic_position_based()
@@ -448,6 +371,11 @@ impl Simulation {
     /// How far the motors have turned, in radians.
     pub fn motor_angles(&self) -> Vec<f64> {
         self.drives.iter().map(|drive| drive.angle).collect()
+    }
+
+    /// Where on its curve a motor is. The second half is the way back.
+    pub fn sweep_time(&self, motor: usize) -> Option<f64> {
+        Some(self.drives.get(motor)?.sweep.as_ref()?.share())
     }
 
     /// Holds a point of a link, which then follows `drag`.

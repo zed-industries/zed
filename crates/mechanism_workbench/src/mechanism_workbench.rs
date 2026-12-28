@@ -5,6 +5,7 @@ mod apply;
 mod frame;
 mod labels;
 mod mechanism_canvas;
+mod motion_graph;
 mod panel;
 mod solid;
 

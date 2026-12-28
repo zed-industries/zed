@@ -65,11 +65,23 @@ impl MechanismCanvas {
                     .clone()
                     .map(|advice| small(advice).color(Color::Warning)),
             )
+            .children(
+                frame
+                    .overload
+                    .clone()
+                    .map(|overload| small(overload).color(Color::Warning)),
+            )
             .children(self.render_sliders(cx))
             .child(ui::Divider::horizontal());
         let panel = match (&frame.part, frame.selected.len()) {
             (Some(selected), _) => panel
                 .child(self.render_part(&selected.part, cx))
+                .children(
+                    selected
+                        .motion
+                        .as_ref()
+                        .map(|motion| self.render_motion(selected.part.index, motion, cx)),
+                )
                 .children(self.render_plot_menu(selected, cx)),
             (None, 0) => panel.child(small(hint_for(&frame)).color(Color::Muted)),
             (None, count) => panel.child(Label::new(format!("{count} items selected"))),

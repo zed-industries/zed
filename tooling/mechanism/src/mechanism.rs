@@ -15,7 +15,8 @@ use crate::{
         distance,
     },
     hinge::{EXACT, Hinge, PUSHED, outside},
-    simulation::{Item, RATE, Simulation, link_angles},
+    motion::{Curve, CurvePoint, Sweep},
+    simulation::{Item, RATE, Simulation, link_angles, sweep_of},
     solver::{Drive, Grip, Rules, base_of, with_lengths},
     values::{self, Row, Value},
 };
@@ -33,6 +34,9 @@ const PLOT_SECONDS: f64 = 2.;
 /// Positions for each turn of the motor in the path of a joint.
 const PATH_POSITIONS: usize = 180;
 const MOTOR_SPEED: f64 = 60.;
+/// Angles for one cycle of a motor with limits.
+const CYCLE_STEPS: usize = 72;
+const CURVE_PIECES: usize = 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +92,8 @@ pub struct Frame {
     /// Why the mechanism does not move as it should.
     stopped: Option<String>,
     advice: Option<String>,
+    /// The motor that needs more torque than it has.
+    overload: Option<String>,
     tool: Option<Tool>,
     joints: Vec<ShownJoint>,
     links: Vec<ShownLink>,
@@ -157,6 +163,19 @@ struct Part {
     values: Vec<Value>,
     /// What a plot can show of the item.
     quantities: Vec<QuantityChoice>,
+    motion: Option<ShownMotion>,
+}
+
+/// The curve of a motor with limits.
+#[derive(Serialize)]
+struct ShownMotion {
+    points: Vec<CurvePoint>,
+    /// The speed and the acceleration along the way, as shares of the largest.
+    speeds: Vec<f64>,
+    accelerations: Vec<f64>,
+    /// Where on the curve the motor is, and whether it is on its way back.
+    now: Option<f64>,
+    facts: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -221,6 +240,9 @@ pub struct SolidSource<'a> {
     thicknesses: Vec<f64>,
     /// How far each joint may turn from its first position, if it has limits.
     limits: Vec<Option<[f64; 2]>>,
+    /// The angles of a motor with limits while it goes there and back once, in
+    /// degrees from the first position and with the same time between them.
+    motor_angles: Option<Vec<f64>>,
 }
 
 /// What a drag of the mouse does.
@@ -278,6 +300,8 @@ pub struct Mechanism {
     /// What the records are of.
     recorded: Vec<(u32, Quantity)>,
     trails: Vec<Vec<Position>>,
+    /// The largest torque that each joint needed since the start, in N·m.
+    torques: Vec<f64>,
 
     analysis: Analysis,
     tool: Option<Tool>,
@@ -451,6 +475,7 @@ impl Mechanism {
             records: Vec::new(),
             recorded: Vec::new(),
             trails: Vec::new(),
+            torques: Vec::new(),
             analysis: Analysis::default(),
             tool: None,
             gesture: Gesture::Nothing,
@@ -636,6 +661,7 @@ impl Mechanism {
         self.records = kept.collect();
         self.recorded = recorded;
         self.trails = vec![Vec::new(); self.design.joints.len()];
+        self.torques = vec![0.; self.design.joints.len()];
         let mut drive = Drive::new(&self.design);
         let can_follow = self.design.motors().count() == 1
             && turned.is_some_and(|turned| drive.turn_to(&[turned % TAU]))
@@ -659,6 +685,7 @@ impl Mechanism {
         self.joints = self.design.positions();
         self.records.iter_mut().for_each(Vec::clear);
         self.trails.iter_mut().for_each(Vec::clear);
+        self.torques.fill(0.);
         if matches!(self.gesture, Gesture::Hand(_) | Gesture::Pull) {
             self.gesture = Gesture::Nothing;
         }
@@ -862,6 +889,7 @@ impl Mechanism {
                 .turn
                 .as_ref()
                 .map(|turn| turn.range.unwrap_or([0., 360.])),
+            motor_angles: self.motor_cycle(),
             limits: (0..self.design.joints.len())
                 .map(|joint| Hinge::of(&self.design, joint)?.turns(&self.design))
                 .collect(),
@@ -935,6 +963,11 @@ impl Mechanism {
                     let value = Item::of(&self.design, plot.item)
                         .and_then(|item| simulation.measure(item, plot.quantity));
                     record.push(value.unwrap_or(0.));
+                }
+                for (joint, _) in self.design.motors() {
+                    let torque = simulation.measure(Item::Joint(joint), Quantity::Torque);
+                    let most = &mut self.torques[joint];
+                    *most = most.max(torque.unwrap_or(0.).abs());
                 }
                 // Four positions for each frame are enough for a smooth trail.
                 if self.steps.is_multiple_of(4 * STEPS_PER_SAMPLE as u64) {
@@ -1305,6 +1338,7 @@ impl Mechanism {
             has_gravity: self.design.has_gravity,
             stopped: self.stopped.clone(),
             advice: self.analysis.advice(&self.design),
+            overload: self.overload(),
             tool: self.tool,
             joints: joints
                 .map(|(index, (joint, at))| ShownJoint {
@@ -1430,7 +1464,102 @@ impl Mechanism {
                     name: quantity.name(),
                 })
                 .collect(),
+            motion: self.shown_motion(item),
         })
+    }
+
+    /// The way of a motor with limits from the first position on.
+    fn sweep(&self, joint: usize) -> Option<Sweep> {
+        let motor = self.design.joints[joint].motor?;
+        sweep_of(&self.design, joint, 0., motor.speed / 60. * TAU)
+    }
+
+    fn motor_cycle(&self) -> Option<Vec<f64>> {
+        let mut motors = self.design.motors();
+        let (joint, _) = motors.next().filter(|_| motors.next().is_none())?;
+        let mut sweep = self.sweep(joint)?;
+        let step = 2. * sweep.duration / CYCLE_STEPS as f64;
+        let angles = (0..=CYCLE_STEPS).map(|_| {
+            let (angle, _) = sweep.state();
+            sweep.advance(step);
+            angle.to_degrees()
+        });
+        Some(angles.collect())
+    }
+
+    fn shown_motion(&self, item: Item) -> Option<ShownMotion> {
+        let Item::Joint(joint) = item else {
+            return None;
+        };
+        let sweep = self.sweep(joint)?;
+        let curve: &Curve = sweep.curve();
+        let motion = self.design.joints[joint].motion.clone().unwrap_or_default();
+        let times = (0..=CURVE_PIECES).map(|piece| piece as f64 / CURVE_PIECES as f64);
+        let accelerations: Vec<_> = times.clone().map(|time| curve.acceleration(time)).collect();
+        let steepest = accelerations
+            .iter()
+            .fold(1e-9, |most: f64, it| most.max(it.abs()));
+        let turns_per_minute = sweep.speed / TAU * 60.;
+        let points = motion.points();
+        let highest = points.iter().map(|[_, speed]| *speed).fold(0., f64::max);
+        let mut facts = vec![
+            format!("Top speed = {:.1} rpm", turns_per_minute * highest),
+            format!("One way takes {:.2} s", sweep.duration),
+            format!(
+                "Top acceleration = {:.0}°/s²",
+                sweep.most_acceleration().to_degrees()
+            ),
+        ];
+        let wanted = self.design.joints[joint].motor?.speed.abs();
+        if turns_per_minute < wanted * 0.999 {
+            facts.push("Slower than the motor, because of its max. acceleration".into());
+        }
+        let now = self.simulation.as_ref().and_then(|simulation| {
+            let place = self.design.motors().position(|(motor, _)| motor == joint)?;
+            simulation.sweep_time(place)
+        });
+        Some(ShownMotion {
+            points,
+            speeds: times.map(|time| curve.speed(time)).collect(),
+            accelerations: accelerations.iter().map(|it| it / steepest).collect(),
+            now,
+            facts,
+        })
+    }
+
+    fn overload(&self) -> Option<String> {
+        self.design.motors().find_map(|(index, _)| {
+            let joint = &self.design.joints[index];
+            let most = joint.motion.as_ref()?.most_torque? / 1e3;
+            let needed = *self.torques.get(index)?;
+            (needed > most).then(|| {
+                format!(
+                    "The motor at {} needs up to {}, but it has {}.",
+                    joint.name,
+                    text_of(needed, Quantity::Torque),
+                    text_of(most, Quantity::Torque)
+                )
+            })
+        })
+    }
+
+    /// Changes how a motor moves between its limits. A drag of a point is one
+    /// step to undo.
+    pub fn set_curve(&mut self, joint: u32, points: Vec<CurvePoint>, is_first: bool) -> Result<()> {
+        let undo = self.undo.len();
+        self.change(|design| {
+            let joint = design.joint_mut(joint).ok_or("The item does not exist.")?;
+            if joint.motor.is_none() || joint.limits.is_none() {
+                return Err("Only a motor with limits has a curve.".into());
+            }
+            let motion = joint.motion.get_or_insert_default();
+            motion.curve = points;
+            motion.check()
+        })?;
+        if !is_first && undo > 0 && self.undo.len() > undo {
+            self.undo.pop();
+        }
+        Ok(())
     }
 
     /// What can be told without a simulation.
@@ -1638,6 +1767,7 @@ fn add_joint(design: &mut Design, at: Position) -> u32 {
         motor: None,
         is_traced: false,
         limits: None,
+        motion: None,
     });
     id
 }
@@ -1691,6 +1821,7 @@ fn toggle_motor(design: &mut Design, joint: usize) -> Result<()> {
     let Joint { id, motor, .. } = design.joints[joint];
     if motor.is_some() {
         design.joints[joint].motor = None;
+        design.joints[joint].motion = None;
         design.drop_loose();
         return Ok(());
     }

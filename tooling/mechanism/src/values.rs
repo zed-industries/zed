@@ -21,6 +21,8 @@ const THICKNESS: usize = 9;
 const LIMITED: usize = 13;
 const LOWEST: usize = 14;
 const HIGHEST: usize = 15;
+const MOST_ACCELERATION: usize = 16;
+const MOST_TORQUE: usize = 17;
 /// The first of three rows for the sides of a link.
 pub const LENGTH: usize = 10;
 const STIFFNESS: usize = 20;
@@ -29,6 +31,8 @@ const DAMPING: usize = 22;
 
 /// How far a joint can turn each way when its limits are switched on.
 const FIRST_LIMIT: f64 = 45.;
+
+const NO_LIMIT: &str = "No limit";
 
 const GROUNDS: [&str; 3] = ["Free", "Fixed", "Slider"];
 
@@ -210,6 +214,26 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
                     });
                 }
             }
+            if joint.motor.is_some() {
+                let motion = joint.motion.as_ref();
+                let acceleration = motion.and_then(|motion| motion.most_acceleration);
+                let torque = motion.and_then(|motion| motion.most_torque);
+                let most = |row, name: &str, number: Option<f64>, unit: &str| Value {
+                    row,
+                    name: name.into(),
+                    kind: Row::Text {
+                        text: number.map_or(NO_LIMIT.into(), |number| {
+                            format!("{}{unit}", rounded(number))
+                        }),
+                    },
+                    can_slide: false,
+                };
+                if joint.limits.is_some() {
+                    let name = "Max. Acceleration";
+                    values.push(most(MOST_ACCELERATION, name, acceleration, "°/s²"));
+                }
+                values.push(most(MOST_TORQUE, "Max. Torque", torque, " mN·m"));
+            }
         }
         values.push(Value {
             row: TRACE,
@@ -368,6 +392,20 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
                 );
             }
             joint.limits = Some(limits);
+        }
+        MOST_ACCELERATION | MOST_TORQUE => {
+            let is_endless = text.trim().is_empty() || text.trim().eq_ignore_ascii_case(NO_LIMIT);
+            let most = if is_endless {
+                None
+            } else {
+                Some(above_zero(parse(text)?, "limit")?)
+            };
+            let motion = joint.motion.get_or_insert_default();
+            if row == MOST_ACCELERATION {
+                motion.most_acceleration = most;
+            } else {
+                motion.most_torque = most;
+            }
         }
         TRACE => joint.is_traced = text == "1",
         _ => return Err("The joint has no such value.".into()),

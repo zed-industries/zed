@@ -5,7 +5,8 @@ use std::f64::consts::{PI, TAU};
 use crate::{
     design::{Design, Position, Quantity, distance},
     hinge::{Hinge, PUSHED},
-    simulation::{Item, RATE, Simulation, Sweep},
+    motion::{Motion, Preset, Sweep},
+    simulation::{Item, RATE, Simulation},
     solver::{Drive, Grip, Rules, with_lengths},
 };
 
@@ -357,25 +358,42 @@ fn test_a_spring_on_a_turning_link_keeps_the_energy() {
 
 #[test]
 fn test_a_limited_motor_goes_there_and_back() {
-    for start in [0., 0.2, 1.5, 1.98, 2.] {
-        for speed in [3., -3.] {
-            let mut sweep = Sweep::new([0., 2.], start, speed).unwrap();
+    let presets = [
+        Preset::Brisk,
+        Preset::Smooth,
+        Preset::GentleStart,
+        Preset::GentleStop,
+    ];
+    for (preset, most_acceleration) in presets.into_iter().zip([None, None, Some(200.), None]) {
+        let motion = Motion {
+            curve: preset.points(),
+            most_acceleration,
+            most_torque: None,
+        };
+        motion.check().unwrap();
+        for (start, speed) in [(0., 3.), (0.2, -3.), (1.5, 3.), (2., -3.), (2., 3.)] {
+            let mut sweep = Sweep::new([0., 2.], start, speed, &motion).unwrap();
             assert!((sweep.state().0 - start).abs() < 1e-9, "{start} {speed}");
-            let (mut last, mut speeds) = (sweep.state(), Vec::new());
-            for _ in 0..40_000 {
-                sweep.advance(1e-4);
+            let most = sweep.most_acceleration();
+            assert!(most_acceleration.is_none_or(|limit: f64| most <= limit.to_radians() + 1e-9));
+            let mut last = sweep.state();
+            let (mut lowest, mut highest, mut fastest) = (2_f64, 0_f64, 0_f64);
+            let steps = 20_000;
+            let step = 2. * sweep.duration / f64::from(steps);
+            for _ in 0..steps {
+                sweep.advance(step);
                 let (angle, speed) = sweep.state();
-                assert!((0. ..=2.).contains(&angle));
                 // The speed is the change of the angle, and never jumps.
                 let middle = (speed + last.1) / 2.;
-                assert!(((angle - last.0) / 1e-4 - middle).abs() < 1e-2);
-                assert!((speed - last.1).abs() < 0.01);
+                assert!(((angle - last.0) / step - middle).abs() < 1e-3);
+                assert!((speed - last.1).abs() <= most * step * 1.001 + 1e-9);
                 last = (angle, speed);
-                speeds.push(speed);
+                (lowest, highest) = (lowest.min(angle), highest.max(angle));
+                fastest = fastest.max(speed.abs());
             }
-            let most = speeds.iter().copied().fold(0., f64::max);
-            let least = speeds.iter().copied().fold(0., f64::min);
-            assert!((most - 3.).abs() < 1e-9 && (least + 3.).abs() < 1e-9);
+            assert!(lowest.abs() < 1e-6 && (highest - 2.).abs() < 1e-6);
+            assert!((last.0 - start).abs() < 1e-6, "it is not back at {start}");
+            assert!((fastest - sweep.speed).abs() < 1e-4);
         }
     }
 

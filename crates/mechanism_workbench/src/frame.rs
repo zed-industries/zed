@@ -8,6 +8,8 @@ use gpui::{
 use serde::Deserialize;
 use ui::ActiveTheme as _;
 
+use crate::motion_graph::ShownMotion;
+
 /// The widths and radii of the symbols, in points. They keep their size at
 /// every zoom, so that a mechanism can be read and grabbed.
 const LINK_WIDTH: Pixels = px(14.);
@@ -40,6 +42,8 @@ pub struct Frame {
     /// Why the mechanism does not move as it should.
     pub stopped: Option<SharedString>,
     pub advice: Option<SharedString>,
+    /// The motor that needs more torque than it has.
+    pub overload: Option<SharedString>,
     pub tool: Option<SharedString>,
     pub joints: Vec<Joint>,
     pub links: Vec<Link>,
@@ -125,6 +129,8 @@ pub struct SelectedPart {
     pub part: Part,
     /// What a plot can show of it.
     pub quantities: Vec<Quantity>,
+    /// How it moves between its limits, if it is a motor that has them.
+    pub motion: Option<ShownMotion>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

@@ -8,6 +8,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::motion::Motion;
+
 pub type Result<T> = std::result::Result<T, String>;
 pub type Position = [f64; 2];
 
@@ -50,6 +52,9 @@ pub struct Joint {
     /// The lowest and the highest angle, as `Hinge` measures it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<[f64; 2]>,
+    /// How the motor moves between the limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
 }
 
 /// How a joint is held by the ground.
@@ -234,6 +239,10 @@ impl Design {
             }
             if joint.limits.is_some_and(|limits| !are_limits(limits)) {
                 return Err(format!("The limits of joint {} are wrong.", joint.name));
+            }
+            if let Some(motion) = &joint.motion {
+                let wrong = |error| format!("The motion of joint {} is wrong: {error}", joint.name);
+                motion.check().map_err(wrong)?;
             }
             if let Some(motor) = joint.motor {
                 let is_on_link = self
@@ -434,6 +443,9 @@ impl Design {
             };
             let is_fixed = joint.ground == Ground::Fixed;
             joint.motor = joint.motor.filter(|motor| is_fixed && turns(motor));
+            if joint.motor.is_none() {
+                joint.motion = None;
+            }
         }
         let ids: HashSet<_> = self.ids().collect();
         let motors: HashSet<_> = self

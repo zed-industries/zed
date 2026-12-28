@@ -39,6 +39,9 @@ pub struct SolidSource {
     thicknesses: Vec<f64>,
     /// How far each joint may turn from its first position, if it has limits.
     limits: Vec<Option<[f64; 2]>>,
+    /// The angles of a motor with limits while it goes there and back once.
+    #[serde(default)]
+    motor_angles: Option<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -618,7 +621,11 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
             let turns = turns.filter(|motor| design.links[link - 1].id == motor.link);
             if let (Some(motor), Some([lowest, highest])) = (turns, source.motor_range) {
                 let joint = joints.len();
-                motion = keys_for(lowest, highest, motor.speed).map(|keys| Motion { joint, keys });
+                let keys = match &source.motor_angles {
+                    Some(angles) => Some((0..).zip(angles.iter().copied()).collect()),
+                    None => keys_for(lowest, highest, motor.speed),
+                };
+                motion = keys.map(|keys| Motion { joint, keys });
             }
             joints.push(PlannedJoint {
                 name,
@@ -896,6 +903,7 @@ mod tests {
         let poses = vec![joints.iter().map(|joint| joint.at).collect()];
         SolidSource {
             travels: vec![None; joints.len()],
+            motor_angles: None,
             limits: vec![None; joints.len()],
             thicknesses: vec![4.; links.len()],
             design: SourceDesign {

@@ -7,6 +7,7 @@
 mod design;
 mod hinge;
 mod mechanism;
+mod motion;
 #[cfg(test)]
 mod physics_tests;
 mod simulation;
@@ -25,6 +26,7 @@ use serde_json::{Value, json};
 
 use design::{Quantity, Result};
 use mechanism::{FrameRequest, Mechanism, Tool};
+use motion::{CurvePoint, Preset};
 
 #[derive(Deserialize)]
 struct Request {
@@ -51,6 +53,19 @@ struct Row {
     row: usize,
     #[serde(default)]
     text: String,
+}
+
+#[derive(Deserialize)]
+struct Curve {
+    joint: u32,
+    points: Vec<CurvePoint>,
+    is_first: bool,
+}
+
+#[derive(Deserialize)]
+struct Chosen {
+    joint: u32,
+    preset: Preset,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +145,18 @@ pub(crate) fn answer(
         "set_value" => {
             let Row { part, row, text } = read(params)?;
             mechanism.set_value(part, row, &text)?;
+        }
+        "set_curve" => {
+            let Curve {
+                joint,
+                points,
+                is_first,
+            } = read(params)?;
+            mechanism.set_curve(joint, points, is_first)?;
+        }
+        "choose_curve" => {
+            let Chosen { joint, preset } = read(params)?;
+            mechanism.set_curve(joint, preset.points(), true)?;
         }
         "set_typed_length" => {
             mechanism.set_typed_length(&read::<Typed>(params)?.text)?;

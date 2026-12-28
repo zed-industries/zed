@@ -558,3 +558,67 @@ fn test_limits_of_joints_hold_and_tell_what_they_block() {
     let frame = test.frame(0, json!([]));
     assert!(frame["advice"].as_str().unwrap().contains("does not start"));
 }
+
+#[test]
+fn test_a_person_shapes_the_motion_of_a_limited_motor() {
+    let mut test = Test::four_bar();
+    test.click([0., 0.]);
+    let id = test.frame(0, json!([]))["part"]["index"].clone();
+    let smooth = json!({ "joint": id, "preset": "smooth" });
+    assert!(test.try_to("choose_curve", smooth.clone()).is_err());
+    test.set("Limit Angle", "1").unwrap();
+    test.ask("choose_curve", smooth);
+    let motion = test.frame(0, json!([]))["part"]["motion"].clone();
+    assert_eq!(motion["points"].as_array().unwrap().len(), 5);
+    assert_eq!(motion["speeds"].as_array().unwrap().len(), 61);
+
+    let undo = number(&test.state()["undo"]);
+    for (step, speed) in [0.4, 0.5, 0.6].into_iter().enumerate() {
+        let points = json!([[0., 0.], [0.5, speed], [1., 0.]]);
+        let curve = json!({ "joint": id, "points": points, "is_first": step == 0 });
+        test.ask("set_curve", curve);
+    }
+    assert_eq!(number(&test.state()["undo"]), undo + 1.);
+    for wrong in [
+        json!([[0., 0.5], [1., 0.]]),
+        json!([[0., 0.], [0.5, 1.5], [1., 0.]]),
+        json!([[0., 0.], [0.5, 0.01], [1., 0.]]),
+        json!([[0., 0.], [0.5, 0.5], [0.501, 0.5], [1., 0.]]),
+    ] {
+        let curve = json!({ "joint": id, "points": wrong, "is_first": true });
+        assert!(test.try_to("set_curve", curve).is_err());
+    }
+
+    let speed = |test: &mut Test| {
+        let motion = test.frame(0, json!([]))["part"]["motion"].clone();
+        motion["facts"][0].as_str().unwrap().to_owned()
+    };
+    assert_eq!(speed(&mut test), "Top speed = 36.0 rpm");
+    test.set("Max. Acceleration", "100°/s²").unwrap();
+    assert_ne!(speed(&mut test), "Top speed = 36.0 rpm");
+    test.set("Max. Acceleration", "").unwrap();
+    assert_eq!(speed(&mut test), "Top speed = 36.0 rpm");
+
+    let angles = test.ask("solid_source", json!({}))["motor_angles"].clone();
+    let angles: Vec<_> = angles.as_array().unwrap().iter().map(number).collect();
+    assert_eq!(angles.len(), 73);
+    assert!(angles[0].abs() < 1e-6 && angles[72].abs() < 1e-6);
+    let highest = angles.iter().copied().fold(0., f64::max);
+    assert!((44. ..=45.001).contains(&highest), "{highest}");
+
+    test.set("Max. Torque", "0.001").unwrap();
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..50 {
+        test.frame(10, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    assert!(
+        frame["overload"].as_str().unwrap().contains("motor at A"),
+        "{frame}"
+    );
+    assert!(frame["part"]["motion"]["now"].is_number());
+    test.set("Max. Torque", "10000").unwrap();
+    assert_eq!(test.frame(10, json!([]))["overload"], Value::Null);
+    test.ask("save", json!({}));
+    test.open();
+}
