@@ -582,6 +582,11 @@ fn normalize_open_ai_response_thinking_effort(
     request: &mut LanguageModelRequest,
     model: &open_ai::Model,
 ) {
+    if open_ai::supports_persistent_reasoning(model.id())
+        && request.thinking_effort.as_deref() == Some("persistent")
+    {
+        return;
+    }
     let selected_effort_is_supported = request
         .thinking_effort
         .as_deref()
@@ -609,24 +614,11 @@ fn supported_thinking_effort_levels(model: &open_ai::Model) -> Vec<LanguageModel
         return Vec::new();
     }
 
-    let default_effort = default_thinking_reasoning_effort(model);
-    model
-        .supported_reasoning_efforts()
-        .iter()
-        .copied()
-        .filter_map(|effort| {
-            if !open_ai_reasoning_effort_is_supported(effort) {
-                return None;
-            }
-
-            Some(LanguageModelEffortLevel {
-                name: effort.label().into(),
-                value: effort.value().into(),
-                is_default: Some(effort) == default_effort,
-                supports_disabling_thinking: None,
-            })
-        })
-        .collect()
+    open_ai::completion::thinking_effort_levels(
+        model.supported_reasoning_efforts(),
+        default_thinking_reasoning_effort(model),
+        open_ai::supports_persistent_reasoning(model.id()),
+    )
 }
 
 #[cfg(test)]
@@ -691,6 +683,7 @@ fn language_model(model: &open_ai::Model) -> LanguageModel {
         | Model::FivePointSixTerra
         | Model::FivePointSixLuna
         | Model::SixAstra
+        | Model::SixPointThreeAstra
         | Model::SixSol
         | Model::SixLuna
         | Model::SixPointOneSol

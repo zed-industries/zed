@@ -11,9 +11,9 @@ use http_client::{
 };
 use language_model::{
     CompactionResult, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
-    LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
-    LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
-    LanguageModelToolChoiceSupport, PromptCompactionStrategy, RateLimiter, Speed,
+    LanguageModelCompletionStream, LanguageModelId, LanguageModelName, LanguageModelProviderId,
+    LanguageModelProviderName, LanguageModelRequest, LanguageModelToolChoiceSupport,
+    PromptCompactionStrategy, RateLimiter, Speed,
 };
 use open_ai::{
     ReasoningEffort,
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::form_urlencoded;
 
-use open_ai::completion::{OpenAiResponseEventMapper, into_open_ai_response};
+use open_ai::completion::{OpenAiResponseEventMapper, into_codex_response, thinking_effort_levels};
 
 pub const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("openai-subscribed");
 pub const PROVIDER_NAME: LanguageModelProviderName =
@@ -451,6 +451,7 @@ pub struct DiscoveredChatGptModel {
     supports_images: bool,
     default_reasoning_effort: Option<ReasoningEffort>,
     supported_reasoning_efforts: Vec<ReasoningEffort>,
+    supports_persistent: bool,
     supports_priority: bool,
     supports_ultrafast: bool,
 }
@@ -541,12 +542,8 @@ impl ChatGptModel {
         }
     }
 
-    fn supports_parallel_tool_calls(&self) -> bool {
-        true
-    }
-
-    fn supports_prompt_cache_key(&self) -> bool {
-        true
+    fn supports_persistent(&self) -> bool {
+        matches!(self, Self::Discovered(model) if model.supports_persistent)
     }
 
     pub fn supports_priority(&self) -> bool {
@@ -571,16 +568,12 @@ fn codex_responses_request(
         Speed::Fast => model.supports_priority(),
         Speed::Ultrafast => model.supports_ultrafast(),
     });
-    into_open_ai_response(
+    into_codex_response(
         request,
         model.id(),
-        model.supports_parallel_tool_calls(),
-        model.supports_prompt_cache_key(),
-        None,
         model.default_reasoning_effort(),
-        model
-            .supported_reasoning_efforts()
-            .contains(&ReasoningEffort::None),
+        model.supported_reasoning_efforts(),
+        model.supports_persistent(),
         &PROVIDER_ID,
     )
 }
@@ -698,6 +691,10 @@ impl From<CatalogModel> for ChatGptModel {
             supports_images,
             default_reasoning_effort,
             supported_reasoning_efforts,
+            supports_persistent: model
+                .supported_reasoning_levels
+                .iter()
+                .any(|level| level.effort == "persistent"),
             supports_priority,
             supports_ultrafast,
         }))
@@ -771,30 +768,12 @@ async fn list_models(
 
 /// Describes a ChatGPT subscription model as a [`LanguageModel`].
 pub fn language_model(model: &ChatGptModel) -> LanguageModel {
-    let default_effort = model.default_reasoning_effort();
-    let supported_effort_levels = model
-        .supported_reasoning_efforts()
-        .iter()
-        .copied()
-        .filter_map(|effort| {
-            let (name, value) = match effort {
-                ReasoningEffort::None => return None,
-                ReasoningEffort::Minimal => ("Minimal", "minimal"),
-                ReasoningEffort::Low => ("Low", "low"),
-                ReasoningEffort::Medium => ("Medium", "medium"),
-                ReasoningEffort::High => ("High", "high"),
-                ReasoningEffort::XHigh => ("Extra High", "xhigh"),
-                ReasoningEffort::Max => ("Max", "max"),
-            };
-
-            Some(LanguageModelEffortLevel {
-                name: name.into(),
-                value: value.into(),
-                is_default: Some(effort) == default_effort,
-                supports_disabling_thinking: None,
-            })
-        })
-        .collect();
+    let supported_effort_levels = thinking_effort_levels(
+        model.supported_reasoning_efforts(),
+        model.default_reasoning_effort(),
+        model.supports_persistent(),
+    )
+    .into();
     LanguageModel {
         supports_tools: true,
         supports_images: model.supports_images(),
@@ -1806,6 +1785,49 @@ mod tests {
             );
             assert!(state.load_task().is_none());
         });
+    }
+
+    #[test]
+    fn persistent_reasoning_requires_subscription_catalog_support() -> Result<()> {
+        for (efforts, expected) in [
+            (vec!["medium", "persistent"], "disabled"),
+            (vec!["medium"], "medium"),
+        ] {
+            let catalog: CatalogModel = serde_json::from_value(serde_json::json!({
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3 Astra",
+                "visibility": "list",
+                "priority": 0,
+                "default_reasoning_level": "medium",
+                "supported_reasoning_levels": efforts.iter().map(|effort| serde_json::json!({"effort": effort})).collect::<Vec<_>>(),
+            }))?;
+            let model = ChatGptModel::from(catalog);
+            let levels = language_model(&model).supported_effort_levels();
+            assert_eq!(
+                levels
+                    .iter()
+                    .map(|level| level.value.as_ref())
+                    .collect::<Vec<_>>(),
+                efforts
+            );
+            let request = codex_responses_request(
+                &model,
+                LanguageModelRequest {
+                    thinking_allowed: true,
+                    thinking_effort: Some("persistent".into()),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(
+                serde_json::to_value(request)?,
+                serde_json::json!({
+                    "model": "gpt-6.3-astra", "stream": true, "store": false,
+                    "include": ["reasoning.encrypted_content"],
+                    "reasoning": {"effort": expected, "summary": "auto"}
+                })
+            );
+        }
+        Ok(())
     }
 
     #[test]
