@@ -1,6 +1,12 @@
+import sys
+
+# The inherited-PYTHONHOME probe uses -S rather than -I so Python can validate
+# that home. Drop the -c working-directory entry before importing anything.
+if sys.flags.no_site and sys.path[:1] == [""]:
+    del sys.path[0]
+
 import json
 import os
-import sys
 from pathlib import Path
 
 
@@ -56,8 +62,18 @@ def kernel_env(prefix):
     }
 
 
+def probe_prefix():
+    if sys.flags.no_site and sys.version_info < (3, 14):
+        # Before 3.14, site sets the venv prefix. Locate it without running site hooks.
+        executable_dir = Path(os.path.abspath(sys.executable)).parent
+        venv_dir = executable_dir.parent
+        if any((directory / "pyvenv.cfg").is_file() for directory in (executable_dir, venv_dir)):
+            return venv_dir
+    return Path(sys.prefix)
+
+
 if __name__ == "__main__":
-    overrides = kernel_env(Path(sys.prefix))
+    overrides = kernel_env(probe_prefix())
     sys.__stdout__.buffer.write(
         ("\nZED_KERNEL_ENV:" + json.dumps(overrides) + "\n").encode("utf-8")
     )

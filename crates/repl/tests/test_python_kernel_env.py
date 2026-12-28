@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import venv
 from pathlib import Path
 from unittest.mock import patch
 
@@ -187,6 +188,40 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             with self.subTest(content=content):
                 self.spec.write_text(content, encoding="utf-8")
                 self.assertEqual(kernel_env(self.prefix), {})
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Uses the Linux Python prefix layout")
+    def test_inherited_pythonhome_probe_keeps_startup_isolated(self):
+        stdlib = Path(os.__file__).resolve().parent
+        prefix_lib = self.prefix / sys.platlibdir
+        prefix_lib.mkdir()
+        (prefix_lib / stdlib.name).symlink_to(stdlib, target_is_directory=True)
+        project = self.prefix / "project"
+        project.mkdir()
+        (project / "json.py").write_text("raise AssertionError('project json imported')", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env["PYTHONHOME"] = str(self.prefix)
+        virtualenv = self.prefix / "venv"
+        venv.EnvBuilder().create(virtualenv)
+        for interpreter in (sys._base_executable, virtualenv / "bin/python"):
+            with self.subTest(interpreter=interpreter):
+                launch = subprocess.run(
+                    [interpreter, "-c", "import sys; print(sys.prefix)"],
+                    cwd=project, env=env, capture_output=True, check=True, timeout=15,
+                )
+                prefix = Path(os.fsdecode(launch.stdout.strip())).resolve()
+                self.assertIn(prefix, (self.prefix.resolve(), virtualenv.resolve()))
+                spec = prefix / "share/jupyter/kernels/python3/kernel.json"
+                spec.parent.mkdir(parents=True, exist_ok=True)
+                # The probe has to follow the actual launch prefix on both sides of Python 3.14.
+                overrides = {"CASE_MARKER": prefix.name}
+                spec.write_text(json.dumps({"language": "python", "env": overrides}), encoding="utf-8")
+                result = subprocess.run(
+                    [interpreter, "-s", "-S", "-c", probe.read_text(encoding="utf-8")],
+                    cwd=project, env=env, capture_output=True, check=True, timeout=15,
+                )
+                record = next(line for line in result.stdout.splitlines() if line.startswith(b"ZED_KERNEL_ENV:"))
+                self.assertEqual(json.loads(record.removeprefix(b"ZED_KERNEL_ENV:")), overrides)
 
     def test_kernelspec_directory(self):
         self.spec.mkdir()

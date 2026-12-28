@@ -8,7 +8,7 @@ use log;
 pub use native_kernel::*;
 
 mod remote_kernels;
-use project::{Project, ProjectPath, Toolchains, WorktreeId};
+use project::{Project, ProjectPath, Toolchains, WorktreeId, trusted_worktrees::TrustedWorktrees};
 use remote::RemoteConnectionOptions;
 pub use remote_kernels::*;
 
@@ -21,6 +21,7 @@ pub use wsl_kernel::*;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::time::Duration;
+use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
 use futures::{FutureExt, StreamExt};
@@ -230,13 +231,14 @@ impl PartialEq for PythonEnvKernelSpecification {
 
 impl Eq for PythonEnvKernelSpecification {}
 
-fn python_venv_path(python: &std::path::Path, inherited: &OsStr) -> Option<OsString> {
+fn python_venv_path(python: &Path, inherited: &OsStr) -> Option<OsString> {
     let bin = python.parent()?.to_path_buf();
     std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(inherited))).ok()
 }
 
 impl PythonEnvKernelSpecification {
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    const IPYKERNEL_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub fn as_local_spec(&self) -> LocalKernelSpecification {
         LocalKernelSpecification {
@@ -253,13 +255,66 @@ impl PythonEnvKernelSpecification {
         )
     }
 
+    async fn configure_launch_environment(
+        &self,
+        command: &mut std::process::Command,
+        project_environment: &collections::HashMap<String, String>,
+        executor: &gpui::BackgroundExecutor,
+    ) {
+        command.envs(project_environment);
+        if let Some(env) = &self.kernelspec.env {
+            command.envs(env);
+        }
+
+        let is_path =
+            |key: &OsStr| key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"));
+        let path = if project_environment.keys().any(|key| is_path(key.as_ref())) {
+            // Some valid interpreter directories cannot be represented as PATH entries.
+            command
+                .get_envs()
+                .find_map(|(key, value)| is_path(key).then_some(value).flatten())
+                .and_then(|path| python_venv_path(&self.path, path))
+        } else {
+            self.venv_path.clone()
+        };
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        if let Some(overrides) = self.environment_overrides(executor, command).await {
+            command.envs(overrides);
+        }
+        command
+            .env_remove("PYTHONEXECUTABLE")
+            .env_remove("__PYVENV_LAUNCHER__");
+    }
+
+    async fn check_ipykernel(
+        &self,
+        working_directory: Option<&Path>,
+        project_environment: &collections::HashMap<String, String>,
+        executor: &gpui::BackgroundExecutor,
+    ) -> bool {
+        let mut command = util::command::new_std_command(&self.path);
+        if let Some(working_directory) = working_directory {
+            command.current_dir(working_directory);
+        }
+        self.configure_launch_environment(&mut command, project_environment, executor)
+            .await;
+        let mut check = python_subprocess(&command);
+        check
+            .args(["-c", "import ipykernel, ipykernel_launcher"])
+            .stdout(util::command::Stdio::null());
+        futures::select_biased! {
+            _ = executor.timer(Self::IPYKERNEL_CHECK_TIMEOUT).fuse() => false,
+            status = check.status().fuse() => status.is_ok_and(|status| status.success()),
+        }
+    }
+
     async fn environment_overrides(
         &self,
         executor: &gpui::BackgroundExecutor,
         command: &std::process::Command,
     ) -> Option<HashMap<String, OsString>> {
-        use util::command::Stdio;
-
         let normalize_key = |key: String| {
             if cfg!(windows) {
                 key.to_uppercase()
@@ -272,13 +327,8 @@ impl PythonEnvKernelSpecification {
         let mut substitution_env: HashMap<String, OsString> = std::env::vars_os()
             .filter_map(|(key, value)| Some((normalize_key(key.into_string().ok()?), value)))
             .collect();
+        let inherited_home = substitution_env.get("PYTHONHOME").cloned();
 
-        let mut probe = util::command::new_command(&self.path);
-        // Project Python startup settings must not change the selected interpreter's prefix.
-        probe.args(["-I", "-c", include_str!("python_kernel_env.py")]);
-        if let Some(working_directory) = command.get_current_dir() {
-            probe.current_dir(working_directory);
-        }
         for (key, value) in command.get_envs() {
             let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
             match value {
@@ -286,26 +336,51 @@ impl PythonEnvKernelSpecification {
                     if let Some(key) = normalized {
                         substitution_env.insert(key, value.to_owned());
                     }
-                    probe.env(key, value);
                 }
                 None => {
                     if let Some(key) = normalized {
                         substitution_env.remove(&key);
                     }
-                    probe.env_remove(key);
                 }
             }
         }
 
-        // Startup hooks may read stdin. Keep the snapshot in Rust and give
-        // the probe an empty input stream rather than sending environment data.
+        // Honor a compatible PYTHONHOME inherited by the launch command, while
+        // keeping project-specific Python startup settings out of discovery.
+        if let Some(home) = inherited_home.filter(|home| !home.is_empty())
+            && substitution_env.get("PYTHONHOME") == Some(&home)
+        {
+            let mut inherited_home_probe = python_subprocess(command);
+            for key in substitution_env
+                .keys()
+                .filter(|key| key.starts_with("PYTHON"))
+            {
+                inherited_home_probe.env_remove(key);
+            }
+            inherited_home_probe
+                .env_remove("__PYVENV_LAUNCHER__")
+                .env("PYTHONHOME", home);
+            inherited_home_probe.args(["-s", "-S", "-c", include_str!("python_kernel_env.py")]);
+            if let Some(overrides) =
+                Self::read_environment_probe(executor, inherited_home_probe).await
+            {
+                return resolve_python_kernel_environment(overrides, &substitution_env);
+            }
+        }
+
+        let mut probe = python_subprocess(command);
         probe
             .env_remove("PYTHONEXECUTABLE")
-            .env_remove("__PYVENV_LAUNCHER__")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .env_remove("__PYVENV_LAUNCHER__");
+        probe.args(["-I", "-c", include_str!("python_kernel_env.py")]);
+        let overrides = Self::read_environment_probe(executor, probe).await?;
+        resolve_python_kernel_environment(overrides, &substitution_env)
+    }
 
+    async fn read_environment_probe(
+        executor: &gpui::BackgroundExecutor,
+        mut probe: util::command::Command,
+    ) -> Option<HashMap<String, String>> {
         // A startup hook can hang at exit even after writing a valid record.
         // Dropping the output future on timeout also kills the probe.
         let output = futures::select_biased! {
@@ -321,8 +396,28 @@ impl PythonEnvKernelSpecification {
             .split(|byte| *byte == b'\n')
             .rev()
             .find_map(|line| line.strip_prefix(b"ZED_KERNEL_ENV:"))?;
-        resolve_python_kernel_environment(serde_json::from_slice(record).ok()?, &substitution_env)
+        serde_json::from_slice(record).ok()
     }
+}
+
+fn python_subprocess(command: &std::process::Command) -> util::command::Command {
+    use util::command::Stdio;
+
+    let mut subprocess = util::command::new_command(command.get_program());
+    if let Some(working_directory) = command.get_current_dir() {
+        subprocess.current_dir(working_directory);
+    }
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => subprocess.env(key, value),
+            None => subprocess.env_remove(key),
+        };
+    }
+    subprocess
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    subprocess
 }
 
 // Match string.Template.safe_substitute as used by Jupyter: expand ASCII
@@ -667,11 +762,35 @@ pub fn python_env_kernel_specifications(
         python_language,
         cx,
     );
-    #[allow(unused)]
-    let worktree_root_path: Option<std::sync::Arc<std::path::Path>> = project
-        .read(cx)
-        .worktree_for_id(worktree_id, cx)
-        .map(|w| w.read(cx).abs_path());
+    // Availability is cached per worktree; actual launches still resolve their own directory.
+    let worktree_root_path =
+        project
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+            .and_then(|worktree| {
+                let worktree = worktree.read(cx);
+                let path = worktree.abs_path();
+                if worktree.is_single_file() {
+                    path.parent().map(Into::into)
+                } else {
+                    Some(path)
+                }
+            });
+    let is_restricted =
+        TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx);
+    let project_environment = if !is_restricted && project.read(cx).is_local() {
+        worktree_root_path.as_ref().map(|path| {
+            project
+                .read(cx)
+                .environment()
+                .clone()
+                .update(cx, |environment, cx| {
+                    environment.directory_environment(path.clone(), cx)
+                })
+        })
+    } else {
+        None
+    };
 
     let background_executor = cx.background_executor().clone();
 
@@ -687,12 +806,20 @@ pub fn python_env_kernel_specifications(
             return Ok(Vec::new());
         };
 
+        let project_environment = match project_environment {
+            Some(environment) => environment.await.unwrap_or_default(),
+            None => collections::HashMap::default(),
+        };
+        let project_environment = Arc::new(project_environment);
         let kernelspecs = user_toolchains
             .into_values()
             .flatten()
             .chain(toolchains.toolchains)
             .map(|toolchain| {
                 let wsl_distro = wsl_distro.clone();
+                let executor = background_executor.clone();
+                let working_directory = worktree_root_path.clone();
+                let project_environment = project_environment.clone();
                 background_executor.spawn(async move {
                     // For remote projects, we assume python is available assuming toolchain is reported.
                     // We can skip the `ipykernel` check or run it remotely.
@@ -764,20 +891,6 @@ pub fn python_env_kernel_specifications(
                          log::info!("Kernel VIRTUAL_ENV: {}", venv);
                     }
 
-                    let mut check = util::command::new_command(&interpreter);
-                    if let Some(path) = &venv_path {
-                        check.env("PATH", path);
-                    }
-                    let has_ipykernel = check
-                        .args(["-c", "import ipykernel"])
-                        .envs(&env)
-                        .env_remove("PYTHONEXECUTABLE")
-                        .env_remove("__PYVENV_LAUNCHER__")
-                        .output()
-                        .await
-                        .map(|output| output.status.success())
-                        .unwrap_or(false);
-
                     let kernelspec = JupyterKernelspec {
                         argv: vec![
                             python_path.clone(),
@@ -793,14 +906,19 @@ pub fn python_env_kernel_specifications(
                         env: Some(env),
                     };
 
-                    Some(KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                    let mut spec = PythonEnvKernelSpecification {
                         name: toolchain.name.to_string(),
                         path: interpreter,
                         venv_path,
                         kernelspec,
-                        has_ipykernel,
+                        has_ipykernel: false,
                         environment_kind,
-                    }))
+                    };
+                    // Checking imports can run Python startup code from the project environment.
+                    if !is_restricted {
+                        spec.has_ipykernel = spec.check_ipykernel(working_directory.as_deref(), &project_environment, &executor).await;
+                    }
+                    Some(KernelSpecification::PythonEnv(spec))
                 })
             });
 

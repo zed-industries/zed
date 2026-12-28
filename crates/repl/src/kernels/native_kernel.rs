@@ -54,43 +54,20 @@ impl NativeKernelSpecification {
     ) -> Result<std::process::Command> {
         let mut cmd = match self {
             Self::Jupyter(spec) => spec.command(connection_path, project_environment)?,
-            Self::PythonEnv(spec) => spec
-                .as_local_spec()
-                .command(connection_path, project_environment)?,
+            Self::PythonEnv(spec) => spec.as_local_spec().launch_command(connection_path)?,
         };
         cmd.current_dir(working_directory);
 
         if let Self::PythonEnv(spec) = self {
-            let is_path = |key: &std::ffi::OsStr| {
-                key == "PATH" || (cfg!(windows) && key.eq_ignore_ascii_case("PATH"))
-            };
-            let project_has_path = project_environment.keys().any(|key| is_path(key.as_ref()));
-            let path = if project_has_path {
-                let inherited = cmd
-                    .get_envs()
-                    .find_map(|(key, value)| is_path(key).then_some(value).flatten())
-                    .context("Missing project PATH for Python kernel")?;
-                // Some valid interpreter directories cannot be represented as PATH entries.
-                super::python_venv_path(&spec.path, inherited)
-            } else {
-                spec.venv_path.clone()
-            };
-            if let Some(path) = &path {
-                cmd.env("PATH", path);
-            }
-            if let Some(overrides) = spec.environment_overrides(executor, &cmd).await {
-                cmd.envs(overrides);
-            }
-        }
-        let is_python = match self {
-            Self::Jupyter(spec) => spec
+            spec.configure_launch_environment(&mut cmd, project_environment, executor)
+                .await;
+        } else if let Self::Jupyter(spec) = self
+            && spec
                 .kernelspec
                 .language
                 .to_ascii_lowercase()
-                .starts_with("python"),
-            Self::PythonEnv(_) => true,
-        };
-        if is_python {
+                .starts_with("python")
+        {
             cmd.env_remove("PYTHONEXECUTABLE");
             cmd.env_remove("__PYVENV_LAUNCHER__");
         }
@@ -113,6 +90,19 @@ impl LocalKernelSpecification {
         connection_path: &PathBuf,
         project_environment: &HashMap<String, String>,
     ) -> Result<std::process::Command> {
+        let mut cmd = self.launch_command(connection_path)?;
+        cmd.envs(project_environment);
+        if let Some(env) = &self.kernelspec.env {
+            log::info!(
+                "LocalKernelSpecification: applying env to command: {:?}",
+                env.keys()
+            );
+            cmd.envs(env);
+        }
+        Ok(cmd)
+    }
+
+    fn launch_command(&self, connection_path: &Path) -> Result<std::process::Command> {
         let argv = &self.kernelspec.argv;
 
         anyhow::ensure!(!argv.is_empty(), "Empty argv in kernelspec {}", self.name);
@@ -131,18 +121,6 @@ impl LocalKernelSpecification {
             } else {
                 cmd.arg(arg);
             }
-        }
-
-        cmd.envs(project_environment);
-
-        if let Some(env) = &self.kernelspec.env {
-            log::info!(
-                "LocalKernelSpecification: applying env to command: {:?}",
-                env.keys()
-            );
-            cmd.envs(env);
-        } else {
-            log::info!("LocalKernelSpecification: no env in kernelspec");
         }
 
         Ok(cmd)
@@ -714,6 +692,82 @@ mod test {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn test_ipykernel_availability_uses_launch_environment(cx: &mut TestAppContext) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let interpreter = root.join("python");
+        fs::write(
+            &interpreter,
+            r#"#!/bin/sh
+if [ "$1" = "-I" ]; then
+    printf '%s\n' "ZED_KERNEL_ENV:{\"PYTHONPATH\":\"\${KERNEL_PATH}\"}"
+elif [ "$1" = "-c" ]; then
+    [ . -ef "$PROJECT_DIR" ] && [ "$PYTHONPATH" = "shared" ] &&
+        [ -z "${PYTHONEXECUTABLE+x}${__PYVENV_LAUNCHER__+x}" ]
+else
+    exit 1
+fi
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = PythonEnvKernelSpecification {
+            name: "Test Python".into(),
+            path: interpreter.clone(),
+            venv_path: None,
+            has_ipykernel: false,
+            environment_kind: None,
+            kernelspec: JupyterKernelspec {
+                argv: vec![
+                    interpreter.to_string_lossy().into_owned(),
+                    "{connection_file}".into(),
+                ],
+                display_name: "Test Python".into(),
+                language: "python".into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        };
+        let executor = cx.executor();
+        smol::block_on(async {
+            for (path, available) in [("shared", true), ("src", false)] {
+                let environment = HashMap::from_iter([
+                    ("PROJECT_DIR".into(), root.to_string_lossy().into_owned()),
+                    ("PYTHONHOME".into(), String::new()),
+                    (
+                        "PYTHONPATH".into(),
+                        "inherited-by-the-launch-command".into(),
+                    ),
+                    ("KERNEL_PATH".into(), path.into()),
+                    ("PYTHONEXECUTABLE".into(), "ignored".into()),
+                    ("__PYVENV_LAUNCHER__".into(), "ignored".into()),
+                ]);
+                assert_eq!(
+                    spec.check_ipykernel(Some(root), &environment, &executor)
+                        .await,
+                    available
+                );
+                let command = NativeKernelSpecification::PythonEnv(spec.clone())
+                    .command(&root.join("connection.json"), root, &executor, &environment)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    command.get_envs().find(|(key, _)| *key == "PYTHONPATH"),
+                    Some((
+                        std::ffi::OsStr::new("PYTHONPATH"),
+                        Some(std::ffi::OsStr::new(path))
+                    ))
+                );
+            }
+        });
     }
 
     #[cfg(unix)]
