@@ -68,7 +68,7 @@ Offering the patch upstream is public, so it waits for the project owner's go-ah
 
 Built so far: placing symbols, power symbols and footprints from a searchable list, wires, net labels, no-connection marks, choosing a footprint, a rectangular board outline, updating the board from the schematic, and a list of ERC or DRC problems that shows where each one is. Zee's command palette searches the commands that have a control. Still missing: a search over all of Kelvin's other commands, with a form for their arguments, and the further units of a symbol that has several.
 
-**5. Agent.** Agents use the same live session through zee; their edits appear immediately, are marked as theirs in history, and can be undone.
+**5. Agent (parked).** *Parked by the user: it is not the current priority. The text below stands for when it resumes.* Agents use the same live session through zee; their edits appear immediately, are marked as theirs in history, and can be undone.
 *Done when:* an agent changes an open design while the user watches, and one undo reverses it. **v1 complete.**
 
 After v1: adding KiCad libraries and importing parts from catalogues (Kelvin has commands for both), routing, 3D, library editors, Gerbers, simulation, and the rest of SolidCraft. v1 is macOS only.

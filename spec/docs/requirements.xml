@@ -68,6 +68,7 @@
       <requirement>Use Zee-native canvases with shared zoom, pan and Fit controls. Distinguish a preview of saved inputs from an editable design. Provide discoverable document-specific toolbars, menus and keyboard commands. Indicate the active tool and how to cancel it, explain prerequisites for disabled operations, and support undo and redo for design changes.</requirement>
       <requirement>In the schematic editor, place and edit symbols, draw wires, add labels and junctions, connect hierarchical sheets, annotate references and run ERC. Navigate findings to the affected objects.</requirement>
       <requirement>In the PCB editor, place and orient footprints, control the active and visible layers, route tracks and vias, edit and refill zones, set design rules and run DRC. Navigate violations to the affected geometry.</requirement>
+      <requirement delivery="later">Route open connections automatically: for the whole board, chosen nets, or the selection. Show the result before it is accepted, allow part of it to be kept, run DRC on it, and undo it in one step. Kelvin has these commands. In a trial it routed all 86 connections of a demo board in 4 seconds, but KiCad then reported 12 rule errors that the board did not have before routing, so the check is not optional. An external autorouter such as Freerouting can be reached through Specctra files.</requirement>
       <requirement>Provide a symbol library editor for pins, graphics and properties. Save reusable symbols in native KiCad libraries, place them in schematics and preserve library links on upstream reopen.</requirement>
       <requirement>Provide a separate footprint library editor for pads, graphics and courtyards. Save reusable native KiCad footprints, assign them to parts and place them on boards without losing pad identities or geometry on upstream reopen.</requirement>
       <requirement>Create a new design from Zee: a project with an empty schematic and an empty board in native KiCad files, in a folder that the user chooses. Open it ready to edit, and never overwrite an existing design.</requirement>
@@ -92,20 +93,34 @@
     </workbench>
     <workbench id="WB-06" title="Electronics simulation">
       <requirement>Link a circuit or netlist to a simulation setup, run a SPICE analysis, and inspect waveforms, measurements, and solver messages.</requirement>
+      <requirement>Start a design in the simulator and carry it to the PCB. A part placed while simulating is a part of the schematic, with the same reference, value, and connections, so nothing is drawn twice. Let a person begin with ideal parts and choose the real part and footprint later. List the parts that still need a footprint before the board is updated. Keep parts that exist only for the simulation, such as test sources, off the board.</requirement>
+      <requirement>Show the circuit working on the schematic itself: moving marks for current, with speed following its size and direction, and colour for voltage. Say that the marks show conventional current unless the person chooses electron flow. Provide run, pause, and a speed control.</requirement>
+      <requirement>Offer sliders for chosen part values and source settings, and update the result while one is dragged. Trying a value does not change the design until the person applies it, as one step that can be undone.</requirement>
+      <requirement>Provide instruments: an oscilloscope with several channels, time and voltage scales, a trigger, cursors, and measurements, and probes placed by clicking a wire or a pin. Add a signal source and a meter in the same style.</requirement>
       <engine role="spice-solver" status="selected" href="https://ngspice.sourceforge.io/">ngspice for SPICE runs on explicitly prepared netlists and model libraries; Zee provides setup, status, measurements, and waveform tools.</engine>
+      <engine role="simulation-access" status="integration-gated" href="https://github.com/hridaya423/kelvin">Kelvin runs ngspice on the open schematic, returns voltages and part currents as values over time, names the signal under a clicked wire or pin, and gives slider ranges for simple parts. Trials on a small filter took under 0.1 s for each run. Prove that repeated runs, or a continuous one, feel live on larger circuits.</engine>
+      <candidate href="https://github.com/GLODI-Engineering/general-simulator">general-simulator: Rust, AGPL-3.0, command line. Simulates switching circuits together with control blocks and takes a netlist. It models diodes and switches as straight-line segments, so it suits power electronics and does not replace SPICE for detailed device behavior. Very new, with few users.</candidate>
+      <reference href="https://www.falstad.com/circuit/">Falstad's circuit simulator is the interaction reference for visible current, sliders, and scopes. Its code (circuitjs1) is GPL-2.0; do not copy it without a license review.</reference>
+      <acceptance>Complete FLOW-07.</acceptance>
     </workbench>
     <workbench id="WB-07" title="Computational fluid dynamics (CFD)">
       <requirement>Define a fluid domain, mesh, and boundary conditions; run a case and inspect convergence and result fields.</requirement>
       <engine role="cfd-solver" status="selected" href="https://openfoam.org/">OpenFOAM Foundation distribution for meshing and solver jobs. Use a pinned headless runner; Zee owns setup, convergence, and field views.</engine>
+      <candidate href="https://github.com/tangency-labs/fieldcraft">FieldCraft, described under WB-08, also has a flow solver. Compare it with OpenFOAM on a known case first.</candidate>
     </workbench>
     <workbench id="WB-08" title="Finite element analysis (FEA)">
       <requirement>Define a mesh, materials, loads, and constraints; solve a structural case and inspect displacement and stress with units and warnings.</requirement>
       <engine role="structural-solver" status="selected" href="https://www.dhondt.de/">CalculiX CrunchiX for structural solves from versioned input decks; Zee owns loads, constraints, and result inspection.</engine>
       <engine role="mesh-generation" status="selected" href="https://gmsh.info/">Gmsh for finite element mesh generation, with explicit geometry-to-mesh group mapping and license review for distribution.</engine>
+      <candidate href="https://github.com/tangency-labs/fieldcraft">FieldCraft: Rust, MIT or Apache-2.0, from the makers of SolidCraft. Its documentation says that it opens SolidCraft designs, meshes them, solves, and serves the same commands over a command line and MCP, and that contact and buckling are not done yet. It fits ENG-08 better than CalculiX with Gmsh. Not yet run by this project; compare it with CalculiX on known cases before choosing.</candidate>
     </workbench>
     <workbench id="WB-09" title="Computer-aided manufacturing (CAM)">
       <requirement>Turn a model into a manufacturing setup, generate and preview toolpaths, and export machine-specific instructions for review. Generating a file does not authorize running a machine.</requirement>
+      <requirement status="undecided">Consider one manufacturing interface for circuit boards, 3D printing, laser cutting, and CNC, with a different engine behind each: choose a machine or a factory, set up, preview, check, export. How to divide and order this work is open; see Q-14.</requirement>
       <engine role="toolpaths-and-postprocessors" status="integration-gated" href="https://wiki.freecad.org/CAM_Workbench">FreeCAD CAM for path generation and postprocessors. Prove that selected operations run behind an adapter without the Qt application before shipping them. Zee owns setup, preview, and export review.</engine>
+      <candidate href="https://github.com/hridaya423/kelvin">Kelvin for circuit boards. In a trial it wrote Gerber and drill files, a parts list, and a placement file, and checked them against a board house's limits.</candidate>
+      <candidate href="https://github.com/ml-rust/calibr">calibr for CNC: Rust, Apache-2.0, with a command line and MCP. Its documentation lists milling and lathe toolpaths and five G-code formats. The project began in December 2026. Not yet run by this project; check its toolpaths against FreeCAD before any use on a machine.</candidate>
+      <candidate href="https://github.com/prusa3d/PrusaSlicer">PrusaSlicer or OrcaSlicer (both AGPL-3.0) as separate processes for 3D printing.</candidate>
     </workbench>
     <workbench id="WB-10" title="Systems engineering">
       <requirement>Capture stakeholder needs, system requirements, acceptance criteria, and verification methods. Model system boundaries, subsystems, interfaces, and behavior; allocate functions and requirements to mechanical, electrical, software, building, or other project elements. Navigate the trace from a need to its requirement, implementing element, and verification evidence, and back again. Distinguish unverified requirements and stale evidence from passing results.</requirement>
@@ -126,6 +141,30 @@
       <requirement>Open articulated models and scenarios. Inspect bodies, joints, contacts, sensors, and signals in a native viewport and run controls. Compare software and bench controller runs using the same scenario where the controller adapter supports it.</requirement>
       <engine role="robotics-physics" status="planned" href="https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html">MuJoCo through its native C API for model loading and physics stepping. Keep MJCF as a native XML model format. Zee owns the viewport and telemetry; the bench controller link is a separate, validated adapter, not a MuJoCo feature.</engine>
     </workbench>
+    <workbench id="WB-14" title="Mechanism simulation">
+      <requirement>Build a mechanism from links, pivots, sliders, gears, cams, springs, and motors, first in 2D. Drive it, drag it by hand, and play it. Trace the path of a point, and plot position, speed, acceleration, force, and torque. Report where it locks, cannot be assembled, or passes a limit.</requirement>
+      <requirement>Use a mechanism early, to choose lengths before any part exists, and later, on the joints of an assembly from Mechanical CAD. Carry lengths and joints from the sketch to the CAD model without entering them again.</requirement>
+      <requirement>Mechanisms with closed loops, such as a four-bar linkage, are the first case to support, and positions must be accurate enough to design from.</requirement>
+      <candidate href="https://rapier.rs/">Rapier: Rust, Apache-2.0, mature. A 2D and 3D physics library with pivots, sliders, motors, and contact. It has no tools for mechanisms, so Zee would supply them. Prove its accuracy on closed loops against a calculated linkage.</candidate>
+      <candidate href="https://phyz.dev/">phyz: Rust, MIT. Built for finding the best design values as well as simulating. Its documentation says that it drops the constraints that close a loop, so it cannot be the first engine for linkages.</candidate>
+      <candidate href="https://github.com/tangency-labs/solidcraft">SolidCraft's joints and motion studies, for moving an assembly that is already modeled.</candidate>
+      <candidate href="https://mujoco.readthedocs.io/">MuJoCo, planned for WB-13, if one engine should serve both workbenches.</candidate>
+      <reference href="https://www.mechsim.app/mechsim.html">MechSim: interaction reference only. No open-source license was found.</reference>
+      <reference href="https://decode.mit.edu/links/">MIT linkage designer: interaction reference only. No open-source license was found.</reference>
+      <acceptance>Draw a four-bar linkage, drive it through a full turn, and trace a point. The path matches a separate calculation within a stated tolerance. Change a link length with a slider and see the path change.</acceptance>
+    </workbench>
+    <workbench id="WB-15" title="System dynamics">
+      <requirement>Model systems that cross disciplines, such as a motor, its driver, its load, and its controller, as connected components. Simulate them over time and plot the signals. Keep models as Modelica source files.</requirement>
+      <engine role="modelica-compiler" status="to-be-confirmed" href="https://openmodelica.org/">The OpenModelica compiler is the likely choice for its coverage of the language. Running it on macOS is the open problem: see Q-15.</engine>
+      <candidate href="https://github.com/CogniPilot/rumoca">Rumoca: Rust, Apache-2.0, with macOS builds. Its documentation says that it supports a growing part of Modelica and lists models that it still rejects.</candidate>
+    </workbench>
+    <workbench id="WB-16" title="Calculations">
+      <requirement status="proposed">Keep small design calculations in the project as text files with named values, units, formulas, sliders, and live plots. Offer templates for common cases, such as a beam, a filter, or an aerofoil. Link a value to a part value or a CAD dimension, and show when the two no longer agree.</requirement>
+      <reference href="https://www.desmos.com/calculator">Desmos: sliders and live plots.</reference>
+      <reference href="https://skyciv.com/free-beam-calculator/">SkyCiv: beam calculator.</reference>
+      <reference href="https://www.grc.nasa.gov/WWW/k-12/airplane/FoilElemJS/FoilSim.html">NASA FoilSim: aerofoil lift.</reference>
+      <reference href="https://phydemo.app/ray-optics/simulator/">Ray Optics: lenses and mirrors. Open source (Apache-2.0), so its code could be reused.</reference>
+    </workbench>
     <paragraph>Selected names are implementation baselines, not shipped capabilities. Planned choices are for later work; integration-gated choices need the stated proof before supporting that capability. Pin versions per platform and verify APIs, native-format fidelity, packaging, and license obligations before redistribution. Reuse libraries and headless services rather than a second application shell.</paragraph>
   </workbenches>
   <simulation-runs>
@@ -133,6 +172,8 @@
     <requirement id="SIM-02" title="Hardware-in-the-loop (HITL)">Run the controller on identified physical hardware on a test bench while an external simulator supplies synthetic inputs and receives controller outputs. Explicitly select and authorize the rig and supported firmware and transport before connecting. Record firmware identity, simulated and physical interfaces, latency or missed deadlines, and test results; stop the session on connection loss and mark results incomplete. Use bench rigs with physical actuators isolated. Neither opening a project nor connecting an agent authorizes flashing, device access, real-world control, or unattended hardware start.</requirement>
     <requirement id="SIM-03" title="Local and remote container runners">A simulator or solver can run locally or in a container on a separate machine while the workbench stays in the desktop app. Select an existing runner or explicitly start an authorized job or container. Support an SSH connection through the user's configured client, including a tunnel to the runner's private service where needed. Preserve SSH host verification; keep credentials out of project files and XML exports. Connecting does not authorize sending project inputs, provisioning a host, launching a container, or accessing a hardware rig.</requirement>
     <requirement id="SIM-04" title="Remote run lifecycle and evidence">Use the same run controls and artifact links for supported local and remote jobs. Show the runner, simulator version, container image identifier, input revision, status, logs, and results. Distinguish a dropped desktop connection from job failure. Reattach to a detached run by ID when the runner supports it; state what happens on disconnect and require explicit cancellation. For HITL, a remote runner does not waive bench isolation or disconnect handling. Qualify latency and jitter for the hardware link; do not put an unqualified SSH connection in the timing-critical control loop.</requirement>
+    <requirement id="SIM-05" title="Small simulators are part of the workspace">Give small, direct simulators the same standing as large solvers: they open in a tab, save in the project, and share values with the designs that they inform. Build them on open-source engines that suit Zee. Do not embed websites; use them only as references for interaction.</requirement>
+    <requirement id="SIM-06" title="Simulation follows each discipline's order">Let simulation come before detailed design where that is the practice, as with circuits and mechanisms, and after it where a model is needed first, as with FEA and CFD. In both directions, carry the design across rather than drawing it again.</requirement>
   </simulation-runs>
   <xml-exchange>
     <requirement id="XML-01" title="Readable project interchange">Provide a documented, versioned, human-readable XML representation of shared project data across all workbenches. An external consumer can read workbench IDs and versions, artifact identities and revisions, typed relationships, systems requirements and trace links, diagram references, and links to results and verification evidence without running Zee. Represent fields as elements or attributes, not as an opaque encoded payload. An XML snapshot is a readable view of project state, not proof of a native file round trip.</requirement>
@@ -194,6 +235,13 @@
       <step>Export STEP and check its dimensions in an independent tool. Stop the engine process and verify that Zee reports it, keeps other workbenches usable, and does not claim unsaved work was saved.</step>
       <acceptance>Every control is drawn by Zee, the person and the agent share one session and history, and no engine source was compiled into the application.</acceptance>
     </workflow>
+    <workflow id="FLOW-07" status="proposed-follow-on" title="Take a circuit from simulation to a board">
+      <input>An empty electrical design.</input>
+      <step>Place a source, a resistor, and a capacitor as ideal parts and run the simulation. See the current move and put two oscilloscope channels on the circuit.</step>
+      <step>Drag a slider for the resistor and watch the waveform change. Apply the chosen value to the design, then undo and redo it.</step>
+      <step>Choose real parts and footprints for the resistor and the capacitor, and a connector for the board. Update the board.</step>
+      <acceptance>The board has the simulated parts with the chosen values and the same connections. The simulation source is not on it, no part was drawn twice, and the schematic opens in KiCad.</acceptance>
+    </workflow>
     <paragraph>Other follow-on workflows should demonstrate artifact handoffs, not just more tabs: a PCB fit check against an enclosure, a circuit waveform from a linked schematic, an enclosure cooling or load study, generated toolpaths for an enclosure part, and an IFC model edited and reopened in its upstream tool.</paragraph>
   </workflows>
   <prototype>
@@ -225,7 +273,7 @@
     <paragraph>The GPUI prototype's separate MCP service covers project and BOM reads, BOM updates, pane opening, and change notification. KiCad editing and ERC/DRC through MCP, workbench installation, systems modeling, and XML project exchange are not demonstrated by these trials.</paragraph>
   </prototype>
   <release id="V1" title="View and edit electronics" platform="macOS">
-    <paragraph>Version 1 opens, views, edits, checks, and saves schematics and boards through Kelvin, and lets an agent work on the same open design. The <reference href="v1-plan.md">version 1 plan</reference> lists the milestones and what each must demonstrate.</paragraph>
+    <paragraph>Version 1 opens, views, edits, checks, and saves schematics and boards through Kelvin. An agent working on the same open design was planned as its last step and is parked: it is not the current priority. The <reference href="v1-plan.md">version 1 plan</reference> lists the milestones and what each must demonstrate.</paragraph>
     <paragraph>Not in version 1: interactive track routing, 3D views, library editors, adding libraries and importing parts, fabrication viewing, simulation, the Plugin and Content Manager, and Mechanical CAD. Their requirements above stand for later releases.</paragraph>
   </release>
   <review-questions>
@@ -241,5 +289,9 @@
     <question id="Q-10">How does each engine's scene reach a Zee canvas at interactive speed? Zee draws the geometry itself for both engines. Kelvin is proven on large boards. SolidCraft 0.75.0 runs headless without a patch: on small parts, changing an extrusion takes 3 to 10 ms and exporting the new mesh as GLB about 12 ms; a part with 80 holes takes about 240 ms and 50 ms. Each face is a separate piece of the mesh, which lets Zee highlight it. Open: large assemblies, whether faces stay separate on every shape, where the drawn edges of curved faces come from, and live previews that leave no undo steps.</question>
     <question id="Q-11">Which commands form the first coverage milestone for SolidCraft, and what must an engine release prove before Zee adopts it? For Kelvin, the version 1 plan answers both.</question>
     <question id="Q-12">Are engines bundled, downloaded on demand, or installed by the user, and what license and update obligations follow for each?</question>
+    <question id="Q-13">How does the live circuit view run: many short ngspice runs through Kelvin, ngspice's shared library running continuously, or a small solver of Zee's own? Test how each responds to a slider on a circuit of realistic size.</question>
+    <question id="Q-14">How should manufacturing be organized across circuit boards, 3D printing, laser cutting, and CNC, and which comes first? Deliberately left open.</question>
+    <question id="Q-15">Can the OpenModelica compiler run dependably on Apple Silicon? The project offers an unsigned Mac build, and problems with native builds are still being fixed. The alternatives are a Linux container (SIM-03) or Rumoca.</question>
+    <question id="Q-16">Which engine should mechanisms use, and does the mechanism workbench share it with robotics (WB-13)?</question>
   </review-questions>
 </product-requirements>
