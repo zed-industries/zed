@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -15,14 +16,30 @@ use settings::{Settings, SettingsStore};
 use util::rel_path::RelPath;
 
 use crate::kernels::{
-    Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs, local_kernel_specifications,
-    python_env_kernel_specifications, wsl_kernel_specifications,
+    IpykernelAvailability, Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs,
+    local_kernel_specifications, python_env_kernel_specifications, wsl_kernel_specifications,
 };
 use crate::{JupyterSettings, KernelSpecification, Session};
 
 struct GlobalReplStore(Entity<ReplStore>);
 
 impl Global for GlobalReplStore {}
+
+/// The worktree and working directory used to check a Python kernel.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KernelLocation {
+    pub worktree_id: WorktreeId,
+    pub working_directory: Option<PathBuf>,
+}
+
+impl KernelLocation {
+    pub fn at_worktree_root(worktree_id: WorktreeId) -> Self {
+        Self {
+            worktree_id,
+            working_directory: None,
+        }
+    }
+}
 
 pub struct ReplStore {
     fs: Arc<dyn Fs>,
@@ -31,10 +48,10 @@ pub struct ReplStore {
     kernel_specifications: Vec<KernelSpecification>,
     kernelspecs_initialized: bool,
     selected_kernel_for_worktree: HashMap<WorktreeId, KernelSpecification>,
-    kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
+    kernel_specifications_by_location: HashMap<KernelLocation, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
-    fetching_python_kernelspecs: HashSet<WorktreeId>,
+    fetching_python_kernelspecs: HashSet<KernelLocation>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -65,7 +82,7 @@ impl ReplStore {
             kernel_specifications: Vec::new(),
             kernelspecs_initialized: false,
             _subscriptions: subscriptions,
-            kernel_specifications_for_worktree: HashMap::default(),
+            kernel_specifications_by_location: HashMap::default(),
             selected_kernel_for_worktree: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
@@ -83,23 +100,23 @@ impl ReplStore {
         self.enabled
     }
 
-    pub fn has_python_kernelspecs(&self, worktree_id: WorktreeId) -> bool {
-        self.kernel_specifications_for_worktree
-            .contains_key(&worktree_id)
+    pub fn has_python_kernelspecs(&self, location: &KernelLocation) -> bool {
+        self.kernel_specifications_by_location
+            .contains_key(location)
     }
 
-    pub fn kernel_specifications_for_worktree(
-        &self,
-        worktree_id: WorktreeId,
-    ) -> impl Iterator<Item = &KernelSpecification> {
-        let global_specs = if self.remote_worktrees.contains(&worktree_id) {
+    pub fn kernel_specifications_at<'a>(
+        &'a self,
+        location: &KernelLocation,
+    ) -> impl Iterator<Item = &'a KernelSpecification> + use<'a> {
+        let global_specs = if self.remote_worktrees.contains(&location.worktree_id) {
             None
         } else {
             Some(self.kernel_specifications.iter())
         };
 
-        self.kernel_specifications_for_worktree
-            .get(&worktree_id)
+        self.kernel_specifications_by_location
+            .get(location)
             .into_iter()
             .flat_map(|specs| specs.iter())
             .chain(global_specs.into_iter().flatten())
@@ -141,13 +158,14 @@ impl ReplStore {
     pub fn mark_ipykernel_installed(
         &mut self,
         cx: &mut Context<Self>,
+        location: &KernelLocation,
         spec: &PythonEnvKernelSpecification,
     ) {
-        for specs in self.kernel_specifications_for_worktree.values_mut() {
+        if let Some(specs) = self.kernel_specifications_by_location.get_mut(location) {
             for kernel_spec in specs.iter_mut() {
                 if let KernelSpecification::PythonEnv(env_spec) = kernel_spec {
                     if env_spec == spec {
-                        env_spec.has_ipykernel = true;
+                        env_spec.ipykernel = IpykernelAvailability::Available;
                     }
                 }
             }
@@ -157,14 +175,15 @@ impl ReplStore {
 
     pub fn refresh_python_kernelspecs(
         &mut self,
-        worktree_id: WorktreeId,
+        location: KernelLocation,
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if !self.fetching_python_kernelspecs.insert(worktree_id) {
+        if !self.fetching_python_kernelspecs.insert(location.clone()) {
             return Task::ready(Ok(()));
         }
 
+        let worktree_id = location.worktree_id;
         let is_remote = project.read(cx).is_remote();
         // WSL does require access to global kernel specs, so we only exclude remote worktrees that aren't WSL.
         // TODO: a better way to handle WSL vs SSH/remote projects,
@@ -174,7 +193,12 @@ impl ReplStore {
             .map_or(false, |opts| {
                 matches!(opts, RemoteConnectionOptions::Wsl(_))
             });
-        let kernel_specifications_task = python_env_kernel_specifications(project, worktree_id, cx);
+        let kernel_specifications_task = python_env_kernel_specifications(
+            project,
+            worktree_id,
+            location.working_directory.as_deref(),
+            cx,
+        );
         let active_toolchain = project.read(cx).active_toolchain(
             ProjectPath {
                 worktree_id,
@@ -188,7 +212,7 @@ impl ReplStore {
             let kernel_specifications_res = kernel_specifications_task.await;
 
             this.update(cx, |this, _cx| {
-                this.fetching_python_kernelspecs.remove(&worktree_id);
+                this.fetching_python_kernelspecs.remove(&location);
             })
             .ok();
 
@@ -198,8 +222,8 @@ impl ReplStore {
             let active_toolchain_path = active_toolchain.await.map(|toolchain| toolchain.path);
 
             this.update(cx, |this, cx| {
-                this.kernel_specifications_for_worktree
-                    .insert(worktree_id, kernel_specifications);
+                this.kernel_specifications_by_location
+                    .insert(location, kernel_specifications);
                 if let Some(path) = active_toolchain_path {
                     this.active_python_toolchain_for_worktree
                         .insert(worktree_id, path);
@@ -323,10 +347,11 @@ impl ReplStore {
 
     pub fn active_kernelspec(
         &self,
-        worktree_id: WorktreeId,
+        location: &KernelLocation,
         language_at_cursor: Option<Arc<Language>>,
         cx: &App,
     ) -> Option<KernelSpecification> {
+        let worktree_id = location.worktree_id;
         if let Some(selected) = self.selected_kernel_for_worktree.get(&worktree_id).cloned() {
             return Some(selected);
         }
@@ -336,7 +361,7 @@ impl ReplStore {
         // Prefer the recommended (active toolchain) kernel if it has ipykernel
         if let Some(active_path) = self.active_python_toolchain_path(worktree_id) {
             let recommended = self
-                .kernel_specifications_for_worktree(worktree_id)
+                .kernel_specifications_at(location)
                 .find(|spec| {
                     spec.has_ipykernel()
                         && language_at_cursor.matches_kernel_language(spec.language().as_ref())
@@ -350,7 +375,7 @@ impl ReplStore {
 
         // Then try the first PythonEnv with ipykernel matching the language
         let python_env = self
-            .kernel_specifications_for_worktree(worktree_id)
+            .kernel_specifications_at(location)
             .find(|spec| {
                 matches!(spec, KernelSpecification::PythonEnv(_))
                     && spec.has_ipykernel()
@@ -362,12 +387,12 @@ impl ReplStore {
         }
 
         // Fall back to legacy name-based and language-based matching
-        self.kernelspec_legacy_by_lang_only(worktree_id, language_at_cursor, cx)
+        self.kernelspec_legacy_by_lang_only(location, language_at_cursor, cx)
     }
 
     fn kernelspec_legacy_by_lang_only(
         &self,
-        worktree_id: WorktreeId,
+        location: &KernelLocation,
         language_at_cursor: Arc<Language>,
         cx: &App,
     ) -> Option<KernelSpecification> {
@@ -377,7 +402,7 @@ impl ReplStore {
             .get(language_at_cursor.code_fence_block_name().as_ref());
 
         let found_by_name = self
-            .kernel_specifications_for_worktree(worktree_id)
+            .kernel_specifications_at(location)
             .find(|runtime_specification| {
                 if let (Some(selected), KernelSpecification::Jupyter(runtime_specification)) =
                     (selected_kernel, runtime_specification)
@@ -392,7 +417,7 @@ impl ReplStore {
             return Some(found_by_name);
         }
 
-        self.kernel_specifications_for_worktree(worktree_id)
+        self.kernel_specifications_at(location)
             .find(|spec| {
                 spec.has_ipykernel()
                     && language_at_cursor.matches_kernel_language(spec.language().as_ref())
@@ -437,5 +462,73 @@ impl ReplStore {
     ) {
         self.kernel_specifications = specs;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project::FakeFs;
+
+    #[gpui::test]
+    fn test_automatic_python_selection_uses_the_launch_directory(cx: &mut gpui::TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        let store = cx.update(|cx| {
+            settings::init(cx);
+            ReplStore::init(fs, cx);
+            ReplStore::global(cx)
+        });
+        let worktree_id = WorktreeId::from_proto(1);
+        let root = KernelLocation::at_worktree_root(worktree_id);
+        let nested = KernelLocation {
+            worktree_id,
+            working_directory: Some(PathBuf::from(util::path!("/project/src"))),
+        };
+        let spec = |name: &str, ipykernel| {
+            KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                name: name.into(),
+                path: name.into(),
+                venv_path: None,
+                kernelspec: jupyter_protocol::JupyterKernelspec {
+                    argv: Vec::new(),
+                    display_name: name.into(),
+                    language: "python".into(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: None,
+                },
+                ipykernel,
+                environment_kind: None,
+            })
+        };
+        let language = Arc::new(Language::new(
+            language::LanguageConfig {
+                name: "Python".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+        store.update(cx, |store, cx| {
+            store
+                .active_python_toolchain_for_worktree
+                .insert(worktree_id, "active".into());
+            store.kernel_specifications_by_location.insert(
+                root.clone(),
+                vec![spec("active", IpykernelAvailability::Available)],
+            );
+            store.kernel_specifications_by_location.insert(
+                nested.clone(),
+                vec![
+                    spec("active", IpykernelAvailability::Missing),
+                    spec("fallback", IpykernelAvailability::Available),
+                ],
+            );
+            for (location, expected) in [(&root, "active"), (&nested, "fallback")] {
+                let selected = store
+                    .active_kernelspec(location, Some(language.clone()), cx)
+                    .unwrap();
+                assert_eq!(selected.name().as_ref(), expected);
+            }
+        });
     }
 }

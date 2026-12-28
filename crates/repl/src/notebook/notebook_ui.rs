@@ -34,10 +34,10 @@ use crate::components::{KernelPickerDelegate, KernelSelector};
 use crate::kernels::{
     Kernel, KernelSession, KernelSpecification, KernelStatus, LocalKernelSpecification,
     NativeKernelSpecification, NativeRunningKernel, RemoteRunningKernel, SshRunningKernel,
-    WslRunningKernel,
+    WslRunningKernel, worktree_working_directory,
 };
 use crate::notebook::MovementDirection;
-use crate::repl_store::ReplStore;
+use crate::repl_store::{KernelLocation, ReplStore};
 
 use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
 use picker::Picker;
@@ -244,7 +244,11 @@ impl NotebookEditor {
         let worktree_id = self.worktree_id;
 
         let refresh_task = store.update(cx, |store, cx| {
-            store.refresh_python_kernelspecs(worktree_id, &project, cx)
+            store.refresh_python_kernelspecs(
+                KernelLocation::at_worktree_root(worktree_id),
+                &project,
+                cx,
+            )
         });
 
         cx.background_spawn(refresh_task).detach_and_log_err(cx);
@@ -392,9 +396,11 @@ impl NotebookEditor {
 
     fn launch_kernel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let spec = self.kernel_specification.clone().or_else(|| {
-            ReplStore::global(cx)
-                .read(cx)
-                .active_kernelspec(self.worktree_id, None, cx)
+            ReplStore::global(cx).read(cx).active_kernelspec(
+                &KernelLocation::at_worktree_root(self.worktree_id),
+                None,
+                cx,
+            )
         });
 
         let spec = spec.unwrap_or_else(|| {
@@ -428,11 +434,8 @@ impl NotebookEditor {
         cx: &mut Context<Self>,
     ) {
         let entity_id = cx.entity_id();
-        let working_directory = self
-            .project
-            .read(cx)
-            .worktree_for_id(self.worktree_id, cx)
-            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        let working_directory = worktree_working_directory(&self.project, self.worktree_id, cx)
+            .map(|directory| directory.to_path_buf())
             .unwrap_or_else(std::env::temp_dir);
         let fs = self.project.read(cx).fs().clone();
         let view = cx.entity();
@@ -469,6 +472,7 @@ impl NotebookEditor {
                 entity_id,
                 working_directory,
                 Some(self.project.clone()),
+                Some(self.worktree_id),
                 fs,
                 view,
                 window,
@@ -479,6 +483,7 @@ impl NotebookEditor {
                 entity_id,
                 working_directory,
                 Some(self.project.clone()),
+                Some(self.worktree_id),
                 fs,
                 view,
                 window,
@@ -1318,7 +1323,7 @@ impl NotebookEditor {
                             });
                         }
                     }),
-                    worktree_id,
+                    KernelLocation::at_worktree_root(worktree_id),
                     Button::new("kernel-selector", kernel_name.clone())
                         .label_size(LabelSize::Small)
                         .start_icon(

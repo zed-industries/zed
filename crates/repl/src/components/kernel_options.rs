@@ -1,10 +1,9 @@
 use crate::KERNEL_DOCS_URL;
 use crate::kernels::KernelSpecification;
-use crate::repl_store::ReplStore;
+use crate::repl_store::{KernelLocation, ReplStore};
 
 use gpui::{AnyView, DismissEvent, FontWeight, SharedString, Task};
 use picker::{Picker, PickerDelegate};
-use project::WorktreeId;
 use std::rc::Rc;
 use std::sync::Arc;
 use ui::{ListItem, ListItemSpacing, PopoverMenu, PopoverMenuHandle, PopoverTrigger, prelude::*};
@@ -20,19 +19,20 @@ pub enum KernelPickerEntry {
     },
 }
 
-fn build_grouped_entries(store: &ReplStore, worktree_id: WorktreeId) -> Vec<KernelPickerEntry> {
+fn build_grouped_entries(store: &ReplStore, location: &KernelLocation) -> Vec<KernelPickerEntry> {
     let mut entries = Vec::new();
     let mut recommended_entry: Option<KernelPickerEntry> = None;
     let mut found_selected = false;
-    let selected_kernel = store.selected_kernel(worktree_id);
+    let selected_kernel = store.selected_kernel(location.worktree_id);
 
     let mut python_envs = Vec::new();
     let mut jupyter_kernels = Vec::new();
     let mut wsl_kernels = Vec::new();
     let mut remote_kernels = Vec::new();
 
-    for spec in store.kernel_specifications_for_worktree(worktree_id) {
-        let is_recommended = store.is_recommended_kernel(worktree_id, spec);
+    for spec in store.kernel_specifications_at(location) {
+        let is_recommended =
+            spec.has_ipykernel() && store.is_recommended_kernel(location.worktree_id, spec);
         let is_selected = selected_kernel.map_or(false, |s| s == spec);
 
         if is_selected {
@@ -136,7 +136,7 @@ where
     on_select: OnSelect,
     trigger: T,
     tooltip: TT,
-    worktree_id: WorktreeId,
+    location: KernelLocation,
 }
 
 pub struct KernelPickerDelegate {
@@ -152,13 +152,13 @@ where
     T: PopoverTrigger + ButtonCommon,
     TT: Fn(&mut Window, &mut App) -> AnyView + 'static,
 {
-    pub fn new(on_select: OnSelect, worktree_id: WorktreeId, trigger: T, tooltip: TT) -> Self {
+    pub fn new(on_select: OnSelect, location: KernelLocation, trigger: T, tooltip: TT) -> Self {
         KernelSelector {
             on_select,
             handle: None,
             trigger,
             tooltip,
-            worktree_id,
+            location,
         }
     }
 
@@ -330,7 +330,8 @@ impl PickerDelegate for KernelPickerDelegate {
             } => {
                 let is_currently_selected = self.selected_kernelspec.as_ref() == Some(spec);
                 let icon = spec.icon(cx);
-                let has_ipykernel = spec.has_ipykernel();
+                let needs_install = spec.needs_ipykernel_install();
+                let availability_unknown = !spec.has_ipykernel() && !needs_install;
 
                 let subtitle = match spec {
                     KernelSpecification::Jupyter(_) => None,
@@ -356,7 +357,7 @@ impl PickerDelegate for KernelPickerDelegate {
                             h_flex()
                                 .w_full()
                                 .gap_3()
-                                .when(!has_ipykernel, |flex| flex.opacity(0.5))
+                                .when(needs_install, |flex| flex.opacity(0.5))
                                 .child(icon.color(Color::Default).size(IconSize::Medium))
                                 .child(
                                     v_flex()
@@ -384,11 +385,20 @@ impl PickerDelegate for KernelPickerDelegate {
                                                             .color(Color::Accent),
                                                     )
                                                 })
-                                                .when(!has_ipykernel, |flex| {
+                                                .when(needs_install, |flex| {
                                                     flex.child(
                                                         Label::new("ipykernel not installed")
                                                             .size(LabelSize::XSmall)
                                                             .color(Color::Warning),
+                                                    )
+                                                })
+                                                .when(availability_unknown, |flex| {
+                                                    flex.child(
+                                                        Label::new(
+                                                            "ipykernel availability unknown",
+                                                        )
+                                                        .size(LabelSize::XSmall)
+                                                        .color(Color::Muted),
                                                     )
                                                 }),
                                         )
@@ -451,15 +461,15 @@ where
         store.update(cx, |store, cx| store.ensure_kernelspecs(cx));
         let on_select: Rc<dyn Fn(KernelSpecification, &mut Window, &mut App)> =
             self.on_select.into();
-        let worktree_id = self.worktree_id;
+        let location = self.location;
 
         PopoverMenu::new("kernel-switcher")
             .menu(move |window, cx| {
                 let store = ReplStore::global(cx);
                 let store = store.read(cx);
 
-                let all_entries = build_grouped_entries(store, worktree_id);
-                let selected_kernelspec = store.active_kernelspec(worktree_id, None, cx);
+                let all_entries = build_grouped_entries(store, &location);
+                let selected_kernelspec = store.active_kernelspec(&location, None, cx);
                 let selected_index = all_entries
                     .iter()
                     .position(|entry| {

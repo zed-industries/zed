@@ -23,7 +23,7 @@ pub use crate::repl_sessions_ui::{
     ClearCurrentOutput, ClearOutputs, Interrupt, ReplSessionsPage, Restart, Run, Sessions, Shutdown,
 };
 pub use crate::repl_settings::ReplSettings;
-pub use crate::repl_store::ReplStore;
+pub use crate::repl_store::{KernelLocation, ReplStore};
 pub use crate::session::Session;
 
 pub const KERNEL_DOCS_URL: &str = "https://zed.dev/docs/repl#changing-kernels";

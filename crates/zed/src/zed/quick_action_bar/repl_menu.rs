@@ -6,7 +6,7 @@ use repl::{
     ExecutionState, JupyterSettings, Kernel, KernelSpecification, KernelStatus, Session,
     SessionSupport,
     components::{KernelPickerDelegate, KernelSelector},
-    worktree_id_for_editor,
+    kernel_location_for_editor,
 };
 use ui::{
     ButtonLike, CommonAnimationExt, ContextMenu, IconWithIndicator, Indicator, IntoElement,
@@ -283,12 +283,12 @@ impl QuickActionBar {
             return div().into_any_element();
         };
 
-        let Some(worktree_id) = worktree_id_for_editor(editor.downgrade(), cx) else {
+        let Some(location) = kernel_location_for_editor(editor.downgrade(), cx) else {
             return div().into_any_element();
         };
 
         let store = repl::ReplStore::global(cx);
-        if !store.read(cx).has_python_kernelspecs(worktree_id) {
+        if !store.read(cx).has_python_kernelspecs(&location) {
             if let Some(project) = editor
                 .read(cx)
                 .workspace()
@@ -296,7 +296,7 @@ impl QuickActionBar {
             {
                 store
                     .update(cx, |store, cx| {
-                        store.refresh_python_kernelspecs(worktree_id, &project, cx)
+                        store.refresh_python_kernelspecs(location.clone(), &project, cx)
                     })
                     .detach_and_log_err(cx);
             }
@@ -320,9 +320,7 @@ impl QuickActionBar {
         KernelSelector::new(
             {
                 Box::new(move |kernelspec, window, cx| {
-                    if kernelspec.has_ipykernel() {
-                        repl::assign_kernelspec(kernelspec, editor.downgrade(), window, cx).ok();
-                    } else {
+                    if kernelspec.needs_ipykernel_install() {
                         repl::install_ipykernel_and_assign(
                             kernelspec,
                             editor.downgrade(),
@@ -330,10 +328,12 @@ impl QuickActionBar {
                             cx,
                         )
                         .ok();
+                    } else {
+                        repl::assign_kernelspec(kernelspec, editor.downgrade(), window, cx).ok();
                     }
                 })
             },
-            worktree_id,
+            location,
             ButtonLike::new("kernel-selector")
                 .style(ButtonStyle::Subtle)
                 .size(ButtonSize::Compact)

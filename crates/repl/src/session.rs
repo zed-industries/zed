@@ -301,6 +301,7 @@ impl Session {
             .editor
             .upgrade()
             .and_then(|editor| editor.read(cx).project().cloned());
+        let worktree_id = crate::worktree_id_for_editor(self.editor.clone(), cx);
 
         telemetry::event!(
             "Kernel Status Changed",
@@ -317,6 +318,7 @@ impl Session {
                 entity_id,
                 working_directory,
                 project,
+                worktree_id,
                 self.fs.clone(),
                 session_view,
                 window,
@@ -327,6 +329,7 @@ impl Session {
                 entity_id,
                 working_directory,
                 project,
+                worktree_id,
                 self.fs.clone(),
                 session_view,
                 window,

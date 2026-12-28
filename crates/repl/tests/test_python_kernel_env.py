@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 
 probe = Path(__file__).resolve().parents[1] / "src/kernels/python_kernel_env.py"
+availability_probe = probe.with_name("python_ipykernel_check.py")
 kernel_env = runpy.run_path(str(probe))["kernel_env"]
 
 
@@ -188,6 +189,32 @@ class PythonKernelEnvironmentTests(unittest.TestCase):
             with self.subTest(content=content):
                 self.spec.write_text(content, encoding="utf-8")
                 self.assertEqual(kernel_env(self.prefix), {})
+
+    def test_availability_ignores_the_launchers_leading_cwd_entry(self):
+        project = self.prefix / "project"
+        project.mkdir()
+        (project / "logging.py").touch()
+        package_path = self.prefix / "packages"
+        kernel = package_path / "ipykernel"
+        kernel.mkdir(parents=True)
+        (package_path / "ipykernel_launcher.py").touch()
+        (kernel / "__init__.py").touch()
+        (kernel / "kernelapp.py").write_text("import logging\nlogging.getLogger()", encoding="utf-8")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
+        env.pop("__PYVENV_LAUNCHER__", None)
+        env["PYTHONPATH"] = str(package_path)
+        script = availability_probe.read_text(encoding="utf-8")
+        for first_entry in ("", str(project)):
+            with self.subTest(first_entry=first_entry):
+                setup = f"import sys; sys.path[0] = {first_entry!r}\n"
+                result = subprocess.run(
+                    [sys.executable, "-S", "-c", setup + script],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Uses the Linux Python prefix layout")
     def test_inherited_pythonhome_probe_keeps_startup_isolated(self):

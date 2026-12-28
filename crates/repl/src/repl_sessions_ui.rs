@@ -4,7 +4,7 @@ use gpui::{
     prelude::*,
 };
 use language::{Buffer, BufferEvent};
-use project::{Project, ProjectItem as _};
+use project::Project;
 use ui::{ButtonLike, ElevationIndex, KeyBinding, prelude::*};
 use util::ResultExt as _;
 use workspace::item::ItemEvent;
@@ -27,13 +27,13 @@ fn refresh_python_kernelspecs_for_buffer(
         return;
     };
 
-    let Some(project_path) = buffer.project_path(cx) else {
+    let Some(location) = crate::repl_editor::kernel_location_for_buffer(buffer, cx) else {
         return;
     };
     let store = ReplStore::global(cx);
     store.update(cx, |store, cx| {
         store
-            .refresh_python_kernelspecs(project_path.worktree_id, project, cx)
+            .refresh_python_kernelspecs(location, project, cx)
             .detach_and_log_err(cx);
     });
 }
@@ -133,7 +133,10 @@ pub fn init(cx: &mut App) {
                     refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
 
                     cx.subscribe(&buffer, move |_editor, buffer, event, cx| {
-                        if let BufferEvent::LanguageChanged(_) = event {
+                        if matches!(
+                            event,
+                            BufferEvent::LanguageChanged(_) | BufferEvent::FileHandleChanged
+                        ) {
                             refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
                         }
                     })
@@ -327,7 +330,7 @@ mod tests {
     use task::ShellKind;
     use util::path;
 
-    struct TestPythonToolchainLister;
+    struct TestPythonToolchainLister(SharedString);
 
     #[async_trait]
     impl ToolchainLister for TestPythonToolchainLister {
@@ -340,7 +343,7 @@ mod tests {
             ToolchainList {
                 toolchains: vec![Toolchain {
                     name: SharedString::new_static("Test Python"),
-                    path: SharedString::new_static("/test/python"),
+                    path: self.0.clone(),
                     language_name: LanguageName::new_static("Python"),
                     as_json: serde_json::Value::Null,
                 }],
@@ -409,7 +412,9 @@ mod tests {
             .with_manifest(Some(ManifestName::from(SharedString::new_static(
                 "pyproject.toml",
             ))))
-            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister))),
+            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister(
+                SharedString::new_static("/test/python"),
+            )))),
         );
         project.read_with(cx, |project, _cx| {
             project.languages().add(python.clone());
@@ -424,11 +429,9 @@ mod tests {
             .await
             .expect("failed to open buffer");
 
-        let worktree_id = buffer
-            .read_with(cx, |buffer, cx| {
-                buffer.project_path(cx).map(|path| path.worktree_id)
-            })
-            .expect("buffer should have a project path");
+        let location = buffer
+            .read_with(cx, crate::repl_editor::kernel_location_for_buffer)
+            .expect("buffer should have a kernel location");
 
         cx.add_window(|window, cx| {
             let multi_buffer = MultiBuffer::build_from_buffer(buffer.clone(), cx);
@@ -443,13 +446,140 @@ mod tests {
         cx.run_until_parked();
 
         let store = cx.update(|cx| ReplStore::global(cx));
-        assert!(!cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
+        assert!(!cx.update(|cx| store.read(cx).has_python_kernelspecs(&location)));
 
         buffer.update(cx, |buffer, cx| {
             buffer.set_language(Some(python), cx);
         });
         cx.run_until_parked();
 
-        assert!(cx.update(|cx| store.read(cx).has_python_kernelspecs(worktree_id)));
+        assert!(cx.update(|cx| store.read(cx).has_python_kernelspecs(&location)));
+    }
+
+    #[gpui::test]
+    async fn test_review_single_file_environment(cx: &mut TestAppContext) {
+        cx.update(|cx| settings::init(cx));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("main.py");
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(root, serde_json::json!({"main.py": "print(42)"}))
+            .await;
+        let project = project::Project::test(fs, [file.as_path()], cx).await;
+        let id = project.read_with(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().unwrap();
+            assert!(worktree.read(cx).is_single_file());
+            worktree.read(cx).id()
+        });
+        let directory = cx
+            .update(|cx| crate::kernels::worktree_working_directory(&project, id, cx))
+            .unwrap();
+        assert_eq!(directory.as_ref(), root);
+        let result = cx
+            .update(|cx| {
+                crate::kernels::local_kernel_environment(&project, Some(id), &directory, cx)
+            })
+            .unwrap()
+            .await;
+        assert!(
+            result.is_some(),
+            "a standalone Python file should resolve its parent's environment"
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_review_mixed_trust_kernel_availability(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{self, TrustedWorktrees};
+
+        let directory = tempfile::tempdir().unwrap();
+        let trusted = directory.path().join("trusted");
+        let restricted = directory.path().join("restricted");
+        for path in [&trusted, &restricted] {
+            std::fs::create_dir(path).unwrap();
+        }
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(
+                [(None, [trusted.clone()].into_iter().collect())]
+                    .into_iter()
+                    .collect(),
+                cx,
+            );
+        });
+        cx.executor().allow_parking();
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            directory.path(),
+            serde_json::json!({"trusted": {}, "restricted": {}}),
+        )
+        .await;
+        let project = project::Project::test_with_worktree_trust(
+            fs,
+            [trusted.as_path(), restricted.as_path()],
+            cx,
+        )
+        .await;
+        let python = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "Python".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .with_manifest(Some(ManifestName::from(SharedString::new_static(
+                "pyproject.toml",
+            ))))
+            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister(
+                std::env::var("ZED_REVIEW_TEST_PYTHON")
+                    .unwrap_or_else(|_| "/bin/true".to_owned())
+                    .into(),
+            )))),
+        );
+        let (trusted_id, restricted_id, store) = project.read_with(cx, |project, cx| {
+            project.languages().add(python);
+            let worktree_id = |path: &std::path::Path| {
+                project
+                    .worktrees(cx)
+                    .find(|tree| tree.read(cx).abs_path().as_ref() == path)
+                    .unwrap()
+                    .read(cx)
+                    .id()
+            };
+            (
+                worktree_id(&trusted),
+                worktree_id(&restricted),
+                project.worktree_store(),
+            )
+        });
+        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
+        trust.update(cx, |trust, cx| {
+            assert!(trust.require_trust(&store, trusted_id, cx));
+            assert!(!trust.require_trust(&store, restricted_id, cx));
+        });
+        let specs = cx
+            .update(|cx| {
+                crate::kernels::python_env_kernel_specifications(&project, trusted_id, None, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert!(
+            specs[0].has_ipykernel(),
+            "a restricted sibling must not hide an available kernel"
+        );
+        let specs = cx
+            .update(|cx| {
+                crate::kernels::python_env_kernel_specifications(&project, restricted_id, None, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert!(!specs[0].has_ipykernel());
+        assert!(
+            !specs[0].needs_ipykernel_install(),
+            "skipping the check should not trigger installation"
+        );
     }
 }

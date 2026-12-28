@@ -6,12 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use editor::{Editor, MultiBufferOffset};
 use gpui::{App, Entity, WeakEntity, Window, prelude::*};
-use language::{BufferSnapshot, Language, LanguageName, Point};
+use language::{Buffer, BufferSnapshot, Language, LanguageName, Point};
 use project::{ProjectItem as _, WorktreeId};
 use workspace::{Workspace, notifications::NotificationId};
 
-use crate::kernels::PythonEnvKernelSpecification;
-use crate::repl_store::ReplStore;
+use crate::kernels::{IpykernelAvailability, PythonEnvKernelSpecification};
+use crate::repl_store::{KernelLocation, ReplStore};
 use crate::session::SessionEvent;
 use crate::{
     ClearCurrentOutput, ClearOutputs, Interrupt, JupyterSettings, KernelSpecification, Restart,
@@ -80,9 +80,14 @@ pub fn install_ipykernel_and_assign(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<()> {
+    if !kernel_specification.needs_ipykernel_install() {
+        return assign_kernelspec(kernel_specification, weak_editor, window, cx);
+    }
     let KernelSpecification::PythonEnv(ref env_spec) = kernel_specification else {
         return assign_kernelspec(kernel_specification, weak_editor, window, cx);
     };
+    let location = kernel_location_for_editor(weak_editor.clone(), cx)
+        .context("editor is not in a worktree")?;
 
     let python_path = env_spec.path.clone();
     let env_name = env_spec.name.clone();
@@ -166,12 +171,12 @@ pub fn install_ipykernel_and_assign(
                     .update(cx, |_, window, cx| {
                         let store = ReplStore::global(cx);
                         store.update(cx, |store, cx| {
-                            store.mark_ipykernel_installed(cx, &env_spec);
+                            store.mark_ipykernel_installed(cx, &location, &env_spec);
                         });
 
                         let updated_spec =
                             KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
-                                has_ipykernel: true,
+                                ipykernel: IpykernelAvailability::Available,
                                 ..env_spec
                             });
                         assign_kernelspec(updated_spec, weak_editor, window, cx).ok();
@@ -229,7 +234,7 @@ pub fn run(
         return Ok(());
     };
 
-    let Some(project_path) = buffer.read(cx).project_path(cx) else {
+    let Some(location) = kernel_location_for_buffer(buffer.read(cx), cx) else {
         return Ok(());
     };
 
@@ -241,17 +246,15 @@ pub fn run(
             continue;
         };
 
-        let kernel_specification = store
-            .read(cx)
-            .active_kernelspec(project_path.worktree_id, Some(language.clone()), cx)
-            .with_context(|| format!("No kernel found for language: {}", language.name()))?;
-
-        let fs = store.read(cx).fs().clone();
-
         let session = if let Some(session) = store.read(cx).get_session(editor.entity_id()).cloned()
         {
             session
         } else {
+            let kernel_specification = store
+                .read(cx)
+                .active_kernelspec(&location, Some(language.clone()), cx)
+                .with_context(|| format!("No kernel found for language: {}", language.name()))?;
+            let fs = store.read(cx).fs().clone();
             let weak_editor = editor.downgrade();
             let session =
                 cx.new(|cx| Session::new(weak_editor, fs, kernel_specification, window, cx));
@@ -327,6 +330,24 @@ pub fn worktree_id_for_editor(editor: WeakEntity<Editor>, cx: &mut App) -> Optio
     })
 }
 
+pub(crate) fn kernel_location_for_buffer(buffer: &Buffer, cx: &App) -> Option<KernelLocation> {
+    let worktree_id = buffer.project_path(cx)?.worktree_id;
+    let working_directory = buffer
+        .file()
+        .and_then(|file| file.as_local())
+        .and_then(|file| file.abs_path(cx).parent().map(std::path::Path::to_path_buf));
+    Some(KernelLocation {
+        worktree_id,
+        working_directory,
+    })
+}
+
+pub fn kernel_location_for_editor(editor: WeakEntity<Editor>, cx: &App) -> Option<KernelLocation> {
+    let editor = editor.upgrade()?;
+    let buffer = editor.read(cx).buffer().read(cx).as_singleton()?;
+    kernel_location_for_buffer(buffer.read(cx), cx)
+}
+
 pub fn session(editor: WeakEntity<Editor>, cx: &mut App) -> SessionSupport {
     let store = ReplStore::global(cx);
     let entity_id = editor.entity_id();
@@ -339,15 +360,13 @@ pub fn session(editor: WeakEntity<Editor>, cx: &mut App) -> SessionSupport {
         return SessionSupport::Unsupported;
     };
 
-    let worktree_id = worktree_id_for_editor(editor, cx);
-
-    let Some(worktree_id) = worktree_id else {
+    let Some(location) = kernel_location_for_editor(editor, cx) else {
         return SessionSupport::Unsupported;
     };
 
     let kernelspec = store
         .read(cx)
-        .active_kernelspec(worktree_id, Some(language.clone()), cx);
+        .active_kernelspec(&location, Some(language.clone()), cx);
 
     match kernelspec {
         Some(kernelspec) => SessionSupport::Inactive(kernelspec),

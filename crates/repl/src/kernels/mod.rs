@@ -218,9 +218,16 @@ pub struct PythonEnvKernelSpecification {
     pub name: String,
     pub path: PathBuf,
     pub kernelspec: JupyterKernelspec,
-    pub has_ipykernel: bool,
+    pub(crate) ipykernel: IpykernelAvailability,
     /// Display label for the environment type: "venv", "Conda", "Pyenv", etc.
     pub environment_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpykernelAvailability {
+    Available,
+    Missing,
+    Unknown,
 }
 
 impl PartialEq for PythonEnvKernelSpecification {
@@ -293,7 +300,7 @@ impl PythonEnvKernelSpecification {
         working_directory: Option<&Path>,
         project_environment: &collections::HashMap<String, String>,
         executor: &gpui::BackgroundExecutor,
-    ) -> bool {
+    ) -> IpykernelAvailability {
         let mut command = util::command::new_std_command(&self.path);
         if let Some(working_directory) = working_directory {
             command.current_dir(working_directory);
@@ -302,11 +309,16 @@ impl PythonEnvKernelSpecification {
             .await;
         let mut check = python_subprocess(&command);
         check
-            .args(["-c", "import ipykernel, ipykernel_launcher"])
+            .args(["-c", include_str!("python_ipykernel_check.py")])
             .stdout(util::command::Stdio::null());
         futures::select_biased! {
-            _ = executor.timer(Self::IPYKERNEL_CHECK_TIMEOUT).fuse() => false,
-            status = check.status().fuse() => status.is_ok_and(|status| status.success()),
+            _ = executor.timer(Self::IPYKERNEL_CHECK_TIMEOUT).fuse() => IpykernelAvailability::Unknown,
+            status = check.status().fuse() => match status {
+                Ok(status) if status.success() => IpykernelAvailability::Available,
+                // The probe only uses this code for a missing kernel module.
+                Ok(status) if status.code() == Some(10) => IpykernelAvailability::Missing,
+                _ => IpykernelAvailability::Unknown,
+            },
         }
     }
 
@@ -327,7 +339,6 @@ impl PythonEnvKernelSpecification {
         let mut substitution_env: HashMap<String, OsString> = std::env::vars_os()
             .filter_map(|(key, value)| Some((normalize_key(key.into_string().ok()?), value)))
             .collect();
-        let inherited_home = substitution_env.get("PYTHONHOME").cloned();
 
         for (key, value) in command.get_envs() {
             let normalized = key.to_str().map(|key| normalize_key(key.to_owned()));
@@ -345,24 +356,23 @@ impl PythonEnvKernelSpecification {
             }
         }
 
-        // Honor a compatible PYTHONHOME inherited by the launch command, while
-        // keeping project-specific Python startup settings out of discovery.
-        if let Some(home) = inherited_home.filter(|home| !home.is_empty())
-            && substitution_env.get("PYTHONHOME") == Some(&home)
+        // Honor the launch command's PYTHONHOME without loading other Python startup settings.
+        if let Some(home) = substitution_env
+            .get("PYTHONHOME")
+            .filter(|home| !home.is_empty())
         {
-            let mut inherited_home_probe = python_subprocess(command);
+            let mut pythonhome_probe = python_subprocess(command);
             for key in substitution_env
                 .keys()
                 .filter(|key| key.starts_with("PYTHON"))
             {
-                inherited_home_probe.env_remove(key);
+                pythonhome_probe.env_remove(key);
             }
-            inherited_home_probe
+            pythonhome_probe
                 .env_remove("__PYVENV_LAUNCHER__")
                 .env("PYTHONHOME", home);
-            inherited_home_probe.args(["-s", "-S", "-c", include_str!("python_kernel_env.py")]);
-            if let Some(overrides) =
-                Self::read_environment_probe(executor, inherited_home_probe).await
+            pythonhome_probe.args(["-s", "-S", "-c", include_str!("python_kernel_env.py")]);
+            if let Some(overrides) = Self::read_environment_probe(executor, pythonhome_probe).await
             {
                 return resolve_python_kernel_environment(overrides, &substitution_env);
             }
@@ -676,8 +686,12 @@ impl KernelSpecification {
             Self::Jupyter(_) | Self::JupyterServer(_) | Self::SshRemote(_) | Self::WslRemote(_) => {
                 true
             }
-            Self::PythonEnv(spec) => spec.has_ipykernel,
+            Self::PythonEnv(spec) => spec.ipykernel == IpykernelAvailability::Available,
         }
+    }
+
+    pub fn needs_ipykernel_install(&self) -> bool {
+        matches!(self, Self::PythonEnv(spec) if spec.ipykernel == IpykernelAvailability::Missing)
     }
 
     pub fn environment_kind_label(&self) -> Option<SharedString> {
@@ -736,9 +750,48 @@ fn extract_environment_kind(toolchain_json: &serde_json::Value) -> Option<String
     Some(label.to_string())
 }
 
-pub fn python_env_kernel_specifications(
+pub(crate) fn worktree_working_directory(
     project: &Entity<Project>,
     worktree_id: WorktreeId,
+    cx: &App,
+) -> Option<Arc<Path>> {
+    let worktree = project.read(cx).worktree_for_id(worktree_id, cx)?;
+    let worktree = worktree.read(cx);
+    let path = worktree.abs_path();
+    if worktree.is_single_file() {
+        path.parent().map(Into::into)
+    } else {
+        Some(path)
+    }
+}
+
+pub(crate) fn local_kernel_environment(
+    project: &Entity<Project>,
+    worktree_id: Option<WorktreeId>,
+    working_directory: &Path,
+    cx: &mut App,
+) -> Option<Shared<Task<Option<collections::HashMap<String, String>>>>> {
+    let project = project.read(cx);
+    if !project.is_local() {
+        return None;
+    }
+    let single_file_worktree = worktree_id
+        .and_then(|id| project.worktree_for_id(id, cx))
+        .filter(|worktree| worktree.read(cx).is_single_file());
+    let environment = project.environment().clone();
+    Some(environment.update(cx, |environment, cx| {
+        if let Some(worktree) = single_file_worktree {
+            environment.worktree_environment(worktree, cx)
+        } else {
+            environment.directory_environment(working_directory.into(), cx)
+        }
+    }))
+}
+
+pub(crate) fn python_env_kernel_specifications(
+    project: &Entity<Project>,
+    worktree_id: WorktreeId,
+    working_directory: Option<&Path>,
     cx: &mut App,
 ) -> impl Future<Output = Result<Vec<KernelSpecification>>> + use<> {
     let python_language = LanguageName::new_static("Python");
@@ -762,34 +815,26 @@ pub fn python_env_kernel_specifications(
         python_language,
         cx,
     );
-    // Availability is cached per worktree; actual launches still resolve their own directory.
-    let worktree_root_path =
-        project
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .and_then(|worktree| {
-                let worktree = worktree.read(cx);
-                let path = worktree.abs_path();
-                if worktree.is_single_file() {
-                    path.parent().map(Into::into)
-                } else {
-                    Some(path)
-                }
-            });
-    let is_restricted =
-        TrustedWorktrees::has_restricted_worktrees(&project.read(cx).worktree_store(), cx);
-    let project_environment = if !is_restricted && project.read(cx).is_local() {
-        worktree_root_path.as_ref().map(|path| {
-            project
-                .read(cx)
-                .environment()
-                .clone()
-                .update(cx, |environment, cx| {
-                    environment.directory_environment(path.clone(), cx)
-                })
+    let worktree_root_path = worktree_working_directory(project, worktree_id, cx);
+    let working_directory = working_directory
+        .map(Arc::from)
+        .or_else(|| worktree_root_path.clone());
+    let is_restricted = if project.read(cx).is_local() {
+        let worktree_store = project.read(cx).worktree_store();
+        TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
+            !trust.update(cx, |trust, cx| {
+                trust.require_trust(&worktree_store, worktree_id, cx)
+            })
         })
     } else {
+        false
+    };
+    let project_environment = if is_restricted {
         None
+    } else {
+        working_directory.as_deref().and_then(|directory| {
+            local_kernel_environment(project, Some(worktree_id), directory, cx)
+        })
     };
 
     let background_executor = cx.background_executor().clone();
@@ -818,7 +863,7 @@ pub fn python_env_kernel_specifications(
             .map(|toolchain| {
                 let wsl_distro = wsl_distro.clone();
                 let executor = background_executor.clone();
-                let working_directory = worktree_root_path.clone();
+                let working_directory = working_directory.clone();
                 let project_environment = project_environment.clone();
                 background_executor.spawn(async move {
                     // For remote projects, we assume python is available assuming toolchain is reported.
@@ -911,12 +956,12 @@ pub fn python_env_kernel_specifications(
                         path: interpreter,
                         venv_path,
                         kernelspec,
-                        has_ipykernel: false,
+                        ipykernel: IpykernelAvailability::Unknown,
                         environment_kind,
                     };
                     // Checking imports can run Python startup code from the project environment.
                     if !is_restricted {
-                        spec.has_ipykernel = spec.check_ipykernel(working_directory.as_deref(), &project_environment, &executor).await;
+                        spec.ipykernel = spec.check_ipykernel(working_directory.as_deref(), &project_environment, &executor).await;
                     }
                     Some(KernelSpecification::PythonEnv(spec))
                 })

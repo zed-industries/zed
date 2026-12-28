@@ -11,7 +11,7 @@ use jupyter_protocol::{
     connection_info::{ConnectionInfo, Transport},
 };
 use jupyter_zmq_client::dirs;
-use project::{Fs, Project};
+use project::{Fs, Project, WorktreeId};
 use smol::net::TcpListener;
 use std::{
     env,
@@ -183,6 +183,7 @@ impl NativeRunningKernel {
         entity_id: EntityId,
         working_directory: PathBuf,
         project: Option<Entity<Project>>,
+        worktree_id: Option<WorktreeId>,
         fs: Arc<dyn Fs>,
         // todo: convert to weak view
         session: Entity<S>,
@@ -191,8 +192,7 @@ impl NativeRunningKernel {
     ) -> Task<Result<Box<dyn RunningKernel>>> {
         // Native kernels run on this machine, even when selected from a remote project.
         let project_environment = project.and_then(|project| {
-            let project = project.read(cx);
-            project.is_local().then(|| project.environment().clone())
+            super::local_kernel_environment(&project, worktree_id, &working_directory, cx)
         });
         window.spawn(cx, async move |cx| {
             let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
@@ -220,12 +220,7 @@ impl NativeRunningKernel {
             fs.atomic_write(connection_path.clone(), content).await?;
 
             let project_environment = if let Some(project_environment) = project_environment {
-                project_environment
-                    .update(cx, |environment, cx| {
-                        environment.directory_environment(working_directory.clone().into(), cx)
-                    })
-                    .await
-                    .unwrap_or_default()
+                project_environment.await.unwrap_or_default()
             } else {
                 HashMap::default()
             };
@@ -490,6 +485,7 @@ pub async fn local_kernel_specifications(fs: Arc<dyn Fs>) -> Result<Vec<LocalKer
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::kernels::IpykernelAvailability;
 
     use gpui::TestAppContext;
     use project::FakeFs;
@@ -615,7 +611,7 @@ mod test {
             venv_path: Some(std::ffi::OsString::from("stale-discovery-path")),
             name: "Test Python".to_owned(),
             path: interpreter.clone(),
-            has_ipykernel: true,
+            ipykernel: IpykernelAvailability::Available,
             environment_kind: None,
             kernelspec: JupyterKernelspec {
                 argv: vec![
@@ -706,11 +702,18 @@ mod test {
         fs::write(
             &interpreter,
             r#"#!/bin/sh
-if [ "$1" = "-I" ]; then
+if [ "$1" = "-s" ]; then
+    [ "$PYTHONHOME" = "alternate-home" ] && [ -z "${PYTHONPATH+x}" ] || exit 1
+    printf '%s\n' 'ZED_KERNEL_ENV:{"PYTHONPATH":"shared"}'
+elif [ "$1" = "-I" ]; then
     printf '%s\n' "ZED_KERNEL_ENV:{\"PYTHONPATH\":\"\${KERNEL_PATH}\"}"
 elif [ "$1" = "-c" ]; then
-    [ . -ef "$PROJECT_DIR" ] && [ "$PYTHONPATH" = "shared" ] &&
-        [ -z "${PYTHONEXECUTABLE+x}${__PYVENV_LAUNCHER__+x}" ]
+    [ . -ef "$PROJECT_DIR" ] && [ -z "${PYTHONEXECUTABLE+x}${__PYVENV_LAUNCHER__+x}" ] || exit 1
+    case "$PYTHONPATH" in
+        shared) exit 0 ;;
+        src) exit 10 ;;
+        *) exit 1 ;;
+    esac
 else
     exit 1
 fi
@@ -722,7 +725,7 @@ fi
             name: "Test Python".into(),
             path: interpreter.clone(),
             venv_path: None,
-            has_ipykernel: false,
+            ipykernel: IpykernelAvailability::Unknown,
             environment_kind: None,
             kernelspec: JupyterKernelspec {
                 argv: vec![
@@ -738,10 +741,26 @@ fi
         };
         let executor = cx.executor();
         smol::block_on(async {
-            for (path, available) in [("shared", true), ("src", false)] {
+            for (path, home, effective_path, available) in [
+                ("shared", "", "shared", IpykernelAvailability::Available),
+                ("src", "", "src", IpykernelAvailability::Missing),
+                ("broken", "", "broken", IpykernelAvailability::Unknown),
+                (
+                    "src",
+                    "alternate-home",
+                    "shared",
+                    IpykernelAvailability::Available,
+                ),
+                (
+                    "src",
+                    "incompatible-home",
+                    "src",
+                    IpykernelAvailability::Missing,
+                ),
+            ] {
                 let environment = HashMap::from_iter([
                     ("PROJECT_DIR".into(), root.to_string_lossy().into_owned()),
-                    ("PYTHONHOME".into(), String::new()),
+                    ("PYTHONHOME".into(), home.into()),
                     (
                         "PYTHONPATH".into(),
                         "inherited-by-the-launch-command".into(),
@@ -763,7 +782,7 @@ fi
                     command.get_envs().find(|(key, _)| *key == "PYTHONPATH"),
                     Some((
                         std::ffi::OsStr::new("PYTHONPATH"),
-                        Some(std::ffi::OsStr::new(path))
+                        Some(std::ffi::OsStr::new(effective_path))
                     ))
                 );
             }
@@ -836,7 +855,7 @@ fi
                 venv_path: super::super::python_venv_path(&python_path, inherited),
                 name: "Test Python".to_string(),
                 path: python_path.clone(),
-                has_ipykernel: true,
+                ipykernel: IpykernelAvailability::Available,
                 environment_kind: None,
                 kernelspec: JupyterKernelspec {
                     argv: vec![
