@@ -1,7 +1,7 @@
 use super::{SerializedAxis, SerializedWindowBounds};
 use crate::{
-    Member, Pane, PaneAxis, SerializableItemRegistry, Workspace, WorkspaceId, item::ItemHandle,
-    multi_workspace::SerializedProjectGroupState, path_list::PathList,
+    Member, Pane, PaneAxis, SerializableItemRegistry, WorkbenchKind, Workspace, WorkspaceId,
+    item::ItemHandle, multi_workspace::SerializedProjectGroupState, path_list::PathList,
 };
 use anyhow::{Context, Result};
 use async_recursion::async_recursion;
@@ -233,6 +233,10 @@ pub(crate) enum SerializedPaneGroup {
         children: Vec<SerializedPaneGroup>,
     },
     Pane(SerializedPane),
+    Workbenches {
+        selected: usize,
+        tabs: Vec<(WorkbenchKind, SerializedPane)>,
+    },
 }
 
 impl SerializedPaneGroup {
@@ -268,6 +272,11 @@ impl SerializedPaneGroup {
     fn for_each_pane(&mut self, update: &mut impl FnMut(&mut SerializedPane)) {
         match self {
             Self::Pane(pane) => update(pane),
+            Self::Workbenches { tabs, .. } => {
+                for (_, pane) in tabs {
+                    update(pane);
+                }
+            }
             Self::Group { children, .. } => {
                 for child in children {
                     child.for_each_pane(update);
@@ -349,6 +358,42 @@ impl SerializedPaneGroup {
                     current_active_pane,
                     items,
                 ))
+            }
+            SerializedPaneGroup::Workbenches { selected, tabs } => {
+                let mut panes = Vec::with_capacity(tabs.len());
+                let mut items = Vec::new();
+                let mut focused = None;
+                for (kind, serialized) in tabs {
+                    let pane = workspace
+                        .update_in(cx, |workspace, window, cx| {
+                            workspace.add_workbench_pane(kind, window, cx)
+                        })
+                        .log_err()?;
+                    let restored = serialized
+                        .deserialize_to(
+                            project,
+                            &pane.downgrade(),
+                            workspace_id,
+                            workspace.clone(),
+                            cx,
+                        )
+                        .await
+                        .log_err()?;
+                    items.extend(restored);
+                    if serialized.active {
+                        focused = Some(pane.clone());
+                    }
+                    panes.push(pane);
+                }
+                let selected = panes.get(selected).or_else(|| panes.first())?.clone();
+                if panes.len() > 1 {
+                    workspace
+                        .update(cx, |workspace, _| {
+                            workspace.workbench_tabs.insert(selected.entity_id(), panes);
+                        })
+                        .log_err()?;
+                }
+                Some((Member::Pane(selected), focused, items))
             }
             SerializedPaneGroup::Pane(serialized_pane) => {
                 let pane = workspace

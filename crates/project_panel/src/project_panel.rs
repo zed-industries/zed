@@ -73,7 +73,8 @@ use util::{
 };
 use workspace::{
     DraggedSelection, OpenInTerminal, OpenMode, OpenOptions, OpenVisible, PreviewTabsSettings,
-    SelectedEntry, SplitDirection, Workspace, WorkspaceSettings, copy_file_permalink,
+    SelectedEntry, SplitDirection, WorkbenchKind, Workspace, WorkspaceSettings,
+    copy_file_permalink,
     dock::{DockPosition, Panel, PanelEvent},
     focus_follows_mouse::FocusFollowsMouse as _,
     notifications::{DetachAndPromptErr, NotifyResultExt, NotifyTaskExt},
@@ -157,6 +158,7 @@ pub struct ProjectPanel {
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
+    workbench: WorkbenchKind,
     diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
     diagnostic_summary_update: Task<()>,
@@ -722,9 +724,25 @@ impl ProjectPanel {
         let project = workspace.project().clone();
         let git_store = project.read(cx).git_store().clone();
         let path_style = project.read(cx).path_style(cx);
+        let workbench = workspace.active_workbench(cx);
+        let workspace_entity = cx.entity();
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+
+            cx.subscribe(
+                &workspace_entity,
+                |this, workspace, event: &workspace::Event, cx| {
+                    if matches!(event, workspace::Event::ActiveItemChanged) {
+                        let workbench = workspace.read(cx).active_workbench(cx);
+                        if workbench != this.workbench {
+                            this.workbench = workbench;
+                            cx.notify();
+                        }
+                    }
+                },
+            )
+            .detach();
 
             cx.subscribe_in(
                 &git_store,
@@ -907,6 +925,7 @@ impl ProjectPanel {
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
+                workbench,
                 diagnostics: Default::default(),
                 diagnostic_counts: Default::default(),
                 diagnostic_summary_update: Task::ready(()),
@@ -955,43 +974,53 @@ impl ProjectPanel {
                             let entry_id = entry.id;
                             let is_via_ssh = project.read(cx).is_via_remote_server();
 
-                            workspace
-                                .open_path_preview(
-                                    ProjectPath {
-                                        worktree_id,
-                                        path: file_path.clone(),
-                                    },
-                                    None,
-                                    focus_opened_item,
-                                    allow_preview,
-                                    true,
-                                    window, cx,
-                                )
-                                .detach_and_prompt_err("Failed to open file", window, cx, move |e, _, _| {
-                                    match e.error_code() {
-                                        ErrorCode::Disconnected => if is_via_ssh {
-                                            Some("Disconnected from SSH host".to_string())
-                                        } else {
-                                            Some("Disconnected from remote project".to_string())
+                            let accepts_entry = workbench_accepts_entry(
+                                workspace.active_workbench(cx),
+                                entry,
+                                worktree.read(cx).root_name(),
+                            );
+                            if accepts_entry {
+                                workspace
+                                    .open_path_preview(
+                                        ProjectPath {
+                                            worktree_id,
+                                            path: file_path.clone(),
                                         },
-                                        ErrorCode::UnsharedItem => Some(format!(
-                                            "{} is not shared by the host. This could be because it has been marked as `private`",
-                                            file_path.display(path_style)
-                                        )),
-                                        // See note in worktree.rs where this error originates. Returning Some in this case prevents
-                                        // the error popup from saying "Try Again", which is a red herring in this case
-                                        ErrorCode::Internal if e.to_string().contains("File is too large to load") => Some(e.to_string()),
-                                        _ => None,
-                                    }
-                                });
+                                        Some(workspace.active_workbench_pane()),
+                                        focus_opened_item,
+                                        allow_preview,
+                                        true,
+                                        window, cx,
+                                    )
+                                    .detach_and_prompt_err("Failed to open file", window, cx, move |e, _, _| {
+                                        match e.error_code() {
+                                            ErrorCode::Disconnected => if is_via_ssh {
+                                                Some("Disconnected from SSH host".to_string())
+                                            } else {
+                                                Some("Disconnected from remote project".to_string())
+                                            },
+                                            ErrorCode::UnsharedItem => Some(format!(
+                                                "{} is not shared by the host. This could be because it has been marked as `private`",
+                                                file_path.display(path_style)
+                                            )),
+                                            // See note in worktree.rs where this error originates. Returning Some in this case prevents
+                                            // the error popup from saying "Try Again", which is a red herring in this case
+                                            ErrorCode::Internal if e.to_string().contains("File is too large to load") => Some(e.to_string()),
+                                            _ => None,
+                                        }
+                                    });
+                            }
 
                             if let Some(project_panel) = project_panel.upgrade() {
                                 // Always select and mark the entry, regardless of whether it is opened or not.
-                                project_panel.update(cx, |project_panel, _| {
+                                project_panel.update(cx, |project_panel, cx| {
                                     let entry = SelectedEntry { worktree_id, entry_id };
                                     project_panel.marked_entries.clear();
                                     project_panel.marked_entries.push(entry);
                                     project_panel.selection = Some(entry);
+                                    if !accepts_entry {
+                                        cx.notify();
+                                    }
                                 });
                                 if !focus_opened_item {
                                     let focus_handle = project_panel.read(cx).focus_handle.clone();
@@ -1006,19 +1035,26 @@ impl ProjectPanel {
                     split_direction,
                 } => {
                     if let Some(worktree) = project.read(cx).worktree_for_entry(entry_id, cx)
-                        && let Some(entry) = worktree.read(cx).entry_for_id(entry_id) {
-                            workspace
-                                .split_path_preview(
-                                    ProjectPath {
-                                        worktree_id: worktree.read(cx).id(),
-                                        path: entry.path.clone(),
-                                    },
-                                    allow_preview,
-                                    split_direction,
-                                    window, cx,
-                                )
-                                .detach_and_log_err(cx);
-                        }
+                        && let Some(entry) = worktree.read(cx).entry_for_id(entry_id)
+                        && workbench_accepts_entry(
+                            workspace.active_workbench(cx),
+                            entry,
+                            worktree.read(cx).root_name(),
+                        )
+                    {
+                        workspace
+                            .split_path_preview(
+                                ProjectPath {
+                                    worktree_id: worktree.read(cx).id(),
+                                    path: entry.path.clone(),
+                                },
+                                allow_preview,
+                                split_direction,
+                                window,
+                                cx,
+                            )
+                            .detach_and_log_err(cx);
+                    }
                 }
 
                 _ => {}
@@ -1163,9 +1199,12 @@ impl ProjectPanel {
             let is_collab = project.is_via_collab();
             let is_local = project.is_local() || project.is_via_wsl_with_host_interop(cx);
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
-            let is_markdown =
-                !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
-            let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let accepts_entry =
+                workbench_accepts_entry(self.workbench, entry, worktree.root_name());
+            let is_markdown = accepts_entry
+                && !is_dir
+                && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
+            let is_svg = accepts_entry && !is_dir && SvgPreviewView::is_svg_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -2029,7 +2068,9 @@ impl ProjectPanel {
         }
         self.workspace
             .update(cx, |workspace, cx| {
-                MarkdownPreviewView::open_for_project_path(project_path, workspace, window, cx);
+                if workspace.active_workbench(cx) == WorkbenchKind::Programming {
+                    MarkdownPreviewView::open_for_project_path(project_path, workspace, window, cx);
+                }
             })
             .ok();
     }
@@ -2048,7 +2089,9 @@ impl ProjectPanel {
         }
         self.workspace
             .update(cx, |workspace, cx| {
-                SvgPreviewView::open_for_project_path(project_path, workspace, window, cx)
+                if workspace.active_workbench(cx) == WorkbenchKind::Programming {
+                    SvgPreviewView::open_for_project_path(project_path, workspace, window, cx);
+                }
             })
             .ok();
     }
@@ -6144,6 +6187,7 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         const GROUP_NAME: &str = "project_entry";
+        const INCOMPATIBLE_HINT: &str = "This file cannot be opened in the current workbench.";
 
         let kind = details.kind;
         let is_sticky = details.sticky.is_some();
@@ -6172,7 +6216,6 @@ impl ProjectPanel {
             }
         }
 
-        let filename_text_color = details.filename_text_color;
         let diagnostic_severity = details.diagnostic_severity;
         let diagnostic_mark = details.diagnostic_mark;
         let reserves_chevron_slot = details.reserves_chevron_slot;
@@ -6185,6 +6228,27 @@ impl ProjectPanel {
 
         let depth = details.depth;
         let worktree_id = details.worktree_id;
+        let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx);
+        let workbench_path = if path.is_empty() {
+            worktree
+                .as_ref()
+                .map(|worktree| worktree.read(cx).root_name())
+        } else {
+            Some(path.as_ref())
+        };
+        let incompatible = kind.is_file()
+            && !show_editor
+            && workbench_path.is_some_and(|path| !self.workbench.accepts_path(path));
+        let filename_text_color = if incompatible {
+            Color::Disabled
+        } else {
+            details.filename_text_color
+        };
+        let file_icon_color = if incompatible {
+            Color::Disabled
+        } else {
+            Color::Muted
+        };
 
         let bg_color = if is_marked {
             item_colors.marked
@@ -6271,23 +6335,25 @@ impl ProjectPanel {
             (entry_id.to_proto() as usize).into()
         };
 
-        let tooltip_path = self
-            .project
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-            .map(|worktree| {
-                worktree
-                    .read(cx)
-                    .absolutize(&path)
-                    .compact()
-                    .to_string_lossy()
-                    .into_owned()
-            });
+        let tooltip_path = worktree.filter(|_| !incompatible).map(|worktree| {
+            worktree
+                .read(cx)
+                .absolutize(&path)
+                .compact()
+                .to_string_lossy()
+                .into_owned()
+        });
 
         div()
             .id(id.clone())
             .relative()
             .group(GROUP_NAME)
+            .when(incompatible, |this| {
+                this.role(gpui::Role::TreeItem)
+                    .aria_label(file_name.clone())
+                    .aria_description(INCOMPATIBLE_HINT)
+                    .tooltip(Tooltip::text(INCOMPATIBLE_HINT))
+            })
             .when_some(
                 tooltip_path.and_then(|path| {
                     let delay = match settings.title_tooltip_delay {
@@ -6304,7 +6370,7 @@ impl ProjectPanel {
                         .tooltip(Tooltip::text(path))
                 },
             )
-            .cursor_pointer()
+            .when(!incompatible, |this| this.cursor_pointer())
             .rounded_none()
             .bg(bg_color)
             .border_1()
@@ -6742,7 +6808,7 @@ impl ProjectPanel {
                                          decoration_kind: IconDecorationKind,
                                          color: Color| {
                             DecoratedIcon::new(
-                                Icon::from_path(glyph).color(Color::Muted),
+                                Icon::from_path(glyph).color(file_icon_color),
                                 Some(
                                     IconDecoration::new(decoration_kind, bg_color, cx)
                                         .group_name(Some(GROUP_NAME.into()))
@@ -6762,8 +6828,9 @@ impl ProjectPanel {
                                 Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
                                     div().child(decorated(icon.clone(), decoration_kind, color))
                                 }
-                                _ => h_flex()
-                                    .child(Icon::from_path(icon.to_string()).color(Color::Muted)),
+                                _ => h_flex().child(
+                                    Icon::from_path(icon.to_string()).color(file_icon_color),
+                                ),
                             })
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
                         {
@@ -7551,6 +7618,16 @@ impl StickyCandidate for StickyProjectPanelCandidate {
     fn depth(&self) -> usize {
         self.depth
     }
+}
+
+fn workbench_accepts_entry(workbench: WorkbenchKind, entry: &Entry, root_name: &RelPath) -> bool {
+    workbench == WorkbenchKind::Programming
+        || entry.is_file()
+            && workbench.accepts_path(if entry.path.is_empty() {
+                root_name
+            } else {
+                &entry.path
+            })
 }
 
 /// A single-file worktree's root entry has an empty path, so its name is the worktree's root name.

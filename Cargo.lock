@@ -22682,6 +22682,7 @@ dependencies = [
  "serde_json",
  "session",
  "settings",
+ "sha2 0.10.9",
  "smallvec",
  "sqlez",
  "strum 0.28.0",

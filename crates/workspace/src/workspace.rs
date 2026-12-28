@@ -3,6 +3,7 @@ pub mod dock;
 pub mod history_manager;
 pub mod invalid_item_view;
 pub mod item;
+mod kicad_document;
 mod modal_layer;
 mod multi_workspace;
 #[cfg(test)]
@@ -26,6 +27,7 @@ mod theme_preview;
 mod toast_layer;
 mod toolbar;
 pub mod welcome;
+mod workbench_tab;
 pub mod workspace_error;
 mod workspace_settings;
 
@@ -118,6 +120,7 @@ use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
     update_settings_file,
 };
+pub use workbench_tab::WorkbenchKind;
 
 use sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
@@ -1047,6 +1050,7 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
     toast_layer::init(cx);
+    register_serializable_item::<kicad_document::KiCadDocument>(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
     cx.on_app_quit(flush_windows_serialization_on_quit).detach();
@@ -1705,6 +1709,8 @@ pub struct Workspace {
     zoomed_position: Option<DockPosition>,
     maximized_pane: Option<WeakEntity<Pane>>,
     center: PaneGroup,
+    // The selected pane is in `center`; its siblings retain their own native document and focus state.
+    workbench_tabs: HashMap<EntityId, Vec<Entity<Pane>>>,
     left_dock: Entity<Dock>,
     bottom_dock: Entity<Dock>,
     right_dock: Entity<Dock>,
@@ -2049,6 +2055,7 @@ impl Workspace {
             );
             center_pane.set_can_split(Some(Arc::new(|_, _, _, _| true)));
             center_pane.set_should_display_welcome_page(true);
+            center_pane.set_workbench_kind(WorkbenchKind::Programming);
             center_pane
         });
         cx.subscribe_in(&center_pane, window, Self::handle_pane_event)
@@ -2226,6 +2233,7 @@ impl Workspace {
             maximized_pane: None,
             previous_dock_drag_coordinates: None,
             center,
+            workbench_tabs: HashMap::default(),
             panes: vec![center_pane.clone()],
             panes_by_item: Default::default(),
             active_pane: center_pane.clone(),
@@ -3435,7 +3443,12 @@ impl Workspace {
 
         if let Some((project_path, abs_path, entry)) = to_load {
             // If the item was no longer present, then load it again from its previous path, first try the local path
-            let open_by_project_path = self.load_path(project_path.clone(), window, cx);
+            let kind = pane
+                .upgrade()
+                .map(|pane| pane.read(cx).workbench_kind())
+                .unwrap_or_default();
+            let open_by_project_path =
+                self.load_workbench_path(kind, project_path.clone(), window, cx);
 
             cx.spawn_in(window, async move  |workspace, cx| {
                 let open_by_project_path = open_by_project_path.await;
@@ -4186,6 +4199,25 @@ impl Workspace {
             };
 
             for (pane, item) in dirty_items {
+                if save_intent == SaveIntent::Close
+                    || (save_intent != SaveIntent::Skip
+                        && item.downcast::<kicad_document::KiCadDocument>().is_some())
+                {
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        let active = workspace
+                            .center
+                            .panes()
+                            .into_iter()
+                            .find(|active| {
+                                *active != &pane
+                                    && workspace.workbench_tabs_for(active).contains(&pane)
+                            })
+                            .cloned();
+                        if let Some(active) = active {
+                            workspace.activate_workbench_tab(&active, pane.entity_id(), window, cx);
+                        }
+                    })?;
+                }
                 let (singleton, project_entry_ids) = cx.update(|_, cx| {
                     (
                         item.buffer_kind(cx) == ItemBufferKind::Singleton,
@@ -5164,6 +5196,16 @@ impl Workspace {
     }
 
     fn add_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
+        let kind = self.active_workbench(cx);
+        self.add_workbench_pane(kind, window, cx)
+    }
+
+    fn add_workbench_pane(
+        &mut self,
+        kind: WorkbenchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
                 self.weak_handle(),
@@ -5176,6 +5218,7 @@ impl Workspace {
                 cx,
             );
             pane.set_can_split(Some(Arc::new(|_, _, _, _| true)));
+            pane.set_workbench_kind(kind);
             pane
         });
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
@@ -5186,6 +5229,168 @@ impl Workspace {
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
+    }
+
+    /// The active center environment, even when a dock or the project tree has focus.
+    pub fn active_workbench(&self, cx: &App) -> WorkbenchKind {
+        self.active_workbench_pane()
+            .upgrade()
+            .map(|pane| pane.read(cx).workbench_kind())
+            .unwrap_or_default()
+    }
+
+    /// The center pane that receives file opens from shared workbench navigation.
+    pub fn active_workbench_pane(&self) -> WeakEntity<Pane> {
+        self.last_active_center_pane
+            .clone()
+            .unwrap_or_else(|| self.center.first_pane().downgrade())
+    }
+
+    pub(crate) fn workbench_tabs_for<'a>(&'a self, pane: &'a Entity<Pane>) -> &'a [Entity<Pane>] {
+        self.workbench_tabs
+            .get(&pane.entity_id())
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(pane))
+    }
+
+    pub(crate) fn open_workbench_tab(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.center.contains(pane) {
+            return;
+        }
+        let tab = self.add_workbench_pane(WorkbenchKind::Picker, window, cx);
+        self.workbench_tabs
+            .entry(pane.entity_id())
+            .or_insert_with(|| vec![pane.clone()])
+            .push(tab.clone());
+        self.activate_workbench_tab(pane, tab.entity_id(), window, cx);
+    }
+
+    pub(crate) fn activate_workbench_tab(
+        &mut self,
+        pane: &Entity<Pane>,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(next) = self
+            .workbench_tabs_for(pane)
+            .iter()
+            .find(|tab| tab.entity_id() == id)
+            .cloned()
+        else {
+            return;
+        };
+        if &next != pane {
+            if !self.center.replace(pane, &next) {
+                return;
+            }
+            let tabs = self.workbench_tabs.remove(&pane.entity_id()).unwrap();
+            self.workbench_tabs.insert(id, tabs);
+        }
+        self.set_active_pane(&next, window, cx);
+        next.update(cx, |pane, cx| {
+            window.focus(&pane.focus_handle(cx), cx);
+            pane.focus_active_item(window, cx);
+            cx.notify();
+        });
+        cx.notify();
+        self.serialize_workspace(window, cx);
+    }
+
+    pub(crate) fn choose_workbench(
+        &mut self,
+        pane: &Entity<Pane>,
+        kind: WorkbenchKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.center.contains(pane) || pane.read(cx).workbench_kind() != WorkbenchKind::Picker {
+            return;
+        }
+        pane.update(cx, |pane, cx| {
+            pane.set_workbench_kind(kind);
+            window.focus(&pane.focus_handle(cx), cx);
+            cx.notify();
+        });
+        self.set_active_pane(pane, window, cx);
+        self.serialize_workspace(window, cx);
+    }
+
+    pub(crate) fn close_workbench_tab(
+        &mut self,
+        active: Entity<Pane>,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self
+            .workbench_tabs_for(&active)
+            .iter()
+            .find(|tab| tab.entity_id() == id)
+            .cloned()
+        else {
+            return;
+        };
+        if tab.read(cx).items().any(|item| item.is_dirty(cx)) {
+            self.activate_workbench_tab(&active, id, window, cx);
+        }
+        let close = tab.update(cx, |pane, cx| {
+            pane.close_all_items(
+                &CloseAllItems {
+                    close_pinned: true,
+                    save_intent: None,
+                },
+                window,
+                cx,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            close.await?;
+            this.update_in(cx, |this, window, cx| {
+                if tab.read(cx).items_len() != 0 {
+                    return; // The user canceled the save/close prompt.
+                }
+                let group = this.workbench_tabs.iter().find_map(|(active, tabs)| {
+                    let index = tabs.iter().position(|pane| pane == &tab)?;
+                    let neighbor = tabs.get(if index == 0 { 1 } else { index - 1 })?;
+                    Some((*active, neighbor.clone()))
+                });
+                if let Some((active, neighbor)) = group {
+                    let active = if active == id {
+                        this.activate_workbench_tab(&tab, neighbor.entity_id(), window, cx);
+                        neighbor.entity_id()
+                    } else {
+                        active
+                    };
+                    if let Some(tabs) = this.workbench_tabs.get_mut(&active) {
+                        tabs.retain(|pane| pane != &tab);
+                        if tabs.len() == 1 {
+                            this.workbench_tabs.remove(&active);
+                        }
+                    }
+                    this.force_remove_pane(&tab, &None, window, cx);
+                    if let Some(visible) = this.panes.iter().find(|pane| pane.entity_id() == active)
+                    {
+                        visible.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.emit(Event::PaneRemoved);
+                } else if this.center.contains(&tab) {
+                    tab.update(cx, |pane, cx| {
+                        pane.set_workbench_kind(WorkbenchKind::Picker);
+                        cx.notify();
+                    });
+                    this.active_item_path_changed(false, window, cx);
+                }
+                this.serialize_workspace(window, cx);
+            })?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn add_item_to_center(
@@ -5343,7 +5548,11 @@ impl Workspace {
 
         let workspace = self.weak_self.clone();
         let project_path = path.into();
-        let task = self.load_path(project_path.clone(), window, cx);
+        let Some(target) = requested_pane.upgrade() else {
+            return Task::ready(Err(anyhow!("The target workbench was closed.")));
+        };
+        let kind = target.read(cx).workbench_kind();
+        let task = self.load_workbench_path(kind, project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
             let pane = if reveal_if_open {
@@ -5364,19 +5573,27 @@ impl Workspace {
                 requested_pane
             };
 
+            let is_visible = workspace.read_with(cx, |workspace, _| {
+                pane.upgrade()
+                    .is_some_and(|pane| workspace.center.contains(&pane))
+            })?;
             pane.update_in(cx, |pane, window, cx| {
-                pane.open_item(
+                anyhow::ensure!(
+                    pane.workbench_kind() == kind,
+                    "The target workbench changed while opening the file."
+                );
+                Ok(pane.open_item(
                     project_entry_id,
                     project_path,
-                    focus_item,
+                    focus_item && is_visible,
                     allow_preview,
                     activate,
                     None,
                     window,
                     cx,
                     build_item,
-                )
-            })
+                ))
+            })?
         })
     }
 
@@ -5409,7 +5626,15 @@ impl Workspace {
         }
 
         self.panes.iter().find_map(|pane| {
-            if requested_pane.as_ref() == Some(pane) || !pane_contains_project_item(pane) {
+            if requested_pane.as_ref() == Some(pane)
+                || !self.center.contains(pane)
+                || requested_pane.as_ref().is_some_and(|requested| {
+                    self.workbench_tabs.contains_key(&requested.entity_id())
+                        || self.workbench_tabs.contains_key(&pane.entity_id())
+                        || requested.read(cx).workbench_kind() != pane.read(cx).workbench_kind()
+                })
+                || !pane_contains_project_item(pane)
+            {
                 None
             } else {
                 Some(pane.clone())
@@ -5605,7 +5830,8 @@ impl Workspace {
         }
 
         let project_path = path.into();
-        let task = self.load_path(project_path.clone(), window, cx);
+        let kind = self.active_workbench(cx);
+        let task = self.load_workbench_path(kind, project_path.clone(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let (project_entry_id, build_item) = task.await?;
             this.update_in(cx, move |this, window, cx| -> Option<_> {
@@ -5685,7 +5911,12 @@ impl Workspace {
                     {
                         return None;
                     }
-                    Some(workspace.load_path(path.clone(), window, cx))
+                    Some(workspace.load_workbench_path(
+                        workspace.active_workbench(cx),
+                        path.clone(),
+                        window,
+                        cx,
+                    ))
                 }) else {
                     return;
                 };
@@ -5722,14 +5953,50 @@ impl Workspace {
         })
     }
 
-    fn load_path(
-        &mut self,
+    pub(crate) fn load_workbench_path(
+        &self,
+        kind: WorkbenchKind,
         path: ProjectPath,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<(Option<ProjectEntryId>, WorkspaceItemBuilder)>> {
-        let registry = cx.default_global::<ProjectItemRegistry>().clone();
-        registry.open_path(self.project(), &path, window, cx)
+        match kind {
+            WorkbenchKind::Programming => {
+                let registry = cx.default_global::<ProjectItemRegistry>().clone();
+                registry.open_path(self.project(), &path, window, cx)
+            }
+            WorkbenchKind::Picker => {
+                Task::ready(Err(anyhow!("Choose a workbench before opening files.")))
+            }
+            WorkbenchKind::ElectricalCad => {
+                let project = self.project.read(cx);
+                let Some(abs_path) = project
+                    .absolute_path(&path, cx)
+                    .filter(|_| project.is_local())
+                else {
+                    return Task::ready(Err(anyhow!(
+                        "Electrical CAD requires a local KiCad file."
+                    )));
+                };
+                if !kind.accepts_extension(
+                    abs_path
+                        .extension()
+                        .and_then(|extension| extension.to_str()),
+                ) {
+                    return Task::ready(Err(anyhow!(
+                        "Electrical CAD opens .kicad_sch and .kicad_pcb documents."
+                    )));
+                }
+                let project = self.project.clone();
+                let build: WorkspaceItemBuilder =
+                    Box::new(move |_, _, cx| {
+                        Box::new(cx.new(|cx| {
+                            kicad_document::KiCadDocument::new(project, abs_path, path, cx)
+                        }))
+                    });
+                Task::ready(Ok((None, build)))
+            }
+        }
     }
 
     pub fn find_project_item<T>(
@@ -6443,8 +6710,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.active_pane = pane.clone();
+        if self.center.contains(pane) {
+            self.last_active_center_pane = Some(pane.downgrade());
+        }
         self.active_item_path_changed(true, window, cx);
-        self.last_active_center_pane = Some(pane.downgrade());
     }
 
     fn handle_panel_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6522,7 +6791,7 @@ impl Workspace {
                 if pane == self.active_pane() {
                     self.active_item_path_changed(*focus_changed, window, cx);
                     self.update_active_view_for_followers(window, cx);
-                } else if *local {
+                } else if *local && self.center.contains(pane) {
                     self.set_active_pane(pane, window, cx);
                 }
             }
@@ -6614,7 +6883,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
-        let new_pane = self.add_pane(window, cx);
+        let kind = pane_to_split.read(cx).workbench_kind();
+        let new_pane = self.add_workbench_pane(kind, window, cx);
         self.center
             .split(&pane_to_split, &new_pane, split_direction);
         cx.notify();
@@ -6631,7 +6901,8 @@ impl Workspace {
         let Some(item) = pane.update(cx, |pane, cx| pane.take_active_item(window, cx)) else {
             return;
         };
-        let new_pane = self.add_pane(window, cx);
+        let kind = pane.read(cx).workbench_kind();
+        let new_pane = self.add_workbench_pane(kind, window, cx);
         new_pane.update(cx, |pane, cx| {
             pane.add_item(item, true, true, None, window, cx)
         });
@@ -6656,7 +6927,8 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(clone) = task.await {
                 this.update_in(cx, |this, window, cx| {
-                    let new_pane = this.add_pane(window, cx);
+                    let kind = pane.read(cx).workbench_kind();
+                    let new_pane = this.add_workbench_pane(kind, window, cx);
                     let nav_history = pane.read(cx).fork_nav_history();
                     new_pane.update(cx, |pane, cx| {
                         pane.set_nav_history(nav_history, cx);
@@ -6674,8 +6946,37 @@ impl Workspace {
     }
 
     pub fn join_all_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let panes = self.center.panes();
+        if panes.len() <= 1 {
+            return;
+        }
+        if panes.iter().any(|pane| {
+            self.workbench_tabs.contains_key(&pane.entity_id())
+                || pane.read(cx).workbench_kind() != WorkbenchKind::Programming
+        }) {
+            // Keep each workbench's items, registrations and drafts in its own pane.
+            let chosen = self
+                .active_workbench_pane()
+                .upgrade()
+                .filter(|pane| self.center.contains(pane))
+                .unwrap_or_else(|| panes[0].clone());
+            let mut tabs = Vec::with_capacity(panes.len());
+            for pane in panes {
+                if let Some(group) = self.workbench_tabs.remove(&pane.entity_id()) {
+                    tabs.extend(group);
+                } else {
+                    tabs.push(pane.clone());
+                }
+            }
+            self.workbench_tabs.insert(chosen.entity_id(), tabs);
+            self.center = PaneGroup::new(chosen.clone());
+            self.maximized_pane = None;
+            self.activate_workbench_tab(&chosen, chosen.entity_id(), window, cx);
+            return;
+        }
+
         let active_item = self.active_pane.read(cx).active_item();
-        for pane in &self.panes {
+        for pane in panes {
             join_pane_into_active(&self.active_pane, pane, window, cx);
         }
         if let Some(active_item) = active_item {
@@ -6709,6 +7010,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.center.contains(&pane) || self.workbench_tabs.contains_key(&pane.entity_id()) {
+            return;
+        }
         if self.center.remove(&pane).unwrap() {
             if self
                 .maximized_pane
@@ -8050,6 +8354,11 @@ impl Workspace {
                 }
             }
             Member::Pane(pane) => {
+                if let Some(tabs) = self.workbench_tabs.remove(&pane.entity_id()) {
+                    for tab in tabs.iter().filter(|tab| *tab != &pane) {
+                        self.force_remove_pane(tab, &None, window, cx);
+                    }
+                }
                 self.force_remove_pane(&pane, &None, window, cx);
             }
         }
@@ -8075,7 +8384,14 @@ impl Workspace {
             }
             focus_on.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
         } else if removing_active_pane {
-            let fallback_pane = self.panes.last().unwrap().clone();
+            let fallback_pane = self
+                .panes
+                .iter()
+                .rev()
+                .find(|candidate| self.center.contains(candidate))
+                .or_else(|| self.panes.last())
+                .unwrap()
+                .clone();
             self.set_active_pane(&fallback_pane, window, cx);
             if !self.has_active_modal(window, cx) {
                 fallback_pane.update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx));
@@ -8109,6 +8425,7 @@ impl Workspace {
             return Task::ready(());
         };
         fn build_serialized_pane_group(
+            workspace: &Workspace,
             pane_group: &Member,
             window: &mut Window,
             cx: &mut App,
@@ -8123,12 +8440,37 @@ impl Workspace {
                     axis: SerializedAxis(*axis),
                     children: members
                         .iter()
-                        .map(|member| build_serialized_pane_group(member, window, cx))
+                        .map(|member| build_serialized_pane_group(workspace, member, window, cx))
                         .collect::<Vec<_>>(),
                     flexes: Some(flexes.lock().clone()),
                 },
                 Member::Pane(pane_handle) => {
-                    SerializedPaneGroup::Pane(serialize_pane_handle(pane_handle, window, cx))
+                    let tabs = workspace.workbench_tabs_for(pane_handle);
+                    if tabs.len() == 1
+                        && pane_handle.read(cx).workbench_kind() == WorkbenchKind::Programming
+                    {
+                        return SerializedPaneGroup::Pane(serialize_pane_handle(
+                            pane_handle,
+                            window,
+                            cx,
+                        ));
+                    }
+                    let mut selected = 0;
+                    let tabs = tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, pane)| {
+                            let kind = pane.read(cx).workbench_kind();
+                            let mut serialized = serialize_pane_handle(pane, window, cx);
+                            if pane == pane_handle {
+                                selected = index;
+                            } else {
+                                serialized.active = false;
+                            }
+                            (kind, serialized)
+                        })
+                        .collect();
+                    SerializedPaneGroup::Workbenches { selected, tabs }
                 }
             }
         }
@@ -8162,7 +8504,8 @@ impl Workspace {
                     .user_toolchains(cx)
                     .unwrap_or_default();
 
-                let mut center_group = build_serialized_pane_group(&self.center.root, window, cx);
+                let mut center_group =
+                    build_serialized_pane_group(self, &self.center.root, window, cx);
                 let mut docks = build_serialized_docks(self, window, cx);
                 if let Some(restoring_from) = self.restoring_from.borrow().clone() {
                     if self.restoring_workspace.get() {
@@ -13111,6 +13454,9 @@ fn move_all_items(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if from_pane.read(cx).workbench_kind() != to_pane.read(cx).workbench_kind() {
+        return;
+    }
     let destination_is_different = from_pane != to_pane;
     let mut moved_items = 0;
     for (item_ix, item_handle) in from_pane
@@ -13146,6 +13492,9 @@ pub fn move_item(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if source.read(cx).workbench_kind() != destination.read(cx).workbench_kind() {
+        return;
+    }
     let Some((item_ix, item_handle)) = source
         .read(cx)
         .items()
@@ -13189,7 +13538,9 @@ pub fn move_active_item(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if source == destination {
+    if source == destination
+        || source.read(cx).workbench_kind() != destination.read(cx).workbench_kind()
+    {
         return;
     }
     let Some(active_item) = source.read(cx).active_item() else {
@@ -13219,7 +13570,9 @@ pub fn clone_active_item(
     window: &mut Window,
     cx: &mut App,
 ) {
-    if source == destination {
+    if source == destination
+        || source.read(cx).workbench_kind() != destination.read(cx).workbench_kind()
+    {
         return;
     }
     let Some(active_item) = source.read(cx).active_item() else {
@@ -17382,6 +17735,51 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_workbench_join_all(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let draft = cx.new(|cx| TestItem::new(cx).with_dirty(true).with_label("draft"));
+        let (programming, ecad, below, right, picker) =
+            workspace.update_in(cx, |ws, window, cx| {
+                let programming = ws.active_pane().clone();
+                ws.add_item_to_active_pane(Box::new(draft.clone()), None, false, window, cx);
+                let right = ws.split_pane(programming.clone(), SplitDirection::Right, window, cx);
+                ws.open_workbench_tab(&right, window, cx);
+                let picker = ws.active_pane().clone();
+                ws.open_workbench_tab(&programming, window, cx);
+                let ecad = ws.active_pane().clone();
+                ws.choose_workbench(&ecad, WorkbenchKind::ElectricalCad, window, cx);
+                let below = ws.split_pane(ecad.clone(), SplitDirection::Down, window, cx);
+                (programming, ecad, below, right, picker)
+            });
+        cx.executor().run_until_parked();
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.activate_workbench_tab(&below, below.entity_id(), window, cx);
+            ws.maximized_pane = Some(below.downgrade());
+            let expected = [&programming, &ecad, &below, &right, &picker];
+            for _ in 0..2 {
+                ws.join_all_panes(window, cx);
+                assert_eq!(ws.center.panes(), vec![&below]);
+                assert_eq!(ws.active_pane(), &below);
+                assert_eq!(ws.active_workbench(cx), WorkbenchKind::ElectricalCad);
+                assert!(ws.maximized_pane.is_none());
+                assert_eq!(ws.workbench_tabs.len(), 1);
+                assert!(ws.workbench_tabs_for(&below).iter().eq(expected));
+                assert!(expected.iter().all(|pane| ws.panes().contains(pane)));
+                assert_eq!(picker.read(cx).workbench_kind(), WorkbenchKind::Picker);
+                assert_eq!(picker.read(cx).items_len(), 0);
+            }
+            ws.activate_workbench_tab(&below, programming.entity_id(), window, cx);
+            let item = ws.active_pane().read(cx).active_item().unwrap();
+            assert_eq!(item.item_id(), draft.item_id());
+            assert!(item.is_dirty(cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_flexible_dock_sizing(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
@@ -20440,6 +20838,53 @@ mod tests {
                 })
                 .await;
             assert!(handle.is_err());
+        }
+
+        #[gpui::test]
+        async fn test_workbench_routes_file_opens(cx: &mut TestAppContext) {
+            init_test(cx);
+            cx.update(register_project_item::<TestPngItemView>);
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree("/root", json!({"one.png": "", "two.png": ""}))
+                .await;
+            let project = Project::test(fs, ["root".as_ref()], cx).await;
+            let worktree_id = project.read_with(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            });
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let programming =
+                workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            for name in ["one.png", "two.png"] {
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.open_path((worktree_id, rel_path(name)), None, true, window, cx)
+                    })
+                    .await
+                    .unwrap();
+            }
+            let ecad = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_workbench_tab(&programming, window, cx);
+                let ecad = workspace.active_pane().clone();
+                workspace.choose_workbench(&ecad, WorkbenchKind::ElectricalCad, window, cx);
+                ecad
+            });
+            let incompatible = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path((worktree_id, rel_path("one.png")), None, true, window, cx)
+                })
+                .await;
+            assert!(
+                incompatible.is_err(),
+                "an incompatible file must not open or switch environments"
+            );
+            workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.active_workbench(cx), WorkbenchKind::ElectricalCad);
+                assert_eq!(workspace.center.panes().len(), 1);
+                assert_eq!(workspace.workbench_tabs_for(&ecad).len(), 2);
+                assert_eq!(programming.read(cx).items_len(), 2);
+                assert_eq!(ecad.read(cx).items_len(), 0);
+            });
         }
 
         #[gpui::test]

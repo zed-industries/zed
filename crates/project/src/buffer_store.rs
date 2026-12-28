@@ -25,7 +25,13 @@ use rpc::{
 };
 
 use settings::Settings;
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    io,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Instant,
+};
 use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
 use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeSettings};
@@ -78,8 +84,69 @@ struct RemoteBufferStore {
 
 struct LocalBufferStore {
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
+    edit_reservations: RefCell<Vec<Weak<LocalFileIdentity>>>,
+    pending_saves: RefCell<Vec<Weak<ProjectPath>>>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
+}
+
+/// Keeps a local file reserved for a native editor until the last clone is dropped.
+#[must_use]
+#[derive(Clone)]
+pub struct LocalEditReservation {
+    _file: Arc<LocalFileIdentity>,
+}
+
+struct LocalFileIdentity {
+    path: ProjectPath,
+    entry_id: Option<ProjectEntryId>,
+    inode: Option<u64>,
+    resolved_path: PathBuf,
+    case_sensitive: bool,
+}
+
+impl LocalFileIdentity {
+    fn matches(&self, worktree: &Worktree, path: &RelPath) -> bool {
+        if self.path.worktree_id == worktree.id() && self.path.path.as_ref() == path {
+            return true;
+        }
+        if let Some(entry) = worktree.entry_for_path(path)
+            && (self.entry_id == Some(entry.id)
+                || (self.path.worktree_id == worktree.id() && self.inode == Some(entry.inode)))
+        {
+            return true;
+        }
+        let resolved = Self::resolve(worktree, path);
+        self.resolved_path == resolved
+            || (!self.case_sensitive
+                && self
+                    .resolved_path
+                    .as_os_str()
+                    .eq_ignore_ascii_case(resolved.as_os_str()))
+    }
+
+    // Resolve scanned links, including directory links, without filesystem I/O on the UI thread.
+    fn resolve(worktree: &Worktree, path: &RelPath) -> PathBuf {
+        path.ancestors()
+            .find_map(|ancestor| {
+                let target = worktree.entry_for_path(ancestor)?.canonical_path.as_ref()?;
+                let suffix = path.strip_prefix(ancestor).ok()?;
+                Some(if suffix.is_empty() {
+                    target.to_path_buf()
+                } else {
+                    target.join(suffix.as_std_path())
+                })
+            })
+            .unwrap_or_else(|| worktree.absolutize(path))
+    }
+}
+
+fn track_local_access<T>(accesses: &RefCell<Vec<Weak<T>>>, value: T) -> Arc<T> {
+    let value = Arc::new(value);
+    let mut accesses = accesses.borrow_mut();
+    accesses.retain(|access| access.strong_count() > 0);
+    accesses.push(Arc::downgrade(&value));
+    value
 }
 
 enum OpenBuffer {
@@ -386,6 +453,31 @@ impl RemoteBufferStore {
 }
 
 impl LocalBufferStore {
+    fn is_read_only(path: &ProjectPath, worktree: &Worktree, cx: &App) -> bool {
+        let settings = WorktreeSettings::get(Some(path.into()), cx);
+        if path.path.is_empty() {
+            settings.is_std_path_read_only(&worktree.full_path(&path.path))
+        } else {
+            settings.is_path_read_only(&path.path)
+        }
+    }
+
+    fn is_reserved(&self, worktree: &Worktree, path: &RelPath) -> bool {
+        self.edit_reservations
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|file| file.matches(worktree, path))
+    }
+
+    fn check_text_access(&self, worktree: &Worktree, path: &RelPath) -> Result<()> {
+        anyhow::ensure!(
+            !self.is_reserved(worktree, path),
+            "Close the native editor for this file before opening or saving it as text"
+        );
+        Ok(())
+    }
+
     /// `old_file` is given when saving the buffer to a new path, holding the file the buffer had
     /// before, if any.
     fn save_local_buffer(
@@ -396,6 +488,16 @@ impl LocalBufferStore {
         old_file: Option<Option<Arc<dyn language::File>>>,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
+        if let Err(error) = self.check_text_access(worktree.read(cx), &path) {
+            return Task::ready(Err(error));
+        }
+        let pending_save = track_local_access(
+            &self.pending_saves,
+            ProjectPath {
+                worktree_id: worktree.read(cx).id(),
+                path: path.clone(),
+            },
+        );
         let buffer = buffer_handle.read(cx);
 
         let text = buffer.as_rope().clone();
@@ -414,8 +516,19 @@ impl LocalBufferStore {
             worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
         });
 
+        // Dropping the caller's task cannot recall a write already dispatched to the OS.
+        // Keep the destination claimed through I/O and the Save As file-handle update.
+        let (sender, receiver) = oneshot::channel();
+        cx.spawn(async move |_, _| {
+            if let Err((result, _)) = sender.send((save.await, pending_save)) {
+                result.log_err();
+            }
+        })
+        .detach();
+
         cx.spawn(async move |this, cx| {
-            let new_file = save.await?;
+            let (new_file, _pending_save) = receiver.await?;
+            let new_file = new_file?;
             let mtime = new_file.disk_state().mtime();
             this.update(cx, |this, cx| {
                 if let Some((downstream_client, project_id)) = this.downstream_client.clone() {
@@ -693,6 +806,9 @@ impl LocalBufferStore {
         worktree: Entity<Worktree>,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<Entity<Buffer>>> {
+        if let Err(error) = self.check_text_access(worktree.read(cx), &path) {
+            return Task::ready(Err(error));
+        }
         let load_file = worktree.update(cx, |worktree, cx| worktree.load_file(path.as_ref(), cx));
         cx.spawn(async move |this, cx| {
             let path = path.clone();
@@ -755,14 +871,7 @@ impl LocalBufferStore {
                     };
                     let entry_id = file.entry_id;
 
-                    // Check if the file should be read-only based on settings
-                    let settings = WorktreeSettings::get(Some((&project_path).into()), cx);
-                    let is_read_only = if project_path.path.is_empty() {
-                        settings.is_std_path_read_only(&file.full_path(cx))
-                    } else {
-                        settings.is_path_read_only(&project_path.path)
-                    };
-                    if is_read_only {
+                    if Self::is_read_only(&project_path, file.worktree.read(cx), cx) {
                         buffer.update(cx, |buffer, cx| {
                             buffer.set_capability(Capability::Read, cx);
                         });
@@ -847,6 +956,8 @@ impl BufferStore {
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
                 local_buffer_ids_by_entry_id: Default::default(),
+                edit_reservations: Default::default(),
+                pending_saves: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
                     if let WorktreeStoreEvent::WorktreeAdded(worktree) = event {
@@ -896,6 +1007,72 @@ impl BufferStore {
         }
     }
 
+    pub(crate) fn reserve_local_edit(
+        &self,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> Result<LocalEditReservation> {
+        let BufferStoreState::Local(local) = &self.state else {
+            anyhow::bail!("Editing requires a local buffer store");
+        };
+        let worktrees = self.worktree_store.read(cx);
+        let worktree = worktrees
+            .worktree_for_id(path.worktree_id, cx)
+            .context("The worktree is no longer open")?;
+        let worktree = worktree.read(cx);
+        anyhow::ensure!(
+            !LocalBufferStore::is_read_only(path, worktree, cx),
+            "This file is read-only in project settings"
+        );
+        anyhow::ensure!(
+            !local.is_reserved(worktree, &path.path),
+            "Another native editor is already editing this file"
+        );
+
+        let entry = worktree.entry_for_path(&path.path);
+        let file = LocalFileIdentity {
+            path: path.clone(),
+            entry_id: entry.map(|entry| entry.id),
+            inode: entry.map(|entry| entry.inode).filter(|inode| *inode != 0),
+            resolved_path: LocalFileIdentity::resolve(worktree, &path.path),
+            case_sensitive: worktree
+                .as_local()
+                .context("Not a local worktree")?
+                .fs_is_case_sensitive(),
+        };
+        let matches = |other: &ProjectPath| {
+            path == other
+                || worktrees
+                    .worktree_for_id(other.worktree_id, cx)
+                    .is_some_and(|tree| file.matches(tree.read(cx), &other.path))
+        };
+        anyhow::ensure!(
+            !local
+                .pending_saves
+                .borrow()
+                .iter()
+                .filter_map(Weak::upgrade)
+                .any(|path| matches(&path)),
+            "A text save to this file is in progress"
+        );
+        anyhow::ensure!(
+            !self.loading_buffers.keys().any(matches),
+            "This file is opening as text"
+        );
+        anyhow::ensure!(
+            !self.buffers().any(|buffer| {
+                File::from_dyn(buffer.read(cx).file()).is_some_and(|open| {
+                    (open.entry_id.is_some() && open.entry_id == file.entry_id)
+                        || file.matches(open.worktree.read(cx), &open.path)
+                })
+            }),
+            "Close the text buffer for this file before editing it in the native editor"
+        );
+        Ok(LocalEditReservation {
+            _file: track_local_access(&local.edit_reservations, file),
+        })
+    }
+
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
         match &mut self.state {
             BufferStoreState::Local(state) => Some(state),
@@ -924,6 +1101,13 @@ impl BufferStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         if let Some(buffer) = self.get_by_path(&project_path) {
+            if let BufferStoreState::Local(local) = &self.state
+                && !local.edit_reservations.borrow().is_empty()
+                && let Some(file) = File::from_dyn(buffer.read(cx).file())
+                && let Err(error) = local.check_text_access(file.worktree.read(cx), &file.path)
+            {
+                return Task::ready(Err(error));
+            }
             return Task::ready(Ok(buffer));
         }
 
@@ -1033,6 +1217,12 @@ impl BufferStore {
 
     fn add_buffer(&mut self, buffer_entity: Entity<Buffer>, cx: &mut Context<Self>) -> Result<()> {
         let buffer = buffer_entity.read(cx);
+        // Loading can discover a previously unscanned alias. Check again before publishing it.
+        if let BufferStoreState::Local(local) = &self.state
+            && let Some(file) = File::from_dyn(buffer.file())
+        {
+            local.check_text_access(file.worktree.read(cx), &file.path)?;
+        }
         let remote_id = buffer.remote_id();
         let path = File::from_dyn(buffer.file()).map(|file| ProjectPath {
             path: file.path.clone(),

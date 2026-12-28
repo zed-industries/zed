@@ -47,6 +47,7 @@ use crate::{
 };
 pub use agent_registry_store::{AgentRegistryStore, RegistryAgent};
 pub use agent_server_store::{AgentId, AgentServerStore, AgentServersUpdated, ExternalAgentSource};
+pub use buffer_store::LocalEditReservation;
 pub use git_store::{
     ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate, delta_checkout_short_name,
     git_traversal::{ChildEntriesGitIter, GitEntry, GitEntryRef, GitTraversal},
@@ -3573,6 +3574,14 @@ impl Project {
 
     pub fn get_open_buffer(&self, path: &ProjectPath, cx: &App) -> Option<Entity<Buffer>> {
         self.buffer_store.read(cx).get_by_path(path)
+    }
+
+    /// Excludes text buffers and other native edits of this file within this project.
+    /// Keep the reservation through publication. It is not a filesystem lock or a trust grant.
+    pub fn reserve_local_edit(&self, path: &ProjectPath, cx: &App) -> Result<LocalEditReservation> {
+        anyhow::ensure!(self.is_local(), "Editing requires a local project");
+        anyhow::ensure!(!self.is_read_only(cx), "The project is read-only");
+        self.buffer_store.read(cx).reserve_local_edit(path, cx)
     }
 
     fn register_buffer(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) -> Result<()> {

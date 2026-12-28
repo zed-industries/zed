@@ -10371,6 +10371,115 @@ async fn test_rename_file_to_new_directory(cx: &mut gpui::TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn test_local_edit_reservation(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"design": "original", "source": "source"}),
+    )
+    .await;
+    fs.insert_symlink(path!("/dir/link"), path!("/dir/design").into())
+        .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    let design = ProjectPath::from((worktree_id, rel_path("design")));
+    let link = ProjectPath::from((worktree_id, rel_path("link")));
+    let reservation = project
+        .read_with(cx, |project, cx| project.reserve_local_edit(&design, cx))
+        .unwrap();
+    let committing = reservation.clone();
+    drop(reservation);
+    let source = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("source")), cx)
+        })
+        .await
+        .unwrap();
+    source.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "edited ")], None, cx);
+    });
+    for path in [&design, &link] {
+        assert!(project.read_with(cx, |project, cx| {
+            project.reserve_local_edit(path, cx).is_err()
+        }));
+        assert!(
+            project
+                .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+                .await
+                .is_err()
+        );
+        assert!(
+            project
+                .update(cx, |project, cx| {
+                    project.save_buffer_as(source.clone(), path.clone(), cx)
+                })
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/design"))).await.unwrap(),
+        "original"
+    );
+    project
+        .update(cx, |project, cx| project.save_buffer(source, cx))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/source"))).await.unwrap(),
+        "edited source"
+    );
+
+    drop(committing);
+    let opening = project.update(cx, |project, cx| {
+        let opening = project.open_buffer(design.clone(), cx);
+        assert!(project.reserve_local_edit(&design, cx).is_err());
+        opening
+    });
+    let buffer = opening.await.unwrap();
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "draft ")], None, cx);
+    });
+    assert!(project.read_with(cx, |project, cx| {
+        project.reserve_local_edit(&link, cx).is_err()
+    }));
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.text()),
+        "draft original"
+    );
+}
+
+#[gpui::test]
+async fn test_local_edit_during_save_as(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"design": "original"}))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let path = project.update(cx, |project, cx| {
+        let id = project.worktrees(cx).next().unwrap().read(cx).id();
+        let path = ProjectPath::from((id, rel_path("design")));
+        let buffer = project.create_local_buffer("text", None, false, cx);
+        let saving = project.save_buffer_as(buffer, path.clone(), cx);
+        assert!(project.reserve_local_edit(&path, cx).is_err());
+        drop(saving);
+        assert!(project.reserve_local_edit(&path, cx).is_err());
+        path
+    });
+    cx.executor().run_until_parked();
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/design"))).await.unwrap(),
+        "text"
+    );
+    assert!(project.read_with(cx, |project, cx| {
+        project.reserve_local_edit(&path, cx).is_ok()
+    }));
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_save_file(cx: &mut gpui::TestAppContext) {
     init_test(cx);

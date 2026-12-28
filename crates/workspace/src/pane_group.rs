@@ -215,6 +215,14 @@ impl PaneGroup {
         panes
     }
 
+    pub(crate) fn contains(&self, pane: &Entity<Pane>) -> bool {
+        self.root.contains(pane)
+    }
+
+    pub(crate) fn replace(&mut self, pane: &Entity<Pane>, replacement: &Entity<Pane>) -> bool {
+        self.root.replace(pane, replacement)
+    }
+
     pub fn first_pane(&self) -> Entity<Pane> {
         self.root.first_pane()
     }
@@ -267,6 +275,29 @@ pub enum Member {
 }
 
 impl Member {
+    fn contains(&self, pane: &Entity<Pane>) -> bool {
+        match self {
+            Self::Pane(member) => member == pane,
+            Self::Axis(axis) => axis.members.iter().any(|child| child.contains(pane)),
+        }
+    }
+
+    fn replace(&mut self, pane: &Entity<Pane>, replacement: &Entity<Pane>) -> bool {
+        match self {
+            Self::Pane(member) => {
+                if member != pane {
+                    return false;
+                }
+                *member = replacement.clone();
+                true
+            }
+            Self::Axis(axis) => axis
+                .members
+                .iter_mut()
+                .any(|child| child.replace(pane, replacement)),
+        }
+    }
+
     fn full_height_column_count(&self) -> usize {
         match self {
             Member::Pane(_) => 1,

@@ -1134,6 +1134,10 @@ impl Domain for WorkspaceDb {
             DROP TABLE trusted_worktrees;
             ALTER TABLE trusted_worktrees_2 RENAME TO trusted_worktrees;
         ),
+        sql!(
+            ALTER TABLE pane_groups ADD COLUMN selected_workbench INTEGER;
+            ALTER TABLE panes ADD COLUMN workbench_kind TEXT;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -2357,9 +2361,10 @@ impl WorkspaceDb {
             Option<bool>,
             Option<usize>,
             Option<String>,
+            Option<usize>,
         );
         self.select_bound::<GroupKey, GroupOrPane>(sql!(
-            SELECT group_id, axis, pane_id, active, pinned_count, flexes
+            SELECT group_id, axis, pane_id, active, pinned_count, flexes, selected_workbench
                 FROM (SELECT
                         group_id,
                         axis,
@@ -2369,7 +2374,8 @@ impl WorkspaceDb {
                         position,
                         parent_group_id,
                         workspace_id,
-                        flexes
+                        flexes,
+                        selected_workbench
                       FROM pane_groups
                     UNION
                       SELECT
@@ -2381,6 +2387,7 @@ impl WorkspaceDb {
                         position,
                         parent_group_id,
                         panes.workspace_id as workspace_id,
+                        NULL,
                         NULL
                       FROM center_panes
                       JOIN panes ON center_panes.pane_id = panes.pane_id)
@@ -2388,32 +2395,53 @@ impl WorkspaceDb {
                 ORDER BY position
         ))?((group_id, workspace_id))?
         .into_iter()
-        .map(|(group_id, axis, pane_id, active, pinned_count, flexes)| {
-            let maybe_pane = maybe!({ Some((pane_id?, active?, pinned_count?)) });
-            if let Some((group_id, axis)) = group_id.zip(axis) {
-                let flexes = flexes
-                    .map(|flexes: String| serde_json::from_str::<Vec<f32>>(&flexes))
-                    .transpose()?;
+        .map(
+            |(group_id, axis, pane_id, active, pinned_count, flexes, selected_workbench)| {
+                let maybe_pane = maybe!({ Some((pane_id?, active?, pinned_count?)) });
+                if let Some((group_id, selected)) = group_id.zip(selected_workbench) {
+                    let stored_tabs =
+                        self.select_bound::<_, (PaneId, bool, usize, String)>(sql!(
+                            SELECT panes.pane_id, panes.active, pinned_count, workbench_kind
+                            FROM center_panes JOIN panes USING(pane_id)
+                            WHERE parent_group_id = ? AND panes.workspace_id = ?
+                            ORDER BY position
+                        ))?((group_id, workspace_id))?;
+                    let tabs = stored_tabs
+                        .into_iter()
+                        .map(|(pane_id, active, pinned, kind)| {
+                            Ok((
+                                crate::WorkbenchKind::from_storage_key(&kind),
+                                SerializedPane::new(self.get_items(pane_id)?, active, pinned),
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    Ok(SerializedPaneGroup::Workbenches { selected, tabs })
+                } else if let Some((group_id, axis)) = group_id.zip(axis) {
+                    let flexes = flexes
+                        .map(|flexes: String| serde_json::from_str::<Vec<f32>>(&flexes))
+                        .transpose()?;
 
-                Ok(SerializedPaneGroup::Group {
-                    axis,
-                    children: self.get_pane_group(workspace_id, Some(group_id))?,
-                    flexes,
-                })
-            } else if let Some((pane_id, active, pinned_count)) = maybe_pane {
-                Ok(SerializedPaneGroup::Pane(SerializedPane::new(
-                    self.get_items(pane_id)?,
-                    active,
-                    pinned_count,
-                )))
-            } else {
-                bail!("Pane Group Child was neither a pane group or a pane");
-            }
-        })
+                    Ok(SerializedPaneGroup::Group {
+                        axis,
+                        children: self.get_pane_group(workspace_id, Some(group_id))?,
+                        flexes,
+                    })
+                } else if let Some((pane_id, active, pinned_count)) = maybe_pane {
+                    Ok(SerializedPaneGroup::Pane(SerializedPane::new(
+                        self.get_items(pane_id)?,
+                        active,
+                        pinned_count,
+                    )))
+                } else {
+                    bail!("Pane Group Child was neither a pane group or a pane");
+                }
+            },
+        )
         // Filter out panes and pane groups which don't have any children or items
         .filter(|pane_group| match pane_group {
             Ok(SerializedPaneGroup::Group { children, .. }) => !children.is_empty(),
             Ok(SerializedPaneGroup::Pane(pane)) => !pane.children.is_empty(),
+            Ok(SerializedPaneGroup::Workbenches { tabs, .. }) => !tabs.is_empty(),
             _ => true,
         })
         .collect::<Result<_>>()
@@ -2465,8 +2493,27 @@ impl WorkspaceDb {
 
                 Ok(())
             }
+            SerializedPaneGroup::Workbenches { selected, tabs } => {
+                let (parent_id, position) = parent.unzip();
+                let group_id = conn.select_row_bound::<_, i64>(sql!(
+                    INSERT INTO pane_groups(workspace_id, parent_group_id, position, axis, selected_workbench)
+                    VALUES (?, ?, ?, ?, ?)
+                    RETURNING group_id
+                ))?((workspace_id, parent_id, position, SerializedAxis(Axis::Horizontal), *selected))?
+                    .context("Couldn't retrieve the workbench group's ID")?;
+                for (position, (kind, pane)) in tabs.iter().enumerate() {
+                    Self::save_pane(
+                        conn,
+                        workspace_id,
+                        pane,
+                        Some((group_id, position)),
+                        Some(*kind),
+                    )?;
+                }
+                Ok(())
+            }
             SerializedPaneGroup::Pane(pane) => {
-                Self::save_pane(conn, workspace_id, pane, parent)?;
+                Self::save_pane(conn, workspace_id, pane, parent, None)?;
                 Ok(())
             }
         }
@@ -2477,12 +2524,18 @@ impl WorkspaceDb {
         workspace_id: WorkspaceId,
         pane: &SerializedPane,
         parent: Option<(GroupId, usize)>,
+        workbench: Option<crate::WorkbenchKind>,
     ) -> Result<PaneId> {
         let pane_id = conn.select_row_bound::<_, i64>(sql!(
-            INSERT INTO panes(workspace_id, active, pinned_count)
-            VALUES (?, ?, ?)
+            INSERT INTO panes(workspace_id, active, pinned_count, workbench_kind)
+            VALUES (?, ?, ?, ?)
             RETURNING pane_id
-        ))?((workspace_id, pane.active, pane.pinned_count))?
+        ))?((
+            workspace_id,
+            pane.active,
+            pane.pinned_count,
+            workbench.map(crate::WorkbenchKind::storage_key),
+        ))?
         .context("Could not retrieve inserted pane_id")?;
 
         let (parent_id, order) = parent.unzip();
@@ -3934,11 +3987,7 @@ mod tests {
     async fn test_full_workspace_serialization() {
         let db = WorkspaceDb::open_test_db("test_full_workspace_serialization").await;
 
-        //  -----------------
-        //  | 1,2   | 5,6   |
-        //  | - - - |       |
-        //  | 3,4   |       |
-        //  -----------------
+        // A vertical split beside two workbench tabs, with the empty ECAD tab selected.
         let center_group = group(
             Axis::Horizontal,
             vec![
@@ -3963,14 +4012,26 @@ mod tests {
                         )),
                     ],
                 ),
-                SerializedPaneGroup::Pane(SerializedPane::new(
-                    vec![
-                        SerializedItem::new("Terminal", 9, false, false),
-                        SerializedItem::new("Terminal", 10, true, false),
+                SerializedPaneGroup::Workbenches {
+                    selected: 1,
+                    tabs: vec![
+                        (
+                            crate::WorkbenchKind::Programming,
+                            SerializedPane::new(
+                                vec![
+                                    SerializedItem::new("Terminal", 9, false, false),
+                                    SerializedItem::new("Terminal", 10, true, false),
+                                ],
+                                false,
+                                0,
+                            ),
+                        ),
+                        (
+                            crate::WorkbenchKind::ElectricalCad,
+                            SerializedPane::new(vec![], true, 0),
+                        ),
                     ],
-                    false,
-                    0,
-                )),
+                },
             ],
         );
 

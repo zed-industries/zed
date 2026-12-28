@@ -3,7 +3,10 @@ mod file_finder_tests;
 #[cfg(test)]
 mod multi_select_tests;
 
-use futures::future::join_all;
+use futures::{
+    FutureExt,
+    future::{Either, join_all},
+};
 pub use open_path_prompt::OpenPathDelegate;
 
 use anyhow::Context as _;
@@ -47,8 +50,8 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    MAX_RECENT_SELECTIONS, ModalView, OpenChannelNotesById, SplitDirection, Workspace,
-    item::PreviewTabsSettings, notifications::NotifyResultExt, pane,
+    MAX_RECENT_SELECTIONS, ModalView, OpenChannelNotesById, SplitDirection, WorkbenchKind,
+    Workspace, item::PreviewTabsSettings, notifications::NotifyResultExt, pane,
 };
 use zed_actions::search::ToggleIncludeIgnored;
 
@@ -117,6 +120,10 @@ impl FileFinder {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<()> {
+        let workbench = workspace.active_workbench(cx);
+        if workbench == WorkbenchKind::Picker {
+            return Task::ready(());
+        }
         let project = workspace.project().read(cx);
 
         let currently_opened_path = workspace.active_item(cx).and_then(|item| {
@@ -125,7 +132,8 @@ impl FileFinder {
                 .worktree_for_id(project_path.worktree_id, cx)?
                 .read(cx)
                 .absolutize(&project_path.path);
-            Some(FoundPath::new(project_path, abs_path))
+            let path = FoundPath::new(project_path, abs_path);
+            path.is_available_in(workbench).then_some(path)
         });
 
         let history_items = workspace
@@ -133,6 +141,9 @@ impl FileFinder {
             .into_iter()
             .filter_map(|(project_path, abs_path)| {
                 let path = FoundPath::new(project_path, abs_path?);
+                if !path.is_available_in(workbench) {
+                    return None;
+                }
                 let is_file = path.is_file(project, cx);
                 Some(cx.background_spawn(async move { is_file.await.then_some(path) }))
             })
@@ -142,6 +153,9 @@ impl FileFinder {
 
             workspace
                 .update_in(cx, |workspace, window, cx| {
+                    if workspace.active_workbench(cx) != workbench {
+                        return;
+                    }
                     let project = workspace.project().clone();
                     let weak_workspace = cx.entity().downgrade();
                     workspace.toggle_modal(window, cx, |window, cx| {
@@ -149,6 +163,7 @@ impl FileFinder {
                             cx.entity().downgrade(),
                             weak_workspace,
                             project,
+                            workbench,
                             currently_opened_path,
                             history_items.collect(),
                             separate_history,
@@ -205,13 +220,31 @@ impl FileFinder {
         cx: &mut Context<Self>,
     ) -> Self {
         let modal_max_width_setting = FileFinderSettings::get_global(cx).modal_max_width;
+        let workbench = delegate.workbench;
+        if let Some(workspace) = delegate.workspace.upgrade() {
+            cx.subscribe(
+                &workspace,
+                move |_, workspace, event: &workspace::Event, cx| {
+                    if matches!(event, workspace::Event::ActiveItemChanged)
+                        && workspace.read(cx).active_workbench(cx) != workbench
+                    {
+                        cx.emit(DismissEvent);
+                    }
+                },
+            )
+            .detach();
+        }
 
-        let project = delegate.project.clone();
         let modal_max_width = Self::modal_max_width(modal_max_width_setting, window);
-        let preview = picker_preview::editor_preview(project, window, cx);
+        let preview = (workbench == WorkbenchKind::Programming)
+            .then(|| picker_preview::editor_preview(delegate.project.clone(), window, cx));
         let picker = cx.new(|cx| {
-            Picker::uniform_list_with_preview(delegate, preview, window, cx)
-                .initial_width(Rems::from_pixels(modal_max_width, window))
+            if let Some(preview) = preview {
+                Picker::uniform_list_with_preview(delegate, preview, window, cx)
+            } else {
+                Picker::uniform_list(delegate, window, cx)
+            }
+            .initial_width(Rems::from_pixels(modal_max_width, window))
         });
         let picker_focus_handle = picker.focus_handle(cx);
         picker.update(cx, |picker, cx| {
@@ -326,15 +359,27 @@ impl FileFinder {
             if let Some(workspace) = delegate.workspace.upgrade()
                 && let Some(m) = delegate.matches.get(delegate.selected_index())
             {
-                if matches!(m, Match::Channel { .. }) {
+                let workbench = delegate.workbench;
+                if matches!(m, Match::Channel { .. })
+                    || !m.is_available_in(workbench)
+                    || workspace.read(cx).active_workbench(cx) != workbench
+                {
                     return;
                 }
                 let resolve_path = m.resolve_project_path(&delegate.project, cx);
                 let workspace = workspace.downgrade();
                 cx.spawn_in(window, async move |_, cx| {
                     let (_worktree, path) = resolve_path.await?;
-                    let Ok(open_task) = workspace.update_in(cx, |workspace, window, cx| {
-                        workspace.split_path_preview(path, false, Some(split_direction), window, cx)
+                    let Ok(Some(open_task)) = workspace.update_in(cx, |workspace, window, cx| {
+                        (workspace.active_workbench(cx) == workbench).then(|| {
+                            workspace.split_path_preview(
+                                path,
+                                false,
+                                Some(split_direction),
+                                window,
+                                cx,
+                            )
+                        })
                     }) else {
                         return anyhow::Ok(());
                     };
@@ -402,6 +447,7 @@ pub struct FileFinderDelegate {
     file_finder: WeakEntity<FileFinder>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
+    workbench: WorkbenchKind,
     channel_store: Option<Entity<ChannelStore>>,
     search_count: usize,
     latest_search_id: usize,
@@ -480,6 +526,15 @@ enum Match {
 }
 
 impl Match {
+    fn is_available_in(&self, workbench: WorkbenchKind) -> bool {
+        match self {
+            Match::History { path, .. } => path.is_available_in(workbench),
+            Match::Search(path_match) => workbench.accepts_path(&path_match.0.path),
+            Match::Absolute(path) => accepts_absolute_path(workbench, path),
+            Match::Channel { .. } | Match::CreateNew(_) => workbench == WorkbenchKind::Programming,
+        }
+    }
+
     fn relative_path(&self) -> Option<&Arc<RelPath>> {
         match self {
             Match::History { path, .. } => Some(&path.project.path),
@@ -926,6 +981,14 @@ impl FoundPath {
         Self { project, absolute }
     }
 
+    fn is_available_in(&self, workbench: WorkbenchKind) -> bool {
+        if self.project.path.is_empty() {
+            accepts_absolute_path(workbench, &self.absolute)
+        } else {
+            workbench.accepts_path(&self.project.path)
+        }
+    }
+
     fn is_file(&self, project: &Project, cx: &App) -> Task<bool> {
         if let Some(entry) = project.entry_for_path(&self.project, cx) {
             return Task::ready(entry.is_file());
@@ -945,6 +1008,89 @@ impl FoundPath {
         } else {
             Task::ready(true)
         }
+    }
+}
+
+fn accepts_absolute_path(workbench: WorkbenchKind, path: &Path) -> bool {
+    workbench == WorkbenchKind::Programming
+        || path
+            .file_name()
+            .and_then(|name| RelPath::from_unix_str(name).ok())
+            .is_some_and(|path| workbench.accepts_path(path))
+}
+
+/// Index only compatible paths so they cannot be crowded out by the fuzzy
+/// matcher's result limit. Candidate offsets refer to this filtered set.
+struct WorkbenchPathCandidates {
+    worktree_id: usize,
+    root_is_file: bool,
+    prefix: Arc<RelPath>,
+    path_style: PathStyle,
+    files: Vec<(Arc<RelPath>, fuzzy::CharBag)>,
+}
+
+impl WorkbenchPathCandidates {
+    fn new(set: PathMatchCandidateSet, workbench: WorkbenchKind, cancel_flag: &AtomicBool) -> Self {
+        let snapshot = set.snapshot;
+        let root_is_file = snapshot.root_entry().is_some_and(|entry| entry.is_file());
+        let root_name = snapshot.root_name();
+        let files = snapshot
+            .files(set.include_ignored, 0)
+            .take_while(|_| !cancel_flag.load(atomic::Ordering::Relaxed))
+            .filter(|entry| {
+                workbench.accepts_path(if root_is_file { root_name } else { &entry.path })
+            })
+            .map(|entry| (entry.path.clone(), entry.char_bag))
+            .collect();
+
+        Self {
+            worktree_id: snapshot.id().to_usize(),
+            root_is_file,
+            prefix: if root_is_file || set.include_root_name {
+                Arc::from(root_name)
+            } else {
+                RelPath::empty_arc()
+            },
+            path_style: snapshot.path_style(),
+            files,
+        }
+    }
+}
+
+impl<'a> fuzzy_nucleo::PathMatchCandidateSet<'a> for WorkbenchPathCandidates {
+    type Candidates = std::iter::Map<
+        std::slice::Iter<'a, (Arc<RelPath>, fuzzy::CharBag)>,
+        fn(&'a (Arc<RelPath>, fuzzy::CharBag)) -> PathMatchCandidate<'a>,
+    >;
+
+    fn id(&self) -> usize {
+        self.worktree_id
+    }
+
+    fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    fn root_is_file(&self) -> bool {
+        self.root_is_file
+    }
+
+    fn prefix(&self) -> Arc<RelPath> {
+        self.prefix.clone()
+    }
+
+    fn candidates(&'a self, start: usize) -> Self::Candidates {
+        self.files[start..]
+            .iter()
+            .map(|(path, char_bag)| PathMatchCandidate {
+                path,
+                char_bag: *char_bag,
+                is_dir: false,
+            })
+    }
+
+    fn path_style(&self) -> PathStyle {
+        self.path_style
     }
 }
 
@@ -1064,6 +1210,7 @@ impl FileFinderDelegate {
         file_finder: WeakEntity<FileFinder>,
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
+        workbench: WorkbenchKind,
         currently_opened_path: Option<FoundPath>,
         history_items: Vec<FoundPath>,
         separate_history: bool,
@@ -1072,7 +1219,9 @@ impl FileFinderDelegate {
         cx: &mut Context<FileFinder>,
     ) -> Self {
         Self::subscribe_to_updates(&project, window, cx);
-        let channel_store = if FileFinderSettings::get_global(cx).include_channels {
+        let channel_store = if workbench == WorkbenchKind::Programming
+            && FileFinderSettings::get_global(cx).include_channels
+        {
             ChannelStore::try_global(cx)
         } else {
             None
@@ -1081,6 +1230,7 @@ impl FileFinderDelegate {
             file_finder,
             workspace,
             project,
+            workbench,
             channel_store,
             search_count: 0,
             latest_search_id: 0,
@@ -1288,6 +1438,9 @@ impl FileFinderDelegate {
                     .then(|| query_path.strip_prefix(worktree.root_name()).ok())
                     .flatten();
                 for path in std::iter::once(query_path.as_ref()).chain(prefixed_path) {
+                    if !self.workbench.accepts_path(path) {
+                        continue;
+                    }
                     let project_path = ProjectPath {
                         worktree_id: worktree.id(),
                         path: Arc::from(path),
@@ -1351,21 +1504,43 @@ impl FileFinderDelegate {
         self.cancel_flag.store(true, atomic::Ordering::Release);
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = self.cancel_flag.clone();
+        let workbench = self.workbench;
         cx.spawn_in(window, async move |picker, cx| {
-            let matches = fuzzy_nucleo::match_path_sets(
-                candidate_sets,
-                query.path_query(),
-                &relative_to,
-                fuzzy_nucleo::PathMatchOptions {
-                    max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
-                    cancel_flag: Some(cancel_flag.clone()),
-                    ..Default::default()
-                },
-                cx.background_executor().clone(),
-            )
-            .await
-            .into_iter()
-            .map(ProjectPanelOrdMatch);
+            let executor = cx.background_executor().clone();
+            let options = fuzzy_nucleo::PathMatchOptions {
+                max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
+                cancel_flag: Some(cancel_flag.clone()),
+                ..Default::default()
+            };
+            let matches = if workbench == WorkbenchKind::Programming {
+                fuzzy_nucleo::match_path_sets(
+                    candidate_sets,
+                    query.path_query(),
+                    &relative_to,
+                    options,
+                    executor,
+                )
+                .await
+            } else {
+                let cancel_flag = cancel_flag.clone();
+                let candidate_sets = executor
+                    .spawn(async move {
+                        candidate_sets
+                            .into_iter()
+                            .map(|set| WorkbenchPathCandidates::new(set, workbench, &cancel_flag))
+                            .collect()
+                    })
+                    .await;
+                fuzzy_nucleo::match_path_sets(
+                    candidate_sets,
+                    query.path_query(),
+                    &relative_to,
+                    options,
+                    executor,
+                )
+                .await
+            };
+            let matches = matches.into_iter().map(ProjectPanelOrdMatch);
             let exact_matches = join_all(exact_matches)
                 .await
                 .into_iter()
@@ -1490,7 +1665,9 @@ impl FileFinderDelegate {
             }
 
             let query_path = query.path_query();
-            if let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style) {
+            if self.workbench == WorkbenchKind::Programming
+                && let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style)
+            {
                 let original_query_path = query_path.clone();
                 let available_worktree = self
                     .project
@@ -1829,6 +2006,10 @@ impl FileFinderDelegate {
                     if search_id < delegate.latest_search_id {
                         return;
                     }
+                    if !accepts_absolute_path(delegate.workbench, &absolute_path) {
+                        delegate.set_search_matches(search_id, false, query, None, cx);
+                        return;
+                    }
                     let path_match = project
                         .read(cx)
                         .find_worktree(&absolute_path, cx)
@@ -1939,6 +2120,10 @@ impl FileFinderDelegate {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
+        let workbench = self.workbench;
+        if !m.is_available_in(workbench) || workspace.read(cx).active_workbench(cx) != workbench {
+            return;
+        }
 
         // Channel matches always dismiss the finder.
         if let Match::Channel { channel_id, .. } = &m {
@@ -1952,6 +2137,7 @@ impl FileFinderDelegate {
         // Focus the new item only when dismissing — this avoids stealing focus from the modal.
         // Always activate (make the tab current) so every opened file is visually reflected.
         let focus_item = dismiss_after_open;
+        let allow_preview = allow_preview && !matches!(m, Match::CreateNew(_));
 
         let open_task = workspace.update(cx, |workspace, cx| {
             let split_or_open = move |workspace: &mut Workspace,
@@ -1963,7 +2149,7 @@ impl FileFinderDelegate {
                 } else {
                     workspace.open_path_preview(
                         project_path,
-                        None,
+                        Some(workspace.active_workbench_pane()),
                         focus_item,
                         allow_preview,
                         true,
@@ -1973,37 +2159,29 @@ impl FileFinderDelegate {
                 }
             };
 
+            let opened = |result: anyhow::Result<_>| result.map(Some);
             match &m {
-                Match::CreateNew(project_path) => {
-                    if secondary {
-                        workspace.split_path_preview(project_path.clone(), false, None, window, cx)
-                    } else {
-                        workspace.open_path_preview(
-                            project_path.clone(),
-                            None,
-                            focus_item,
-                            false,
-                            true,
-                            window,
-                            cx,
-                        )
-                    }
-                }
+                Match::CreateNew(project_path) => Either::Left(
+                    split_or_open(workspace, project_path.clone(), window, cx).map(opened),
+                ),
                 Match::Search(path_match) => {
                     let project_path =
                         project_path_for_search_match(workspace.project(), &path_match.0, cx);
-                    split_or_open(workspace, project_path, window, cx)
+                    Either::Left(split_or_open(workspace, project_path, window, cx).map(opened))
                 }
                 Match::History { .. } | Match::Absolute(_) => {
                     let resolve_path = m.resolve_project_path(workspace.project(), cx);
-                    cx.spawn_in(window, async move |workspace, cx| {
+                    Either::Right(cx.spawn_in(window, async move |workspace, cx| {
                         let (_worktree, path) = resolve_path.await?;
-                        workspace
-                            .update_in(cx, |workspace, window, cx| {
-                                split_or_open(workspace, path, window, cx)
-                            })?
-                            .await
-                    })
+                        let open_task = workspace.update_in(cx, |workspace, window, cx| {
+                            (workspace.active_workbench(cx) == workbench)
+                                .then(|| split_or_open(workspace, path, window, cx))
+                        })?;
+                        match open_task {
+                            Some(task) => task.await.map(Some),
+                            None => Ok(None),
+                        }
+                    }))
                 }
                 Match::Channel { .. } => unreachable!("handled above"),
             }
@@ -2016,7 +2194,7 @@ impl FileFinderDelegate {
         cx.spawn_in(window, async move |_, mut cx| {
             let item = open_task
                 .await
-                .notify_workspace_async_err(workspace, &mut cx)?;
+                .notify_workspace_async_err(workspace, &mut cx)??;
             if let Some(active_editor) = item.downcast::<Editor>() {
                 active_editor
                     .downgrade()
@@ -2064,14 +2242,18 @@ impl FileFinderDelegate {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let selected = std::mem::take(&mut self.selected_matches);
-        if selected.is_empty() {
+        if workspace.read(cx).active_workbench(cx) != self.workbench {
             return;
         }
+        let selected = std::mem::take(&mut self.selected_matches);
         let paths = selected
             .iter()
+            .filter(|selected| selected.0.is_available_in(self.workbench))
             .map(|selected| selected.0.resolve_project_path(&self.project, cx))
             .collect::<Vec<_>>();
+        if paths.is_empty() {
+            return;
+        }
         workspace.update(cx, |workspace, cx| {
             let new_pane =
                 workspace.split_pane(workspace.active_pane().clone(), split_direction, window, cx);
@@ -2351,7 +2533,12 @@ impl PickerDelegate for FileFinderDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<FileFinderDelegate>>,
     ) {
-        let Some(m) = self.matches.get(ix).cloned() else {
+        let Some(m) = self
+            .matches
+            .get(ix)
+            .filter(|m| m.is_available_in(self.workbench))
+            .cloned()
+        else {
             return;
         };
         // `new` rejects channels and the `create-new` placeholder.
