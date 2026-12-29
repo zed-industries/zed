@@ -23,7 +23,7 @@ use settings::{DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, update_
 use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 
 use crate::{
-    display_map::CompanionExcerptPatch,
+    display_map::{CompanionExcerptPatch, DisplaySnapshot},
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
@@ -81,6 +81,17 @@ fn buffer_range_to_base_text_range(
         .end;
     let end_column = diff_snapshot.base_text().line_len(end.row);
     Point::new(start.row, 0)..Point::new(end.row, end_column)
+}
+
+/// Finds the point on the target side that is on the same display row as `source_point`.
+fn point_on_other_side(
+    source_snapshot: &DisplaySnapshot,
+    target_snapshot: &DisplaySnapshot,
+    source_point: Point,
+) -> Point {
+    let display_point = source_snapshot.point_to_display_point(source_point, Bias::Right);
+    let display_point = target_snapshot.clip_point(display_point, Bias::Right);
+    target_snapshot.display_point_to_point(display_point, Bias::Right)
 }
 
 fn translate_lhs_selections_to_rhs(
@@ -815,6 +826,20 @@ impl SplittableEditor {
             }),
         );
 
+        // The cursor is synced by display row, so a new diff that moves rows leaves the other
+        // side's cursor behind. Both multibuffers have applied the diff once this event arrives.
+        subscriptions.push(cx.subscribe_in(
+            &self.rhs_multibuffer,
+            window,
+            |_, _, event: &multi_buffer::Event, window, cx| {
+                if matches!(event, multi_buffer::Event::BufferDiffChanged) {
+                    cx.defer_in(window, |this, window, cx| {
+                        this.resync_cursor_after_diff_change(window, cx);
+                    });
+                }
+            },
+        ));
+
         let lhs_focus_handle = lhs_editor.read(cx).focus_handle(cx);
         subscriptions.push(
             cx.on_focus_in(&lhs_focus_handle, window, |this, _window, cx| {
@@ -994,11 +1019,7 @@ impl SplittableEditor {
         let source_snapshot = source_editor.update(cx, |editor, cx| editor.snapshot(window, cx));
         let target_snapshot = target_editor.update(cx, |editor, cx| editor.snapshot(window, cx));
 
-        let display_point = source_snapshot
-            .display_snapshot
-            .point_to_display_point(source_point, Bias::Right);
-        let display_point = target_snapshot.clip_point(display_point, Bias::Right);
-        let target_point = target_snapshot.display_point_to_point(display_point, Bias::Right);
+        let target_point = point_on_other_side(&source_snapshot, &target_snapshot, source_point);
 
         target_editor.update(cx, |editor, cx| {
             editor.set_suppress_selection_callback(true);
@@ -1007,6 +1028,45 @@ impl SplittableEditor {
             });
             editor.set_suppress_selection_callback(false);
         });
+    }
+
+    fn resync_cursor_after_diff_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(lhs) = &self.lhs else {
+            return;
+        };
+
+        let from_rhs = self.focused_side() == SplitSide::Right;
+        let (source_editor, target_editor) = if from_rhs {
+            (&self.rhs_editor, &lhs.editor)
+        } else {
+            (&lhs.editor, &self.rhs_editor)
+        };
+
+        let (source_snapshot, source_point) = source_editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            let cursor = editor.selections.newest::<Point>(&snapshot).head();
+            (snapshot, cursor)
+        });
+
+        let needs_sync = target_editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            if editor.selections.count() > 1 || editor.has_non_empty_selection(&snapshot) {
+                return false;
+            }
+
+            // Compare with the row a sync would pick, not the source row: the source row can be a
+            // spacer on this side, where no cursor can be placed.
+            let cursor = editor.selections.newest::<Point>(&snapshot).head();
+            let synced_cursor = point_on_other_side(&source_snapshot, &snapshot, source_point);
+            snapshot.point_to_display_point(cursor, Bias::Right).row()
+                != snapshot
+                    .point_to_display_point(synced_cursor, Bias::Right)
+                    .row()
+        });
+
+        if needs_sync {
+            self.sync_cursor_to_other_side(from_rhs, source_point, window, cx);
+        }
     }
 
     pub fn toggle_split(
@@ -6719,5 +6779,39 @@ mod tests {
             [(4, 4), (6, 6)],
             "(rhs, lhs) cursor rows after typing and after undo"
         );
+    }
+
+    #[gpui::test]
+    async fn test_diff_change_keeps_lhs_selection(cx: &mut gpui::TestAppContext) {
+        use crate::SelectionEffects;
+        use rope::Point;
+
+        let (editor, buffer, diff, cx) = init_test_with_deleted_lines(cx).await;
+        let (_, lhs_editor) = split_editors(&editor, cx);
+
+        let selected_range = Point::new(4, 0)..Point::new(4, "systemctl".len() as u32);
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([selected_range.clone()]);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_rows(&editor, cx), (6, 6), "before the edit");
+
+        // Edit the buffer directly, because typing would move the rhs cursor and so replace the
+        // lhs selection.
+        buffer.update(cx, |buffer, cx| {
+            let end_of_line = Point::new(2, "systemctl restart app".len() as u32);
+            buffer.edit([(end_of_line..end_of_line, "x")], None, cx);
+        });
+        cx.run_until_parked();
+        recalculate_diff(&buffer, &diff, cx);
+
+        assert_eq!(cursor_rows(&editor, cx), (4, 6), "after the edit");
+        let lhs_selections = lhs_editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.ranges::<Point>(&snapshot)
+        });
+        assert_eq!(lhs_selections, [selected_range]);
     }
 }
