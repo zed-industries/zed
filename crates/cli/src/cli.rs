@@ -74,6 +74,10 @@ pub enum CliRequest {
     },
     /// Print a diagnostic snapshot of the app's GPUI and platform state.
     DebugState,
+    /// Focus the terminal in which the process `pid` runs.
+    FocusTerminal {
+        pid: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
