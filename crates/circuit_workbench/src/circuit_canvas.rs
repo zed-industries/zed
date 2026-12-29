@@ -1046,6 +1046,7 @@ mod tests {
         let path = circuit.view.read_with(circuit.cx, |view, cx| {
             workspace::Item::active_project_path(view, cx).unwrap()
         });
+        let design_path = path.clone();
         let opened = circuit
             .project
             .update(circuit.cx, |project, cx| project.open_buffer(path, cx));
@@ -1061,12 +1062,27 @@ mod tests {
             workspace.open_workbench_tab(&circuit_tab, window, cx);
             let text_tab = workspace.active_pane().clone();
             workspace.choose_workbench(&text_tab, WorkbenchKind::Programming, window, cx);
+            let buffer = buffer.clone();
             let editor = cx.new(|cx| editor::Editor::for_buffer(buffer, Some(project), window, cx));
             workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
             assert!(workspace.reveal_item(&view, window, cx));
             assert_eq!(workspace.active_pane(), &circuit_tab);
             editor
         });
+
+        // Text without changes does not keep the circuit from being edited.
+        let can_edit = |circuit: &mut TestCircuit| {
+            circuit.project.read_with(circuit.cx, |project, cx| {
+                project.reserve_local_edit(&design_path, cx).is_ok()
+            })
+        };
+        assert!(can_edit(&mut circuit));
+        let change_text = |circuit: &mut TestCircuit| {
+            buffer.update(circuit.cx, |buffer, cx| {
+                buffer.edit([(0..0, " ")], None, cx);
+            })
+        };
+        change_text(&mut circuit);
 
         let press = |circuit: &mut TestCircuit, button: &'static str| {
             let is_refused = circuit.canvas.update(circuit.cx, |canvas, cx| {
@@ -1089,6 +1105,18 @@ mod tests {
         });
         drop(editor);
         press(&mut circuit, "close-text-file");
+        circuit.cx.simulate_prompt_answer("Don't Save");
+        circuit.cx.run_until_parked();
+        assert!(can_edit(&mut circuit));
+
+        // This test still holds the text, as other parts of Zee can, without a tab.
+        change_text(&mut circuit);
+        press(&mut circuit, "close-text-file");
+        circuit.cx.simulate_prompt_answer("Discard");
+        circuit.wait_until("the message is gone", |_, cx| !buffer.read(cx).is_dirty());
+        assert!(can_edit(&mut circuit));
+        circuit.cx.run_until_parked();
+        assert!(circuit.cx.debug_bounds("close-text-file").is_none());
         circuit.canvas.update(circuit.cx, |canvas, cx| {
             let can_edit = canvas
                 .live

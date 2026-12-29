@@ -10441,9 +10441,21 @@ async fn test_local_edit_reservation(cx: &mut TestAppContext) {
         opening
     });
     let buffer = opening.await.unwrap();
+
+    // Text without changes is in nobody's way, but it cannot be saved meanwhile.
+    let reservation = project
+        .read_with(cx, |project, cx| project.reserve_local_edit(&design, cx))
+        .unwrap();
     buffer.update(cx, |buffer, cx| {
         buffer.edit([(0..0, "draft ")], None, cx);
     });
+    let saved = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    assert!(saved.await.is_err());
+    assert_eq!(
+        fs.load(Path::new(path!("/dir/design"))).await.unwrap(),
+        "original"
+    );
+    drop(reservation);
     let refused = project.read_with(cx, |project, cx| project.reserve_local_edit(&link, cx));
     let refused = refused.err().unwrap();
     let open = refused.downcast_ref::<project::OpenAsText>().unwrap();

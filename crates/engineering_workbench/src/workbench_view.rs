@@ -4,7 +4,7 @@ use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Problem, Recovery};
 use gpui::{
     AnyElement, App, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    Subscription, Task, actions,
+    PromptLevel, Subscription, Task, actions,
 };
 use language::Capability;
 use project::{Project, ProjectEntryId, ProjectPath};
@@ -507,7 +507,6 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             .children(end_tools.into_iter().map(render))
     }
 
-    /// The messages above the canvas, most urgent first.
     /// The tabs that keep this file open as text, also in hidden workbench tabs.
     fn text_tabs(
         &self,
@@ -540,7 +539,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         };
         let tab = self.text_tabs(workspace.read(cx), cx).into_iter().next();
         let Some((_, item)) = tab else {
-            self.show_missing_text_tab(cx);
+            self.offer_to_discard_text(window, cx);
             return;
         };
         // The workspace updates this view when it hides it.
@@ -557,7 +556,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         };
         let tabs = self.text_tabs(workspace.read(cx), cx);
         if tabs.is_empty() {
-            self.show_missing_text_tab(cx);
+            self.offer_to_discard_text(window, cx);
             return;
         }
         let design = self.design.clone();
@@ -579,15 +578,25 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         .detach_and_log_err(cx);
     }
 
-    fn show_missing_text_tab(&mut self, cx: &mut Context<Self>) {
-        self.design.update(cx, |design, cx| {
-            design.show_notice(
-                "This file is still in use as text, but no tab shows it. Try again in a moment.",
-                cx,
-            )
-        });
+    fn offer_to_discard_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Discard the unsaved text changes of this file?",
+            Some("No tab shows them any more. The file on disk and this design stay as they are."),
+            &["Discard", "Cancel"],
+            cx,
+        );
+        let design = self.design.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if answer.await? == 0 {
+                design.update(cx, |design, cx| design.discard_text(cx));
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
+    /// The messages above the canvas, most urgent first.
     fn render_notices(&self, cx: &Context<Self>) -> Vec<AnyElement> {
         let mut notices = Vec::new();
         let row = |text: SharedString, color: Color| {

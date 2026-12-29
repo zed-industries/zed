@@ -3576,7 +3576,8 @@ impl Project {
         self.buffer_store.read(cx).get_by_path(path)
     }
 
-    /// Excludes text buffers and other native edits of this file within this project.
+    /// Excludes text with unsaved changes and other native edits of this file within
+    /// this project.
     /// Keep the reservation through publication. It is not a filesystem lock or a trust grant.
     pub fn reserve_local_edit(&self, path: &ProjectPath, cx: &App) -> Result<LocalEditReservation> {
         anyhow::ensure!(self.is_local(), "Editing requires a local project");

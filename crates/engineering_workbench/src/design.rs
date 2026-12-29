@@ -10,6 +10,7 @@ use engineering_engine::{
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, EventEmitter, SharedString, Subscription, Task,
 };
+use language::Buffer;
 use project::{
     LocalEditReservation, OpenAsText, Project, ProjectPath, trusted_worktrees::TrustedWorktrees,
 };
@@ -49,6 +50,8 @@ pub(crate) struct Notice {
     pub is_error: bool,
     /// The text buffers of the file that keep it from being edited.
     pub text_buffers: Vec<EntityId>,
+    /// Tell when the text no longer does that.
+    _text_events: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -220,10 +223,19 @@ impl Design {
     pub fn show_error(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
         log::warn!("the design was not changed: {error:#}");
         let open_as_text = error.downcast_ref::<OpenAsText>();
+        let text_buffers = open_as_text.map_or_else(Vec::new, |open| open.buffers.clone());
+        let text_events = self.text_buffers(&text_buffers, cx);
+        let text_events = text_events.into_iter().flat_map(|buffer| {
+            [
+                cx.observe(&buffer, |this, _, cx| this.check_text(cx)),
+                cx.observe_release(&buffer, |this, _, cx| this.check_text(cx)),
+            ]
+        });
         self.notice = Some(Notice {
             text: format!("{error:#}").into(),
             is_error: true,
-            text_buffers: open_as_text.map_or_else(Vec::new, |open| open.buffers.clone()),
+            _text_events: text_events.collect(),
+            text_buffers,
         });
         cx.notify();
     }
@@ -233,8 +245,40 @@ impl Design {
             text: text.into(),
             is_error: false,
             text_buffers: Vec::new(),
+            _text_events: Vec::new(),
         });
         cx.notify();
+    }
+
+    fn text_buffers(&self, ids: &[EntityId], cx: &App) -> Vec<Entity<Buffer>> {
+        let buffers = self.project.read(cx).opened_buffers(cx).into_iter();
+        buffers
+            .filter(|buffer| ids.contains(&buffer.entity_id()))
+            .collect()
+    }
+
+    /// Takes the notice away once the text of the file has no changes left.
+    fn check_text(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let buffers = self.text_buffers(&notice.text_buffers, cx);
+        if !buffers.iter().any(|buffer| buffer.read(cx).is_dirty()) {
+            self.dismiss_notice(cx);
+        }
+    }
+
+    /// Goes back to the file on disk for text that has changes but no tab.
+    pub(crate) fn discard_text(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let buffers = self.text_buffers(&notice.text_buffers, cx);
+        let reloaded = self.project.update(cx, |project, cx| {
+            project.reload_buffers(buffers.into_iter().collect(), false, cx)
+        });
+        let reloaded = cx.background_spawn(async move { reloaded.await.map(|_| ()) });
+        self.report(reloaded, cx);
     }
 
     /// Runs a command that changes the design. Shows why it was refused, and
@@ -357,6 +401,7 @@ impl Design {
                     .into(),
                     is_error: false,
                     text_buffers: Vec::new(),
+                    _text_events: Vec::new(),
                 });
                 cx.notify();
             })
