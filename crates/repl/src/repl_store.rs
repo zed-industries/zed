@@ -41,6 +41,11 @@ impl KernelLocation {
     }
 }
 
+enum PythonDiscovery {
+    InProgress,
+    RefreshAfterTrust,
+}
+
 pub struct ReplStore {
     fs: Arc<dyn Fs>,
     enabled: bool,
@@ -51,7 +56,7 @@ pub struct ReplStore {
     kernel_specifications_by_location: HashMap<KernelLocation, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
-    fetching_python_kernelspecs: HashSet<KernelLocation>,
+    fetching_python_kernelspecs: HashMap<KernelLocation, PythonDiscovery>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,7 +91,7 @@ impl ReplStore {
             selected_kernel_for_worktree: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
-            fetching_python_kernelspecs: HashSet::default(),
+            fetching_python_kernelspecs: HashMap::default(),
         };
         this.on_enabled_changed(cx);
         this
@@ -173,15 +178,32 @@ impl ReplStore {
         cx.notify();
     }
 
+    pub(crate) fn refresh_python_kernelspecs_after_trust(
+        &mut self,
+        location: KernelLocation,
+        project: &Entity<Project>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(discovery) = self.fetching_python_kernelspecs.get_mut(&location) {
+            // The running discovery may have already decided to skip the availability check.
+            *discovery = PythonDiscovery::RefreshAfterTrust;
+        } else {
+            self.refresh_python_kernelspecs(location, project, cx)
+                .detach_and_log_err(cx);
+        }
+    }
+
     pub fn refresh_python_kernelspecs(
         &mut self,
         location: KernelLocation,
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if !self.fetching_python_kernelspecs.insert(location.clone()) {
+        if self.fetching_python_kernelspecs.contains_key(&location) {
             return Task::ready(Ok(()));
         }
+        self.fetching_python_kernelspecs
+            .insert(location.clone(), PythonDiscovery::InProgress);
 
         let worktree_id = location.worktree_id;
         let is_remote = project.read(cx).is_remote();
@@ -207,23 +229,30 @@ impl ReplStore {
             LanguageName::new_static("Python"),
             cx,
         );
+        let project = project.downgrade();
 
         cx.spawn(async move |this, cx| {
-            let kernel_specifications_res = kernel_specifications_task.await;
+            let kernel_specifications = kernel_specifications_task
+                .await
+                .context("getting python kernelspecs");
 
-            this.update(cx, |this, _cx| {
-                this.fetching_python_kernelspecs.remove(&location);
-            })
-            .ok();
-
-            let kernel_specifications =
-                kernel_specifications_res.context("getting python kernelspecs")?;
-
-            let active_toolchain_path = active_toolchain.await.map(|toolchain| toolchain.path);
+            let active_toolchain_path = if kernel_specifications.is_ok() {
+                active_toolchain.await.map(|toolchain| toolchain.path)
+            } else {
+                None
+            };
 
             this.update(cx, |this, cx| {
+                let discovery = this.fetching_python_kernelspecs.remove(&location);
+                if matches!(discovery, Some(PythonDiscovery::RefreshAfterTrust))
+                    && let Some(project) = project.upgrade()
+                {
+                    this.refresh_python_kernelspecs(location, &project, cx)
+                        .detach_and_log_err(cx);
+                    return kernel_specifications.map(|_| ());
+                }
                 this.kernel_specifications_by_location
-                    .insert(location, kernel_specifications);
+                    .insert(location, kernel_specifications?);
                 if let Some(path) = active_toolchain_path {
                     this.active_python_toolchain_for_worktree
                         .insert(worktree_id, path);
@@ -234,7 +263,8 @@ impl ReplStore {
                     this.remote_worktrees.remove(&worktree_id);
                 }
                 cx.notify();
-            })
+                Ok(())
+            })?
         })
     }
 

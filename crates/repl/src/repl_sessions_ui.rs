@@ -4,32 +4,26 @@ use gpui::{
     prelude::*,
 };
 use language::{Buffer, BufferEvent};
-use project::Project;
+use project::{
+    Project,
+    trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
+};
 use ui::{ButtonLike, ElevationIndex, KeyBinding, prelude::*};
 use util::ResultExt as _;
 use workspace::item::ItemEvent;
 use workspace::{Workspace, item::Item};
 
 use crate::jupyter_settings::JupyterSettings;
-use crate::repl_store::ReplStore;
+use crate::repl_store::{KernelLocation, ReplStore};
 
-fn refresh_python_kernelspecs_for_buffer(
-    buffer: &Entity<Buffer>,
-    project: &Entity<Project>,
-    cx: &mut App,
-) {
-    let buffer = buffer.read(cx);
+fn python_kernel_location(buffer: &Buffer, cx: &App) -> Option<KernelLocation> {
+    if buffer.language()?.name() != "Python" {
+        return None;
+    }
+    crate::repl_editor::kernel_location_for_buffer(buffer, cx)
+}
 
-    if buffer
-        .language()
-        .is_none_or(|language| language.name() != "Python")
-    {
-        return;
-    };
-
-    let Some(location) = crate::repl_editor::kernel_location_for_buffer(buffer, cx) else {
-        return;
-    };
+fn refresh_python_kernelspecs(location: KernelLocation, project: &Entity<Project>, cx: &mut App) {
     let store = ReplStore::global(cx);
     store.update(cx, |store, cx| {
         store
@@ -130,15 +124,56 @@ pub fn init(cx: &mut App) {
                 // still trigger a kernelspec refresh. Without this the REPL UI stays
                 // hidden until something else populates the global kernel list.
                 if let Some((buffer, project)) = buffer.zip(project) {
-                    refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
+                    let mut last_location = python_kernel_location(buffer.read(cx), cx);
+                    if let Some(location) = last_location.clone() {
+                        refresh_python_kernelspecs(location, &project, cx);
+                    }
+
+                    if project.read(cx).is_local()
+                        && let Some(trust) = TrustedWorktrees::try_get_global(cx)
+                    {
+                        cx.subscribe(&trust, |editor, _, event, cx| {
+                            let TrustedWorktreesEvent::Trusted(worktree_store, paths) = event
+                            else {
+                                return;
+                            };
+                            let Some(project) = editor.project() else {
+                                return;
+                            };
+                            if &project.read(cx).worktree_store().downgrade() != worktree_store {
+                                return;
+                            }
+                            let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                                return;
+                            };
+                            let Some(location) = python_kernel_location(buffer.read(cx), cx) else {
+                                return;
+                            };
+                            if paths.contains(&PathTrust::Worktree(location.worktree_id)) {
+                                ReplStore::global(cx).update(cx, |store, cx| {
+                                    store.refresh_python_kernelspecs_after_trust(
+                                        location, project, cx,
+                                    );
+                                });
+                            }
+                        })
+                        .detach();
+                    }
 
                     cx.subscribe(&buffer, move |_editor, buffer, event, cx| {
-                        if matches!(
-                            event,
-                            BufferEvent::LanguageChanged(_) | BufferEvent::FileHandleChanged
-                        ) {
-                            refresh_python_kernelspecs_for_buffer(&buffer, &project, cx);
+                        let language_changed = match event {
+                            BufferEvent::LanguageChanged(_) => true,
+                            BufferEvent::FileHandleChanged => false,
+                            _ => return,
+                        };
+                        let location = python_kernel_location(buffer.read(cx), cx);
+                        // Saving can update the file handle without changing the kernel directory.
+                        if (language_changed || location != last_location)
+                            && let Some(location) = location.clone()
+                        {
+                            refresh_python_kernelspecs(location, &project, cx);
                         }
+                        last_location = location;
                     })
                     .detach();
                 }
@@ -316,7 +351,13 @@ impl RenderOnce for ReplSessionsContainer {
 mod tests {
     use super::*;
 
-    use std::{path::PathBuf, sync::Arc};
+    use std::{
+        path::PathBuf,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use async_trait::async_trait;
     use collections::HashMap;
@@ -330,7 +371,19 @@ mod tests {
     use task::ShellKind;
     use util::path;
 
-    struct TestPythonToolchainLister(SharedString);
+    struct TestPythonToolchainLister {
+        path: SharedString,
+        calls: AtomicUsize,
+    }
+
+    impl TestPythonToolchainLister {
+        fn new(path: &'static str) -> Self {
+            Self {
+                path: SharedString::new_static(path),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
 
     #[async_trait]
     impl ToolchainLister for TestPythonToolchainLister {
@@ -340,10 +393,11 @@ mod tests {
             _subroot_relative_path: Arc<util::rel_path::RelPath>,
             _project_env: Option<HashMap<String, String>>,
         ) -> ToolchainList {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             ToolchainList {
                 toolchains: vec![Toolchain {
                     name: SharedString::new_static("Test Python"),
-                    path: self.0.clone(),
+                    path: self.path.clone(),
                     language_name: LanguageName::new_static("Python"),
                     as_json: serde_json::Value::Null,
                 }],
@@ -391,11 +445,13 @@ mod tests {
             path!("/project"),
             serde_json::json!({
                 "main.txt": "print('hi')",
+                "src": {},
             }),
         )
         .await;
 
         let project = project::Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let lister = Arc::new(TestPythonToolchainLister::new("/test/python"));
         let python = Arc::new(
             Language::new(
                 LanguageConfig {
@@ -412,9 +468,7 @@ mod tests {
             .with_manifest(Some(ManifestName::from(SharedString::new_static(
                 "pyproject.toml",
             ))))
-            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister(
-                SharedString::new_static("/test/python"),
-            )))),
+            .with_toolchain_lister(Some(lister.clone())),
         );
         project.read_with(cx, |project, _cx| {
             project.languages().add(python.clone());
@@ -454,6 +508,46 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.update(|cx| store.read(cx).has_python_kernelspecs(&location)));
+
+        let calls_after_discovery = lister.calls.load(Ordering::Relaxed);
+        assert!(calls_after_discovery > 0);
+        for text in ["# first save\n", "# second save\n"] {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, text)], None, cx);
+            });
+            project
+                .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+                .await
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            lister.calls.load(Ordering::Relaxed),
+            calls_after_discovery,
+            "saving in the same directory should not rediscover Python toolchains"
+        );
+
+        project
+            .update(cx, |project, cx| {
+                project.save_buffer_as(
+                    buffer.clone(),
+                    project::ProjectPath {
+                        worktree_id: location.worktree_id,
+                        path: util::rel_path::RelPath::new_test("src/main.py")
+                            .into_owned()
+                            .into(),
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let moved = buffer
+            .read_with(cx, crate::repl_editor::kernel_location_for_buffer)
+            .unwrap();
+        assert_ne!(moved, location);
+        assert!(cx.update(|cx| store.read(cx).has_python_kernelspecs(&moved)));
     }
 
     #[gpui::test]
@@ -490,7 +584,21 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn test_review_mixed_trust_kernel_availability(cx: &mut TestAppContext) {
-        use project::trusted_worktrees::{self, TrustedWorktrees};
+        assert_kernel_available_after_trust(cx, false).await;
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_trust_granted_during_kernel_discovery(cx: &mut TestAppContext) {
+        assert_kernel_available_after_trust(cx, true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_kernel_available_after_trust(
+        cx: &mut TestAppContext,
+        discovery_in_progress: bool,
+    ) {
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 
         let directory = tempfile::tempdir().unwrap();
         let trusted = directory.path().join("trusted");
@@ -500,6 +608,8 @@ mod tests {
         }
         cx.update(|cx| {
             settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
             trusted_worktrees::init(
                 [(None, [trusted.clone()].into_iter().collect())]
                     .into_iter()
@@ -511,11 +621,11 @@ mod tests {
         let fs = project::FakeFs::new(cx.executor());
         fs.insert_tree(
             directory.path(),
-            serde_json::json!({"trusted": {}, "restricted": {}}),
+            serde_json::json!({"trusted": {}, "restricted": {"main.py": "print(42)"}}),
         )
         .await;
         let project = project::Project::test_with_worktree_trust(
-            fs,
+            fs.clone(),
             [trusted.as_path(), restricted.as_path()],
             cx,
         )
@@ -531,14 +641,12 @@ mod tests {
             .with_manifest(Some(ManifestName::from(SharedString::new_static(
                 "pyproject.toml",
             ))))
-            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister(
-                std::env::var("ZED_REVIEW_TEST_PYTHON")
-                    .unwrap_or_else(|_| "/bin/true".to_owned())
-                    .into(),
+            .with_toolchain_lister(Some(Arc::new(TestPythonToolchainLister::new(
+                "/usr/bin/true",
             )))),
         );
         let (trusted_id, restricted_id, store) = project.read_with(cx, |project, cx| {
-            project.languages().add(python);
+            project.languages().add(python.clone());
             let worktree_id = |path: &std::path::Path| {
                 project
                     .worktrees(cx)
@@ -581,5 +689,63 @@ mod tests {
             !specs[0].needs_ipykernel_install(),
             "skipping the check should not trigger installation"
         );
+
+        cx.update(|cx| crate::init(fs, cx));
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(restricted.join("main.py"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_language(Some(python.clone()), cx)
+        });
+        let location = buffer
+            .read_with(cx, crate::repl_editor::kernel_location_for_buffer)
+            .unwrap();
+        assert_eq!(location.worktree_id, restricted_id);
+        cx.add_window(|window, cx| {
+            let multi_buffer = MultiBuffer::build_from_buffer(buffer, cx);
+            Editor::new(
+                EditorMode::full(),
+                multi_buffer,
+                Some(project.clone()),
+                window,
+                cx,
+            )
+        });
+        let repl_store = cx.update(|cx| ReplStore::global(cx));
+        cx.condition(&repl_store, |store, _cx| {
+            store.has_python_kernelspecs(&location)
+        })
+        .await;
+        assert!(repl_store.read_with(cx, |store, cx| {
+            store
+                .active_kernelspec(&location, Some(python.clone()), cx)
+                .is_none()
+        }));
+        cx.update(|cx| {
+            if discovery_in_progress {
+                // Start under restricted mode but grant trust before the discovery task can finish.
+                ReplStore::global(cx).update(cx, |store, cx| {
+                    store
+                        .refresh_python_kernelspecs(location.clone(), &project, cx)
+                        .detach_and_log_err(cx);
+                });
+            }
+            trust.update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(restricted_id)].into_iter().collect(),
+                    cx,
+                );
+            });
+        });
+        cx.condition(&repl_store, |store, cx| {
+            store
+                .active_kernelspec(&location, Some(python.clone()), cx)
+                .is_some_and(|spec| spec.has_ipykernel())
+        })
+        .await;
     }
 }
