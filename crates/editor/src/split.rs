@@ -6602,4 +6602,122 @@ mod tests {
             "SplittableEditor should be able to act as Editor"
         );
     }
+
+    /// Opens a split diff in which the current text lacks two lines of the base
+    /// text, just above `systemctl restart app`.
+    async fn init_test_with_deleted_lines(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<SplittableEditor>,
+        Entity<Buffer>,
+        Entity<BufferDiff>,
+        &mut VisualTestContext,
+    ) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+
+        let base_text = "
+            set -e
+            cp app.example app.conf
+            chown app app.conf
+            mkdir -p logs
+            systemctl restart app
+            exit 0"
+            .unindent();
+        let current_text = "
+            set -e
+            cp app.example app.conf
+            systemctl restart app
+            exit 0"
+            .unindent();
+        let (buffer, diff) = buffer_with_diff(&base_text, &current_text, cx);
+
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        (editor, buffer, diff, cx)
+    }
+
+    fn recalculate_diff(
+        buffer: &Entity<Buffer>,
+        diff: &Entity<BufferDiff>,
+        cx: &mut VisualTestContext,
+    ) {
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        diff.update(cx, |diff, cx| {
+            diff.recalculate_diff_sync(&buffer_snapshot, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn split_editors(
+        editor: &Entity<SplittableEditor>,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Editor>, Entity<Editor>) {
+        editor.read_with(cx, |editor, _| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            (editor.rhs_editor.clone(), lhs.editor.clone())
+        })
+    }
+
+    /// Returns the display rows of the newest cursors, as `(rhs, lhs)`.
+    fn cursor_rows(editor: &Entity<SplittableEditor>, cx: &mut VisualTestContext) -> (u32, u32) {
+        let (rhs_editor, lhs_editor) = split_editors(editor, cx);
+        let mut cursor_row = |editor: &Entity<Editor>| {
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                editor.selections.newest_display(&snapshot).head().row().0
+            })
+        };
+        (cursor_row(&rhs_editor), cursor_row(&lhs_editor))
+    }
+
+    #[gpui::test]
+    async fn test_cursor_resyncs_after_diff_change(cx: &mut gpui::TestAppContext) {
+        use crate::{SelectionEffects, actions::Undo};
+        use rope::Point;
+
+        let (editor, buffer, diff, cx) = init_test_with_deleted_lines(cx).await;
+        let (rhs_editor, _) = split_editors(&editor, cx);
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            let end_of_line = Point::new(2, "systemctl restart app".len() as u32);
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([end_of_line..end_of_line]);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cursor_rows(&editor, cx), (6, 6), "before typing");
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.handle_input("x", window, cx);
+        });
+        cx.run_until_parked();
+        recalculate_diff(&buffer, &diff, cx);
+        let rows_after_typing = cursor_rows(&editor, cx);
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.undo(&Undo, window, cx);
+        });
+        cx.run_until_parked();
+        recalculate_diff(&buffer, &diff, cx);
+        let rows_after_undo = cursor_rows(&editor, cx);
+
+        assert_eq!(
+            [rows_after_typing, rows_after_undo],
+            [(4, 4), (6, 6)],
+            "(rhs, lhs) cursor rows after typing and after undo"
+        );
+    }
 }
