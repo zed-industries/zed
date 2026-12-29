@@ -9,6 +9,7 @@ use util::ResultExt as _;
 use crate::{
     PartCanvas,
     part::{BoardLayer, Body},
+    part_renderer::Shading,
 };
 
 const SETTING: &str = "part_view_hidden";
@@ -141,12 +142,40 @@ impl PartCanvas {
             .collect()
     }
 
-    pub(crate) fn view_menu(&self, cx: &App) -> Tool {
+    pub(crate) fn view_menu(&self, cx: &Context<Self>) -> Tool {
+        let shadings = [
+            ("A Color for Each Body", Shading::Bodies),
+            ("Draft for Molding", Shading::Draft),
+            ("Zebra Stripes", Shading::Zebra),
+        ];
+        let shadings = shadings.map(|(title, shading)| {
+            let choice = self.choice(title, cx, move |this, _, cx| this.shade(shading, cx));
+            choice.on(self.shading == shading)
+        });
+        let mut choices = self.layer_choices(cx);
+        choices.extend(shadings);
         Tool::Menu {
             id: "View",
             label: "View".into(),
-            choices: self.layer_choices(cx),
+            choices,
         }
+    }
+
+    /// Colours the part, or stops when it is coloured like this already.
+    pub(crate) fn shade(&mut self, shading: Shading, cx: &mut Context<Self>) {
+        let is_on = self.shading == shading;
+        self.shading = if is_on { Shading::Plain } else { shading };
+        cx.notify();
+    }
+
+    pub(crate) fn shading_hint(&self) -> Option<&'static str> {
+        Some(match self.shading {
+            Shading::Plain | Shading::Bodies => return None,
+            Shading::Draft => {
+                "Green leaves a mold upwards, blue downwards. Red slopes less than 1° and sticks."
+            }
+            Shading::Zebra => "Stripes that break or bend sharply show where it is not smooth.",
+        })
     }
 }
 

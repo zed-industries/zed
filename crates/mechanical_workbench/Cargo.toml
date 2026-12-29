@@ -14,6 +14,7 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+chrono = { workspace = true, features = ["clock"] }
 db.workspace = true
 engineering_engine.workspace = true
 engineering_workbench.workspace = true

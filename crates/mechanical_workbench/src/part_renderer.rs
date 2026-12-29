@@ -3,7 +3,7 @@ use std::{ops::Range, sync::Arc};
 use anyhow::{Context as _, Result};
 use engineering_workbench::{
     camera::{Camera, Placement},
-    depth_canvas::{DepthCanvas, Lines, View, draw_faces},
+    depth_canvas::{DepthCanvas, Lines, Pipeline, View, draw_faces},
     native_canvas::{CanvasArea, CanvasRenderer, upload},
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -12,6 +12,65 @@ use objc2_metal::{
 };
 
 use crate::part::Part;
+
+/// Tells how the surface runs, in place of the colours of the bodies.
+const SHADERS: &str = r#"
+fragment float4 draft_fragment(FaceVertex in [[stage_in]],
+                               constant float4 &color [[buffer(0)]],
+                               constant View &view [[buffer(1)]]) {
+    float3 normal = normalize(in.normal);
+    float slope = asin(clamp(normal.z, -1.0, 1.0)) * 180.0 / M_PI_F;
+    // A hair less, so that a face with exactly this much counts.
+    float limit = color.x - 0.01;
+    float3 shade = float3(0.85, 0.22, 0.2);
+    if (slope >= limit) {
+        shade = float3(0.25, 0.7, 0.35);
+    } else if (slope <= -limit) {
+        shade = float3(0.25, 0.45, 0.9);
+    }
+    float3 light = normalize(view.back.xyz + 0.5 * view.up.xyz - 0.35 * view.right.xyz);
+    return float4(shade * (0.6 + 0.4 * abs(dot(normal, light))), 1.0);
+}
+
+fragment float4 zebra_fragment(FaceVertex in [[stage_in]],
+                               constant float4 &color [[buffer(0)]],
+                               constant View &view [[buffer(1)]]) {
+    float3 mirrored = reflect(-view.back.xyz, normalize(in.normal));
+    // Long lamps far away, as they would show in polished metal.
+    float across = asin(clamp(dot(mirrored, view.up.xyz), -1.0, 1.0)) / M_PI_F;
+    float wave = sin(across * color.x * 2.0 * M_PI_F);
+    float soft = max(fwidth(wave), 1e-4);
+    return float4(float3(smoothstep(-soft, soft, wave) * 0.9 + 0.05), 1.0);
+}
+"#;
+/// The least slope with which a part leaves its mold, in degrees.
+pub const LEAST_DRAFT: f32 = 1.;
+const STRIPES: f32 = 12.;
+
+/// What the colours of the faces tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shading {
+    #[default]
+    Plain,
+    /// Each body in a colour of its own.
+    Bodies,
+    /// Whether a face lets go of a mold that opens up and down.
+    Draft,
+    /// Stripes that break where a surface is not smooth.
+    Zebra,
+}
+
+/// Colours that are easy to tell apart, also next to each other.
+const BODY_COLORS: [[f32; 4]; 8] = [
+    [0.35, 0.6, 0.85, 1.],
+    [0.9, 0.6, 0.25, 1.],
+    [0.4, 0.72, 0.45, 1.],
+    [0.8, 0.42, 0.42, 1.],
+    [0.62, 0.5, 0.8, 1.],
+    [0.85, 0.8, 0.35, 1.],
+    [0.35, 0.75, 0.75, 1.],
+    [0.85, 0.55, 0.75, 1.],
+];
 
 /// What a check found, in colours of its own.
 #[derive(Clone, Default, PartialEq)]
@@ -39,6 +98,7 @@ pub struct Frame {
     pub removed: Option<Arc<Part>>,
     pub removal_color: [f32; 4],
     pub marks: Marks,
+    pub shading: Shading,
     /// The grid, the sketches and what is being drawn.
     pub lines: Vec<Lines>,
 }
@@ -56,6 +116,7 @@ impl PartialEq for Frame {
             && self.removed.as_ref().map(Arc::as_ptr) == other.removed.as_ref().map(Arc::as_ptr)
             && self.removal_color == other.removal_color
             && self.marks == other.marks
+            && self.shading == other.shading
             && self.lines == other.lines
     }
 }
@@ -65,6 +126,8 @@ type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 /// Draws a [`Part`] with Metal.
 pub struct PartRenderer {
     canvas: DepthCanvas,
+    draft: Pipeline,
+    zebra: Pipeline,
     uploaded: Option<UploadedPart>,
     removed: Option<UploadedPart>,
 }
@@ -103,8 +166,11 @@ impl CanvasRenderer for PartRenderer {
     type Frame = Frame;
 
     fn new() -> Result<Self> {
+        let canvas = DepthCanvas::new(SHADERS)?;
         Ok(Self {
-            canvas: DepthCanvas::new("")?,
+            draft: canvas.pipeline("face_vertex", "draft_fragment")?,
+            zebra: canvas.pipeline("face_vertex", "zebra_fragment")?,
+            canvas,
             uploaded: None,
             removed: None,
         })
@@ -139,19 +205,28 @@ impl CanvasRenderer for PartRenderer {
         };
         view.show(&encoder);
         if let (Some(vertices), Some(indices)) = (&uploaded.vertices, &uploaded.indices) {
-            encoder.setRenderPipelineState(&canvas.faces);
+            let (pipeline, setting) = match frame.shading {
+                Shading::Plain | Shading::Bodies => (&canvas.faces, None),
+                Shading::Draft => (&self.draft, Some(LEAST_DRAFT)),
+                Shading::Zebra => (&self.zebra, Some(STRIPES)),
+            };
+            encoder.setRenderPipelineState(pipeline);
             // SAFETY: The shader reads the vertices that the indices name, and
             // `Part` checked that they exist.
             unsafe { encoder.setVertexBuffer_offset_atIndex(Some(vertices), 0, 0) };
             for (index, body) in frame.part.bodies.iter().enumerate() {
                 view_of(index).show(&encoder);
                 let is_marked = frame.marks.bodies.contains(&index);
-                let color = match is_marked {
-                    true => frame.marks.body_color,
-                    false => body.color,
+                let own = BODY_COLORS[index % BODY_COLORS.len()];
+                let color = match (setting, frame.shading) {
+                    (Some(setting), _) => [setting, 0., 0., 0.],
+                    _ if is_marked => frame.marks.body_color,
+                    (None, Shading::Bodies) => own,
+                    _ => body.color,
                 };
                 draw_faces(&encoder, indices, body.indices.clone(), color);
             }
+            encoder.setRenderPipelineState(&canvas.faces);
             view.show(&encoder);
             for cap in &frame.part.caps {
                 if let Some(body) = frame.part.bodies.get(cap.body) {
@@ -241,6 +316,7 @@ pub mod tests {
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
+            shading: Shading::Plain,
             lines: vec![line(0., false)],
         };
         let at = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * 100 + x];
@@ -282,6 +358,43 @@ pub mod tests {
     }
 
     #[test]
+    fn test_colors_tell_how_the_surface_runs() {
+        let part = Arc::new(crate::section::tests::cubes(&[20.]));
+        let mut frame = Frame {
+            part,
+            camera: Camera::facing(Plane::GROUND, 2.),
+            background: [0., 0., 0., 1.],
+            edge_color: [0.; 4],
+            selected_faces: Vec::new(),
+            selection_color: [0., 1., 0., 1.],
+            outlined: vec![false],
+            placements: Vec::new(),
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
+            shading: Shading::Draft,
+            lines: Vec::new(),
+        };
+        let middle = |frame: &Frame| picture::<PartRenderer>(frame, 100, 100).unwrap()[5050];
+        let [blue, green, red, _] = middle(&frame);
+        assert!(green > red && green > blue, "the top looks up");
+        frame.camera.look_from([0., -1., 0.]);
+        let [blue, green, red, _] = middle(&frame);
+        assert!(red > green && red > blue, "a side does not slope");
+        frame.camera.look_from([0., 0., -1.]);
+        let [blue, green, red, _] = middle(&frame);
+        assert!(blue > green && blue > red, "the bottom looks down");
+
+        // A flat face mirrors one place, so it has one colour throughout.
+        frame.shading = Shading::Zebra;
+        let [blue, green, red, _] = middle(&frame);
+        assert!(blue == green && green == red);
+        frame.shading = Shading::Bodies;
+        let [blue, _, red, _] = middle(&frame);
+        assert!(blue > red);
+    }
+
+    #[test]
     fn test_draws_bodies_where_a_motion_puts_them() {
         let part = Arc::new(crate::section::tests::cubes(&[20.]));
         let mut frame = Frame {
@@ -296,6 +409,7 @@ pub mod tests {
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
+            shading: Shading::Plain,
             lines: Vec::new(),
         };
         let draw = |frame: &Frame| picture::<PartRenderer>(frame, 200, 200).unwrap();
@@ -338,6 +452,7 @@ pub mod tests {
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
+            shading: Shading::Plain,
             lines: Vec::new(),
         };
         let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
@@ -369,6 +484,7 @@ pub mod tests {
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
+            shading: Shading::Plain,
             lines: Vec::new(),
         };
         let at = |pixels: &[[u8; 4]]| pixels[30 * 100 + 70];

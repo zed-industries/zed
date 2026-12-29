@@ -331,6 +331,14 @@ impl Row {
                 {
                     json!(point)
                 }
+                (PickedItem::Face { point, body, .. }, _) if target == Some(Target::Meeting) => {
+                    json!({ "face": point, "body": body.as_ref() })
+                }
+                (PickedItem::Curve { sketch, id, .. }, _)
+                    if matches!(target, Some(Target::Meeting | Target::OtherCurve)) =>
+                {
+                    json!({ "sketch": sketch, "curve": id.as_ref() })
+                }
                 (PickedItem::Corner(point), _) if target == Some(Target::Vertex) => {
                     json!(point)
                 }

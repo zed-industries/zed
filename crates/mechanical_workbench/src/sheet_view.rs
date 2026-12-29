@@ -13,13 +13,13 @@ use gpui::{
     Task, Window, canvas, fill, outline, point, size,
 };
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ui::prelude::*;
 
 use crate::{
     PartCanvas,
-    sheet::{Form, Ink, Place, Shape, Sheet, SheetReply},
+    sheet::{Form, Ink, Object, Place, Shape, Sheet, SheetReply},
     step_inspector::row,
 };
 
@@ -34,6 +34,8 @@ const SCROLL_PER_ZOOM: f32 = 300.;
 const OVERSHOOT: f32 = 3.;
 /// A cut that is this near to upright or level becomes so.
 const STRAIGHT_ENOUGH: f32 = 0.06;
+/// What a new geometric tolerance allows, in millimetres.
+const FIRST_TOLERANCE: f64 = 0.1;
 const PROJECTED: &str = "drawing.view.projected";
 const VIEWS: [(&str, &str); 7] = [
     ("Front", "front"),
@@ -83,7 +85,63 @@ pub enum SheetTool {
     CenterMark,
     CenterLine,
     Note,
+    /// A note with an arrow to an edge.
+    Leader,
     Balloon,
+    Datum,
+    Tolerance(Characteristic),
+}
+
+/// What a geometric tolerance limits, under the engine's names.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Characteristic {
+    Straightness,
+    Flatness,
+    Roundness,
+    Cylindricity,
+    LineProfile,
+    SurfaceProfile,
+    Parallelism,
+    Perpendicularity,
+    Angularity,
+    Position,
+    Concentricity,
+    Symmetry,
+    CircularRunout,
+    TotalRunout,
+}
+
+impl Characteristic {
+    const ALL: [(Self, &str); 14] = [
+        (Self::Straightness, "Straightness"),
+        (Self::Flatness, "Flatness"),
+        (Self::Roundness, "Roundness"),
+        (Self::Cylindricity, "Cylindricity"),
+        (Self::LineProfile, "Profile of a Line"),
+        (Self::SurfaceProfile, "Profile of a Surface"),
+        (Self::Parallelism, "Parallelism"),
+        (Self::Perpendicularity, "Perpendicularity"),
+        (Self::Angularity, "Angularity"),
+        (Self::Position, "Position"),
+        (Self::Concentricity, "Concentricity"),
+        (Self::Symmetry, "Symmetry"),
+        (Self::CircularRunout, "Circular Runout"),
+        (Self::TotalRunout, "Total Runout"),
+    ];
+
+    /// Whether it says how one thing lies to another, which a datum marks.
+    fn needs_datum(self) -> bool {
+        !matches!(
+            self,
+            Self::Straightness
+                | Self::Flatness
+                | Self::Roundness
+                | Self::Cylindricity
+                | Self::LineProfile
+                | Self::SurfaceProfile
+        )
+    }
 }
 
 /// Turns a tool for the open drawing on or off.
@@ -235,6 +293,13 @@ enum FieldKind {
     Tolerance(SharedString),
     Decimals(SharedString),
     Note(SharedString),
+    /// How far a geometric tolerance lets the part stray.
+    Zone(SharedString),
+    /// The datums that a geometric tolerance refers to.
+    Datums(SharedString),
+    Letters(SharedString),
+    /// The description of a revision to add.
+    Revision,
 }
 
 impl Line {
@@ -253,6 +318,12 @@ impl Line {
     fn is_edge(&self) -> bool {
         matches!(self.hit.source, LineSource::Edge { .. })
     }
+}
+
+/// A place on the sheet as the engine wants it for what belongs to a view.
+fn from_middle(view: &Object, at: Place) -> Place {
+    let middle = view.extent.middle();
+    [at[0] - middle[0], middle[1] - at[1]]
 }
 
 /// What the engine should measure for one or two lines, if it can.
@@ -478,6 +549,14 @@ impl OpenDrawing {
             SheetTool::CenterMark => "Click the round edge of a hole.",
             SheetTool::CenterLine => "Click two parallel edges, or two holes.",
             SheetTool::Note => "Click where the note goes.",
+            SheetTool::Leader if in_use.lines.is_empty() => "Click the edge the note is about.",
+            SheetTool::Leader => "Click where the note goes.",
+            SheetTool::Datum if in_use.lines.is_empty() => "Click the edge of the datum.",
+            SheetTool::Datum => "Click where the letter goes.",
+            SheetTool::Tolerance(_) if in_use.lines.is_empty() => {
+                "Click the edge that the tolerance is for."
+            }
+            SheetTool::Tolerance(_) => "Click where the tolerance goes.",
             SheetTool::Balloon if in_use.lines.is_empty() => "Click an edge of a component.",
             SheetTool::Balloon => "Click where the balloon goes.",
             SheetTool::ProjectedView if in_use.view.is_none() => "Click the view to project.",
@@ -509,7 +588,13 @@ impl OpenDrawing {
                 value: text_of(&self.properties[key]),
                 kind: FieldKind::Property(key),
             });
-            return cells.into_iter().chain(properties).collect();
+            let revision = Field {
+                label: "Add Revision",
+                value: String::new(),
+                kind: FieldKind::Revision,
+            };
+            let fields = cells.into_iter().chain(properties);
+            return fields.chain([revision]).collect();
         };
         let details = self.details.as_ref().filter(|(shown, _)| shown == id);
         let Some((_, details)) = details else {
@@ -550,6 +635,26 @@ impl OpenDrawing {
                 "Text",
                 text_of(&details["text"]),
                 FieldKind::Note(id.clone()),
+            )],
+            "feature_frame" => {
+                let record = &details["record"];
+                let datums = record["datums"].as_array().into_iter().flatten();
+                let letters: Vec<_> = datums
+                    .filter_map(|datum| datum["identifier"].as_str())
+                    .collect();
+                vec![
+                    field(
+                        "Tolerance",
+                        record["zone"]["value_mm"].to_string(),
+                        FieldKind::Zone(id.clone()),
+                    ),
+                    field("Datums", letters.join(", "), FieldKind::Datums(id.clone())),
+                ]
+            }
+            "datum_feature" => vec![field(
+                "Letter",
+                text_of(&details["record"]["letters"]),
+                FieldKind::Letters(id.clone()),
             )],
             _ => Vec::new(),
         }
@@ -650,6 +755,8 @@ impl PartCanvas {
             Some("view") => "drawing.view.inspect",
             Some("dimension") => "drawing.dimension.inspect",
             Some("note") => "drawing.note.inspect",
+            Some("feature_frame") => "drawing.gdt.frame.inspect",
+            Some("datum_feature") => "drawing.gdt.datum.inspect",
             _ => {
                 open.details = None;
                 return;
@@ -658,7 +765,12 @@ impl PartCanvas {
         let Some((id, kind)) = selected.map(|(id, kind)| (id.clone(), kind)) else {
             return;
         };
-        let arguments = json!({ kind: id.as_ref() });
+        let name = match kind {
+            "feature_frame" => "frame",
+            "datum_feature" => "datum",
+            kind => kind,
+        };
+        let arguments = json!({ name: id.as_ref() });
         let details = session.update(cx, |session, cx| session.query(command, arguments, cx));
         open._details = Some(cx.spawn(async move |this, cx| {
             let details = details.await;
@@ -861,10 +973,21 @@ impl PartCanvas {
                 }
             },
             SheetTool::Dimension if in_use.lines.len() == 2 => self.place_dimension(at, cx),
-            SheetTool::Balloon if !in_use.lines.is_empty() => self.place_balloon(at, cx),
+            SheetTool::Leader if !in_use.lines.is_empty() => {
+                let editor = FieldEditor::open(0, String::new(), window, cx, Self::commit_new_note);
+                open.note = Some((at, editor));
+            }
+            SheetTool::Balloon | SheetTool::Datum | SheetTool::Tolerance(_)
+                if !in_use.lines.is_empty() =>
+            {
+                self.place_symbol(at, cx)
+            }
             SheetTool::Dimension
             | SheetTool::CenterMark
             | SheetTool::CenterLine
+            | SheetTool::Leader
+            | SheetTool::Datum
+            | SheetTool::Tolerance(_)
             | SheetTool::Balloon => self.ask_for_line(at, cx),
         }
     }
@@ -958,6 +1081,11 @@ impl PartCanvas {
                     in_use.lines.push(line);
                 }
             }
+            (SheetTool::Leader | SheetTool::Datum | SheetTool::Tolerance(_), Some(line))
+                if line.is_edge() =>
+            {
+                in_use.lines.push(line);
+            }
             _ => self.show_notice("There is no edge here.", cx),
         }
     }
@@ -983,7 +1111,7 @@ impl PartCanvas {
         self.change_with_tool("drawing.dimension.add", arguments, cx);
     }
 
-    fn place_balloon(&mut self, at: Place, cx: &mut Context<Self>) {
+    fn place_symbol(&mut self, at: Place, cx: &mut Context<Self>) {
         let Some(open) = &self.sheets.open else {
             return;
         };
@@ -996,13 +1124,37 @@ impl PartCanvas {
         else {
             return;
         };
-        let middle = view.extent.middle();
-        let arguments = json!({
+        let mut arguments = json!({
             "view": view.id.as_ref(),
-            "edge": line.reference(),
-            "at": [at[0] - middle[0], middle[1] - at[1]],
+            "at": from_middle(view, at),
         });
-        self.change_with_tool("drawing.balloon.add", arguments, cx);
+        let controls = json!({ "edge": line.reference() });
+        let command = match in_use.tool {
+            SheetTool::Datum => {
+                arguments["controls"] = controls;
+                "drawing.gdt.datum.add"
+            }
+            SheetTool::Tolerance(characteristic) => {
+                arguments["controls"] = controls;
+                arguments["characteristic"] = json!(characteristic);
+                arguments["tolerance_mm"] = json!(FIRST_TOLERANCE);
+                if characteristic.needs_datum() {
+                    let mut objects = contents.objects.iter();
+                    if !objects.any(|object| object.kind == "datum_feature") {
+                        self.restart_sheet_tool();
+                        self.show_notice("This tolerance needs a datum. Place one first.", cx);
+                        return;
+                    }
+                    arguments["datums"] = json!([{ "letters": "A" }]);
+                }
+                "drawing.gdt.frame.add"
+            }
+            _ => {
+                arguments["edge"] = line.reference();
+                "drawing.balloon.add"
+            }
+        };
+        self.change_with_tool(command, arguments, cx);
     }
 
     fn project_view(&mut self, parent: SharedString, at: Place, cx: &mut Context<Self>) {
@@ -1072,11 +1224,20 @@ impl PartCanvas {
         if text.is_empty() {
             return;
         }
-        let arguments = json!({
-            "anchor": { "sheet": sheet.as_ref() },
-            "at": contents.on_paper(at),
-            "content": text,
-        });
+        let line = open.in_use.as_ref().and_then(|in_use| in_use.lines.first());
+        let pointed = line.and_then(|line| Some((line, contents.object(&line.hit.view)?)));
+        let arguments = match pointed {
+            Some((line, view)) => json!({
+                "anchor": { "edge": { "view": view.id.as_ref(), "edge": line.reference() } },
+                "at": from_middle(view, at),
+                "content": text,
+            }),
+            None => json!({
+                "anchor": { "sheet": sheet.as_ref() },
+                "at": contents.on_paper(at),
+                "content": text,
+            }),
+        };
         self.change_with_tool("drawing.note.add", arguments, cx);
     }
 
@@ -1160,6 +1321,33 @@ impl PartCanvas {
             FieldKind::Note(id) => {
                 let arguments = json!({ "note": id.as_ref(), "set": { "content": text } });
                 (!text.is_empty()).then_some(("drawing.note.edit", arguments))
+            }
+            FieldKind::Zone(id) => {
+                let zone = text.trim_end_matches("mm").trim().parse::<f64>().ok();
+                zone.filter(|zone| *zone > 0.).map(|zone| {
+                    let set = json!({ "tolerance_mm": zone });
+                    let arguments = json!({ "frame": id.as_ref(), "set": set });
+                    ("drawing.gdt.frame.edit", arguments)
+                })
+            }
+            FieldKind::Datums(id) => {
+                let letters = text.split(|letter: char| !letter.is_alphanumeric());
+                let datums: Vec<_> = letters
+                    .filter(|letters| !letters.is_empty())
+                    .map(|letters| json!({ "letters": letters.to_uppercase() }))
+                    .collect();
+                let arguments = json!({ "frame": id.as_ref(), "set": { "datums": datums } });
+                Some(("drawing.gdt.frame.edit", arguments))
+            }
+            FieldKind::Letters(id) => {
+                let set = json!({ "letters": text.to_uppercase() });
+                let arguments = json!({ "datum": id.as_ref(), "set": set });
+                Some(("drawing.gdt.datum.edit", arguments))
+            }
+            FieldKind::Revision => {
+                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let set = json!({ "description": text, "date": today });
+                Some(("drawing.revision.add", json!({ "set": set })))
             }
         };
         match change {
@@ -1543,6 +1731,32 @@ impl PartCanvas {
                 this.change("drawing.view.base", arguments, cx)
             })
         }));
+        views.push({
+            let sheet = sheet.clone();
+            self.choice("Flat Pattern of Sheet Metal", cx, move |this, _, cx| {
+                let arguments = json!({ "sheet": sheet.as_ref() });
+                this.change("drawing.view.flat", arguments, cx)
+            })
+        });
+        let symbol = |title: &'static str, tool| {
+            let choice = self.choice(title, cx, move |this, window, cx| {
+                this.use_sheet_tool(&UseSheetTool { tool }, window, cx)
+            });
+            choice.on(in_use == Some(tool))
+        };
+        let symbols = vec![
+            symbol("Datum", SheetTool::Datum),
+            symbol("Note with Arrow", SheetTool::Leader),
+        ];
+        let tolerances = Characteristic::ALL
+            .map(|(characteristic, title)| symbol(title, SheetTool::Tolerance(characteristic)));
+        let revisions = {
+            let sheet = sheet.clone();
+            self.choice("Revision Table", cx, move |this, _, cx| {
+                let arguments = json!({ "sheet": sheet.as_ref() });
+                this.change("drawing.revision_table", arguments, cx)
+            })
+        };
         let parts_list = self.choice("Parts List", cx, move |this, _, cx| {
             let arguments = json!({ "sheet": sheet.as_ref(), "kind": "parts_list" });
             this.change("drawing.table.add", arguments, cx)
@@ -1592,11 +1806,21 @@ impl PartCanvas {
             ),
             button("sheet-note", IconName::Note, "Note", SheetTool::Note),
             button("balloon", IconName::Balloon, "Balloon", SheetTool::Balloon),
+            Tool::Menu {
+                id: "drawing-symbols",
+                label: "Symbols".into(),
+                choices: symbols,
+            },
+            Tool::Menu {
+                id: "drawing-tolerances",
+                label: "Tolerances".into(),
+                choices: tolerances.into(),
+            },
             Tool::Separator,
             Tool::Menu {
                 id: "drawing-tables",
                 label: "Tables".into(),
-                choices: vec![parts_list],
+                choices: vec![parts_list, revisions],
             },
             Tool::Menu {
                 id: "drawing-sheets",

@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -16,7 +16,6 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 ## ASSEMBLE
 
 - `joint.cam`
-- `assembly.constraint.create`
 
 ## ASSEMBLY
 
@@ -37,31 +36,14 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `config.configure`
 - `config.table`
 
-## CONSTRAINTS
-
-- `sketch.auto_constrain_from_datum`
-
-## CONSTRUCT
-
-- `construct.plane`
-- `construct.axis`
-- `construct.point`
-- `construct.point.along_path`
-- `construct.point.average`
-- `construct.plane.perpendicular`
-- `construct.plane.square_to_line`
-
 ## CREATE
 
 - `sketch.spline.fit_tolerance`
 - `sketch.spline.control_knots`
-- `sketch.constrainer`
-- `surface.boundary`
 - `surface.blend`
 - `surface.tspline`
 - `surface.offset_curve`
 - `solid.boundary_fill`
-- `frame.end_plate`
 - `weld.create`
 
 ## FILES
@@ -69,11 +51,6 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `file.save_mesh`
 - `file.send_to_slicer`
 - `file.send_to_app`
-
-## FINISH SKETCH
-
-- `sketch.cancel`
-- `sketch.finish_auto_constrain`
 
 ## FORMS
 
@@ -84,11 +61,6 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `form.extrude`
 - `form.surface`
 - `form.prototype.create`
-
-## GD&T
-
-- `drawing.datum`
-- `drawing.gdt`
 
 ## HISTORY
 
@@ -112,22 +84,15 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `inspect.curvature_comb`
 - `inspect.isocurve`
-- `inspect.zebra`
-- `inspect.draft`
-- `inspect.overhang`
 - `inspect.environment_map`
 - `inspect.accessibility`
 - `inspect.curvature_map`
-- `inspect.continuity`
 - `inspect.control_net`
-- `inspect.socket_reach`
 - `note.add`
 - `annotation.frame.add`
 - `annotation.datum.add`
-- `inspect.colored_components`
 - `inspect.surface_types`
 - `inspect.measure`
-- `sketch.inspect`
 - `view.review`
 
 ## LIGHTS
@@ -143,31 +108,17 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## MODIFY
 
-- `sketch.group.make`
 - `scan.align`
-- `surface.match`
 - `surface.morph`
 - `sheet.corner_join`
-- `sheet.manage_rules`
-- `frame.trim`
-- `frame.rotate_member`
 
 ## NOTES
 
-- `drawing.leader`
 - `drawing.note.chamfer`
 
 ## OUTPUT
 
 - `drawing.print`
-
-## REFERENCE
-
-- `sketch.project_to_surface`
-- `sketch.intersection_curve`
-- `sketch.spun_profile`
-- `sketch.isoparametric_curve`
-- `sketch.fit_curves_to_section`
 
 ## RESULT
 
@@ -175,7 +126,6 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## REVISION
 
-- `drawing.revision`
 - `drawing.revise.planned`
 - `drawing.revision.tag.add.planned`
 
@@ -196,7 +146,6 @@ Zee has 235 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## TABLES
 
-- `drawing.revision_table`
 - `drawing.table.edit.planned`
 
 ## VIEWS

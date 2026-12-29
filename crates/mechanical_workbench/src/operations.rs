@@ -371,6 +371,44 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
             };
             rows.push(("Tightest".into(), value));
         }
+        "inspect.continuity" => {
+            let summary = &reply["summary"];
+            let orders = &summary["orders"];
+            let sum = |names: &[&str]| -> u64 {
+                let counts = names.iter().filter_map(|name| orders[*name].as_u64());
+                counts.sum()
+            };
+            let kinds = [
+                ("Gaps", summary["gap"].as_u64().unwrap_or_default()),
+                ("Sharp", sum(&["g0"])),
+                ("Tangent Only", sum(&["g1"])),
+                ("Smooth", sum(&["g2", "g3", "g4"])),
+            ];
+            let found = kinds.into_iter().filter(|(_, count)| *count > 0);
+            rows.extend(found.map(|(title, count)| (title.into(), format!("{count} edges"))));
+        }
+        "inspect.socket_reach" => {
+            for body in list(&reply["blocked"]) {
+                let from = number(&body["from_mm"]);
+                rows.push((text(&body["body"]), format!("In the way from {from} mm")));
+            }
+            let is_clear = reply["clear"] == true;
+            let answer = if is_clear { "Fits" } else { "Does not fit" };
+            rows.push(("Socket".into(), answer.into()));
+        }
+        "sketch.inspect" => {
+            let free = number(&reply["dof"]);
+            let counts = ["curves", "constraints", "dimensions"].map(|kind| {
+                let count = listed(&reply[kind]).count();
+                (kind, count)
+            });
+            for (kind, count) in counts.into_iter().filter(|(_, count)| *count > 0) {
+                let mut title = kind.to_owned();
+                title[..1].make_ascii_uppercase();
+                rows.push((title, count.to_string()));
+            }
+            rows.push(("Can Still Move".into(), format!("{free} ways")));
+        }
         "inspect.thickness" => {
             for body in list(&reply["bodies"]) {
                 let thinnest = &body["thinnest"]["thickness"];

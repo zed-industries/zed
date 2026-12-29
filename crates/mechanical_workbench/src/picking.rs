@@ -25,6 +25,8 @@ pub enum Pickable {
     Corner,
     Body,
     Curve,
+    /// A curve of a sketch that is not the open one.
+    OtherCurve,
     SketchPoint,
     Region,
     Plane,
@@ -49,6 +51,8 @@ impl Input {
                     Target::Curve | Target::CurveAt | Target::CurveNear | Target::CurveOfSketch => {
                         &[Curve]
                     }
+                    Target::OtherCurve => &[OtherCurve],
+                    Target::Meeting => &[OtherCurve, Face],
                     Target::Spot => &[Spot],
                     Target::SketchPoint => &[SketchPoint],
                     Target::SketchEntity => &[SketchPoint, Curve],
@@ -250,6 +254,31 @@ fn cross_at(plane: Plane, [x, y]: Position, size: f64) -> Vec<Segment> {
     lines
 }
 
+fn pick_curve(sketches: Vec<&Sketch>, ray: Ray, reach: f32) -> Option<Pick> {
+    let mut nearest: Option<(f32, Pick)> = None;
+    for sketch in sketches {
+        for curve in &sketch.curves {
+            let outline = segments_along(sketch.plane, &curve.points);
+            for segment in &outline {
+                let (distance, point) = approach(ray, segment);
+                if distance > reach || nearest.as_ref().is_some_and(|(best, _)| *best <= distance) {
+                    continue;
+                }
+                let at = sketch.plane.position_of(point);
+                let item = PickedItem::Curve {
+                    sketch: sketch.id,
+                    sketch_name: sketch.name.clone(),
+                    id: curve.id.clone(),
+                    at: at.map(|side| rounded(side.into())),
+                };
+                let outline = outline.clone();
+                nearest = Some((distance, Pick { item, outline }));
+            }
+        }
+    }
+    nearest.map(|(_, pick)| pick)
+}
+
 /// The outline of a plane that has no end, around its middle.
 pub fn plane_outline(plane: Plane, half: f64) -> Vec<Segment> {
     let corners = [
@@ -271,7 +300,13 @@ impl Part {
             Pickable::Body => self.pick_body(ray),
             Pickable::Edge => self.pick_edge(ray, reach),
             Pickable::Corner => self.pick_corner(ray, reach),
-            Pickable::Curve => self.pick_curve(ray, reach),
+            Pickable::Curve => pick_curve(self.shown_sketches(), ray, reach),
+            Pickable::OtherCurve => {
+                let open = self.active_sketch.as_ref().map(|sketch| sketch.id);
+                let others = self.sketches.iter();
+                let others = others.filter(|sketch| Some(sketch.id) != open);
+                pick_curve(others.collect(), ray, reach)
+            }
             Pickable::SketchPoint => self.pick_sketch_point(ray, reach),
             Pickable::Region => self.pick_region(ray, reach),
             Pickable::Plane => self.pick_plane(ray),
@@ -483,33 +518,6 @@ impl Part {
             Some(sketch) => vec![sketch],
             None => self.sketches.iter().collect(),
         }
-    }
-
-    fn pick_curve(&self, ray: Ray, reach: f32) -> Option<Pick> {
-        let mut nearest: Option<(f32, Pick)> = None;
-        for sketch in self.shown_sketches() {
-            for curve in &sketch.curves {
-                let outline = segments_along(sketch.plane, &curve.points);
-                for segment in &outline {
-                    let (distance, point) = approach(ray, segment);
-                    if distance > reach
-                        || nearest.as_ref().is_some_and(|(best, _)| *best <= distance)
-                    {
-                        continue;
-                    }
-                    let at = sketch.plane.position_of(point);
-                    let item = PickedItem::Curve {
-                        sketch: sketch.id,
-                        sketch_name: sketch.name.clone(),
-                        id: curve.id.clone(),
-                        at: at.map(|side| rounded(side.into())),
-                    };
-                    let outline = outline.clone();
-                    nearest = Some((distance, Pick { item, outline }));
-                }
-            }
-        }
-        nearest.map(|(_, pick)| pick)
     }
 
     fn pick_sketch_point(&self, ray: Ray, reach: f32) -> Option<Pick> {

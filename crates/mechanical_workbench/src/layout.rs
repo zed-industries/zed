@@ -129,6 +129,10 @@ pub enum Target {
     NumberedFace,
     /// A curve and its sketch, for a command that takes one curve only.
     CurveOfSketch,
+    /// A curve of a sketch that is not the open one.
+    OtherCurve,
+    /// A face, or a curve of another sketch, that meets another surface.
+    Meeting,
 }
 
 /// Lists of names to choose from.
@@ -318,6 +322,9 @@ const POSITION: Field = pick("position", "Position", Target::Face);
 const FIRST: Field = pick("a", "First", Target::Geometry);
 const SECOND: Field = pick("b", "Second", Target::Geometry);
 const THIRD: Field = pick("c", "Third", Target::Geometry);
+
+/// The engine finds out which way of making it fits what was picked.
+const REFERENCES: Field = pick_many("refs", "Faces, Edges, and Corners", Target::Geometry);
 
 const THROUGH: Field = pick("at", "Through", Target::Spot);
 /// Which of several solutions is meant.
@@ -742,6 +749,9 @@ const CONSTRUCT: Menu = Menu {
             ],
         )
         .icon(IconName::ConstructionPlane),
+        form("construct.plane", "Plane from What You Pick", &[REFERENCES]),
+        form("construct.axis", "Axis from What You Pick", &[REFERENCES]),
+        form("construct.point", "Point from What You Pick", &[REFERENCES]),
         form(
             "construct.plane.at_angle",
             "Plane at Angle",
@@ -767,6 +777,22 @@ const CONSTRUCT: Menu = Menu {
             &[
                 pick("axis", "Edge", Target::Geometry),
                 pick("point", "Point", Target::Geometry),
+            ],
+        ),
+        form(
+            "construct.plane.perpendicular",
+            "Plane Square to Face",
+            &[
+                pick("plane", "Face", Target::Geometry),
+                pick("line", "Edge It Holds", Target::Geometry),
+            ],
+        ),
+        form(
+            "construct.plane.square_to_line",
+            "Plane Square to Edge",
+            &[
+                pick("line", "Edge", Target::Geometry),
+                pick("point", "Through", Target::Geometry),
             ],
         ),
         form(
@@ -838,6 +864,19 @@ const CONSTRUCT: Menu = Menu {
                 pick("plane", "Plane", Target::Geometry),
             ],
         ),
+        form(
+            "construct.point.along_path",
+            "Point Along Edge",
+            &[
+                pick("path", "Edge", Target::Geometry),
+                value("t", "Position, 0 to 1", "0.5"),
+            ],
+        ),
+        form(
+            "construct.point.average",
+            "Point Between Points",
+            &[pick_many("points", "Corners", Target::Geometry)],
+        ),
     ],
 };
 
@@ -882,6 +921,11 @@ const SURFACE_CREATE: Menu = Menu {
         ),
         form("surface.midsurface", "Midsurface", &[BODY]),
         form(
+            "surface.boundary",
+            "Boundary Surface",
+            &[CURVES, option("continuity", "Smoothness")],
+        ),
+        form(
             "surface.thicken",
             "Thicken",
             &[BODIES, value("thickness", "Thickness", "2"), OPERATION],
@@ -925,6 +969,16 @@ const SURFACE_MODIFY: Menu = Menu {
         ),
         form("surface.reverse_normal", "Reverse Normal", &[BODY]),
         form("surface.fair", "Smooth", &[BODY]),
+        form(
+            "surface.match",
+            "Match to Another Surface",
+            &[
+                pick("body", "Surface to Change", Target::Body),
+                pick("target", "Surface It Meets", Target::Body),
+                pick_many("edges", "Edges Where It Meets", Target::Edge),
+                option("order", "Smoothness"),
+            ],
+        ),
     ],
 };
 
@@ -986,6 +1040,17 @@ const SHEET: Menu = Menu {
                 .first("nut"),
                 value("thread", "Thread", "M4"),
                 option("length", "Length"),
+            ],
+        ),
+        form(
+            "sheet.manage_rules",
+            "Sheet Metal Rule",
+            &[
+                value("name", "Name", "My Rule"),
+                value("thickness", "Thickness", "2"),
+                value("bend_radius", "Bend Radius", "2"),
+                value("k_factor", "K Factor", "0.44"),
+                option("gap", "Gap at Corners"),
             ],
         ),
         instant("sheet.unfold", "Unfold", &[]),
@@ -1059,6 +1124,27 @@ const FRAME: Menu = Menu {
                 option("corner", "Corners"),
                 option("angle", "Turn"),
             ],
+        ),
+        form(
+            "frame.trim",
+            "Trim or Extend Members",
+            &[
+                pick("to", "Up to Member", Target::Body),
+                pick_many("members", "Members to Change", Target::Body),
+            ],
+        ),
+        form(
+            "frame.rotate_member",
+            "Turn Member",
+            &[
+                pick("face", "Face of the Member", Target::NumberedFace),
+                value("angle", "Angle", "45"),
+            ],
+        ),
+        form(
+            "frame.end_plate",
+            "End Plate",
+            &[pick_many("faces", "Ends of Members", Target::NumberedFace)],
         ),
         form(
             "frame.end_cap",
@@ -1269,6 +1355,19 @@ const OCCURRENCES: Field = field(
 );
 const JOINT: Field = field("joint", "Joint", Input::Name(Source::Joints));
 
+const RELATIONS: &[&str] = &[
+    "mate",
+    "flush",
+    "distance",
+    "concentric",
+    "insert",
+    "parallel",
+    "perpendicular",
+    "angle",
+    "tangent",
+    "center",
+];
+
 const JOINTS_MENU: Menu = Menu {
     title: "Joints",
     operations: &[
@@ -1303,6 +1402,18 @@ const JOINTS_MENU: Menu = Menu {
             ],
         ),
         form("joint.rigid_group", "Rigid Group", &[OCCURRENCES]),
+        form(
+            "assembly.constraint.create",
+            "Constrain",
+            &[
+                field("type", "Relation", Input::Choice(RELATIONS)).first("mate"),
+                pick("a", "Stays", Target::Place),
+                pick("b", "Moves", Target::Place),
+                option("offset", "Distance"),
+                option("angle", "Angle"),
+                option("flip", "Flip"),
+            ],
+        ),
         form(
             "joint.limits",
             "Joint Limits",
@@ -1391,6 +1502,21 @@ const INSPECT: Menu = Menu {
             "inspect.minimum_radius",
             "Tightest Radius",
             &[FACES.optional(), EDGES.optional()],
+        ),
+        check(
+            "inspect.continuity",
+            "Smoothness across Edges",
+            &[BODY.optional(), EDGES.optional()],
+        ),
+        check(
+            "inspect.socket_reach",
+            "Room for a Socket",
+            &[
+                pick("edge", "Round Edge", Target::Edge),
+                value("diameter", "Socket Diameter", "20"),
+                value("length", "Socket Length", "50"),
+                option("flip", "Other Side"),
+            ],
         ),
         check(
             "inspect.thickness",
@@ -1829,7 +1955,19 @@ pub const SKETCH: Group = Group {
                     "Regular Polygon",
                     &[pick_many("lines", "Lines", Target::Curve)],
                 ),
+                form(
+                    "sketch.constrainer",
+                    "Constrain as It Nearly Is",
+                    &[ENTITIES],
+                ),
                 instant("sketch.auto_constrain", "Constrain Automatically", &[]),
+                instant(
+                    "sketch.auto_constrain_from_datum",
+                    "Constrain from the Origin",
+                    &[],
+                ),
+                instant("sketch.finish_auto_constrain", "Constrain and Finish", &[]),
+                report("sketch.inspect", "Check the Sketch"),
             ],
         },
         Menu {
@@ -1942,7 +2080,16 @@ pub const SKETCH: Group = Group {
                         field("translate", "Distance X, Y", Input::Vector).optional(),
                     ],
                 ),
+                form(
+                    "sketch.group.make",
+                    "Group",
+                    &[
+                        pick_many("curves", "Curves", Target::Curve),
+                        option("name", "Name"),
+                    ],
+                ),
                 instant("sketch.delete", "Delete", &[ENTITIES]),
+                instant("sketch.cancel", "Leave without Changes", &[]),
             ],
         },
         Menu {
@@ -1981,6 +2128,43 @@ pub const SKETCH: Group = Group {
                     "sketch.intersect",
                     "Section of the Part",
                     &[pick_many("refs", "Faces and Edges", Target::Crossing)],
+                ),
+                form(
+                    "sketch.intersection_curve",
+                    "Where Two Surfaces Meet",
+                    &[
+                        pick("a", "Face or Other Curve", Target::Meeting),
+                        pick("b", "Face or Other Curve", Target::Meeting),
+                    ],
+                ),
+                form(
+                    "sketch.project_to_surface",
+                    "Project onto Face",
+                    &[
+                        FACE,
+                        pick_many("curves", "Curves of Other Sketches", Target::OtherCurve),
+                    ],
+                ),
+                form(
+                    "sketch.isoparametric_curve",
+                    "Curve along Face",
+                    &[
+                        FACE,
+                        field("direction", "Direction", Input::Choice(&["u", "v"])).first("u"),
+                    ],
+                ),
+                form(
+                    "sketch.spun_profile",
+                    "Outline of a Turned Body",
+                    &[
+                        BODY,
+                        field("axis", "Axis", Input::Choice(&["X", "Y", "Z"])).first("Z"),
+                    ],
+                ),
+                form(
+                    "sketch.fit_curves_to_section",
+                    "Trace the Section of a Body",
+                    &[BODY],
                 ),
                 form(
                     "sketch.insert_airfoil",

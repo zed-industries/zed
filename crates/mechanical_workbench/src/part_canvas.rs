@@ -27,7 +27,7 @@ use ui::prelude::*;
 use workspace::{CombineFiles, WorkbenchKind};
 
 #[cfg(target_os = "macos")]
-use crate::part_renderer::{Frame, Marks, PartRenderer};
+use crate::part_renderer::{Frame, Marks, PartRenderer, Shading};
 use crate::{
     components::Components,
     drawing::{Drawing, Position, rounded},
@@ -87,6 +87,8 @@ actions!(
 
 /// The drawing area of a part.
 pub struct PartCanvas {
+    /// What the colours tell. It is not kept, because it hides the real ones.
+    pub(crate) shading: Shading,
     pub(crate) design: Entity<Design>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) part: Option<Arc<Part>>,
@@ -766,6 +768,7 @@ impl PartCanvas {
         };
         Frame {
             marks,
+            shading: self.shading,
             outlined,
             placements,
             part,
@@ -788,6 +791,9 @@ impl PartCanvas {
         let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
         if self.motion.is_shown() {
             return Some("The motion only shows here. Press Escape to put the parts back.");
+        }
+        if let Some(hint) = self.shading_hint() {
+            return Some(hint);
         }
         if let Some(drawing) = &self.tools.drawing {
             return Some(if let Some(hint) = drawing.hint() {
@@ -997,6 +1003,7 @@ impl WorkbenchCanvas for PartCanvas {
             _load_step: Task::ready(()),
             _inspector_events: None,
             _design_events: design_events,
+            shading: Shading::default(),
             _view_events: cx.observe_global::<ViewOptions>(|this, cx| {
                 // The faces have other places in the list now.
                 this.tools.selection.clear();
@@ -1298,7 +1305,17 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 25] = [
+    const BUILT_IN: [&str; 34] = [
+        "inspect.colored_components",
+        "inspect.draft",
+        // The check for 3D printing colours the faces.
+        "inspect.overhang",
+        "inspect.zebra",
+        "drawing.datum",
+        "drawing.gdt",
+        "drawing.leader",
+        "drawing.revision",
+        "drawing.revision_table",
         "motion.trace",
         "inspect.section",
         "sketch.create",
@@ -1489,6 +1506,33 @@ mod tests {
             let at = self.on_screen(position);
             self.cx.simulate_click(at, Modifiers::default());
             self.cx.run_until_parked();
+        }
+
+        /// Clicks what shows at a place in space, from wherever one looks.
+        fn click_place(&mut self, place: Vector) {
+            let at = self.canvas.read_with(self.cx, |canvas, _| {
+                let camera = canvas.camera.unwrap();
+                canvas.bounds.origin + camera.shown_at(place, canvas.bounds.size)
+            });
+            self.cx.simulate_click(at, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        fn body_count(&mut self) -> usize {
+            self.canvas.read_with(self.cx, |canvas, _| {
+                canvas.part.as_ref().unwrap().bodies.len()
+            })
+        }
+
+        /// Runs a tool, picks what it asks for, and accepts the result.
+        fn use_tool(&mut self, command: &'static str, picks: &[Vector]) {
+            self.run(command);
+            self.wait_for_form();
+            for place in picks {
+                self.click_place(*place);
+            }
+            self.wait_for_preview();
+            self.confirm();
         }
 
         fn right_click(&mut self, position: [f32; 2]) {
@@ -3560,6 +3604,392 @@ mod tests {
         part.wait_until("the tube is closed", |canvas, _| {
             canvas.part.as_ref().unwrap().bodies.len() == 2
         });
+    }
+
+    /// Draws lines in a sketch of their own.
+    fn sketch_lines(part: &mut TestPart, plane: &'static str, lines: &[&[[i32; 2]]]) {
+        part.change("sketch.create", json!({ "plane": plane }));
+        for points in lines {
+            part.change("sketch.line", json!({ "points": points }));
+        }
+        part.change("sketch.finish", json!({}));
+    }
+
+    fn add_box(part: &mut TestPart, corner: Vector, [length, width, height]: Vector) {
+        let sizes = json!({
+            "corner": corner, "length": length, "width": width, "height": height,
+        });
+        part.change("solid.box", sizes);
+    }
+
+    #[gpui::test]
+    async fn test_bends_sheets_along_lines_and_paths(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let outline: &[[i32; 2]] = &[[0, 0], [60, 0], [60, 40], [0, 40], [0, 0]];
+        sketch_lines(&mut part, "XY", &[outline]);
+        part.change("sheet.flange", json!({ "sketch": "Sketch1" }));
+        sketch_lines(&mut part, "XZ", &[&[[60, 2], [60, 17], [75, 17]]]);
+        let flat = part.face_count();
+        part.look_from([1., -1., -0.6]);
+        let picks = [[60., 20., 0.], [60., 0., -10.], [68., 0., -17.]];
+        part.use_tool("sheet.path_flange", &picks);
+        let flanged = part.face_count();
+        assert!(flanged > flat, "{flanged} of {flat}");
+
+        sketch_lines(&mut part, "XY", &[&[[20, -5], [20, 45]]]);
+        part.look_down();
+        part.use_tool("sheet.jog", &[[20., -3., 0.]]);
+        assert!(part.face_count() > flanged);
+        assert_eq!(part.body_count(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_builds_a_frame(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [0., 0., 0.], [60., 60., 5.]);
+        add_box(&mut part, [0., 0., 5.], [5., 60., 60.]);
+        part.look_from([1., -0.6, 0.8]);
+        part.use_tool("frame.gusset", &[[40., 30., 5.], [5., 30., 45.]]);
+        assert_eq!(part.body_count(), 3);
+    }
+
+    #[gpui::test]
+    async fn test_changes_the_members_of_a_frame(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        // A post, and a beam that starts inside it. Up is the other way in
+        // the sketch.
+        sketch_lines(&mut part, "XZ", &[&[[0, 40], [0, -60]]]);
+        sketch_lines(&mut part, "XZ", &[&[[5, 0], [100, 0]]]);
+        for sketch in ["Sketch1", "Sketch2"] {
+            let profile = json!({ "size": "SHS 40x40x3.2" });
+            let member = json!({ "sketch": sketch, "profile": profile });
+            part.change("frame.member", member);
+        }
+        let reach = |part: &mut TestPart, axis: usize| {
+            let part = part.canvas.read_with(part.cx, |canvas, _| {
+                let part = canvas.part.clone().unwrap();
+                let faces = part.faces.iter().filter(|face| face.body == 1);
+                let corners = faces.flat_map(|face| part.indices[face.indices.clone()].to_vec());
+                let corners = corners.map(|corner| part.vertices[corner as usize].position[axis]);
+                corners.collect::<Vec<_>>()
+            });
+            let least = part.iter().copied().fold(f32::INFINITY, f32::min);
+            (
+                least,
+                part.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            )
+        };
+        assert!((reach(&mut part, 0).0 - 5.).abs() < 0.1);
+        part.look_from([1., -1., 0.5]);
+        part.use_tool("frame.trim", &[[0., -20., 40.], [60., -20., 0.]]);
+        assert!((reach(&mut part, 0).0 - 20.).abs() < 0.1);
+
+        // The end is a thin square ring.
+        part.use_tool("frame.end_plate", &[[100., 0., 18.5]]);
+        assert_eq!(part.body_count(), 3);
+        part.act(Undo);
+        part.wait_until("the plate is gone", |canvas, _| {
+            canvas.part.as_ref().unwrap().bodies.len() == 2
+        });
+        part.use_tool("frame.rotate_member", &[[60., -20., 0.]]);
+        let (least, most) = reach(&mut part, 2);
+        assert!(most - least > 50., "{least} to {most}");
+    }
+
+    #[gpui::test]
+    async fn test_places_planes_axes_and_points(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [-30., -20., 0.], [60., 40., 20.]);
+        part.look_from([1., -1., 1.]);
+        let top = [0., 0., 20.];
+        let (front, side) = ([0., -20., 20.], [30., 0., 20.]);
+        let (near, left, right) = ([30., -20., 20.], [-30., -20., 20.], [30., 20., 20.]);
+        let tools: [(&'static str, &[Vector]); 7] = [
+            ("construct.plane", &[near, left, right]),
+            ("construct.axis", &[left, right]),
+            ("construct.point", &[near]),
+            ("construct.plane.perpendicular", &[top, front]),
+            ("construct.plane.square_to_line", &[front, right]),
+            ("construct.point.along_path", &[side]),
+            ("construct.point.average", &[left, right]),
+        ];
+        for (command, picks) in tools {
+            let before = part
+                .canvas
+                .read_with(part.cx, |canvas, _| canvas.scene_version);
+            part.use_tool(command, picks);
+            part.wait_until(command, |canvas, _| canvas.scene_version > before);
+        }
+        let design = part.canvas.update(part.cx, |canvas, cx| {
+            let session = canvas.session(cx).unwrap();
+            let arguments = json!({ "measure": false });
+            session.update(cx, |session, cx| {
+                session.query_as::<Value>("inspect_design", arguments, cx)
+            })
+        });
+        let design = design.await.unwrap().to_string();
+        for name in [
+            "Plane1", "Plane2", "Plane3", "Axis1", "Point1", "Point2", "Point3",
+        ] {
+            assert!(design.contains(name), "{name} is not there");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_makes_and_matches_surfaces(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        sketch_lines(
+            &mut part,
+            "XY",
+            &[&[[0, 0], [40, 0], [40, 30], [0, 30], [0, 0]]],
+        );
+        part.look_down();
+        let around = [[20., 0., 0.], [40., 15., 0.], [20., 30., 0.], [0., 15., 0.]];
+        part.use_tool("surface.boundary", &around);
+        assert_eq!(part.body_count(), 1);
+
+        sketch_lines(&mut part, "XZ", &[&[[42, -2], [80, -10]]]);
+        let sheet = json!({ "sketch": "Sketch2", "curves": ["l1"], "distance": "30" });
+        part.change("surface.extrude", sheet);
+        assert_eq!(part.body_count(), 2);
+        let extent = |part: &mut TestPart| {
+            part.canvas.read_with(part.cx, |canvas, _| {
+                let part = canvas.part.as_ref().unwrap();
+                let faces = part.faces.iter().filter(|face| face.body == 1);
+                let corners = faces.flat_map(|face| part.indices[face.indices.clone()].to_vec());
+                let corners = corners.map(|corner| part.vertices[corner as usize].position[0]);
+                corners.fold(f32::INFINITY, f32::min)
+            })
+        };
+        assert!((extent(&mut part) - 42.).abs() < 0.1);
+        part.look_down();
+        let middle = part.canvas.read_with(part.cx, |canvas, _| {
+            let part = canvas.part.as_ref().unwrap();
+            let faces = part.faces.iter().filter(|face| face.body == 1);
+            let corners = faces.flat_map(|face| part.indices[face.indices.clone()].to_vec());
+            let sides: Vec<_> = corners
+                .map(|corner| part.vertices[corner as usize].position[1])
+                .collect();
+            sides.iter().sum::<f32>() / sides.len() as f32
+        });
+        assert!(
+            (middle - 15.).abs() < 1.,
+            "it lies beside the other at {middle}"
+        );
+        part.use_tool(
+            "surface.match",
+            &[[60., 15., 0.], [20., 15., 0.], [40., 15., 0.]],
+        );
+        assert!((extent(&mut part) - 40.).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    async fn test_draws_curves_from_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [-30., -20., 0.], [60., 40., 20.]);
+        sketch_lines(&mut part, "XY", &[&[[-20, -10], [20, -5]]]);
+        part.change("sketch.create", json!({ "plane": "XY" }));
+        part.change("sketch.line", json!({ "points": [[50, 0], [80, 1]] }));
+        part.look_from([1., -1., 1.]);
+        let shown = |part: &mut TestPart| {
+            let sketch = part.canvas.read_with(part.cx, |canvas, cx| {
+                let session = canvas.session(cx).unwrap();
+                (session, json!({}))
+            });
+            let (session, arguments) = sketch;
+            session.update(part.cx, |session, cx| {
+                session.query_as::<Value>("sketch.inspect", arguments, cx)
+            })
+        };
+        let count = |sketch: &Value| {
+            ["curves", "wires"]
+                .map(|kind| sketch[kind].as_array().unwrap().len())
+                .iter()
+                .sum::<usize>()
+        };
+        let mut before = count(&shown(&mut part).await.unwrap());
+        assert_eq!(before, 1);
+        let (top, front) = ([-20., 10., 20.], [0., -20., 10.]);
+        // The line of the other sketch lies under the part.
+        let line = [0., -7.5, 0.];
+        let tools: [(&'static str, &[Vector]); 5] = [
+            ("sketch.isoparametric_curve", &[top]),
+            ("sketch.project_to_surface", &[top, line]),
+            ("sketch.intersection_curve", &[front, top]),
+            ("sketch.spun_profile", &[top]),
+            ("sketch.fit_curves_to_section", &[top]),
+        ];
+        for (command, picks) in tools {
+            part.run(command);
+            part.wait_for_form();
+            for place in picks {
+                part.click_place(*place);
+            }
+            if command == "sketch.spun_profile" {
+                part.choose("axis", "X");
+            }
+            part.wait_for_preview();
+            part.confirm();
+            let after = count(&shown(&mut part).await.unwrap());
+            assert!(after > before, "{command} added nothing");
+            before = after;
+        }
+
+        // The line is nearly level, and becomes so.
+        part.use_tool("sketch.constrainer", &[[65., 0.5, 0.]]);
+        let sketch = shown(&mut part).await.unwrap();
+        assert!(sketch["constraints"].to_string().contains("horizontal"));
+        part.run("sketch.inspect");
+        part.wait_until("the sketch is checked", |canvas, _| {
+            canvas.report_text().contains("Can Still Move")
+        });
+        part.run("sketch.cancel");
+        part.wait_until("the sketch is closed", |canvas, _| {
+            canvas.active_sketch().is_none()
+        });
+    }
+
+    #[gpui::test]
+    async fn test_constrains_components_and_checks_edges(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [-30., -20., 0.], [60., 40., 20.]);
+        part.change(
+            "solid.hole",
+            json!({ "position": [0, 0, 20], "diameter": "8", "depth": "20" }),
+        );
+        part.look_down();
+        for (command, picks, answer) in [
+            ("inspect.socket_reach", &[[4., 0., 20.]][..], "Fits"),
+            ("inspect.continuity", &[][..], "Sharp"),
+        ] {
+            part.run(command);
+            part.wait_for_form();
+            for place in picks {
+                part.click_place(*place);
+            }
+            part.cx.dispatch_action(menu::Confirm);
+            part.wait_until(answer, |canvas, _| canvas.report_text().contains(answer));
+        }
+
+        add_box(&mut part, [50., -20., 40.], [30., 40., 10.]);
+        for body in ["Body1", "Body2"] {
+            part.change("component.from_bodies", json!({ "bodies": [body] }));
+        }
+        part.look_from([1., -1., 1.]);
+        part.run("assembly.constraint.create");
+        part.wait_for_form();
+        part.choose("type", "flush");
+        for place in [[-20., -10., 20.], [60., 0., 50.]] {
+            part.click_place(place);
+        }
+        part.wait_for_preview();
+        part.confirm();
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.shade(Shading::Draft, cx);
+            assert!(canvas.hint(cx).unwrap().contains("mold"));
+            // The same choice again brings the real colours back.
+            canvas.shade(Shading::Draft, cx);
+            assert_eq!(canvas.shading, Shading::Plain);
+        });
+        part.wait_until("both tops are level", |canvas, _| {
+            let extent = canvas.part.as_ref().unwrap().solid_extent().unwrap();
+            (extent.max[2] - 20.).abs() < 0.1
+        });
+    }
+
+    #[gpui::test]
+    async fn test_drawings_say_how_exact_a_part_must_be(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [-30., -20., 0.], [60., 40., 12.]);
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.create_drawing(cx));
+        wait_for_objects(&mut part, "view", 4);
+        let top = part.canvas.read_with(part.cx, |canvas, _| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let is_top = |[width, height]: [f32; 2]| (width / height - 1.5).abs() < 0.01;
+            views
+                .map(|(_, extent)| extent)
+                .find(|extent| is_top(extent.size()))
+                .unwrap()
+        });
+        let [x, y] = top.middle();
+        use crate::sheet_view::Characteristic::{Flatness, Perpendicularity};
+        let place = |part: &mut TestPart, tool, edge, at| {
+            part.act(crate::UseSheetTool { tool });
+            click_sheet(part, edge);
+            part.wait_until("the edge is found", |canvas, _| canvas.picked_lines() == 1);
+            click_sheet(part, at);
+        };
+        let (left, below) = ([top.min[0], y], [x, top.max[1]]);
+
+        // Without a datum, a tolerance that needs one is not placed.
+        let square = crate::SheetTool::Tolerance(Perpendicularity);
+        let beside = [x + 5., top.max[1] + 14.];
+        place(&mut part, square, below, beside);
+        part.wait_until("it asks for a datum", |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            notice.is_some_and(|notice| notice.contains("needs a datum"))
+        });
+        part.act(menu::Cancel);
+        let aside = [top.min[0] - 14., y];
+        place(&mut part, crate::SheetTool::Datum, left, aside);
+        wait_for_objects(&mut part, "datum_feature", 1);
+        part.act(menu::Cancel);
+        place(&mut part, square, below, beside);
+        wait_for_objects(&mut part, "feature_frame", 1);
+        part.act(menu::Cancel);
+        let flat = crate::SheetTool::Tolerance(Flatness);
+        place(&mut part, flat, [x, top.min[1]], [x, top.min[1] - 12.]);
+        wait_for_objects(&mut part, "feature_frame", 2);
+        part.act(menu::Cancel);
+
+        let frame = part.canvas.read_with(part.cx, |canvas, _| {
+            let frames = canvas.sheet_objects("feature_frame").into_iter();
+            let mut extents = frames.map(|(_, extent)| extent);
+            extents.find(|extent| extent.max[1] > y).unwrap()
+        });
+        click_sheet(&mut part, [frame.max[0] - 3., frame.max[1] - 3.]);
+        part.wait_until("the tolerance is read", |canvas, _| {
+            canvas
+                .sheet_details()
+                .is_some_and(|details| details["text"] == "⟂ | 0.1 | A")
+        });
+        part.click_on("sheet-field-Tolerance");
+        part.cx.simulate_keystrokes("cmd-a");
+        part.cx.simulate_input("0.05");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the tolerance is tighter", |canvas, _| {
+            canvas
+                .sheet_details()
+                .is_some_and(|details| details["text"] == "⟂ | 0.05 | A")
+        });
+
+        let right = [top.max[0], y];
+        place(
+            &mut part,
+            crate::SheetTool::Leader,
+            right,
+            [top.max[0] + 10., y],
+        );
+        part.cx.simulate_input("Polish");
+        part.cx.dispatch_action(menu::Confirm);
+        wait_for_objects(&mut part, "note", 1);
     }
 
     #[gpui::test]
