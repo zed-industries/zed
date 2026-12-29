@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 187 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -50,9 +50,6 @@ Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## CONSTRAINTS
 
-- `sketch.constraint.horizontal`
-- `sketch.constraint.vertical`
-- `sketch.constraint.polygon`
 - `sketch.auto_constrain_from_datum`
 
 ## CONSTRUCT
@@ -67,36 +64,8 @@ Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## CREATE
 
-- `sketch.rectangle.rounded`
-- `sketch.rectangle.edge_center`
-- `sketch.polygon.circumscribed`
-- `sketch.polygon.edge`
-- `sketch.slot.overall`
-- `sketch.line.midpoint`
-- `sketch.arc.tangent`
-- `sketch.circle.two_tangent`
-- `sketch.circle.three_tangent`
-- `sketch.slot.center_point`
-- `sketch.slot.arc_three_point`
-- `sketch.slot.arc_center`
 - `sketch.spline.fit_tolerance`
-- `sketch.spline.control_point_5`
 - `sketch.spline.control_knots`
-- `sketch.conic`
-- `sketch.centerline`
-- `sketch.construction_line`
-- `sketch.construction_line.horizontal`
-- `sketch.construction_line.vertical`
-- `sketch.construction_line.angle`
-- `sketch.construction_line.parallel`
-- `sketch.construction_line.perpendicular`
-- `sketch.construction_line.tangent_external`
-- `sketch.construction_line.tangent_at`
-- `sketch.construction_line.tangent_two`
-- `sketch.construction_line.bisector`
-- `sketch.crosshairs`
-- `sketch.point.divide`
-- `sketch.equation_curve`
 - `sketch.constrainer`
 - `surface.boundary`
 - `surface.blend`
@@ -160,7 +129,6 @@ Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## INSERT
 
-- `sketch.insert_airfoil`
 - `canvas.insert`
 - `canvas.decal`
 - `canvas.edit`
@@ -210,17 +178,12 @@ Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## MODIFY
 
-- `sketch.blend_curve`
-- `sketch.merge_lines`
 - `sketch.group.make`
 - `scan.align`
 - `surface.fillet`
 - `surface.chamfer`
 - `surface.match`
 - `surface.morph`
-- `sketch.chamfer.distance_angle`
-- `sketch.chamfer.two_distance`
-- `sketch.transform`
 - `solid.finger_joint`
 - `solid.dogbone`
 - `solid.align`
@@ -248,7 +211,6 @@ Zee has 149 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## REFERENCE
 
-- `sketch.intersect`
 - `sketch.include_3d`
 - `sketch.project_to_surface`
 - `sketch.intersection_curve`

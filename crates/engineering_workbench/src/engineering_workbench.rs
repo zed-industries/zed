@@ -18,6 +18,7 @@ mod search_picker;
 mod side_panel;
 mod slider;
 mod toolbar;
+mod view_cube;
 mod viewport;
 mod workbench_view;
 
@@ -48,6 +49,7 @@ pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;
 pub use slider::{SliderMove, slider};
 pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton};
+pub use view_cube::{ViewCube, render_view_cube};
 pub use viewport::{Extent, Viewport, grid_step, middle};
 pub use workbench_view::{
     CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,

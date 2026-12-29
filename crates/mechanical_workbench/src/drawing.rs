@@ -20,15 +20,32 @@ pub enum Shape {
     Rectangle,
     CenterRectangle,
     TiltedRectangle,
+    RoundedRectangle,
+    /// From the middle of an edge.
+    EdgeRectangle,
     Circle,
     CircleAcross,
     CircleThrough,
     ArcThrough,
     ArcAround,
     Polygon,
+    /// The point is the middle of a side instead of a corner.
+    PolygonAround,
+    /// The points are the ends of one side.
+    PolygonOnSide,
     Slot,
+    /// The points are the outer ends of the slot.
+    SlotOverall,
+    /// From the middle of the slot.
+    SlotFromCenter,
+    ArcSlotThrough,
+    ArcSlotAround,
+    MidpointLine,
     Ellipse,
+    Conic,
     Spline,
+    /// The points pull the curve, which has this degree.
+    ControlSpline(usize),
 }
 
 /// What a click gives to the command.
@@ -41,6 +58,13 @@ pub enum Step {
     Distance(&'static str),
     /// Twice how far the click is from the line through the first two points.
     Across(&'static str),
+    /// Twice how far the click is from the arc through the points before it.
+    Band(&'static str),
+    /// How far the click is from the second corner of a rectangle, as the
+    /// radius of its corners.
+    Corner(&'static str),
+    /// From the first point to the click.
+    Direction(&'static str),
     /// The distance and the direction, in degrees, from the first point.
     Vertex(&'static str, &'static str),
 }
@@ -101,7 +125,10 @@ impl Drawing {
     }
 
     pub fn has_sides(&self) -> bool {
-        self.shape == Shape::Polygon
+        matches!(
+            self.shape,
+            Shape::Polygon | Shape::PolygonAround | Shape::PolygonOnSide
+        )
     }
 
     pub fn change_sides(&mut self, by: i32) {
@@ -139,7 +166,11 @@ impl Drawing {
     pub fn add(&mut self, point: Position) -> Option<Value> {
         let is_flat = |other: Position| point[0] == other[0] || point[1] == other[1];
         let is_useless = match self.shape {
-            Shape::Rectangle | Shape::CenterRectangle => self.last_point().is_some_and(is_flat),
+            Shape::Rectangle | Shape::CenterRectangle | Shape::RoundedRectangle
+                if self.points.len() == 1 =>
+            {
+                self.last_point().is_some_and(is_flat)
+            }
             _ => self.points.contains(&point),
         };
         if is_useless {
@@ -175,7 +206,6 @@ impl Drawing {
         let mut parameters = Map::new();
         let mut points = self.points.iter().copied();
         let first = self.points.first().copied().unwrap_or_default();
-        let second = self.points.get(1).copied().unwrap_or_default();
         for step in self.steps {
             if let Step::Points(name, _) = step {
                 parameters.insert((*name).into(), json!(points.by_ref().collect::<Vec<_>>()));
@@ -191,9 +221,12 @@ impl Drawing {
                 Step::Distance(name) => {
                     parameters.insert((*name).into(), json!(rounded(distance(first, point))));
                 }
-                Step::Across(name) => {
-                    let width = 2. * distance_to_line(point, [first, second]);
-                    parameters.insert((*name).into(), json!(rounded(width)));
+                Step::Across(name) | Step::Band(name) | Step::Corner(name) => {
+                    parameters.insert((*name).into(), json!(rounded(self.reach(point))));
+                }
+                Step::Direction(name) => {
+                    let toward = minus(point, first).map(rounded);
+                    parameters.insert((*name).into(), json!(toward));
                 }
                 Step::Vertex(radius, angle) => {
                     parameters.insert((*radius).into(), json!(rounded(distance(first, point))));
@@ -207,6 +240,31 @@ impl Drawing {
             parameters.insert("sides".into(), json!(self.sides));
         }
         Value::Object(parameters)
+    }
+
+    /// The width or the radius that a click gives to the points before it.
+    fn reach(&self, point: Position) -> f64 {
+        match (self.shape, self.points.as_slice()) {
+            (Shape::RoundedRectangle, [one, other, ..]) => corner_radius([*one, *other], point),
+            (Shape::ArcSlotThrough, [start, end, through, ..]) => {
+                through_arc([*start, *end, *through]).map_or(0., |arc| arc.band(point))
+            }
+            (Shape::ArcSlotAround, [center, start, end, ..]) => {
+                Arc::around(*center, *start, *end).band(point)
+            }
+            (_, [start, end, ..]) => 2. * distance_to_line(point, [*start, *end]),
+            _ => 0.,
+        }
+    }
+
+    /// What the next click does, when it is more than another point.
+    pub fn hint(&self) -> Option<&'static str> {
+        Some(match self.steps.get(self.points.len())? {
+            Step::Across(_) | Step::Band(_) => "Click to set the width.",
+            Step::Corner(_) => "Click to set the radius of the corners.",
+            Step::Direction(_) => "Click where the edge points to.",
+            _ => return None,
+        })
     }
 
     /// The shape as it would be with a last click at the pointer.
@@ -226,8 +284,15 @@ impl Drawing {
         let (first, last) = (*self.points.first()?, self.pointer?);
         let previous = self.last_point()?;
         let [width, height] = minus(last, first).map(|side| rounded(side.abs()));
+        match self.steps.get(self.points.len()) {
+            Some(Step::Across(_) | Step::Band(_)) => {
+                return Some(format!("{} mm wide", shown(self.reach(last))));
+            }
+            Some(Step::Corner(_)) => return Some(format!("R {} mm", shown(self.reach(last)))),
+            _ => {}
+        }
         Some(match self.shape {
-            Shape::Rectangle => format!("{width} × {height} mm"),
+            Shape::Rectangle | Shape::RoundedRectangle => format!("{width} × {height} mm"),
             Shape::CenterRectangle => {
                 format!("{} × {} mm", rounded(2. * width), rounded(2. * height))
             }
@@ -237,13 +302,91 @@ impl Drawing {
                 let diameter = if is_radius { 2. * across } else { across };
                 format!("Ø {} mm", shown(diameter))
             }
-            Shape::Slot if self.points.len() == 2 => {
-                let width = 2. * distance_to_line(last, [first, previous]);
-                format!("{} mm wide", shown(width))
-            }
             _ => format!("{} mm", shown(distance(previous, last))),
         })
     }
+}
+
+/// Part of a circle, which turns by `sweep` from the angle `from`.
+struct Arc {
+    center: Position,
+    radius: f64,
+    from: f64,
+    sweep: f64,
+}
+
+impl Arc {
+    /// Counterclockwise, from one point to the direction of another.
+    fn around(center: Position, start: Position, end: Position) -> Self {
+        let from = direction(center, start);
+        Self {
+            center,
+            radius: distance(center, start),
+            from,
+            sweep: (direction(center, end) - from).rem_euclid(TAU),
+        }
+    }
+
+    /// The width of a band along the arc that reaches a point.
+    fn band(&self, point: Position) -> f64 {
+        2. * (distance(self.center, point) - self.radius).abs()
+    }
+
+    fn points(&self) -> Vec<Position> {
+        arc(self.center, self.radius, self.from, self.sweep)
+    }
+
+    /// The outline of a band along the arc with round ends.
+    fn slot(&self, width: f64) -> Vec<Position> {
+        let (half, end) = (width / 2., self.from + self.sweep);
+        let half_turn = self.sweep.signum() * TAU / 2.;
+        let cap = |at: f64, start: f64| {
+            let center = on_circle(self.center, self.radius, at);
+            arc(center, half, start, half_turn)
+        };
+        let mut outline = arc(self.center, self.radius + half, self.from, self.sweep);
+        outline.extend(cap(end, end));
+        outline.extend(arc(self.center, self.radius - half, end, -self.sweep));
+        outline.extend(cap(self.from, self.from + TAU / 2.));
+        closed(outline)
+    }
+}
+
+fn through_arc([start, end, through]: [Position; 3]) -> Option<Arc> {
+    let center = circle_through([start, end, through])?;
+    let mut arc = Arc::around(center, start, end);
+    let to_through = (direction(center, through) - arc.from).rem_euclid(TAU);
+    if to_through >= arc.sweep {
+        arc.sweep -= TAU;
+    }
+    Some(arc)
+}
+
+/// The engine wants less than half of the shorter side.
+fn corner_radius([one, other]: [Position; 2], point: Position) -> f64 {
+    let [width, height] = minus(other, one).map(f64::abs);
+    distance(other, point).min(width.min(height) * 0.49)
+}
+
+fn slot([start, end]: [Position; 2], radius: f64) -> Vec<Position> {
+    let along = direction(start, end);
+    let quarter = TAU / 4.;
+    let mut outline = arc(end, radius, along - quarter, TAU / 2.);
+    outline.extend(arc(start, radius, along + quarter, TAU / 2.));
+    closed(outline)
+}
+
+fn polygon(center: Position, radius: f64, first: f64, sides: u32) -> Vec<Position> {
+    (0..=sides)
+        .map(|side| {
+            let angle = first + TAU * f64::from(side) / f64::from(sides.max(1));
+            on_circle(center, radius, angle)
+        })
+        .collect()
+}
+
+fn opposite(point: Position, middle: Position) -> Position {
+    [2. * middle[0] - point[0], 2. * middle[1] - point[1]]
 }
 
 fn shown(length: f64) -> f64 {
@@ -286,42 +429,97 @@ fn outline(shape: Shape, points: &[Position], sides: u32) -> Vec<Position> {
             Some(center) => arc(center, distance(center, *one), 0., TAU),
             None => points.to_vec(),
         },
-        (Shape::ArcThrough, [start, end, through, ..]) => {
-            let Some(center) = circle_through([*start, *end, *through]) else {
+        (Shape::ArcThrough, [start, end, through, ..]) => through_arc([*start, *end, *through])
+            .map_or_else(|| vec![*start, *end], |arc| arc.points()),
+        (Shape::ArcAround, [center, start, end, ..]) => Arc::around(*center, *start, *end).points(),
+        (Shape::ArcSlotThrough, [start, end, through, rest @ ..]) => {
+            let Some(arc) = through_arc([*start, *end, *through]) else {
                 return vec![*start, *end];
             };
-            let from = direction(center, *start);
-            let to = |point: &Position| (direction(center, *point) - from).rem_euclid(TAU);
-            let sweep = to(end);
-            let sweep = if to(through) < sweep {
-                sweep
-            } else {
-                sweep - TAU
+            match rest {
+                [side, ..] => arc.slot(arc.band(*side)),
+                [] => arc.points(),
+            }
+        }
+        (Shape::ArcSlotAround, [center, start, end, rest @ ..]) => {
+            let arc = Arc::around(*center, *start, *end);
+            match rest {
+                [side, ..] => arc.slot(arc.band(*side)),
+                [] => arc.points(),
+            }
+        }
+        (Shape::RoundedRectangle, [one, other, point, ..]) => {
+            let radius = corner_radius([*one, *other], *point);
+            let low = [one[0].min(other[0]) + radius, one[1].min(other[1]) + radius];
+            let high = [one[0].max(other[0]) - radius, one[1].max(other[1]) - radius];
+            let centers = [high, [low[0], high[1]], low, [high[0], low[1]]];
+            let quarter = TAU / 4.;
+            let corners = centers.into_iter().zip([0., 1., 2., 3.]);
+            closed(
+                corners
+                    .flat_map(|(center, turn)| arc(center, radius, quarter * turn, quarter))
+                    .collect(),
+            )
+        }
+        (Shape::RoundedRectangle, _) => outline(Shape::Rectangle, points, sides),
+        (Shape::EdgeRectangle, [anchor, toward, corner, ..]) => {
+            let turn = direction(*anchor, *toward);
+            let to = minus(*corner, *anchor);
+            let along = to[0] * turn.cos() + to[1] * turn.sin();
+            let depth = to[1] * turn.cos() - to[0] * turn.sin();
+            let at = |along: f64, depth: f64| {
+                [
+                    anchor[0] + along * turn.cos() - depth * turn.sin(),
+                    anchor[1] + along * turn.sin() + depth * turn.cos(),
+                ]
             };
-            arc(center, distance(center, *start), from, sweep)
+            closed(vec![
+                at(-along, 0.),
+                at(along, 0.),
+                at(along, depth),
+                at(-along, depth),
+            ])
         }
-        (Shape::ArcAround, [center, start, end, ..]) => {
-            let from = direction(*center, *start);
-            let sweep = (direction(*center, *end) - from).rem_euclid(TAU);
-            arc(*center, distance(*center, *start), from, sweep)
-        }
+        (Shape::MidpointLine, [middle, end, ..]) => vec![opposite(*end, *middle), *end],
         (Shape::Polygon, [center, corner, ..]) => {
             let (radius, first) = (distance(*center, *corner), direction(*center, *corner));
-            (0..=sides)
-                .map(|side| {
-                    let angle = first + TAU * f64::from(side) / f64::from(sides.max(1));
-                    on_circle(*center, radius, angle)
-                })
-                .collect()
+            polygon(*center, radius, first, sides)
+        }
+        (Shape::PolygonAround, [center, middle, ..]) => {
+            let half_side = TAU / 2. / f64::from(sides.max(3));
+            let radius = distance(*center, *middle) / half_side.cos();
+            let first = direction(*center, *middle) + half_side;
+            polygon(*center, radius, first, sides)
+        }
+        (Shape::PolygonOnSide, [start, end, ..]) => {
+            // It lies to the left of the side.
+            let half_side = TAU / 2. / f64::from(sides.max(3));
+            let length = distance(*start, *end);
+            let toward = direction(*start, *end) + TAU / 4. - half_side;
+            let radius = length / 2. / half_side.sin();
+            let center = on_circle(*start, radius, toward);
+            polygon(center, radius, direction(center, *start), sides)
         }
         (Shape::Slot, [start, end, side, ..]) => {
-            let radius = distance_to_line(*side, [*start, *end]);
-            let along = direction(*start, *end);
-            let quarter = TAU / 4.;
-            let mut outline = arc(*end, radius, along - quarter, TAU / 2.);
-            outline.extend(arc(*start, radius, along + quarter, TAU / 2.));
-            closed(outline)
+            slot([*start, *end], distance_to_line(*side, [*start, *end]))
         }
+        (Shape::SlotOverall, [start, end, side, ..]) => {
+            let length = distance(*start, *end);
+            let radius = distance_to_line(*side, [*start, *end]).min(length / 2.);
+            let along = direction(*start, *end);
+            let ends = [
+                on_circle(*start, radius, along),
+                on_circle(*end, -radius, along),
+            ];
+            slot(ends, radius)
+        }
+        (Shape::SlotFromCenter, [center, end, side, ..]) => {
+            let radius = distance_to_line(*side, [*center, *end]);
+            slot([opposite(*end, *center), *end], radius)
+        }
+        (Shape::SlotFromCenter, [center, end]) => vec![opposite(*end, *center), *end],
+        (Shape::Conic, [start, end, apex, ..]) => conic([*start, *apex, *end], 0.5),
+        (Shape::ControlSpline(degree), _) => control_spline(points, degree),
         (Shape::Ellipse, [center, major, side, ..]) => {
             ellipse(*center, *major, distance(*center, *side))
         }
@@ -502,6 +700,21 @@ mod tests {
         polygon.add([0., 0.]);
         let parameters = json!({ "center": [0., 0.], "radius": 5., "angle": 90., "sides": 5 });
         assert_eq!(polygon.add([0., 5.]), Some(parameters));
+
+        let mut rounded = tool("sketch.rectangle.rounded");
+        rounded.add([0., 0.]);
+        rounded.add([20., 10.]);
+        // The third click can be level with a corner.
+        rounded.pointer = Some([20., 7.]);
+        assert_eq!(rounded.size().unwrap(), "R 3 mm");
+        let parameters = json!({ "p0": [0., 0.], "p1": [20., 10.], "radius": 3. });
+        assert_eq!(rounded.add([20., 7.]), Some(parameters));
+
+        let mut slot = tool("sketch.slot.arc_center");
+        for point in [[0., 0.], [20., 0.], [0., 30.]] {
+            assert_eq!(slot.add(point), None);
+        }
+        assert_eq!(slot.add([0., 23.]).unwrap()["width"], 6.);
 
         let mut spline = tool("sketch.spline.fit_point");
         spline.add([0., 0.]);

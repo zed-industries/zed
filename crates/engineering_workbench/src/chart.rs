@@ -413,7 +413,7 @@ fn plot_bounds(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
     )
 }
 
-fn paint_text(
+pub(crate) fn paint_text(
     text: String,
     at: Point<Pixels>,
     align: TextAlign,

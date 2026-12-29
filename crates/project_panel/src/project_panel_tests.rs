@@ -14188,6 +14188,44 @@ fn assert_drag_state_cleared(panel: &ProjectPanel) {
     assert_eq!(panel.previous_drag_position, None);
 }
 
+#[gpui::test]
+async fn test_clicking_an_incompatible_file_offers_workbenches(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    let window_size = size(px(800.), px(600.));
+    let (panel, mut cx) = open_panel_with_tree(json!({"notes.txt": ""}), window_size, cx).await;
+    let cx = &mut cx;
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let programming = workspace.active_pane().clone();
+        workspace.open_workbench_tab(&programming, window, cx);
+        let cad = workspace.active_pane().clone();
+        workspace.choose_workbench(&cad, WorkbenchKind::MechanicalCad, window, cx);
+    });
+    cx.run_until_parked();
+
+    let row = panel.read_with(cx, |panel, cx| {
+        let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+        let entry = worktree.read(cx).entry_for_path(rel_path("notes.txt"));
+        entry_row_bounds(panel, entry.unwrap().id)
+    });
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::MechanicalCad);
+        assert!(workspace.active_item(cx).is_none());
+    });
+    panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_some()));
+
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Programming);
+        assert!(workspace.active_item(cx).is_some());
+    });
+    panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_none()));
+}
+
 async fn open_panel_with_tree(
     tree: serde_json::Value,
     window_size: Size<Pixels>,

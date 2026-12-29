@@ -45,6 +45,8 @@ pub enum Input {
     Vector,
     Pick(Target),
     PickMany(Target),
+    /// As many as given here.
+    PickSome(Target, usize),
     /// Curves of one sketch: the names of the parameters for both.
     Chain(&'static str, &'static str),
     Name(Source),
@@ -71,6 +73,12 @@ pub enum Target {
     Curve,
     /// A curve, and the place where it was clicked as `at`.
     CurveAt,
+    /// A curve, and the place where it was clicked as `near`.
+    CurveNear,
+    /// Any place in the open sketch.
+    Spot,
+    /// A face or an edge that goes through the sketch.
+    Crossing,
     SketchPoint,
     /// A curve or a point.
     SketchEntity,
@@ -222,6 +230,10 @@ const POSITION: Field = pick("position", "Position", Target::Face);
 const FIRST: Field = pick("a", "First", Target::Geometry);
 const SECOND: Field = pick("b", "Second", Target::Geometry);
 const THIRD: Field = pick("c", "Third", Target::Geometry);
+
+const THROUGH: Field = pick("at", "Through", Target::Spot);
+/// Which of several solutions is meant.
+const NEAR: Field = pick("near", "Place of the Circle", Target::Spot);
 
 pub const EXTRUDE: &str = "solid.extrude";
 pub const RECTANGLE: &str = "sketch.rectangle.two_point";
@@ -967,7 +979,7 @@ const SECOND_CURVE: Field = pick("b", "Second Curve", Target::Curve);
 const LINE: Field = pick("line", "Line", Target::Curve);
 const CORNER: Field = pick("point", "Corner", Target::SketchPoint);
 
-use Step::{Across, Distance, Point, Points, Vertex};
+use Step::{Across, Band, Corner, Direction, Distance, Point, Points, Vertex};
 
 pub const SKETCH: Group = Group {
     title: "Sketch",
@@ -978,23 +990,10 @@ pub const SKETCH: Group = Group {
                 draw("sketch.line", "Line", Shape::Line, &[Points("points", 2)])
                     .icon(IconName::SketchLine),
                 draw(
-                    RECTANGLE,
-                    "Rectangle",
-                    Shape::Rectangle,
-                    &[Point("p0"), Point("p1")],
-                )
-                .icon(IconName::Rectangle),
-                draw(
-                    "sketch.rectangle.center",
-                    "Rectangle from Center",
-                    Shape::CenterRectangle,
-                    &[Point("center"), Point("corner")],
-                ),
-                draw(
-                    "sketch.rectangle.three_point",
-                    "Rectangle from Three Points",
-                    Shape::TiltedRectangle,
-                    &[Point("p0"), Point("p1"), Point("p2")],
+                    "sketch.line.midpoint",
+                    "Line from Midpoint",
+                    Shape::MidpointLine,
+                    &[Point("mid"), Point("end")],
                 ),
                 draw(
                     "sketch.circle.center",
@@ -1028,17 +1027,30 @@ pub const SKETCH: Group = Group {
                     Shape::ArcAround,
                     &[Point("center"), Point("start"), Point("end")],
                 ),
-                draw(
-                    "sketch.polygon.inscribed",
-                    "Polygon",
-                    Shape::Polygon,
-                    &[Point("center"), Vertex("radius", "angle")],
+                instant(
+                    "sketch.arc.tangent",
+                    "Tangent Arc",
+                    &[
+                        pick("start", "End of a Line or Arc", Target::SketchPoint),
+                        pick("end", "End of the Arc", Target::Spot),
+                    ],
                 ),
-                draw(
-                    "sketch.slot.center_to_center",
-                    "Slot",
-                    Shape::Slot,
-                    &[Point("p0"), Point("p1"), Across("width")],
+                form(
+                    "sketch.circle.two_tangent",
+                    "Circle Touching Two Curves",
+                    &[
+                        field("curves", "Curves", Input::PickSome(Target::Curve, 2)),
+                        NEAR,
+                        value("radius", "Radius", "5"),
+                    ],
+                ),
+                instant(
+                    "sketch.circle.three_tangent",
+                    "Circle Touching Three Curves",
+                    &[
+                        field("curves", "Curves", Input::PickSome(Target::Curve, 3)),
+                        NEAR,
+                    ],
                 ),
                 draw(
                     "sketch.ellipse",
@@ -1056,10 +1068,49 @@ pub const SKETCH: Group = Group {
                 draw(
                     "sketch.spline.control_point",
                     "Spline from Control Points",
-                    Shape::Line,
+                    Shape::ControlSpline(3),
                     &[Points("points", usize::MAX)],
                 ),
+                draw(
+                    "sketch.spline.control_point_5",
+                    "Smoother Spline from Control Points",
+                    Shape::ControlSpline(5),
+                    &[Points("points", usize::MAX)],
+                ),
+                draw(
+                    "sketch.conic",
+                    "Conic Curve",
+                    Shape::Conic,
+                    &[Point("start"), Point("end"), Point("apex")],
+                ),
+                form(
+                    "sketch.blend_curve",
+                    "Blend between Two Curves",
+                    &[
+                        pick("a", "First End", Target::SketchPoint),
+                        pick("b", "Second End", Target::SketchPoint),
+                        option("continuity", "Smoothness"),
+                    ],
+                ),
+                form(
+                    "sketch.equation_curve",
+                    "Curve from Equations",
+                    &[
+                        value("x", "X of t", "10 * cos(t rad)"),
+                        value("y", "Y of t", "5 * sin(t rad)"),
+                        value("start", "t from", "0"),
+                        value("end", "t to", "3"),
+                    ],
+                ),
                 draw("sketch.point", "Point", Shape::Line, &[Point("point")]),
+                form(
+                    "sketch.point.divide",
+                    "Points along a Curve",
+                    &[
+                        pick_many("curves", "Curves", Target::Curve),
+                        value("segments", "Pieces", "4"),
+                    ],
+                ),
                 form(
                     "sketch.text",
                     "Text",
@@ -1067,6 +1118,175 @@ pub const SKETCH: Group = Group {
                         value("text", "Text", "Text"),
                         field("at", "Position X, Y", Input::Vector).first("0, 0"),
                         value("height", "Height", "10"),
+                    ],
+                ),
+            ],
+        },
+        Menu {
+            title: "Shapes",
+            operations: &[
+                draw(
+                    RECTANGLE,
+                    "Rectangle",
+                    Shape::Rectangle,
+                    &[Point("p0"), Point("p1")],
+                )
+                .icon(IconName::Rectangle),
+                draw(
+                    "sketch.rectangle.center",
+                    "Rectangle from Center",
+                    Shape::CenterRectangle,
+                    &[Point("center"), Point("corner")],
+                ),
+                draw(
+                    "sketch.rectangle.three_point",
+                    "Rectangle from Three Points",
+                    Shape::TiltedRectangle,
+                    &[Point("p0"), Point("p1"), Point("p2")],
+                ),
+                draw(
+                    "sketch.rectangle.edge_center",
+                    "Rectangle from Middle of an Edge",
+                    Shape::EdgeRectangle,
+                    &[Point("anchor"), Direction("direction"), Point("corner")],
+                ),
+                draw(
+                    "sketch.rectangle.rounded",
+                    "Rounded Rectangle",
+                    Shape::RoundedRectangle,
+                    &[Point("p0"), Point("p1"), Corner("radius")],
+                ),
+                draw(
+                    "sketch.polygon.inscribed",
+                    "Polygon",
+                    Shape::Polygon,
+                    &[Point("center"), Vertex("radius", "angle")],
+                ),
+                draw(
+                    "sketch.polygon.circumscribed",
+                    "Polygon around a Circle",
+                    Shape::PolygonAround,
+                    &[Point("center"), Vertex("radius", "angle")],
+                ),
+                draw(
+                    "sketch.polygon.edge",
+                    "Polygon from One Side",
+                    Shape::PolygonOnSide,
+                    &[Point("p0"), Point("p1")],
+                ),
+                draw(
+                    "sketch.slot.center_to_center",
+                    "Slot",
+                    Shape::Slot,
+                    &[Point("p0"), Point("p1"), Across("width")],
+                ),
+                draw(
+                    "sketch.slot.overall",
+                    "Slot by Overall Length",
+                    Shape::SlotOverall,
+                    &[Point("p0"), Point("p1"), Across("width")],
+                ),
+                draw(
+                    "sketch.slot.center_point",
+                    "Slot from Center",
+                    Shape::SlotFromCenter,
+                    &[Point("center"), Point("end"), Across("width")],
+                ),
+                draw(
+                    "sketch.slot.arc_three_point",
+                    "Arc Slot",
+                    Shape::ArcSlotThrough,
+                    &[
+                        Point("start"),
+                        Point("end"),
+                        Point("through"),
+                        Band("width"),
+                    ],
+                ),
+                draw(
+                    "sketch.slot.arc_center",
+                    "Arc Slot from Center",
+                    Shape::ArcSlotAround,
+                    &[Point("center"), Point("start"), Point("end"), Band("width")],
+                ),
+            ],
+        },
+        Menu {
+            title: "Construction",
+            operations: &[
+                instant(
+                    "sketch.construction",
+                    "Construction Line On or Off",
+                    &[pick_many("curves", "Curves", Target::Curve)],
+                ),
+                instant(
+                    "sketch.centerline",
+                    "Centerline On or Off",
+                    &[pick_many("curves", "Lines", Target::Curve)],
+                ),
+                instant("sketch.crosshairs", "Lines through the Origin", &[]),
+                draw(
+                    "sketch.construction_line",
+                    "Through Two Points",
+                    Shape::Line,
+                    &[Point("at"), Point("through")],
+                ),
+                draw(
+                    "sketch.construction_line.horizontal",
+                    "Horizontal",
+                    Shape::Line,
+                    &[Point("at")],
+                ),
+                draw(
+                    "sketch.construction_line.vertical",
+                    "Vertical",
+                    Shape::Line,
+                    &[Point("at")],
+                ),
+                form(
+                    "sketch.construction_line.angle",
+                    "At an Angle",
+                    &[THROUGH, value("angle", "Angle", "45")],
+                ),
+                instant(
+                    "sketch.construction_line.parallel",
+                    "Parallel",
+                    &[pick("curve", "Line", Target::Curve), THROUGH],
+                ),
+                instant(
+                    "sketch.construction_line.perpendicular",
+                    "Perpendicular",
+                    &[pick("curve", "Line", Target::Curve), THROUGH],
+                ),
+                instant(
+                    "sketch.construction_line.tangent_external",
+                    "Tangent through a Point",
+                    &[
+                        pick("curve", "Side of a Circle or Arc", Target::CurveNear),
+                        THROUGH,
+                    ],
+                ),
+                instant(
+                    "sketch.construction_line.tangent_at",
+                    "Tangent at a Point of a Curve",
+                    &[pick("curve", "Place on a Curve", Target::CurveAt)],
+                ),
+                instant(
+                    "sketch.construction_line.tangent_two",
+                    "Tangent to Two Curves",
+                    &[
+                        pick("curve", "First Curve", Target::Curve),
+                        pick("curve2", "Second Curve", Target::Curve),
+                        pick("at", "Side", Target::Spot),
+                    ],
+                ),
+                instant(
+                    "sketch.construction_line.bisector",
+                    "Halfway between Two Lines",
+                    &[
+                        pick("curve", "First Line", Target::Curve),
+                        pick("curve2", "Second Line", Target::Curve),
+                        pick("at", "Side", Target::Spot),
                     ],
                 ),
             ],
@@ -1085,6 +1305,8 @@ pub const SKETCH: Group = Group {
                     "Horizontal or Vertical",
                     &[LINE],
                 ),
+                instant("sketch.constraint.horizontal", "Horizontal", &[LINE]),
+                instant("sketch.constraint.vertical", "Vertical", &[LINE]),
                 instant(
                     "sketch.constraint.coincident",
                     "Coincident",
@@ -1144,6 +1366,11 @@ pub const SKETCH: Group = Group {
                     "Fix or Release",
                     &[pick("entity", "Curve or Point", Target::SketchEntity)],
                 ),
+                form(
+                    "sketch.constraint.polygon",
+                    "Regular Polygon",
+                    &[pick_many("lines", "Lines", Target::Curve)],
+                ),
                 instant("sketch.auto_constrain", "Constrain Automatically", &[]),
             ],
         },
@@ -1176,6 +1403,29 @@ pub const SKETCH: Group = Group {
                     "sketch.chamfer.equal_distance",
                     "Chamfer",
                     &[CORNER, value("distance", "Distance", "2")],
+                ),
+                form(
+                    "sketch.chamfer.two_distance",
+                    "Chamfer from Two Distances",
+                    &[
+                        CORNER,
+                        value("distance", "First Distance", "2"),
+                        value("distance2", "Second Distance", "3"),
+                    ],
+                ),
+                form(
+                    "sketch.chamfer.distance_angle",
+                    "Chamfer from Distance and Angle",
+                    &[
+                        CORNER,
+                        value("distance", "Distance", "2"),
+                        value("angle", "Angle", "30"),
+                    ],
+                ),
+                instant(
+                    "sketch.merge_lines",
+                    "Merge Lines",
+                    &[field("curves", "Lines", Input::PickSome(Target::Curve, 2))],
                 ),
                 form(
                     "sketch.offset",
@@ -1224,10 +1474,15 @@ pub const SKETCH: Group = Group {
                     "Scale",
                     &[ENTITIES, value("factor", "Factor", "2")],
                 ),
-                instant(
-                    "sketch.construction",
-                    "Construction Line On or Off",
-                    &[pick_many("curves", "Curves", Target::Curve)],
+                form(
+                    "sketch.transform",
+                    "Turn, Scale and Move",
+                    &[
+                        ENTITIES,
+                        value("angle", "Angle", "90"),
+                        option("factor", "Scale"),
+                        field("translate", "Distance X, Y", Input::Vector).optional(),
+                    ],
                 ),
                 instant("sketch.delete", "Delete", &[ENTITIES]),
             ],
@@ -1249,6 +1504,19 @@ pub const SKETCH: Group = Group {
                     "sketch.project",
                     "Project from Part",
                     &[pick_many("refs", "Faces and Edges", Target::Geometry)],
+                ),
+                form(
+                    "sketch.intersect",
+                    "Section of the Part",
+                    &[pick_many("refs", "Faces and Edges", Target::Crossing)],
+                ),
+                form(
+                    "sketch.insert_airfoil",
+                    "Airfoil",
+                    &[
+                        field("path", "File", Input::File(&["dat", "txt"])),
+                        value("chord", "Chord", "100"),
+                    ],
                 ),
             ],
         },

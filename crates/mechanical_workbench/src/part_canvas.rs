@@ -3,10 +3,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft::SolidCraft};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton, WorkbenchCanvas,
-    ZoomIn, ZoomOut, ZoomToFit,
+    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton, ViewCube,
+    WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
     camera::{Camera, Extent, Plane, Segment, add},
-    canvas_error, grid_step,
+    canvas_error, grid_step, render_view_cube,
 };
 #[cfg(target_os = "macos")]
 use engineering_workbench::{
@@ -90,6 +90,7 @@ pub struct PartCanvas {
     /// The sketch that was started on a face, so that its solid joins the body.
     pub(crate) sketch_on_body: Option<u64>,
     pub(crate) selected_step: Option<SharedString>,
+    view_cube: ViewCube,
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
     pub(crate) joints: Joints,
     #[cfg(target_os = "macos")]
@@ -604,7 +605,9 @@ impl PartCanvas {
     fn hint(&self) -> Option<&'static str> {
         let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
         if let Some(drawing) = &self.tools.drawing {
-            return Some(if drawing.is_open_ended() {
+            return Some(if let Some(hint) = drawing.hint() {
+                hint
+            } else if drawing.is_open_ended() {
                 "Click the points, then press Enter. Press Escape to stop."
             } else {
                 "Click the points, or drag between two. Press Escape to stop drawing."
@@ -718,6 +721,7 @@ impl WorkbenchCanvas for PartCanvas {
             item_menu: None,
             sketch_on_body: None,
             selected_step: None,
+            view_cube: ViewCube::default(),
             inspector: None,
             joints: Joints::default(),
             #[cfg(target_os = "macos")]
@@ -905,6 +909,10 @@ impl Render for PartCanvas {
                 ),
             )
             .children(self.render_labels(cx))
+            .child(div().absolute().top_2().right_2().child(render_view_cube(
+                |this: &mut Self| (&mut this.view_cube, &mut this.camera),
+                cx,
+            )))
             .children(self.item_menu.as_ref().map(PlacedMenu::render))
             .children(self.tools.search.as_ref().map(|(search, _)| {
                 gpui::deferred(
@@ -936,7 +944,7 @@ mod tests {
     use super::*;
     use crate::{
         RunTool,
-        layout::{Input, Kind, Target},
+        layout::{Input, Kind},
         signature::CommandDetails,
     };
 
@@ -1418,8 +1426,9 @@ mod tests {
                     for field in fields {
                         match field.input {
                             Input::Chain(sketch, curves) => given.extend([sketch, curves]),
-                            Input::Pick(Target::CurveAt) => given.extend([field.name, "at"]),
-                            _ => given.push(field.name),
+                            input => {
+                                given.extend([field.name].into_iter().chain(input.place_name()))
+                            }
                         }
                     }
                 }
@@ -1427,9 +1436,13 @@ mod tests {
                     use crate::drawing::Step::*;
                     for step in steps {
                         match step {
-                            Point(name) | Points(name, _) | Distance(name) | Across(name) => {
-                                given.push(name)
-                            }
+                            Point(name)
+                            | Points(name, _)
+                            | Distance(name)
+                            | Across(name)
+                            | Band(name)
+                            | Corner(name)
+                            | Direction(name) => given.push(name),
                             Vertex(radius, angle) => given.extend([*radius, *angle]),
                         }
                     }
@@ -1814,6 +1827,289 @@ mod tests {
         part.wait_until("there is a prism with a hole", |canvas, _| {
             canvas.part.as_ref().unwrap().faces.len() == 6
         });
+    }
+
+    /// How far the points of one line are at most from another line.
+    fn farthest(points: &[Position], lines: &[Vec<Position>]) -> f64 {
+        let to_segment = |point: Position, ends: &[Position]| {
+            let along = [ends[1][0] - ends[0][0], ends[1][1] - ends[0][1]];
+            let to = [point[0] - ends[0][0], point[1] - ends[0][1]];
+            let length = (along[0].powi(2) + along[1].powi(2)).max(f64::MIN_POSITIVE);
+            let share = ((to[0] * along[0] + to[1] * along[1]) / length).clamp(0., 1.);
+            (to[0] - along[0] * share).hypot(to[1] - along[1] * share)
+        };
+        let nearest = |point: &Position| {
+            lines
+                .iter()
+                .flat_map(|line| line.windows(2))
+                .map(|ends| to_segment(*point, ends))
+                .fold(f64::INFINITY, f64::min)
+        };
+        points.iter().map(nearest).fold(0., f64::max)
+    }
+
+    fn drawn(canvas: &PartCanvas) -> Vec<&SketchCurve> {
+        let sketch = canvas.active_sketch();
+        sketch.map_or_else(Vec::new, |sketch| sketch.curves.iter().collect())
+    }
+
+    #[gpui::test]
+    async fn test_shapes_become_what_was_shown(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.act(Sketch);
+        part.wait_until("a sketch is open", |canvas, _| {
+            canvas.active_plane().is_some()
+        });
+        let shapes: [(&'static str, &[[f32; 2]]); 12] = [
+            ("sketch.line.midpoint", &[[0., 0.], [20., 10.]]),
+            (
+                "sketch.rectangle.rounded",
+                &[[-20., 10.], [20., -10.], [20., -4.]],
+            ),
+            (
+                "sketch.rectangle.edge_center",
+                &[[0., 0.], [10., 10.], [30., -10.]],
+            ),
+            ("sketch.polygon.circumscribed", &[[0., 0.], [10., 20.]]),
+            ("sketch.polygon.edge", &[[20., 0.], [0., 10.]]),
+            ("sketch.slot.overall", &[[-20., 0.], [20., 10.], [0., 20.]]),
+            (
+                "sketch.slot.center_point",
+                &[[0., 0.], [20., 10.], [0., 10.]],
+            ),
+            (
+                "sketch.slot.arc_three_point",
+                &[[20., 0.], [-20., 0.], [0., -10.], [0., -20.]],
+            ),
+            (
+                "sketch.slot.arc_center",
+                &[[0., 0.], [20., 0.], [-10., -10.], [0., 30.]],
+            ),
+            ("sketch.conic", &[[-20., 0.], [20., 0.], [0., 30.]]),
+            (
+                "sketch.spline.control_point_5",
+                &[
+                    [-30., 0.],
+                    [-20., 20.],
+                    [-10., -20.],
+                    [10., 20.],
+                    [20., 0.],
+                    [30., 10.],
+                    [40., 0.],
+                ],
+            ),
+            ("sketch.construction_line", &[[0., 0.], [20., 10.]]),
+        ];
+        for (command, points) in shapes {
+            part.run(command);
+            let (last, first) = points.split_last().unwrap();
+            for point in first {
+                part.click(*point);
+            }
+            let at = part.on_screen(*last);
+            part.cx.simulate_mouse_move(at, None, Modifiers::default());
+            let shown = part.canvas.read_with(part.cx, |canvas, _| {
+                canvas.tools.drawing.as_ref().unwrap().outline()
+            });
+            part.click(*last);
+            part.cx.dispatch_action(menu::Confirm);
+            part.wait_until(command, |canvas, _| !drawn(canvas).is_empty());
+            part.canvas.read_with(part.cx, |canvas, _| {
+                // A rounded rectangle also has a diagonal that only helps.
+                let is_line = command == "sketch.construction_line";
+                let curves = drawn(canvas).into_iter();
+                let curves: Vec<_> = curves
+                    .filter(|curve| curve.is_construction == is_line)
+                    .map(|curve| curve.points.clone())
+                    .collect();
+                assert!(!curves.is_empty(), "{command} drew nothing");
+                let beyond = farthest(&curves.concat(), std::slice::from_ref(&shown));
+                assert!(beyond < 0.1, "{command} is {beyond} mm off what was shown");
+                let missing = farthest(&shown, &curves);
+                assert!(
+                    missing < 0.1,
+                    "{command} lacks what was shown, by {missing} mm"
+                );
+            });
+            part.act(menu::Cancel);
+            part.act(Undo);
+            part.wait_until("the sketch is empty again", |canvas, _| {
+                drawn(canvas).is_empty()
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_tools_that_pick_curves_and_places(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.act(Sketch);
+        part.wait_until("a sketch is open", |canvas, _| {
+            canvas.active_plane().is_some()
+        });
+        let line = |from: [i32; 2], to: [i32; 2]| json!({ "command": "sketch.line", "params": { "points": [from, to] } });
+        let circle = |at: [i32; 2]| {
+            json!({
+                "command": "sketch.circle.center",
+                "params": { "center": at, "radius": 10 }
+            })
+        };
+        let commands = [
+            line([0, 0], [40, 0]),
+            line([0, 0], [0, 40]),
+            line([40, 0], [0, 40]),
+            circle([-30, 0]),
+            circle([-30, -30]),
+        ];
+        part.change("batch", json!({ "commands": commands }));
+        let first = part
+            .canvas
+            .read_with(part.cx, |canvas, _| drawn(canvas).len());
+        assert_eq!(first, 5);
+
+        // The command, the clicks, whether it waits for Enter, and how many
+        // curves come.
+        let tools: [(&'static str, &[[f32; 2]], bool, usize); 12] = [
+            ("sketch.arc.tangent", &[[40., 0.], [50., 10.]], false, 1),
+            (
+                "sketch.circle.two_tangent",
+                &[[30., 0.], [0., 30.], [6., 6.]],
+                true,
+                1,
+            ),
+            (
+                "sketch.circle.three_tangent",
+                &[[30., 0.], [0., 30.], [20., 20.], [10., 10.]],
+                false,
+                1,
+            ),
+            (
+                "sketch.construction_line.parallel",
+                &[[30., 0.], [10., 20.]],
+                false,
+                1,
+            ),
+            (
+                "sketch.construction_line.perpendicular",
+                &[[30., 0.], [10., 20.]],
+                false,
+                1,
+            ),
+            ("sketch.construction_line.angle", &[[10., 20.]], true, 1),
+            (
+                "sketch.construction_line.tangent_external",
+                &[[-30., 10.], [-10., 20.]],
+                false,
+                1,
+            ),
+            (
+                "sketch.construction_line.tangent_at",
+                &[[-30., 10.]],
+                false,
+                1,
+            ),
+            (
+                "sketch.construction_line.tangent_two",
+                &[[-40., 0.], [-40., -30.], [-50., -10.]],
+                false,
+                1,
+            ),
+            (
+                "sketch.construction_line.bisector",
+                &[[30., 0.], [0., 30.], [10., 10.]],
+                false,
+                1,
+            ),
+            ("sketch.crosshairs", &[], false, 2),
+            ("sketch.equation_curve", &[], true, 1),
+        ];
+        for (command, clicks, waits, added) in tools {
+            part.run(command);
+            if !clicks.is_empty() {
+                part.wait_for_form();
+            }
+            for click in clicks {
+                part.click(*click);
+            }
+            if waits {
+                part.wait_for_preview();
+                part.confirm();
+            }
+            part.wait_until(command, |canvas, _| drawn(canvas).len() == first + added);
+            part.act(menu::Cancel);
+            part.act(menu::Cancel);
+            part.act(Undo);
+            part.wait_until("the curves are as before", |canvas, _| {
+                drawn(canvas).len() == first
+            });
+        }
+
+        // Tools with sizes at a corner, and one with a file.
+        for command in [
+            "sketch.chamfer.two_distance",
+            "sketch.chamfer.distance_angle",
+            "sketch.insert_airfoil",
+        ] {
+            part.run(command);
+            part.wait_for_form();
+            if command == "sketch.insert_airfoil" {
+                let file = part.file.with_file_name("foil.dat");
+                std::fs::write(&file, "Foil\n1 0\n0.5 0.06\n0 0\n0.5 -0.06\n1 0\n").unwrap();
+                let form = part
+                    .canvas
+                    .read_with(part.cx, |canvas, _| canvas.form().unwrap().clone());
+                form.update(part.cx, |form, cx| {
+                    form.choose("path", file.to_string_lossy().into_owned());
+                    cx.notify();
+                });
+            } else {
+                part.click([40., 0.]);
+            }
+            part.wait_for_preview();
+            part.confirm();
+            part.wait_until(command, |canvas, _| drawn(canvas).len() == first + 1);
+            part.act(Undo);
+            part.wait_until("the curves are as before", |canvas, _| {
+                drawn(canvas).len() == first
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_the_view_cube_turns_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let back = |part: &mut TestPart| {
+            part.canvas
+                .read_with(part.cx, |canvas, _| canvas.camera.unwrap().back())
+        };
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.camera.as_mut().unwrap().look_from([1., -1., 1.]);
+            cx.notify();
+        });
+        part.cx.run_until_parked();
+        let middle = part.cx.debug_bounds("view-cube").unwrap().center();
+        // The upper side is above the corner in the middle.
+        part.cx
+            .simulate_click(middle - point(px(0.), px(20.)), Modifiers::default());
+        assert_eq!(back(&mut part), [0., 0., 1.]);
+
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        part.cx.simulate_mouse_down(middle, left, none);
+        // It goes on after the mouse has left the cube.
+        let away = middle - point(px(120.), px(60.));
+        part.cx.simulate_mouse_move(away, left, none);
+        part.cx.simulate_mouse_up(away, left, none);
+        let turned = back(&mut part);
+        assert!(turned[2] < 0.95, "{turned:?}");
+        part.cx.simulate_mouse_move(middle, None, none);
+        assert_eq!(back(&mut part), turned);
+        part.canvas
+            .read_with(part.cx, |canvas, _| assert!(canvas.gesture.is_none()));
     }
 
     #[gpui::test]

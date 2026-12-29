@@ -28,6 +28,7 @@ pub enum Pickable {
     SketchPoint,
     Region,
     Plane,
+    Spot,
 }
 
 impl Input {
@@ -35,18 +36,22 @@ impl Input {
     pub fn accepts(&self) -> &'static [Pickable] {
         use Pickable::*;
         match self {
-            Input::Pick(target) | Input::PickMany(target) => match target {
-                Target::Face => &[Face],
-                Target::Edge => &[Edge],
-                Target::Vertex => &[Corner],
-                Target::Body => &[Body],
-                Target::Geometry => &[Corner, Edge, Face],
-                Target::Place => &[Edge, Face],
-                Target::Curve | Target::CurveAt => &[Curve],
-                Target::SketchPoint => &[SketchPoint],
-                Target::SketchEntity => &[SketchPoint, Curve],
-                Target::Region => &[Region],
-            },
+            Input::Pick(target) | Input::PickMany(target) | Input::PickSome(target, _) => {
+                match target {
+                    Target::Face => &[Face],
+                    Target::Edge => &[Edge],
+                    Target::Vertex => &[Corner],
+                    Target::Body => &[Body],
+                    Target::Geometry => &[Corner, Edge, Face],
+                    Target::Place => &[Edge, Face],
+                    Target::Crossing => &[Edge, Face],
+                    Target::Curve | Target::CurveAt | Target::CurveNear => &[Curve],
+                    Target::Spot => &[Spot],
+                    Target::SketchPoint => &[SketchPoint],
+                    Target::SketchEntity => &[SketchPoint, Curve],
+                    Target::Region => &[Region],
+                }
+            }
             Input::Chain(..) | Input::Sections | Input::Name(Source::Sketches) => &[Curve],
             Input::Plane => &[Plane, Face],
             Input::Axis => &[Curve, Edge, Face],
@@ -58,8 +63,29 @@ impl Input {
     pub fn takes_many(&self) -> bool {
         matches!(
             self,
-            Input::PickMany(_) | Input::Chain(..) | Input::Sections | Input::Names(_)
+            Input::PickMany(_)
+                | Input::PickSome(..)
+                | Input::Chain(..)
+                | Input::Sections
+                | Input::Names(_)
         )
+    }
+
+    /// The parameter that takes the place where a curve was clicked.
+    pub fn place_name(&self) -> Option<&'static str> {
+        match self {
+            Input::Pick(Target::CurveAt) => Some("at"),
+            Input::Pick(Target::CurveNear) => Some("near"),
+            _ => None,
+        }
+    }
+
+    /// How many clicks complete the input, unless a person says when.
+    pub fn wanted(&self) -> Option<usize> {
+        match self {
+            Input::PickSome(_, count) => Some(*count),
+            _ => (!self.takes_many()).then_some(1),
+        }
     }
 }
 
@@ -98,9 +124,17 @@ pub enum PickedItem {
     SketchPoint(SharedString),
     Region(Position),
     Plane(SharedString),
+    Spot(Position),
 }
 
 impl Pick {
+    pub fn spot(plane: Plane, at: Position, size: f64) -> Self {
+        Self {
+            item: PickedItem::Spot(at),
+            outline: cross_at(plane, at, size),
+        }
+    }
+
     pub fn is_same(&self, other: &Self) -> bool {
         match (&self.item, &other.item) {
             (PickedItem::Face { index, .. }, PickedItem::Face { index: other, .. }) => {
@@ -129,6 +163,7 @@ impl Pick {
             PickedItem::SketchPoint(_) => Pickable::SketchPoint,
             PickedItem::Region(_) => Pickable::Region,
             PickedItem::Plane(_) => Pickable::Plane,
+            PickedItem::Spot(_) => Pickable::Spot,
             PickedItem::Place { .. } => return false,
         };
         accepted.contains(&kind)
@@ -155,6 +190,7 @@ impl Pick {
             PickedItem::Place { occurrence, .. } => occurrence.clone(),
             PickedItem::Curve { id, .. } | PickedItem::SketchPoint(id) => id.clone(),
             PickedItem::Region(_) => "Area".into(),
+            PickedItem::Spot([x, y]) => format!("{x}, {y}").into(),
         }
     }
 }
@@ -227,6 +263,8 @@ impl Part {
             Pickable::SketchPoint => self.pick_sketch_point(ray, reach),
             Pickable::Region => self.pick_region(ray, reach),
             Pickable::Plane => self.pick_plane(ray),
+            // The canvas makes it, because its grid depends on the zoom.
+            Pickable::Spot => None,
         })
     }
 

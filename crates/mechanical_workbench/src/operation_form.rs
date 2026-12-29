@@ -168,7 +168,7 @@ impl Row {
                                 .collect::<Vec<_>>()
                         )
                     }
-                    (_, ValueKind::Number | ValueKind::Angle) => number(text),
+                    (_, ValueKind::Number | ValueKind::Angle | ValueKind::Other) => number(text),
                     _ => json!(text),
                 };
                 parameters.insert(name, value);
@@ -215,10 +215,18 @@ impl Row {
             parameters.insert(curves_name.into(), json!(curves));
             return Ok(());
         }
-        if let (Input::Pick(Target::CurveAt), Some(PickedItem::Curve { at, .. })) =
-            (self.input, picks.first().map(|pick| &pick.item))
-        {
-            parameters.insert("at".into(), json!(at));
+        if let Some(wanted) = self.input.wanted() {
+            ensure!(
+                picks.len() == wanted,
+                "Pick {wanted} on the canvas: {}.",
+                self.label
+            );
+        }
+        if let (Some(place), Some(PickedItem::Curve { at, .. })) = (
+            self.input.place_name(),
+            picks.first().map(|pick| &pick.item),
+        ) {
+            parameters.insert(place.into(), json!(at));
         }
         let mut values = Vec::new();
         for pick in picks {
@@ -258,6 +266,7 @@ impl Row {
                     json!(id.as_ref())
                 }
                 (PickedItem::Region(at), _) => json!({ "point": at }),
+                (PickedItem::Spot(at), _) => json!(at),
             });
         }
         let value = if self.input.takes_many() {
@@ -292,8 +301,7 @@ impl OperationForm {
         let is_covered = |name: &str| {
             fields.iter().any(|field| match field.input {
                 Input::Chain(sketch, curves) => name == sketch || name == curves,
-                Input::Pick(Target::CurveAt) => name == "at" || name == field.name,
-                _ => name == field.name,
+                input => name == field.name || input.place_name() == Some(name),
             })
         };
         for parameter in parameters {
@@ -334,7 +342,7 @@ impl OperationForm {
         for row in &mut self.rows {
             let is_pick = matches!(
                 row.input,
-                Input::Pick(_) | Input::PickMany(_) | Input::Plane
+                Input::Pick(_) | Input::PickMany(_) | Input::PickSome(..) | Input::Plane
             );
             if !is_pick || !row.value.is_empty() {
                 continue;
@@ -342,7 +350,8 @@ impl OperationForm {
             let accepted = row.input.accepts();
             let mut taken = Vec::new();
             rest.retain(|pick| {
-                let has_room = row.input.takes_many() || taken.is_empty();
+                let wanted = row.input.wanted();
+                let has_room = wanted.is_none_or(|wanted| taken.len() < wanted);
                 let is_taken = has_room && pick.is_accepted_by(accepted);
                 if is_taken && row.input != Input::Pick(Target::Place) {
                     taken.push(pick.clone());
@@ -358,7 +367,13 @@ impl OperationForm {
     fn next_to_pick(&self, from: usize) -> Option<usize> {
         let mut rows = self.rows.iter().enumerate().skip(from);
         let next = rows.find(|(_, row)| {
-            row.is_required && row.value.is_empty() && !row.input.accepts().is_empty()
+            let is_open = match &row.value {
+                RowValue::Picks(picks) => {
+                    picks.is_empty() || row.input.wanted().is_some_and(|it| picks.len() < it)
+                }
+                value => value.is_empty(),
+            };
+            row.is_required && is_open && !row.input.accepts().is_empty()
         });
         next.map(|(index, _)| index)
     }
@@ -412,7 +427,11 @@ impl OperationForm {
         } else {
             row.value = RowValue::Picks(vec![pick]);
         }
-        if !row.input.takes_many() {
+        let is_complete = match (&row.value, row.input.wanted()) {
+            (RowValue::Picks(picks), Some(wanted)) => picks.len() >= wanted,
+            (_, wanted) => wanted.is_some(),
+        };
+        if is_complete {
             self.picking = self.next_to_pick(index + 1).or(Some(index));
         }
         self.refusal = None;

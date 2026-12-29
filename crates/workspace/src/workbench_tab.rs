@@ -151,6 +151,23 @@ impl WorkbenchKind {
         }
     }
 
+    /// The available environments that can open a file with this project-relative path.
+    pub fn all_for_path(path: &RelPath, cx: &App) -> Vec<Self> {
+        fn collect(groups: &[WorkbenchGroup], kinds: &mut Vec<WorkbenchKind>) {
+            for group in groups {
+                kinds.extend(group.kinds);
+                collect(group.topics, kinds);
+            }
+        }
+        let mut kinds = Vec::new();
+        collect(WORKBENCH_GROUPS, &mut kinds);
+        kinds.retain(|kind| {
+            kind.accepts_path(path)
+                && (*kind == Self::Programming || crate::registered_workbench(*kind, cx).is_some())
+        });
+        kinds
+    }
+
     /// Whether the environment can open a file with this project-relative path.
     pub fn accepts_path(self, path: &RelPath) -> bool {
         self.accepts_extension(path.extension())
@@ -212,7 +229,8 @@ pub(crate) fn render_strip(
     let strip = h_flex()
         .id("workbench-tabs")
         .debug_selector(|| "workbench-tabs".into())
-        .w_full()
+        .flex_initial()
+        .min_w_0()
         .overflow_x_scroll()
         .children(tabs.iter().map(|tab| {
             let selected = tab == pane;
@@ -257,34 +275,28 @@ pub(crate) fn render_strip(
                     }
                 })
         }));
-    let actions = h_flex().flex_none().gap_1().when(can_join, |row| {
+    let join = can_join.then(|| {
         let workspace = weak_workspace.clone();
         let pane = pane.downgrade();
-        row.child(
-            Button::new("join-workbench-groups", "Join All")
-                .tooltip(Tooltip::text("Return to one group without closing tabs"))
-                .on_click(move |_, window, cx| {
-                    if let (Some(workspace), Some(pane)) = (workspace.upgrade(), pane.upgrade()) {
-                        workspace.update(cx, |workspace, cx| {
-                            if workspace.center.contains(&pane)
-                                && workspace.center.panes().len() > 1
-                            {
-                                workspace.activate_workbench_tab(
-                                    &pane,
-                                    pane.entity_id(),
-                                    window,
-                                    cx,
-                                );
-                                workspace.join_all_panes(window, cx);
-                            }
-                        });
-                    }
-                }),
-        )
+        Button::new("join-workbench-groups", "Join All")
+            .tooltip(Tooltip::text("Return to one group without closing tabs"))
+            .on_click(move |_, window, cx| {
+                if let (Some(workspace), Some(pane)) = (workspace.upgrade(), pane.upgrade()) {
+                    workspace.update(cx, |workspace, cx| {
+                        if workspace.center.contains(&pane) && workspace.center.panes().len() > 1 {
+                            workspace.activate_workbench_tab(&pane, pane.entity_id(), window, cx);
+                            workspace.join_all_panes(window, cx);
+                        }
+                    });
+                }
+            })
     });
     let pane = pane.downgrade();
-    TabBar::new("workbench-bar").child(strip).end_child(
-        actions.child(
+    let new_tab = div()
+        .flex_none()
+        .px_1()
+        .debug_selector(|| "new-workbench-tab".into())
+        .child(
             IconButton::new("new-workbench-tab", IconName::Plus)
                 .icon_size(IconSize::Small)
                 .aria_label("New Workbench Tab")
@@ -298,8 +310,10 @@ pub(crate) fn render_strip(
                         });
                     }
                 }),
-        ),
-    )
+        );
+    TabBar::new("workbench-bar")
+        .child(h_flex().w_full().child(strip).child(new_tab))
+        .when_some(join, |bar, join| bar.end_child(join))
 }
 
 fn render_group(

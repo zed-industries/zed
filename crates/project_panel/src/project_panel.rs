@@ -1013,16 +1013,17 @@ impl ProjectPanel {
 
                             if let Some(project_panel) = project_panel.upgrade() {
                                 // Always select and mark the entry, regardless of whether it is opened or not.
-                                project_panel.update(cx, |project_panel, cx| {
+                                project_panel.update(cx, |project_panel, _| {
                                     let entry = SelectedEntry { worktree_id, entry_id };
                                     project_panel.marked_entries.clear();
                                     project_panel.marked_entries.push(entry);
                                     project_panel.selection = Some(entry);
-                                    if !accepts_entry {
-                                        cx.notify();
-                                    }
                                 });
-                                if !focus_opened_item {
+                                if !accepts_entry {
+                                    project_panel.update(cx, |project_panel, cx| {
+                                        project_panel.choose_workbench(entry_id, window, cx);
+                                    });
+                                } else if !focus_opened_item {
                                     let focus_handle = project_panel.read(cx).focus_handle.clone();
                                     window.focus(&focus_handle, cx);
                                 }
@@ -1362,39 +1363,104 @@ impl ProjectPanel {
                 })
             });
 
-            let (position, anchor) = match placement {
-                ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
-                ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
-                    Some(entry_bounds) => {
-                        let (position, anchor) =
-                            Self::context_menu_placement_for_entry(entry_bounds, window, cx);
-
-                        let shifted_position = position
-                            + if anchor.is_bottom() {
-                                -CONTEXT_MENU_KEYBOARD_OFFSET
-                            } else {
-                                CONTEXT_MENU_KEYBOARD_OFFSET
-                            };
-
-                        (shifted_position, Some(anchor))
-                    }
-                    None => (window.mouse_position(), None),
-                },
-            };
-
-            window.focus(&context_menu.focus_handle(cx), cx);
-            let subscription = cx.subscribe(&context_menu, |this, _, _: &DismissEvent, cx| {
-                this.context_menu.take();
-                cx.notify();
-            });
-            self.context_menu = Some(DeployedContextMenu {
-                menu: context_menu,
-                position,
-                anchor,
-                _subscription: subscription,
-            });
+            self.show_context_menu(context_menu, placement, window, cx);
         }
 
+        cx.notify();
+    }
+
+    /// Offers the workbenches that can open a file which the current one cannot.
+    fn choose_workbench(
+        &mut self,
+        entry_id: ProjectEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.project.read(cx);
+        let Some(worktree) = project.worktree_for_entry(entry_id, cx) else {
+            return;
+        };
+        let worktree = worktree.read(cx);
+        let Some(entry) = worktree
+            .entry_for_id(entry_id)
+            .filter(|entry| entry.is_file())
+        else {
+            return;
+        };
+        let path = ProjectPath {
+            worktree_id: worktree.id(),
+            path: entry.path.clone(),
+        };
+        let named = if entry.path.is_empty() {
+            worktree.root_name()
+        } else {
+            &entry.path
+        };
+        let kinds = WorkbenchKind::all_for_path(named, cx);
+        let workspace = self.workspace.clone();
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            kinds
+                .into_iter()
+                .fold(menu.header("Open In"), |menu, kind| {
+                    let (workspace, path) = (workspace.clone(), path.clone());
+                    menu.entry(kind.title(), None, move |window, cx| {
+                        let Some(workspace) = workspace.upgrade() else {
+                            return;
+                        };
+                        workspace.update(cx, |workspace, cx| {
+                            workspace
+                                .open_path_in_workbench(kind, path.clone(), window, cx)
+                                .detach_and_prompt_err(
+                                    "Failed to open file",
+                                    window,
+                                    cx,
+                                    |_, _, _| None,
+                                );
+                        });
+                    })
+                })
+        });
+        self.show_context_menu(menu, ContextMenuPlacement::AtEntry, window, cx);
+    }
+
+    fn show_context_menu(
+        &mut self,
+        context_menu: Entity<ContextMenu>,
+        placement: ContextMenuPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (position, anchor) = match placement {
+            ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
+            ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
+                Some(entry_bounds) => {
+                    let (position, anchor) =
+                        Self::context_menu_placement_for_entry(entry_bounds, window, cx);
+
+                    let shifted_position = position
+                        + if anchor.is_bottom() {
+                            -CONTEXT_MENU_KEYBOARD_OFFSET
+                        } else {
+                            CONTEXT_MENU_KEYBOARD_OFFSET
+                        };
+
+                    (shifted_position, Some(anchor))
+                }
+                None => (window.mouse_position(), None),
+            },
+        };
+
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe(&context_menu, |this, _, _: &DismissEvent, cx| {
+            this.context_menu.take();
+            cx.notify();
+        });
+        self.context_menu = Some(DeployedContextMenu {
+            menu: context_menu,
+            position,
+            anchor,
+            _subscription: subscription,
+        });
         cx.notify();
     }
 
@@ -6187,7 +6253,7 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         const GROUP_NAME: &str = "project_entry";
-        const INCOMPATIBLE_HINT: &str = "This file cannot be opened in the current workbench.";
+        const INCOMPATIBLE_HINT: &str = "Not for this workbench. Click to choose where to open it.";
 
         let kind = details.kind;
         let is_sticky = details.sticky.is_some();
@@ -6370,7 +6436,7 @@ impl ProjectPanel {
                         .tooltip(Tooltip::text(path))
                 },
             )
-            .when(!incompatible, |this| this.cursor_pointer())
+            .cursor_pointer()
             .rounded_none()
             .bg(bg_color)
             .border_1()

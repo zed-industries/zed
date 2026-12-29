@@ -185,6 +185,18 @@ impl Camera {
         }
     }
 
+    /// Turns to look at the same point from another direction, with up on top.
+    pub fn look_from(&mut self, direction: Vector) {
+        let back = normalized(direction);
+        let across = cross([0., 0., 1.], back);
+        self.right = if dot(across, across) < 1e-6 {
+            [1., 0., 0.]
+        } else {
+            normalized(across)
+        };
+        self.up = cross(back, self.right);
+    }
+
     /// Points from the part to the person who looks at it.
     pub fn back(&self) -> Vector {
         cross(self.right, self.up)

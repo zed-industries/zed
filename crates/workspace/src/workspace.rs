@@ -5348,6 +5348,37 @@ impl Workspace {
         self.activate_item(item, true, true, window, cx)
     }
 
+    /// Opens a file in the workbench of the active group, which is added when there is none.
+    pub fn open_path_in_workbench(
+        &mut self,
+        kind: WorkbenchKind,
+        path: impl Into<ProjectPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        let Some(shown) = self.active_workbench_pane().upgrade() else {
+            return Task::ready(Err(anyhow!("The target workbench was closed.")));
+        };
+        if shown.read(cx).workbench_kind() != kind {
+            let open = self
+                .workbench_tabs_for(&shown)
+                .iter()
+                .find(|tab| tab.read(cx).workbench_kind() == kind)
+                .map(Entity::entity_id);
+            if let Some(id) = open {
+                self.activate_workbench_tab(&shown, id, window, cx);
+            } else {
+                if shown.read(cx).workbench_kind() != WorkbenchKind::Picker {
+                    self.open_workbench_tab(&shown, window, cx);
+                }
+                let picker = self.active_workbench_pane().upgrade().unwrap_or(shown);
+                self.choose_workbench(&picker, kind, window, cx);
+            }
+        }
+        let pane = self.active_workbench_pane();
+        self.open_path(path, Some(pane), true, window, cx)
+    }
+
     pub fn choose_workbench(
         &mut self,
         pane: &Entity<Pane>,
@@ -21051,6 +21082,76 @@ mod tests {
                     .read_with(cx, |item, _| item.label.clone()),
                 "registered"
             );
+        }
+
+        #[gpui::test]
+        async fn test_opens_file_in_chosen_workbench(cx: &mut TestAppContext) {
+            init_test(cx);
+            cx.update(|cx| {
+                register_workbench(
+                    WorkbenchKind::ElectricalCad,
+                    Workbench {
+                        open: |_, _, _, cx| Box::new(cx.new(TestItem::new)),
+                        new_document: None,
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    WorkbenchKind::all_for_path(rel_path("one.kicad_pcb"), cx),
+                    [WorkbenchKind::ElectricalCad, WorkbenchKind::Programming]
+                );
+                assert_eq!(
+                    WorkbenchKind::all_for_path(rel_path("one.rs"), cx),
+                    [WorkbenchKind::Programming]
+                );
+            });
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree("/root", json!({"one.kicad_pcb": "", "two.kicad_pcb": ""}))
+                .await;
+            let project = Project::test(fs, ["/root".as_ref()], cx).await;
+            let worktree_id = project.read_with(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            });
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let programming =
+                workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            let mut ecad = None;
+            for name in ["one.kicad_pcb", "two.kicad_pcb"] {
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        workspace.activate_workbench_tab(
+                            &workspace.active_pane().clone(),
+                            programming.entity_id(),
+                            window,
+                            cx,
+                        );
+                        let path = (worktree_id, rel_path(name));
+                        workspace.open_path_in_workbench(
+                            WorkbenchKind::ElectricalCad,
+                            path,
+                            window,
+                            cx,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                workspace.read_with(cx, |workspace, cx| {
+                    assert_eq!(workspace.active_workbench(cx), WorkbenchKind::ElectricalCad);
+                    let pane = workspace.active_pane();
+                    assert_eq!(workspace.workbench_tabs_for(pane).len(), 2);
+                    let ecad = ecad.get_or_insert_with(|| pane.clone());
+                    assert_eq!(ecad, pane, "the open workbench is used again");
+                });
+            }
+            assert_eq!(ecad.unwrap().read_with(cx, |pane, _| pane.items_len()), 2);
+            assert_eq!(programming.read_with(cx, |pane, _| pane.items_len()), 0);
+
+            cx.run_until_parked();
+            let tabs = cx.debug_bounds("workbench-tabs").unwrap();
+            let new_tab = cx.debug_bounds("new-workbench-tab").unwrap();
+            assert_eq!(tabs.right(), new_tab.left());
+            assert!(tabs.size.width > px(0.));
         }
 
         #[gpui::test]

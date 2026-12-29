@@ -867,7 +867,15 @@ impl PartCanvas {
                 let form = form.read(cx);
                 (form.accepts(), form.wants_place())
             };
-            let Some(pick) = part.pick(ray, reach, accepted) else {
+            let pick = if accepted == [Pickable::Spot] {
+                let at = self.sketch_position(position);
+                self.active_plane()
+                    .zip(at)
+                    .map(|(plane, at)| Pick::spot(plane, at, reach.into()))
+            } else {
+                part.pick(ray, reach, accepted)
+            };
+            let Some(pick) = pick else {
                 return;
             };
             if wants_place {
