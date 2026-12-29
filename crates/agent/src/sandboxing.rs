@@ -26,6 +26,7 @@
 //! Other agent operations (e.g. file edits) are gated separately.
 
 use agent_settings::{AgentSettings, SandboxPermissions};
+use agent_skills::{AGENTS_DIR_NAME, SKILLS_DIR_NAME};
 use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
@@ -33,6 +34,12 @@ use project::Project;
 use sandbox::{HostFilesystemLocation, SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use settings::{GrantedWritePath, Settings};
 use std::path::PathBuf;
+
+pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
+    "protected Git metadata and project .zed and .agents/skills folders"
+} else {
+    "protected Git metadata and existing project .zed and .agents/skills folders"
+};
 
 /// The directory subtrees the sandbox always grants write access to for a
 /// project: its worktree roots. This is the single source of truth shared by
@@ -44,6 +51,29 @@ pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathB
         .worktrees(cx)
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         .collect()
+}
+
+/// The paths the sandbox keeps read-only for a project: its Git metadata and
+/// each worktree's local settings folder and project skills folder.
+///
+/// Zed reads these folders outside the sandbox, so they stay read-only like Git
+/// metadata.
+pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
+    let mut protected_paths = sandbox_git_dirs(project, cx);
+
+    for worktree in project.worktrees(cx) {
+        // Listed even when they don't exist yet, like `<worktree>/.git`. The
+        // macOS sandbox then blocks creating them; other platforms drop them.
+        let worktree_abs_path = worktree.read(cx).abs_path();
+        protected_paths.push(worktree_abs_path.join(paths::local_settings_folder_name()));
+        protected_paths.push(
+            worktree_abs_path
+                .join(AGENTS_DIR_NAME)
+                .join(SKILLS_DIR_NAME),
+        );
+    }
+
+    protected_paths
 }
 
 /// The candidate `.git` paths the sandbox protects for a project. Locating these
@@ -695,7 +725,10 @@ pub(crate) fn insert_host_pattern(set: &mut Vec<HostPattern>, pattern: HostPatte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_skills::project_skills_relative_path;
+    use serde_json::json;
     use std::path::Path;
+    use util::path;
 
     fn hosts(list: &[&str]) -> NetworkRequest {
         NetworkRequest::Hosts(
@@ -1303,5 +1336,46 @@ mod tests {
             &request(NetworkRequest::None, false, &["/tmp/build/cache"]),
         );
         assert_eq!(effective.write_paths, granted(&["/tmp/build"]));
+    }
+
+    #[gpui::test]
+    async fn protected_paths_include_each_worktree_settings_and_skills(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/with_settings"),
+            json!({ ".zed": { "settings.json": "{}" } }),
+        )
+        .await;
+        fs.insert_tree(path!("/without_settings"), json!({ "main.rs": "" }))
+            .await;
+        let project = Project::test(
+            fs,
+            [
+                path!("/with_settings").as_ref(),
+                path!("/without_settings").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+
+        let protected_paths =
+            project.read_with(cx, |project, cx| sandbox_protected_paths(project, cx));
+
+        for worktree_root in [path!("/with_settings"), path!("/without_settings")] {
+            for protected_folder in [".zed", ".git", project_skills_relative_path()] {
+                let protected_path = Path::new(worktree_root).join(protected_folder);
+                assert!(
+                    protected_paths.contains(&protected_path),
+                    "{protected_path:?} should be protected, got {protected_paths:?}"
+                );
+            }
+        }
     }
 }

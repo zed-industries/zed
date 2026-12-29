@@ -10,8 +10,8 @@ use file_content::{
     ByteContent, DecodingReader, decode_byte_header, detect_encoding, encode_text, read_byte_header,
 };
 use fs::{
-    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, Watcher, copy_recursive,
-    read_dir_items,
+    Fs, MTime, PathEvent, PathEventKind, RemoveOptions, TrashId, TrashRestoreError, Watcher,
+    copy_recursive, read_dir_items,
 };
 use futures::{
     FutureExt as _, Stream, StreamExt,
@@ -19,6 +19,7 @@ use futures::{
         mpsc::{self, UnboundedSender},
         oneshot,
     },
+    future::join_all,
     select_biased, stream,
     task::Poll,
 };
@@ -37,7 +38,7 @@ use gpui::{
 pub use ignore::{IgnoreKind, IgnoreStack};
 use language::DiskState;
 
-use async_channel::{self, Sender};
+use async_channel::{self, Sender, TrySendError};
 use parking_lot::Mutex;
 use paths::{local_settings_folder_name, local_vscode_folder_name};
 use postage::{
@@ -1378,7 +1379,7 @@ impl LocalWorktree {
         let scanning_enabled = self.scanning_enabled;
         let force_defer_watch = self.force_defer_watch;
         let track_git_repositories = self.visible;
-        let settings = self.settings.clone();
+        let settings = Arc::new(self.settings.clone());
         let (scan_states_tx, mut scan_states_rx) = mpsc::unbounded();
         let background_scanner = cx.background_spawn({
             let abs_path = snapshot.abs_path.as_path().to_path_buf();
@@ -1403,7 +1404,7 @@ impl LocalWorktree {
                     scan_requests_rx,
                     path_prefixes_to_scan_rx,
                     next_entry_id,
-                    state: async_lock::Mutex::new(BackgroundScannerState {
+                    state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
                         prev_snapshot: snapshot.snapshot.clone(),
                         snapshot,
                         symlink_paths_by_target: Default::default(),
@@ -1414,7 +1415,7 @@ impl LocalWorktree {
                         paths_to_scan: Default::default(),
                         removed_entries: RemovedEntries::default(),
                         changed_paths: Default::default(),
-                    }),
+                    })),
                     phase: BackgroundScannerPhase::InitialScan,
                     share_private_files,
                     settings,
@@ -2016,15 +2017,23 @@ impl LocalWorktree {
         cx: &mut Context<'_, Worktree>,
     ) -> Task<Result<Entry>> {
         let fs = self.fs.clone();
-        let worktree_abs_path = self.abs_path().clone();
-        let path_style = self.path_style();
+        let Some(original_path) = fs.original_path_for_trash_id(trash_id) else {
+            return Task::ready(Err(TrashRestoreError::AlreadyRestored.into()));
+        };
+
+        // Ensure that the original path for the trashed item does belong to
+        // this worktree before attempting to actually restore it.
+        let path = match original_path
+            .strip_prefix(self.abs_path())
+            .context("trashed entry is outside of the worktree")
+            .and_then(|path| RelPath::new(path, self.path_style()))
+        {
+            Ok(path) => path.into_arc(),
+            Err(error) => return Task::ready(Err(error)),
+        };
 
         cx.spawn(async move |this, cx| {
-            let path_buf = fs.restore(trash_id).await?;
-            let path = path_buf
-                .strip_prefix(worktree_abs_path)
-                .context("Could not strip prefix")?;
-            let path = Arc::from(RelPath::new(&path, path_style)?.as_ref());
+            fs.restore(trash_id).await?;
 
             let entry = this
                 .update(cx, |this, cx| {
@@ -2883,6 +2892,21 @@ impl Snapshot {
         self.traverse_from_offset(true, false, include_ignored, start)
     }
 
+    /// Like `files`, but skips symlinks and their descendants below the worktree root.
+    pub fn files_without_symlinks(&self, include_ignored: bool) -> impl Iterator<Item = &Entry> {
+        // Visit ignored directories too: an explicitly included file could be under a symlink.
+        let mut entries = self.entries(true, 0);
+        std::iter::from_fn(move || {
+            while entries.entry().is_some_and(Entry::should_skip_as_symlink) {
+                entries.advance_to_sibling();
+            }
+            entries.next()
+        })
+        .filter(move |entry| {
+            entry.is_file() && (include_ignored || !entry.is_ignored || entry.is_always_included)
+        })
+    }
+
     pub fn directories(&self, include_ignored: bool, start: usize) -> Traversal<'_> {
         self.traverse_from_offset(false, true, include_ignored, start)
     }
@@ -2954,6 +2978,14 @@ impl Snapshot {
     pub fn entry_for_path(&self, path: &RelPath) -> Option<&Entry> {
         let entry = self.traverse_from_path(true, true, true, path).entry();
         entry.filter(|&entry| entry.path.as_ref() == path)
+    }
+
+    /// Checks scanned entries along `path` for symlinks, excluding the worktree
+    /// root because the user may have opened the worktree through a symlink.
+    pub fn path_has_symlink(&self, path: &RelPath) -> bool {
+        path.ancestors()
+            .filter_map(|path| self.entry_for_path(path))
+            .any(Entry::should_skip_as_symlink)
     }
 
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
@@ -3337,16 +3369,19 @@ impl BackgroundScannerState {
 
         if !ancestor_inodes.contains(&entry.inode) {
             ancestor_inodes.insert(entry.inode);
-            scan_job_tx
-                .try_send(ScanJob {
-                    abs_path,
-                    path,
-                    ignore_stack,
-                    scan_queue: scan_job_tx.clone(),
-                    ancestor_inodes,
-                    is_external: entry.is_external,
-                })
-                .unwrap();
+            let job = ScanJob {
+                abs_path,
+                path,
+                ignore_stack,
+                scan_queue: scan_job_tx.clone(),
+                ancestor_inodes,
+                is_external: entry.is_external,
+            };
+            // Cancelling a scan can drop the receiver while an ignore worker is still running.
+            match scan_job_tx.try_send(job) {
+                Ok(()) | Err(TrySendError::Closed(_)) => {}
+                Err(TrySendError::Full(_)) => unreachable!("scan queue is unbounded"),
+            }
         }
     }
 
@@ -4313,6 +4348,10 @@ impl Entry {
         }
     }
 
+    fn should_skip_as_symlink(&self) -> bool {
+        !self.path.is_empty() && (self.is_external || self.canonical_path.is_some())
+    }
+
     pub fn is_created(&self) -> bool {
         self.mtime.is_some()
     }
@@ -4491,8 +4530,9 @@ impl<'a> sum_tree::Dimension<'a, EntrySummary> for PathKey {
     }
 }
 
+#[derive(Clone)]
 struct BackgroundScanner {
-    state: async_lock::Mutex<BackgroundScannerState>,
+    state: Arc<async_lock::Mutex<BackgroundScannerState>>,
     fs: Arc<dyn Fs>,
     fs_case_sensitive: bool,
     status_updates_tx: UnboundedSender<ScanState>,
@@ -4502,7 +4542,7 @@ struct BackgroundScanner {
     next_entry_id: Arc<AtomicUsize>,
     phase: BackgroundScannerPhase,
     watcher: Arc<dyn Watcher>,
-    settings: WorktreeSettings,
+    settings: Arc<WorktreeSettings>,
     share_private_files: bool,
     track_git_repositories: bool,
     /// Whether this is a single-file worktree (root is a file, not a directory).
@@ -5439,62 +5479,62 @@ impl BackgroundScanner {
             return;
         }
 
-        let progress_update_count = AtomicUsize::new(0);
-        self.executor
-            .scoped_priority(Priority::Low, |scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        let mut last_progress_update_count = 0;
-                        let progress_update_timer = self.progress_timer(enable_progress_updates).fuse();
-                        futures::pin_mut!(progress_update_timer);
+        let progress_update_count = Arc::new(AtomicUsize::new(0));
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let scan_jobs_rx = scan_jobs_rx.clone();
+            let progress_update_count = progress_update_count.clone();
+            self.executor.spawn_with_priority(Priority::Low, async move {
+                let mut last_progress_update_count = 0;
+                let progress_update_timer = scanner.progress_timer(enable_progress_updates).fuse();
+                futures::pin_mut!(progress_update_timer);
 
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the scan queue, so that user operations are prioritized.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Send periodic progress updates to the worktree. Use an atomic counter
-                                // to ensure that only one of the workers sends a progress update after
-                                // the update interval elapses.
-                                _ = progress_update_timer => {
-                                    match progress_update_count.compare_exchange(
-                                        last_progress_update_count,
-                                        last_progress_update_count + 1,
-                                        SeqCst,
-                                        SeqCst
-                                    ) {
-                                        Ok(_) => {
-                                            last_progress_update_count += 1;
-                                            self.send_status_update(true, SmallVec::new(), &[])
-                                                .await;
-                                        }
-                                        Err(count) => {
-                                            last_progress_update_count = count;
-                                        }
-                                    }
-                                    progress_update_timer.set(self.progress_timer(enable_progress_updates).fuse());
-                                }
-
-                                // Recursively load directories from the file system.
-                                job = scan_jobs_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    if let Err(err) = self.scan_dir(&job).await
-                                        && job.path.is_empty() {
-                                            log::error!("error scanning directory {:?}: {}", job.abs_path, err);
-                                        }
-                                }
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the scan queue, so that user operations are prioritized.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Send periodic progress updates to the worktree. Use an atomic counter
+                        // to ensure that only one of the workers sends a progress update after
+                        // the update interval elapses.
+                        _ = progress_update_timer => {
+                            match progress_update_count.compare_exchange(
+                                last_progress_update_count,
+                                last_progress_update_count + 1,
+                                SeqCst,
+                                SeqCst
+                            ) {
+                                Ok(_) => {
+                                    last_progress_update_count += 1;
+                                    scanner.send_status_update(true, SmallVec::new(), &[]).await;
+                                }
+                                Err(count) => {
+                                    last_progress_update_count = count;
+                                }
+                            }
+                            progress_update_timer.set(scanner.progress_timer(enable_progress_updates).fuse());
+                        }
+
+                        // Recursively load directories from the file system.
+                        job = scan_jobs_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            if let Err(err) = scanner.scan_dir(&job).await
+                                && job.path.is_empty()
+                            {
+                                log::error!("error scanning directory {:?}: {}", job.abs_path, err);
+                            }
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn send_status_update(
@@ -5846,7 +5886,7 @@ impl BackgroundScanner {
         scan_queue_tx: Option<Sender<ScanJob>>,
     ) {
         // grab metadata for all requested paths
-        let metadata = futures::future::join_all(
+        let metadata = join_all(
             abs_paths
                 .iter()
                 .map(|abs_path| async move {
@@ -6047,32 +6087,33 @@ impl BackgroundScanner {
         }
         drop(ignore_queue_tx);
 
-        self.executor
-            .scoped(|scope| {
-                for _ in 0..self.executor.num_cpus() {
-                    scope.spawn(async {
-                        loop {
-                            select_biased! {
-                                // Process any path refresh requests before moving on to process
-                                // the queue of ignore statuses.
-                                request = self.next_scan_request().fuse() => {
-                                    let Ok(request) = request else { break };
-                                    if !self.process_scan_request(request, true).await {
-                                        return;
-                                    }
-                                }
-
-                                // Recursively process directories whose ignores have changed.
-                                job = ignore_queue_rx.recv().fuse() => {
-                                    let Ok(job) = job else { break };
-                                    self.update_ignore_status(job, &prev_snapshot).await;
-                                }
+        let prev_snapshot = Arc::new(prev_snapshot);
+        let workers = (0..self.executor.num_cpus()).map(|_| {
+            let scanner = self.clone();
+            let ignore_queue_rx = ignore_queue_rx.clone();
+            let prev_snapshot = prev_snapshot.clone();
+            self.executor.spawn(async move {
+                loop {
+                    select_biased! {
+                        // Process any path refresh requests before moving on to process
+                        // the queue of ignore statuses.
+                        request = scanner.next_scan_request().fuse() => {
+                            let Ok(request) = request else { break };
+                            if !scanner.process_scan_request(request, true).await {
+                                return;
                             }
                         }
-                    });
+
+                        // Recursively process directories whose ignores have changed.
+                        job = ignore_queue_rx.recv().fuse() => {
+                            let Ok(job) = job else { break };
+                            scanner.update_ignore_status(job, &prev_snapshot).await;
+                        }
+                    }
                 }
             })
-            .await;
+        });
+        join_all(workers).await;
     }
 
     async fn ignores_needing_update(&self) -> Vec<Arc<Path>> {
@@ -7926,10 +7967,10 @@ fn push_normalized(rope: &mut Rope, text: &str, scratch: &mut String) {
 mod tests {
     use super::{
         BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
-        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
-        Worktree, alternate_source_common_dir, discover_delta_source_common_dir,
-        discover_root_repo_common_dir, is_dot_git, source_common_dir_after_failed_discovery,
-        stream_utf8_into_rope, watch_delta_source_inputs,
+        NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, ScanState,
+        UpdateIgnoreStatusJob, Worktree, alternate_source_common_dir,
+        discover_delta_source_common_dir, discover_root_repo_common_dir, is_dot_git,
+        source_common_dir_after_failed_discovery, stream_utf8_into_rope, watch_delta_source_inputs,
     };
     use collections::{HashMap, HashSet};
     use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
@@ -8009,6 +8050,93 @@ mod tests {
         }
     }
 
+    async fn scanner_for_ignore_update(
+        fs: Arc<FakeFs>,
+        cx: &mut TestAppContext,
+    ) -> (BackgroundScanner, mpsc::UnboundedReceiver<ScanState>) {
+        let tree = Worktree::local(
+            Path::new(path!("/root")),
+            true,
+            fs.clone(),
+            Arc::default(),
+            true,
+            WorktreeId::from_proto(0),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let (status_updates_tx, status_updates_rx) = mpsc::unbounded();
+        let scanner = tree.update(cx, |tree, cx| {
+            let tree = tree.as_local_mut().unwrap();
+            tree._background_scanner_tasks.clear();
+            BackgroundScanner {
+                state: Arc::new(async_lock::Mutex::new(BackgroundScannerState {
+                    snapshot: tree.snapshot.clone(),
+                    prev_snapshot: tree.snapshot.snapshot.clone(),
+                    symlink_paths_by_target: HashMap::default(),
+                    scanned_dirs: HashSet::default(),
+                    watched_dir_abs_paths_by_entry_id: HashMap::default(),
+                    path_prefixes_to_scan: HashSet::default(),
+                    paths_to_scan: HashSet::default(),
+                    removed_entries: RemovedEntries::default(),
+                    changed_paths: Vec::new(),
+                    scanning_enabled: true,
+                })),
+                fs,
+                fs_case_sensitive: tree.fs_case_sensitive,
+                status_updates_tx,
+                executor: cx.background_executor().clone(),
+                scan_requests_rx: async_channel::unbounded().1,
+                path_prefixes_to_scan_rx: async_channel::unbounded().1,
+                next_entry_id: tree.next_entry_id.clone(),
+                phase: BackgroundScannerPhase::Events,
+                watcher: Arc::new(NullWatcher),
+                settings: Arc::new(tree.settings.clone()),
+                share_private_files: tree.share_private_files,
+                track_git_repositories: true,
+                is_single_file: false,
+                defer_watch: false,
+            }
+        });
+        (scanner, status_updates_rx)
+    }
+
+    #[gpui::test]
+    async fn test_ignore_worker_after_scan_queue_closed(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({ ".gitignore": "directory/\n", "directory": { "file": "" } }),
+        )
+        .await;
+        let (scanner, _updates) = scanner_for_ignore_update(fs, cx).await;
+        let mut snapshot = scanner.state.lock().await.snapshot.clone();
+        let directory = snapshot.entry_for_path(rel_path("directory")).unwrap();
+        assert!(directory.is_ignored && directory.kind.is_unloaded());
+        snapshot.ignores_by_parent_abs_path.clear();
+
+        let (scan_queue, scans) = async_channel::unbounded();
+        drop(scans);
+        let (ignore_queue, _ignores) = async_channel::unbounded();
+        scanner
+            .update_ignore_status(
+                UpdateIgnoreStatusJob {
+                    abs_path: Arc::from(Path::new(path!("/root"))),
+                    ignore_stack: IgnoreStack::none(),
+                    ignore_queue,
+                    scan_queue,
+                },
+                &snapshot,
+            )
+            .await;
+    }
+
     #[gpui::test]
     async fn test_ignore_update_preserves_refreshed_entries(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -8031,52 +8159,7 @@ mod tests {
                 }),
             )
             .await;
-            let tree = Worktree::local(
-                Path::new(path!("/root")),
-                true,
-                fs.clone(),
-                Arc::default(),
-                true,
-                WorktreeId::from_proto(0),
-                &mut cx.to_async(),
-            )
-            .await
-            .unwrap();
-            tree.read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
-                .await;
-            let (status_updates_tx, _status_updates_rx) = mpsc::unbounded();
-            let scanner = tree.update(cx, |tree, cx| {
-                let tree = tree.as_local_mut().unwrap();
-                tree._background_scanner_tasks.clear();
-                BackgroundScanner {
-                    state: async_lock::Mutex::new(BackgroundScannerState {
-                        snapshot: tree.snapshot.clone(),
-                        prev_snapshot: tree.snapshot.snapshot.clone(),
-                        symlink_paths_by_target: HashMap::default(),
-                        scanned_dirs: HashSet::default(),
-                        watched_dir_abs_paths_by_entry_id: HashMap::default(),
-                        path_prefixes_to_scan: HashSet::default(),
-                        paths_to_scan: HashSet::default(),
-                        removed_entries: RemovedEntries::default(),
-                        changed_paths: Vec::new(),
-                        scanning_enabled: true,
-                    }),
-                    fs: fs.clone(),
-                    fs_case_sensitive: tree.fs_case_sensitive,
-                    status_updates_tx,
-                    executor: cx.background_executor().clone(),
-                    scan_requests_rx: async_channel::unbounded().1,
-                    path_prefixes_to_scan_rx: async_channel::unbounded().1,
-                    next_entry_id: tree.next_entry_id.clone(),
-                    phase: BackgroundScannerPhase::Events,
-                    watcher: Arc::new(NullWatcher),
-                    settings: tree.settings.clone(),
-                    share_private_files: tree.share_private_files,
-                    track_git_repositories: true,
-                    is_single_file: false,
-                    defer_watch: false,
-                }
-            });
+            let (scanner, _status_updates_rx) = scanner_for_ignore_update(fs.clone(), cx).await;
             fs.insert_file(
                 path!("/root/.gitignore"),
                 if initially_ignored {

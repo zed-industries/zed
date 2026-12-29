@@ -21,8 +21,8 @@ pub use native_agent_server::NativeAgentServer;
 use parking_lot::Mutex;
 pub use pattern_extraction::*;
 pub use sandboxing::{
-    ThreadSandbox, sandbox_worktree_writable_paths, settings_sandbox_policy,
-    settings_thread_sandbox,
+    SANDBOX_WRITE_EXCEPTIONS, ThreadSandbox, sandbox_worktree_writable_paths,
+    settings_sandbox_policy, settings_thread_sandbox,
 };
 pub use shell_command_parser::extract_commands;
 pub use templates::*;

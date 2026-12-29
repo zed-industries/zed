@@ -11,7 +11,7 @@
 //! Unless `trust_all_worktrees` auto trust is enabled, does not trust anything that was not persisted before.
 //! When dealing with "restricted" and other related concepts in the API, it means all explicitly restricted, after any of the [`TrustedWorktreesStore::can_trust`] and [`TrustedWorktreesStore::can_trust_global`] calls.
 //!
-//! Zed does not consider invisible, `worktree.is_visible() == false` worktrees in Zed, as those are programmatically created inside Zed for internal needs, e.g. a tmp dir for `keymap_editor.rs` needs.
+//! Standard trust checks skip invisible worktrees, which can be created for internal needs. Callers that act on user-opened files can require trust even for invisible worktrees.
 //!
 //!
 //! Path rust hierarchy.
@@ -563,6 +563,26 @@ impl TrustedWorktreesStore {
         worktree_id: WorktreeId,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.check_trust(worktree_store, worktree_id, false, cx)
+    }
+
+    /// Checks trust and records restrictions even for invisible worktrees.
+    pub fn require_trust(
+        &mut self,
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.check_trust(worktree_store, worktree_id, true, cx)
+    }
+
+    fn check_trust(
+        &mut self,
+        worktree_store: &Entity<WorktreeStore>,
+        worktree_id: WorktreeId,
+        include_invisible: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if ProjectSettings::get_global(cx).session.trust_all_worktrees {
             return true;
         }
@@ -574,7 +594,7 @@ impl TrustedWorktreesStore {
         let worktree_path = worktree.read(cx).abs_path();
         let path_style = worktree.read(cx).path_style();
         // Zed opened an "internal" directory: e.g. a tmp dir for `keymap_editor.rs` needs.
-        if !worktree.read(cx).is_visible() {
+        if !include_invisible && !worktree.read(cx).is_visible() {
             log::debug!("Skipping worktree trust checks for not visible {worktree_path:?}");
             return true;
         }

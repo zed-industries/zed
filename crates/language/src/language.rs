@@ -1227,15 +1227,14 @@ impl Language {
             let grammar =
                 Arc::try_unwrap(grammar).map_err(|_| anyhow::anyhow!("cannot mutate grammar"))?;
             let language = grammar.parseable_language()?;
-            let mut pending = queries.pending();
-            executor
-                .scoped(|scope| {
-                    for query in &mut pending {
-                        let language = &language;
-                        scope.spawn(async move { query.compile(language) });
-                    }
+            let tasks = queries.into_pending().into_iter().map(|mut query| {
+                let language = language.clone();
+                executor.spawn(async move {
+                    query.compile(&language);
+                    query
                 })
-                .await;
+            });
+            let pending = futures::future::join_all(tasks).await;
             let grammar = grammar.with_pending_queries(pending, &mut self.config)?;
             self.grammar = Some(Arc::new(grammar));
         }

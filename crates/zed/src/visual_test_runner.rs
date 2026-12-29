@@ -93,6 +93,9 @@ fn main() {
 
 // All macOS-specific imports grouped together
 #[cfg(target_os = "macos")]
+mod screenshot;
+
+#[cfg(target_os = "macos")]
 use {
     acp_thread::{AgentConnection, StubAgentConnection},
     agent_client_protocol::v2::schema as acp_v2,
@@ -706,7 +709,7 @@ fn run_visual_test(
     cx.run_until_parked();
 
     // Capture the screenshot using direct texture capture
-    let screenshot = cx.capture_screenshot(window)?;
+    let screenshot = screenshot::capture(window, cx)?;
 
     // Get paths
     let baseline_path = get_baseline_path(test_name);
@@ -2504,7 +2507,7 @@ fn run_tool_permissions_visual_tests(
     let tool_config_output_path =
         PathBuf::from(&output_dir).join("tool_permissions_test_rules.png");
 
-    if let Ok(screenshot) = cx.capture_screenshot(settings_window) {
+    if let Ok(screenshot) = screenshot::capture(settings_window, cx) {
         screenshot.save(&tool_config_output_path).log_err();
         println!(
             "Screenshot (test rules) saved to: {}",

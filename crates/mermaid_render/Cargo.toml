@@ -29,9 +29,9 @@ tracing.workspace = true
 ztracing.workspace = true
 
 [dev-dependencies]
-assets.workspace = true
+gpui_platform = { workspace = true, features = ["text-system"] }
 mermaid_render = { workspace = true, features = ["test-support"] }
-usvg.workspace = true
+usvg = { workspace = true, features = ["text", "fontdb"] }
 
 [package.metadata.cargo-shear]
 ignored = ["tracing"]

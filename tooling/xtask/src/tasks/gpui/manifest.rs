@@ -6,9 +6,41 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use guppy::{PackageId, graph::PackageGraph};
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike, value};
 
 use super::release::{DependencyEdit, Release};
+
+pub(super) fn release_members(graph: &PackageGraph) -> Result<Vec<&PackageId>> {
+    let workspace = graph.workspace();
+    // Cargo metadata can't distinguish an explicit opt-out from inheriting
+    // the workspace's `publish = false`. Preparation only flips the latter.
+    let root = workspace.root().join("Cargo.toml");
+    let enable_inherited = workspace.iter().any(|package| package.publish().is_never())
+        && workspace_publish(&fs::read_to_string(root)?.parse()?) == Some(false);
+    let mut members = Vec::new();
+    for package in workspace.iter() {
+        if !package.publish().is_never() {
+            members.push(package.id());
+        } else if enable_inherited {
+            let manifest = cargo_toml::Manifest::from_slice(&fs::read(package.manifest_path())?)?;
+            if manifest
+                .package
+                .is_some_and(|package| !package.publish.is_set())
+            {
+                members.push(package.id());
+            }
+        }
+    }
+    Ok(members)
+}
+
+fn workspace_publish(root: &DocumentMut) -> Option<bool> {
+    root.get("workspace")?
+        .get("package")?
+        .get("publish")?
+        .as_bool()
+}
 
 pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<()> {
     let release: Release = serde_json::from_slice(&fs::read(plan)?)?;
@@ -104,18 +136,16 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
                     } else if dependency_name(specification, alias) == edit.original_name {
                         rewrite_dependency(specification, edit, &version, development)?;
                     }
-                } else if development
-                    && specification.get("path").is_some()
-                    && let Some(&name) = same_repo_crates.get(dependency_name(specification, alias))
-                {
-                    // Cargo does not resolve `[dev-dependencies]` of external Git packages when
-                    // building the workspace graph, so rewrite local path dev-dependencies here.
-                    let edit = DependencyEdit {
-                        original_name: String::new(),
-                        name: name.to_owned(),
-                        same_repository: true,
-                    };
-                    rewrite_dependency(specification, &edit, &version, true)?;
+                } else if development && specification.get("path").is_some() {
+                    // Private helpers and Git crates' dev dependencies aren't in the plan.
+                    let name = same_repo_crates.get(dependency_name(specification, alias));
+                    let table = specification
+                        .as_table_like_mut()
+                        .context("invalid dev-dependency")?;
+                    table.remove("version");
+                    if let Some(name) = name {
+                        table.insert("package", value(*name));
+                    }
                 }
             }
             Ok(())
@@ -124,10 +154,13 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
     let (_, root) = documents
         .get_mut(Path::new("Cargo.toml"))
         .context("missing root manifest")?;
-    if group.repository != super::GPUI_REPOSITORY {
+    if group.repository == super::GPUI_REPOSITORY {
+        if workspace_publish(root) == Some(false) {
+            root["workspace"]["package"]["publish"] = value(true);
+        }
+    } else {
         prune_fork_workspace_members(root, &group.crates);
     }
-    let mut development_paths = BTreeMap::new();
     for (alias, edit) in inherited {
         let specification = root
             .get_mut("workspace")
@@ -135,9 +168,6 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
             .and_then(|dependencies| dependencies.get_mut(&alias))
             .with_context(|| format!("missing inherited dependency {alias}"))?;
         rewrite_dependency(specification, edit, &version, false)?;
-        if specification.get("path").is_some() {
-            development_paths.insert(alias, specification.clone());
-        }
     }
     for krate in &group.crates {
         if krate.original_name != krate.name {
@@ -147,17 +177,22 @@ pub(super) fn prepare(plan: &Path, repository: &str, checkout: &Path) -> Result<
 
     // Cargo strips versionless path dev-dependencies from the archive. Leaving a version
     // on a dev-only edge can require a crate that cannot be published until after this one.
+    let shared = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .cloned();
     for manifest in &all_manifests {
         let (_, document) = documents
             .get_mut(manifest)
             .context("missing dependency manifest")?;
         visit_dependencies(document.as_table_mut(), |dependencies, development| {
             if development {
-                for (alias, shared) in &development_paths {
-                    if let Some(specification) = dependencies.get_mut(alias)
-                        && specification.get("workspace").and_then(Item::as_bool) == Some(true)
+                for (alias, specification) in dependencies.iter_mut() {
+                    if specification.get("workspace").and_then(Item::as_bool) == Some(true)
+                        && let Some(path) = shared.as_ref().and_then(|deps| deps.get(alias.get()))
+                        && path.get("path").is_some()
                     {
-                        expand_development_path(manifest, specification, shared)?;
+                        expand_development_path(manifest, specification, path)?;
                     }
                 }
             }

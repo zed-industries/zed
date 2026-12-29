@@ -1,5 +1,5 @@
 use gh_workflow::*;
-use indoc::indoc;
+use indoc::{formatdoc, indoc};
 use serde_json::json;
 
 use super::{
@@ -16,6 +16,7 @@ const REVISION: &str = "${{ matrix.release.revision }}";
 const REPOSITORY_NAME: &str = "${{ matrix.release.repo }}";
 const CHECKOUT: &str = "source";
 const TAG: &str = "${{ matrix.release.tag }}";
+const BRANCH: &str = "${{ matrix.release.branch }}";
 
 pub fn publish_gpui() -> Workflow {
     let bump = WorkflowInput::string("bump", Some("minor".to_owned()))
@@ -118,15 +119,24 @@ fn release_matrix(plan: &NamedJob, output: &str) -> Strategy {
     }))
 }
 
+// Check every repository before publishing starts, then recheck before reusing a tag.
+const CHECK_RELEASE_TAG: &str = indoc! {r#"
+    existing_tag=$(git ls-remote --refs origin "refs/tags/$TAG" | cut -f1)
+    if [[ -n "$existing_tag" ]]; then
+        git fetch --depth 2 origin "$existing_tag"
+        if [[ $(git rev-parse FETCH_HEAD^) != "$REVISION" ]]; then
+            echo "Tag $TAG already exists in $REPOSITORY for a different revision" >&2
+            exit 1
+        fi
+    fi
+"#};
+
 fn prepare(plan: &NamedJob, dry_run: &WorkflowInput) -> NamedJob {
     let (authenticate, token) = authenticate_repository(Level::Read);
-    let script = named::bash(indoc! {r#"
-        if git -C source fetch --depth 2 origin "refs/tags/$TAG" 2>/dev/null; then
-            if [[ $(git -C source rev-parse FETCH_HEAD^) != "$REVISION" ]]; then
-                echo "Tag $TAG already exists in $REPOSITORY for a different revision" >&2
-                exit 1
-            fi
-        fi
+    let script = named::bash(formatdoc! {r#"
+        cd source
+        {CHECK_RELEASE_TAG}
+        cd ..
         cargo xtask gpui prepare --plan release.json --repository "$REPOSITORY" --checkout source
         git -C source diff --binary HEAD > release.patch
         test -s release.patch
@@ -189,7 +199,7 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
     let (update_refs, tag_exists) = update_refs();
     let create_commit_and_tag = Expression::new(format!("{} == 'false'", tag_exists.expr()));
     let commit: Step<Use> =
-        BotCommitStep::new(format!("Prepare {TAG} release"), "GPUI", &token).into();
+        BotCommitStep::new(format!("Prepare {TAG} release"), BRANCH, &token).into();
     let commit = commit
         .add_with(("repository", REPOSITORY))
         .add_with((
@@ -236,6 +246,7 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
             .add_step(patch.if_condition(prepare_ref.clone()))
             .add_step(update_refs.if_condition(prepare_ref))
             .add_step(commit.if_condition(create_commit_and_tag.clone()))
+            .add_step(checkout_commit(&commit_sha).if_condition(create_commit_and_tag.clone()))
             .add_step(
                 steps::create_ref_in_repository(
                     REPOSITORY,
@@ -243,9 +254,8 @@ fn publish(plan: &NamedJob, prepare: &NamedJob) -> NamedJob {
                     &commit_sha,
                     &token,
                 )
-                .if_condition(create_commit_and_tag.clone()),
+                .if_condition(create_commit_and_tag),
             )
-            .add_step(checkout_commit(&commit_sha).if_condition(create_commit_and_tag))
             .add_step(auth)
             .add_step(publish_crate(&registry_token)),
     )
@@ -299,23 +309,30 @@ fn setup_toolchain() -> Step<Run> {
 fn update_refs() -> (Step<Run>, StepOutput) {
     // Cross-repository dependencies must be on crates.io before Cargo can resolve
     // the lockfile, so finalize each repo just before publishing its first crate.
-    let step = named::bash(indoc! {r#"
+    let step = named::bash(formatdoc! {r#"
+        {CHECK_RELEASE_TAG}
         git config core.autocrlf false
-        if git fetch --depth 1 origin "refs/tags/$TAG" 2>/dev/null; then
-            git reset --hard FETCH_HEAD
+        if [[ -n "$existing_tag" ]]; then
+            git reset --hard "$existing_tag"
             echo "tag_exists=true" >> "$GITHUB_OUTPUT"
             exit 0
         fi
         echo "tag_exists=false" >> "$GITHUB_OUTPUT"
+
+        # The bot commits on the remote branch, so start it at the planned revision.
+        branch="refs/heads/$RELEASE_BRANCH"
+        previous=$(git ls-remote --refs origin "$branch" | cut -f1)
         git reset --hard
-        previous=$(git ls-remote origin refs/heads/GPUI | awk '{ print $1 }')
         git apply --index ../prepared/release.patch
         cargo update --workspace
         git add -f Cargo.lock
-        git push --force-with-lease="refs/heads/GPUI:$previous" origin HEAD:refs/heads/GPUI
+        git push --force-with-lease="$branch:$previous" origin "HEAD:$branch"
     "#})
     .id("update-refs")
     .working_directory(CHECKOUT)
+    .add_env(("REPOSITORY", REPOSITORY))
+    .add_env(("RELEASE_BRANCH", BRANCH))
+    .add_env(("REVISION", REVISION))
     .add_env(("TAG", TAG));
     let tag_exists = StepOutput::new(&step, "tag_exists");
     (step, tag_exists)
@@ -323,11 +340,14 @@ fn update_refs() -> (Step<Run>, StepOutput) {
 
 fn checkout_commit(commit: &StepOutput) -> Step<Run> {
     named::bash(indoc! {r#"
-        git fetch --depth 1 origin "$COMMIT"
+        git fetch --depth 2 origin "$COMMIT"
+        test "$(git rev-parse FETCH_HEAD^)" = "$REVISION"
+        git diff --cached --exit-code "$COMMIT"
         git reset --hard "$COMMIT"
     "#})
     .working_directory(CHECKOUT)
     .add_env(("COMMIT", commit.to_string()))
+    .add_env(("REVISION", REVISION))
 }
 
 fn publish_crate(token: &StepOutput) -> Step<Run> {

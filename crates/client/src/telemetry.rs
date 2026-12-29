@@ -1,6 +1,7 @@
 mod event_coalescer;
 
 use crate::TelemetrySettings;
+use crate::zed_urls::ApiUrlExt as _;
 use anyhow::{Context as _, Result};
 use clock::SystemClock;
 use fs::Fs;
@@ -670,7 +671,7 @@ impl Telemetry {
             .method(Method::POST)
             .uri(
                 self.http_client
-                    .build_zed_api_url("/telemetry/events", &[])?
+                    .build_api_url("/telemetry/events", &[])?
                     .as_ref(),
             )
             .header("Content-Type", "application/json")

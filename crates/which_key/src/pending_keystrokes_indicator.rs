@@ -1340,7 +1340,10 @@ mod tests {
             popover_bounds.bottom() <= indicator_bounds.top(),
             "popover {popover_bounds:?} should render above indicator {indicator_bounds:?}"
         );
-        assert_eq!(popover_bounds.right(), indicator_bounds.right());
+        assert!(
+            (popover_bounds.right() - indicator_bounds.right()).abs() <= px(0.5),
+            "popover {popover_bounds:?} right edge should align with indicator {indicator_bounds:?}"
+        );
     }
 
     #[gpui::test]

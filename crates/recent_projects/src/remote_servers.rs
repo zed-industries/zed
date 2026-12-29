@@ -1137,8 +1137,8 @@ impl PickerDelegate for RemoteServerPickerDelegate {
             // A fresh, never-set cancel flag: stale runs are abandoned when the
             // Picker drops this task on the next keystroke, so out-of-order
             // results can't be applied (mirrors `command_palette`).
-            let cancel = AtomicBool::new(false);
-            let Some(results) = filter::run_async(&filter_data, &query, &cancel, executor).await
+            let cancel = Arc::new(AtomicBool::new(false));
+            let Some(results) = filter::run_async(&filter_data, &query, cancel, executor).await
             else {
                 return;
             };

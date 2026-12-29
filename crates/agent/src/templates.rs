@@ -234,7 +234,9 @@ mod tests {
         assert!(rendered.contains("fs_write_paths"));
         assert!(rendered.contains("allow_fs_write_all: true"));
         assert!(rendered.contains("unsandboxed: true"));
-        assert!(rendered.contains("`.git` directories remain protected"));
+        assert!(rendered.contains(
+            "`.git` directories and project `.zed` and `.agents/skills` folders remain protected"
+        ));
         assert!(rendered.contains("Git metadata writes are never grantable inside the sandbox"));
         assert!(rendered.contains("request `unsandboxed: true` with a reason"));
         assert!(rendered.contains("git --no-optional-locks status"));
@@ -275,6 +277,7 @@ mod tests {
         assert!(!rendered.contains("$TMPDIR"));
         assert!(rendered.contains("`/tmp` is writable"));
         assert!(rendered.contains("`/tmp/alpha`"));
+        assert!(rendered.contains("existing project `.zed` and `.agents/skills` folders"));
         // Linux write grants must already exist (bwrap binds existing paths).
         assert!(rendered.contains("Each path must be an existing directory"));
         assert!(rendered.contains("first create it with the `create_directory` tool"));
@@ -305,7 +308,7 @@ mod tests {
         let rendered = template.render(&templates).unwrap();
 
         assert!(rendered.contains("inside a Windows AppContainer sandbox"));
-        assert!(rendered.contains("`.git` directories remain protected"));
+        assert!(rendered.contains("existing project `.zed` and `.agents/skills` folders"));
         assert!(rendered.contains("Host-scoped network access works through an HTTP/HTTPS proxy"));
         assert!(rendered.contains("allow_all_hosts: true"));
         assert!(rendered.contains("git --no-optional-locks status"));

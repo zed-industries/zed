@@ -5,6 +5,7 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate, TogglePreview};
 use settings::{ActiveSettingsProfileName, SettingsStore};
+use std::sync::Arc;
 use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
 use workspace::{DismissDecision, ModalView, Workspace};
 
@@ -75,6 +76,7 @@ impl SettingsProfileSelector {
 pub struct SettingsProfileSelectorDelegate {
     matches: Vec<StringMatch>,
     profile_names: Vec<SettingsProfile>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     selected_index: usize,
     preview: ProfilePreview,
     selector: WeakEntity<SettingsProfileSelector>,
@@ -104,14 +106,22 @@ impl SettingsProfileSelectorDelegate {
             .collect();
         profile_names.insert(0, SettingsProfile::Disabled);
 
-        let matches = profile_names
+        let candidates = Arc::new(
+            profile_names
+                .iter()
+                .enumerate()
+                .map(|(id, profile_name)| {
+                    StringMatchCandidate::new(id, &display_name(profile_name))
+                })
+                .collect::<Vec<_>>(),
+        );
+        let matches = candidates
             .iter()
-            .enumerate()
-            .map(|(ix, profile_name)| StringMatch {
-                candidate_id: ix,
+            .map(|candidate| StringMatch {
+                candidate_id: candidate.id,
                 score: 0.0,
                 positions: Default::default(),
-                string: display_name(profile_name),
+                string: candidate.string.clone(),
             })
             .collect();
 
@@ -122,6 +132,7 @@ impl SettingsProfileSelectorDelegate {
         let mut this = Self {
             matches,
             profile_names,
+            candidates,
             selected_index: 0,
             preview: ProfilePreview::default(),
             selector,
@@ -268,37 +279,19 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) -> Task<()> {
         let background = cx.background_executor().clone();
-        let candidates = self
-            .profile_names
-            .iter()
-            .enumerate()
-            .map(|(id, profile_name)| StringMatchCandidate::new(id, &display_name(profile_name)))
-            .collect::<Vec<_>>();
+        let candidates = self.candidates.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if query.is_empty() {
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, candidate)| StringMatch {
-                        candidate_id: index,
-                        string: candidate.string,
-                        positions: Vec::new(),
-                        score: 0.0,
-                    })
-                    .collect()
-            } else {
-                match_strings(
-                    &candidates,
-                    &query,
-                    false,
-                    true,
-                    100,
-                    &Default::default(),
-                    background,
-                )
-                .await
-            };
+            let matches = match_strings(
+                candidates,
+                &query,
+                false,
+                true,
+                100,
+                Default::default(),
+                background,
+            )
+            .await;
 
             this.update_in(cx, |this, _, cx| {
                 this.delegate.matches = matches;

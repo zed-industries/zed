@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use client::Client;
+use client::{Client, CloudUrlExt as _};
 use db::kvp::KeyValueStore;
 use futures_lite::StreamExt;
 use gpui::{
@@ -704,7 +704,7 @@ impl AutoUpdater {
         let http_client = client.http_client();
 
         let path = format!("/releases/{}/{}/asset", release_channel.dev_name(), version,);
-        let url = http_client.build_zed_cloud_url_with_query(
+        let url = http_client.build_cloud_url_with_query(
             &path,
             AssetQuery {
                 os,

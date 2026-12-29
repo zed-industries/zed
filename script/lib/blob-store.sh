@@ -11,7 +11,7 @@ function upload_to_blob_store_with_acl
     string="PUT\n\n${content_type}\n${date}\n${acl}\n${storage_type}\n/${bucket_name}/${blob_store_key}"
     signature=$(echo -en "${string}" | openssl sha1 -hmac "${DIGITALOCEAN_SPACES_SECRET_KEY}" -binary | base64)
 
-    curl --fail -vv -s -X PUT -T "$file_to_upload" \
+    curl --fail --silent --show-error -X PUT -T "$file_to_upload" \
         -H "Host: ${bucket_name}.nyc3.digitaloceanspaces.com" \
         -H "Date: $date" \
         -H "Content-Type: $content_type" \

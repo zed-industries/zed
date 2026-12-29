@@ -1,8 +1,7 @@
 //! The sandbox's DNS server.
 //!
-//! Every DNS query from the sandbox reaches the supervisor: port 53 of every
-//! address in the sandbox's namespace is a socket it serves, whichever server
-//! the command thinks it's asking. Names are answered with synthetic IPv4
+//! Where the policy doesn't grant direct access to the selected server,
+//! names are answered with synthetic IPv4
 //! and IPv6 addresses (one of each per name per sandbox), so a later
 //! connection to one says which name it's for, and the policy is checked
 //! against the name.
@@ -25,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use crate::net::{self, lock};
 use crate::policy::{NameVerdict, normalize_domain};
-use crate::supervisor::{Execution, SandboxState};
+use crate::supervisor::{Execution, SandboxState, Shared};
 
 const FAKE_BASE: u32 = u32::from_be_bytes([198, 18, 0, 0]);
 const FAKE_SIZE: u32 = 1 << 17;
@@ -89,58 +88,51 @@ impl Names {
     }
 }
 
-pub(crate) fn serve_udp(execution: &Arc<Execution>, socket: &Arc<OwnedFd>) {
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let mut buffer = vec![0; 4096];
-    while !execution.network.is_closed() {
-        let datagram = match net::receive_datagram(socket.as_fd(), &mut buffer) {
-            Ok(Some(datagram)) => datagram,
-            Ok(None) => continue,
-            Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
-            Err(error) => {
-                eprintln!("zed sandbox supervisor: receiving DNS queries: {error}");
-                return;
-            }
-        };
-        let query = buffer[..datagram.length].to_vec();
-        let respond = {
-            let execution = execution.clone();
-            let socket = socket.clone();
-            move || {
-                if let Some(response) = answer(&execution.sandbox, &query) {
-                    // The reply comes from the address that was asked.
-                    if let Err(error) = net::send_datagram(
-                        socket.as_fd(),
-                        &response,
-                        datagram.source,
-                        datagram.destination,
-                    ) {
-                        eprintln!("zed sandbox supervisor: answering a DNS query: {error}");
-                    }
+pub(crate) fn answer_udp(
+    execution: &Arc<Execution>,
+    socket: &Arc<OwnedFd>,
+    datagram: net::Datagram,
+    query: &[u8],
+    in_flight: &Arc<AtomicUsize>,
+) {
+    let query = query.to_vec();
+    let respond = {
+        let execution = execution.clone();
+        let socket = socket.clone();
+        move || {
+            if let Some(response) = answer(&execution.sandbox, &query) {
+                // The reply comes from the address that was asked.
+                if let Err(error) = net::send_datagram(
+                    socket.as_fd(),
+                    &response,
+                    datagram.source,
+                    datagram.destination,
+                ) {
+                    eprintln!("zed sandbox supervisor: answering a DNS query: {error}");
                 }
             }
-        };
-        // Answering may wait for a host lookup, so answer concurrently (up
-        // to a limit).
-        if in_flight.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_QUERIES {
-            let in_flight = in_flight.clone();
-            let spawned = std::thread::Builder::new()
-                .name("zed-sandbox-dns-query".to_string())
-                .spawn(move || {
-                    respond();
-                    in_flight.fetch_sub(1, Ordering::SeqCst);
-                });
-            if let Err(error) = spawned {
-                eprintln!("zed sandbox supervisor: answering a DNS query: {error}");
-            }
-        } else {
-            in_flight.fetch_sub(1, Ordering::SeqCst);
-            respond();
         }
+    };
+    // Answering may wait for a host lookup, so answer concurrently (up
+    // to a limit).
+    if in_flight.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_QUERIES {
+        let in_flight = in_flight.clone();
+        let spawned = std::thread::Builder::new()
+            .name("zed-sandbox-dns-query".to_string())
+            .spawn(move || {
+                respond();
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            });
+        if let Err(error) = spawned {
+            eprintln!("zed sandbox supervisor: answering a DNS query: {error}");
+        }
+    } else {
+        in_flight.fetch_sub(1, Ordering::SeqCst);
+        respond();
     }
 }
 
-pub(crate) fn serve_tcp(execution: &Arc<Execution>, socket: &Arc<OwnedFd>) {
+pub(crate) fn serve_tcp(shared: &Arc<Shared>, execution: &Arc<Execution>, socket: &Arc<OwnedFd>) {
     let listener = match socket.try_clone() {
         Ok(listener) => TcpListener::from(listener),
         Err(error) => {
@@ -152,9 +144,10 @@ pub(crate) fn serve_tcp(execution: &Arc<Execution>, socket: &Arc<OwnedFd>) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let execution = execution.clone();
+                let shared = shared.clone();
                 let spawned = std::thread::Builder::new()
                     .name("zed-sandbox-dns-tcp".to_string())
-                    .spawn(move || serve_tcp_connection(&execution.sandbox, stream));
+                    .spawn(move || net::serve_dns_stream(&shared, &execution, stream));
                 if let Err(error) = spawned {
                     eprintln!("zed sandbox supervisor: serving DNS over TCP: {error}");
                 }
@@ -167,7 +160,7 @@ pub(crate) fn serve_tcp(execution: &Arc<Execution>, socket: &Arc<OwnedFd>) {
 }
 
 /// Length-prefixed queries and answers, until the client stops.
-fn serve_tcp_connection(sandbox: &SandboxState, mut stream: TcpStream) {
+pub(crate) fn serve_tcp_connection(sandbox: &SandboxState, mut stream: TcpStream) {
     let mut serve = || -> io::Result<()> {
         stream.set_read_timeout(Some(TCP_IDLE_TIMEOUT))?;
         loop {

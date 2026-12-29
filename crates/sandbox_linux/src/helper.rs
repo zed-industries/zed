@@ -34,6 +34,7 @@ use anyhow::{Context as _, Result};
 
 use crate::protocol::{AttachInfo, HelperSetup, TerminalIdentity, receive_message, send_message};
 use crate::sys::{self, cvt};
+use crate::syscall_classifier::seccomp;
 
 pub(crate) const HELPER_FLAG: &str = "--zed-sandbox-linux-helper";
 pub(crate) const SETUP_FD: RawFd = 3;
@@ -239,7 +240,7 @@ fn spawn_command(
     attach_socket: &OwnedFd,
     dns_sockets: Vec<OwnedFd>,
 ) -> Result<libc::pid_t> {
-    let filter = crate::seccomp::build_filter();
+    let filter = seccomp::build_filter().context("compiling the sandbox syscall filter")?;
     let mut command = Command::new(&setup.command.cmd);
     command
         .args(&setup.command.args)
@@ -259,7 +260,7 @@ fn spawn_command(
             drop_capabilities()?;
             let given_terminal = given_terminal()?;
             let helper_pid = libc::getppid();
-            let listener = crate::seccomp::install(&filter)?;
+            let listener = seccomp::install(&filter)?;
             // From here on, opens go to the supervisor, which can't answer
             // until it has the listener: send it before anything else.
             // SAFETY: `attach` stays open in the child until exec (CLOEXEC).

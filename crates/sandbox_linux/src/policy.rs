@@ -21,6 +21,20 @@ use crate::Responder;
 
 /// What a sandbox may do.
 ///
+/// See [`REFERENCE.md`](https://github.com/zed-industries/zed/blob/main/crates/sandbox_linux/REFERENCE.md)
+/// for the intended behaviour of the sandbox.
+///
+/// Permissions cover effects, not individual system calls. For example,
+/// explicitly changing a timestamp requires write access even if the file
+/// was opened for reading. If the sandbox can't establish permission for
+/// a protected effect, it must refuse it. Permission doesn't guarantee
+/// success: an operation may be unsupported or the OS may reject it.
+///
+/// Changing the policy governs new grants of access. It doesn't revoke
+/// access through already open files or existing network connections.
+/// See [`crate::Sandbox::update_policy`] and [`crate::Sandbox`] for the
+/// rules for open files, temporary storage, devices and terminals.
+///
 /// Each resource has its own ordered rule list. Within a list, for each
 /// permission, the last rule that matches and sets that permission decides;
 /// a permission no matching rule sets is denied. Order between lists means
@@ -29,8 +43,8 @@ use crate::Responder;
 pub struct SandboxPolicy {
     /// Filesystem access, by host path.
     ///
-    /// - Read means opening a file for its contents. Listing directories,
-    ///   `stat`, `readlink` and `execve` are never restricted.
+    /// - Read means opening a file for its contents or a directory for
+    ///   enumeration. `stat`, `readlink` and `execve` don't require it.
     /// - Write means any modification: creating, deleting, renaming,
     ///   linking, opening for writing, `chmod`, `truncate`, timestamps,
     ///   binding a unix socket.
@@ -43,8 +57,8 @@ pub struct SandboxPolicy {
     /// flows leaving the execution. Processes of one execution can always
     /// reach each other over loopback.
     ///
-    /// DNS queries are answered by the sandbox itself; names no rule could
-    /// allow don't resolve.
+    /// Unless the policy grants direct access to the DNS server, the
+    /// sandbox answers queries itself; names no rule could allow don't resolve.
     pub net: Vec<NetRule>,
 }
 

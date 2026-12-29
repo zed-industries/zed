@@ -11,7 +11,7 @@ use collections::{HashMap, HashSet};
 use contact_finder::ContactFinder;
 use db::kvp::KeyValueStore;
 use editor::{Editor, EditorElement, EditorStyle};
-use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
+use fuzzy::{StringMatch, StringMatchCandidate, match_strings, match_strings_sync};
 use gpui::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, DismissEvent, Div,
     Empty, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, KeyContext, MouseButton,
@@ -212,7 +212,7 @@ pub fn init(cx: &mut App) {
                                 }
                             }
                             if !is_wayland {
-                                let sources = cx.screen_capture_sources();
+                                let sources = screen_capture::sources(cx);
 
                                 cx.spawn(async move |room, cx| {
                                     let sources = sources.await??;
@@ -275,7 +275,6 @@ pub struct CollabPanel {
     user_store: Entity<UserStore>,
     client: Arc<Client>,
     project: Entity<Project>,
-    match_candidates: Vec<StringMatchCandidate>,
     subscriptions: Vec<Subscription>,
     collapsed_sections: Vec<Section>,
     collapsed_channels: Vec<ChannelId>,
@@ -433,7 +432,6 @@ impl CollabPanel {
                 user_store: workspace.user_store().clone(),
                 project: workspace.project().clone(),
                 subscriptions: Vec::default(),
-                match_candidates: Vec::default(),
                 collapsed_sections: vec![Section::Offline],
                 collapsed_channels: Vec::default(),
                 filter_occupied_channels: false,
@@ -602,8 +600,19 @@ impl CollabPanel {
 
     fn update_entries(&mut self, select_same_item: bool, cx: &mut Context<Self>) {
         let query = self.filter_editor.read(cx).text(cx);
-        let fg_executor = cx.foreground_executor().clone();
-        let executor = cx.background_executor().clone();
+        let foreground_executor = cx.foreground_executor();
+        let background_executor = cx.background_executor();
+        let match_candidates = |candidates: Vec<StringMatchCandidate>| {
+            foreground_executor.block_on(match_strings(
+                Arc::new(candidates),
+                &query,
+                true,
+                true,
+                usize::MAX,
+                Default::default(),
+                background_executor.clone(),
+            ))
+        };
 
         let prev_selected_entry = self.selection.and_then(|ix| self.entries.get(ix).cloned());
         let old_entries = mem::take(&mut self.entries);
@@ -629,18 +638,14 @@ impl CollabPanel {
 
                 // Populate the active user.
                 if let Some(user) = self.user_store.read(cx).current_user() {
-                    self.match_candidates.clear();
-                    self.match_candidates
-                        .push(StringMatchCandidate::new(0, &user.username));
-                    let matches = fg_executor.block_on(match_strings(
-                        &self.match_candidates,
+                    let matches = match_strings_sync(
+                        &[StringMatchCandidate::new(0, &user.username)],
                         &query,
                         true,
                         true,
                         usize::MAX,
                         &Default::default(),
-                        executor.clone(),
-                    ));
+                    );
                     if !matches.is_empty() {
                         let user_id = user.legacy_id;
                         self.entries.push(ListEntry::CallParticipant {
@@ -668,23 +673,17 @@ impl CollabPanel {
                 }
 
                 // Populate remote participants.
-                self.match_candidates.clear();
-                self.match_candidates
-                    .extend(room.remote_participants().values().map(|participant| {
-                        StringMatchCandidate::new(
-                            participant.user.legacy_id as usize,
-                            &participant.user.username,
-                        )
-                    }));
-                let mut matches = fg_executor.block_on(match_strings(
-                    &self.match_candidates,
-                    &query,
-                    true,
-                    true,
-                    usize::MAX,
-                    &Default::default(),
-                    executor.clone(),
-                ));
+                let mut matches = match_candidates(
+                    room.remote_participants()
+                        .values()
+                        .map(|participant| {
+                            StringMatchCandidate::new(
+                                participant.user.legacy_id as usize,
+                                &participant.user.username,
+                            )
+                        })
+                        .collect(),
+                );
                 matches.sort_by(|a, b| {
                     let a_is_guest = room.role_for_user(a.candidate_id as u64)
                         == Some(proto::ChannelRole::Guest);
@@ -721,24 +720,15 @@ impl CollabPanel {
                 }
 
                 // Populate pending participants.
-                self.match_candidates.clear();
-                self.match_candidates.extend(
+                let matches = match_candidates(
                     room.pending_participants()
                         .iter()
                         .enumerate()
                         .map(|(id, participant)| {
                             StringMatchCandidate::new(id, &participant.username)
-                        }),
+                        })
+                        .collect(),
                 );
-                let matches = fg_executor.block_on(match_strings(
-                    &self.match_candidates,
-                    &query,
-                    true,
-                    true,
-                    usize::MAX,
-                    &Default::default(),
-                    executor.clone(),
-                ));
                 self.entries
                     .extend(matches.iter().map(|mat| ListEntry::CallParticipant {
                         user: room.pending_participants()[mat.candidate_id].clone(),
@@ -761,23 +751,13 @@ impl CollabPanel {
                 .filter_map(|id| channel_store.channel_for_id(*id))
                 .collect();
 
-            self.match_candidates.clear();
-            self.match_candidates.extend(
+            let matches = match_candidates(
                 favorite_channels
                     .iter()
                     .enumerate()
-                    .map(|(ix, channel)| StringMatchCandidate::new(ix, &channel.name)),
+                    .map(|(ix, channel)| StringMatchCandidate::new(ix, &channel.name))
+                    .collect(),
             );
-
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor.clone(),
-            ));
 
             if !matches.is_empty() || query.is_empty() {
                 self.entries
@@ -804,26 +784,17 @@ impl CollabPanel {
         self.entries.push(ListEntry::Header(Section::Channels));
 
         if channel_store.channel_count() > 0 || self.channel_editing_state.is_some() {
-            self.match_candidates.clear();
-            self.match_candidates.extend(
-                channel_store
-                    .ordered_channels()
-                    .enumerate()
-                    .map(|(ix, (_, channel))| StringMatchCandidate::new(ix, &channel.name)),
-            );
             let mut channels = channel_store
                 .ordered_channels()
                 .map(|(_, chan)| chan)
                 .collect::<Vec<_>>();
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor.clone(),
-            ));
+            let matches = match_candidates(
+                channels
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, channel)| StringMatchCandidate::new(ix, &channel.name))
+                    .collect(),
+            );
 
             let matches_by_id: HashMap<_, _> = matches
                 .iter()
@@ -922,22 +893,13 @@ impl CollabPanel {
 
         let channel_invites = channel_store.channel_invitations();
         if !channel_invites.is_empty() {
-            self.match_candidates.clear();
-            self.match_candidates.extend(
+            let matches = match_candidates(
                 channel_invites
                     .iter()
                     .enumerate()
-                    .map(|(ix, channel)| StringMatchCandidate::new(ix, &channel.name)),
+                    .map(|(ix, channel)| StringMatchCandidate::new(ix, &channel.name))
+                    .collect(),
             );
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor.clone(),
-            ));
             request_entries.extend(
                 matches
                     .iter()
@@ -958,22 +920,13 @@ impl CollabPanel {
         request_entries.clear();
         let incoming = user_store.incoming_contact_requests();
         if !incoming.is_empty() {
-            self.match_candidates.clear();
-            self.match_candidates.extend(
+            let matches = match_candidates(
                 incoming
                     .iter()
                     .enumerate()
-                    .map(|(ix, user)| StringMatchCandidate::new(ix, &user.username)),
+                    .map(|(ix, user)| StringMatchCandidate::new(ix, &user.username))
+                    .collect(),
             );
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor.clone(),
-            ));
             request_entries.extend(
                 matches
                     .iter()
@@ -983,22 +936,13 @@ impl CollabPanel {
 
         let outgoing = user_store.outgoing_contact_requests();
         if !outgoing.is_empty() {
-            self.match_candidates.clear();
-            self.match_candidates.extend(
+            let matches = match_candidates(
                 outgoing
                     .iter()
                     .enumerate()
-                    .map(|(ix, user)| StringMatchCandidate::new(ix, &user.username)),
+                    .map(|(ix, user)| StringMatchCandidate::new(ix, &user.username))
+                    .collect(),
             );
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor.clone(),
-            ));
             request_entries.extend(
                 matches
                     .iter()
@@ -1016,23 +960,13 @@ impl CollabPanel {
 
         let contacts = user_store.contacts();
         if !contacts.is_empty() {
-            self.match_candidates.clear();
-            self.match_candidates.extend(
+            let matches = match_candidates(
                 contacts
                     .iter()
                     .enumerate()
-                    .map(|(ix, contact)| StringMatchCandidate::new(ix, &contact.user.username)),
+                    .map(|(ix, contact)| StringMatchCandidate::new(ix, &contact.user.username))
+                    .collect(),
             );
-
-            let matches = fg_executor.block_on(match_strings(
-                &self.match_candidates,
-                &query,
-                true,
-                true,
-                usize::MAX,
-                &Default::default(),
-                executor,
-            ));
 
             let (online_contacts, offline_contacts) = matches
                 .iter()

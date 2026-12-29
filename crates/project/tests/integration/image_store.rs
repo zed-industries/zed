@@ -146,7 +146,7 @@ async fn test_open_svg_image_by_contents(cx: &mut TestAppContext) {
         .await
         .expect("ImageStore should identify SVG by contents");
     image.read_with(cx, |image, _| {
-        assert_eq!(image.image.format(), gpui::ImageFormat::Svg);
+        assert_eq!(image.image.format(), gpui::ImageFormat::SVG);
         let metadata = image.image_metadata.expect("SVG should have metadata");
         assert_eq!(metadata.format, ImageFormat::Svg);
         assert_eq!((metadata.width, metadata.height), (20, 10));

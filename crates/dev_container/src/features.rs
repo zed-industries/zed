@@ -184,9 +184,17 @@ RUN chmod -R 0755 {full_dest} \
         let mut env_vars: Vec<(&String, &String)> = merged_env.iter().collect();
         env_vars.sort();
 
-        let env_file_content = env_vars
-            .iter()
-            .fold("".to_string(), |acc, (k, v)| format!("{acc}{}={}\n", k, v));
+        let mut env_file_content = String::new();
+        for (key, value) in env_vars {
+            let quoted_value = shlex::try_quote(value).map_err(|error| {
+                log::error!("error quoting devcontainer feature option {key}: {error}");
+                DevContainerError::DevContainerParseFailed
+            })?;
+            env_file_content.push_str(key);
+            env_file_content.push('=');
+            env_file_content.push_str(&quoted_value);
+            env_file_content.push('\n');
+        }
 
         fs.write(
             &self.file_path.join("devcontainer-features.env"),

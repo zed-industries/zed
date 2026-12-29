@@ -1139,7 +1139,7 @@ mod tests {
 
     fn test_image(red: u8) -> Arc<gpui::Image> {
         let bytes = format!("P3\n1 1\n255\n{red} 0 0\n").into_bytes();
-        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Pnm, bytes))
+        Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::PNM, bytes))
     }
 
     async fn open_test_image(cx: &mut TestAppContext) -> (Entity<Project>, Entity<ImageItem>) {

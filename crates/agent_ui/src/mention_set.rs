@@ -253,7 +253,7 @@ impl MentionSet {
         );
 
         let crease = if let MentionUri::File { abs_path } = &mention_uri
-            && is_raster_image_path(abs_path)
+            && is_raster_image_path(abs_path, cx)
         {
             let Some(project_path) = project
                 .read(cx)
@@ -394,7 +394,7 @@ impl MentionSet {
             )));
         };
 
-        if is_raster_image_path(&abs_path) {
+        if is_raster_image_path(&abs_path, cx) {
             if !supports_images {
                 return Task::ready(Err(anyhow!("This model does not support images yet")));
             }
@@ -940,23 +940,23 @@ mod tests {
         assert_eq!(content, "project copy");
     }
 
-    #[test]
-    fn test_is_raster_image_path_is_case_insensitive() {
+    #[gpui::test]
+    fn test_is_raster_image_path_is_case_insensitive(cx: &App) {
         // Regression test for #54308: drag-and-dropping a file whose extension
         // is uppercase (e.g. `.PNG`) used to be treated as a non-image file.
-        assert!(is_raster_image_path(Path::new("/tmp/image.png")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.PNG")));
-        assert!(is_raster_image_path(Path::new("/tmp/image.Png")));
-        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG")));
-        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF")));
+        assert!(is_raster_image_path(Path::new("/tmp/image.png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.PNG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/image.Png"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/photo.JPEG"), cx));
+        assert!(is_raster_image_path(Path::new("/tmp/animation.GIF"), cx));
 
         // SVG is handled via a different code path and must not be reported here.
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg")));
-        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG")));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.svg"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/icon.SVG"), cx));
 
         // Non-image extensions and paths with no extension.
-        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt")));
-        assert!(!is_raster_image_path(Path::new("/tmp/README")));
+        assert!(!is_raster_image_path(Path::new("/tmp/notes.txt"), cx));
+        assert!(!is_raster_image_path(Path::new("/tmp/README"), cx));
     }
 
     #[test]
@@ -1089,14 +1089,14 @@ pub(crate) async fn insert_images_as_context(
 
 fn image_format_from_external_content(format: image::ImageFormat) -> Option<ImageFormat> {
     match format {
-        image::ImageFormat::Png => Some(ImageFormat::Png),
-        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
-        image::ImageFormat::WebP => Some(ImageFormat::Webp),
-        image::ImageFormat::Gif => Some(ImageFormat::Gif),
-        image::ImageFormat::Bmp => Some(ImageFormat::Bmp),
-        image::ImageFormat::Tiff => Some(ImageFormat::Tiff),
-        image::ImageFormat::Ico => Some(ImageFormat::Ico),
-        image::ImageFormat::Pnm => Some(ImageFormat::Pnm),
+        image::ImageFormat::Png => Some(ImageFormat::PNG),
+        image::ImageFormat::Jpeg => Some(ImageFormat::JPEG),
+        image::ImageFormat::WebP => Some(ImageFormat::WEBP),
+        image::ImageFormat::Gif => Some(ImageFormat::GIF),
+        image::ImageFormat::Bmp => Some(ImageFormat::BMP),
+        image::ImageFormat::Tiff => Some(ImageFormat::TIFF),
+        image::ImageFormat::Ico => Some(ImageFormat::ICO),
+        image::ImageFormat::Pnm => Some(ImageFormat::PNM),
         _ => {
             debug_panic!("An unhandled image format: {format:?}");
             None
@@ -1106,16 +1106,14 @@ fn image_format_from_external_content(format: image::ImageFormat) -> Option<Imag
 
 // Case-insensitive so that e.g. `foo.PNG` is recognized the same as `foo.png`.
 // SVG is excluded because it is handled separately.
-fn is_raster_image_path(path: &Path) -> bool {
+fn is_raster_image_path(path: &Path, cx: &App) -> bool {
     let Some(extension) = path.extension().and_then(OsStr::to_str) else {
         return false;
     };
     if extension.eq_ignore_ascii_case("svg") {
         return false;
     }
-    Img::extensions()
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(extension))
+    Img::extensions_for(cx).any(|known| known.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn load_external_image_from_path(

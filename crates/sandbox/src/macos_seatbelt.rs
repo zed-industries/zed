@@ -84,14 +84,14 @@ pub enum NetworkAccess {
 /// (see `sandbox-exec(1)` and the comments in macOS's `sandbox.h`); it's
 /// generated from a [`SandboxPermissions`] by [`generate_seatbelt_config`].
 pub struct SeatbeltConfigFile {
-    /// The temporary file containing the Seatbelt config.
-    /// Kept alive so the file exists for the duration of the command.
-    _file: NamedTempFile,
-    /// Path to the temporary config file on disk.
-    path: PathBuf,
+    file: NamedTempFile,
 }
 
 impl SeatbeltConfigFile {
+    pub(super) fn path(&self) -> &Path {
+        self.file.path()
+    }
+
     /// Generate a Seatbelt config from `permissions` and write it to a
     /// fresh temporary file.
     ///
@@ -147,9 +147,7 @@ impl SeatbeltConfigFile {
             .context("failed to write Seatbelt config")?;
         file.flush().context("failed to flush Seatbelt config")?;
 
-        let path = file.path().to_path_buf();
-
-        Ok(Self { _file: file, path })
+        Ok(Self { file })
     }
 }
 
@@ -218,12 +216,12 @@ pub fn wrap_invocation_with_paths(
     let mut wrapped_args = vec![
         "-f".to_string(),
         config_file
-            .path
+            .path()
             .to_str()
             .with_context(|| {
                 format!(
                     "Seatbelt config file path contains invalid UTF-8: {}",
-                    config_file.path.display()
+                    config_file.path().display()
                 )
             })?
             .to_string(),

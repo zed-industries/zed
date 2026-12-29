@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
 use file_icons::FileIcons;
 use fs::MTime;
-use futures::{channel::oneshot, future::try_join_all};
+use futures::future::{join_all, try_join_all};
 use git::status::GitSummary;
 use gpui::{
     AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, Font,
@@ -2057,65 +2057,41 @@ impl SearchableItem for Editor {
                 for (search_buffer, search_range, deleted_hunk_anchor) in
                     buffer.range_to_buffer_ranges_with_deleted_hunks(range)
                 {
-                    let query = query.clone();
+                    let search_buffer = Arc::new(search_buffer.clone());
+                    let tasks = chunk_search_range(
+                        search_buffer.text.clone(),
+                        &query,
+                        num_cpus as u32,
+                        search_range,
+                    )
+                    .map(|search_range| {
+                        let query = query.clone();
+                        let buffer = buffer.clone();
+                        let search_buffer = search_buffer.clone();
 
-                    let mut results = Vec::new();
-                    executor
-                        .scoped(|scope| {
-                            for search_range in chunk_search_range(
-                                search_buffer.text.clone(),
-                                &query,
-                                num_cpus as u32,
-                                search_range,
-                            ) {
-                                let query = query.clone();
-                                let buffer = buffer.clone();
-
-                                let (tx, rx) = oneshot::channel();
-                                results.push(rx);
-                                scope.spawn(async move {
-                                    let chunk_result = query
-                                        .search(
-                                            search_buffer,
-                                            Some(search_range.start..search_range.end),
+                        executor.spawn(async move {
+                            query
+                                .search(&search_buffer, Some(search_range.clone()))
+                                .await
+                                .into_iter()
+                                .filter_map(|match_range| {
+                                    let start = search_buffer
+                                        .anchor_after(search_range.start + match_range.start);
+                                    let end = search_buffer
+                                        .anchor_before(search_range.start + match_range.end);
+                                    if let Some(deleted_hunk_anchor) = deleted_hunk_anchor {
+                                        Some(
+                                            deleted_hunk_anchor.with_diff_base_anchor(start)
+                                                ..deleted_hunk_anchor.with_diff_base_anchor(end),
                                         )
-                                        .await
-                                        .into_iter()
-                                        .filter_map(|match_range| {
-                                            if let Some(deleted_hunk_anchor) = deleted_hunk_anchor {
-                                                let start = search_buffer.anchor_after(
-                                                    search_range.start + match_range.start,
-                                                );
-                                                let end = search_buffer.anchor_before(
-                                                    search_range.start + match_range.end,
-                                                );
-                                                Some(
-                                                    deleted_hunk_anchor.with_diff_base_anchor(start)
-                                                        ..deleted_hunk_anchor
-                                                            .with_diff_base_anchor(end),
-                                                )
-                                            } else {
-                                                let start = search_buffer.anchor_after(
-                                                    search_range.start + match_range.start,
-                                                );
-                                                let end = search_buffer.anchor_before(
-                                                    search_range.start + match_range.end,
-                                                );
-                                                buffer.anchor_range_in_buffer(start..end)
-                                            }
-                                        })
-                                        .collect::<Vec<_>>();
-                                    _ = tx.send(chunk_result);
-                                });
-                            }
+                                    } else {
+                                        buffer.anchor_range_in_buffer(start..end)
+                                    }
+                                })
+                                .collect::<Vec<_>>()
                         })
-                        .await;
-
-                    for rx in results {
-                        if let Ok(results) = rx.await {
-                            ranges.extend(results);
-                        }
-                    }
+                    });
+                    ranges.extend(join_all(tasks).await.into_iter().flatten());
                 }
             }
 

@@ -322,7 +322,6 @@ fn update_crate_package_fields(
 
     package.insert("name", toml_edit::value(crate_name));
     package.insert("version", toml_edit::value(new_version));
-    package.insert("publish", toml_edit::value(true));
 
     Ok(doc.to_string())
 }
@@ -590,7 +589,7 @@ mod tests {
             name = "collections"
             version = "0.1.0"
             edition = "2021"
-            publish = false
+            publish.workspace = true
             # some comment about the license
             license = "GPL-3.0-or-later"
 
@@ -605,7 +604,7 @@ mod tests {
             name = "gpui_collections"
             version = "0.2.0"
             edition = "2021"
-            publish = true
+            publish.workspace = true
             # some comment about the license
             license = "GPL-3.0-or-later"
 

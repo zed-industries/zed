@@ -1,5 +1,7 @@
 # Design
 
+See [REFERENCE.md](./REFERENCE.md) for the guarantees made by the sandbox.
+
 This is a (currently experimental) re-implementation of the sandbox on Linux, with the following goals:
 - dynamic changes to the sandbox policy, without restarting the untrusted process
 - more flexible policies (e.g. globs, restricting files that don't exist yet)
@@ -116,7 +118,7 @@ It's almost always wrong to not supply any extra rules to remember.
 
 ## Tradeoffs
 
-The one major tradeoff is performance: this design imposes a round trip to the supervisor on every syscall that may be blocked (opening files and sockets, writing, connecting). On a 9950x3d, a trapped `open` costs ~10 microseconds compared to ~0.4 microseconds untrapped. Relaying a 1 gigabit stream cost about 2.5% of a CPU core.. `stat` and friends, directory listing, and `execve` are not restricted, so don't get the overhead.
+The one major tradeoff is performance: this design imposes a round trip to the supervisor on every syscall that may be blocked (opening files and sockets, writing, connecting). On a 9950x3d, a trapped `open` costs ~10 microseconds compared to ~0.4 microseconds untrapped. Relaying a 1 gigabit stream cost about 2.5% of a CPU core. `stat` and friends, listing an already-open directory, and `execve` don't get the overhead.
 
 ## Implementation ideas (ai generated)
 
@@ -139,7 +141,7 @@ Narrowing the policy currently leaves existing TCP connections and UDP flows ali
 
 #### Relaying DNS to real servers
 
-Port 53 of every address in the sandbox is answered by the supervisor's DNS. That's how queries reach it whatever server `resolv.conf` names, but it also means `dig @8.8.8.8` gets our answers: it's indistinguishable from the system resolver asking its configured server. Relaying instead has costs: real answers make later connections raw-IP requests, so domain rules no longer apply, and an allowed resolver is a channel for exfiltrating data in queries. A middle ground: relay port 53 only when an `Ip` rule names that exact address and port, and answer everything else ourselves (including under `Any` or `LocalNetwork` rules).
+Port 53 is relayed when the policy directly allows the destination and protocol. Otherwise the supervisor answers queries itself, whatever server `resolv.conf` names. A request like `dig @8.8.8.8` is indistinguishable from the system resolver asking its configured server. Relaying has costs: real answers make later connections raw-IP requests, so domain rules no longer apply, and an allowed resolver is a channel for exfiltrating data in queries.
 
 #### Async supervisor
 
@@ -157,7 +159,7 @@ In-sandbox behaviour is subtly different from unsandboxed Linux (exact error cod
 
 #### Datagram unix sockets
 
-`socket` and `socketpair` refuse `SOCK_DGRAM` unix sockets: one could send to any socket by path with `sendmsg`, whose address is behind a pointer, and seccomp can't read the address to notice. The same trap would also let unconnected UDP `sendto` reach ports no rule names: today those datagrams go nowhere, because a relay socket only exists for ports the policy names. This breaks `sd_notify`, syslog clients and datagram pairs used for IPC.
+`socket` and `socketpair` refuse `SOCK_DGRAM` unix sockets: one could send to any socket by path with `sendmsg`, whose address is behind a pointer. The supervisor reads send destinations to prepare UDP listeners, but can't trust those pointers for authorization: the sender can race the kernel's second read. Unlike UDP, Unix datagrams don't go through a relay that can check the actual destination. This breaks `sd_notify`, syslog clients and datagram pairs used for IPC.
 
 Measured (9950X3D; benchmark harness in the benchmarking thread): trapping every `send*` costs +10.8 µs of CPU per send with the current notification path — the supervisor saturates a core at 1 Gbit/s of QUIC-sized datagrams. An optimized path (answer on the receiving thread, `SYNC_WAKE_UP`, cached pidfds) brings it to ~+2.2 µs per send: +28% of a core at 1 Gbit/s, and +1% or less with GSO or `sendmmsg` batches of 16. Whether that budget is acceptable is a product call.
 

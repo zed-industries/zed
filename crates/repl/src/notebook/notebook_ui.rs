@@ -33,7 +33,8 @@ use uuid::Uuid;
 use crate::components::{KernelPickerDelegate, KernelSelector};
 use crate::kernels::{
     Kernel, KernelSession, KernelSpecification, KernelStatus, LocalKernelSpecification,
-    NativeRunningKernel, RemoteRunningKernel, SshRunningKernel, WslRunningKernel,
+    NativeKernelSpecification, NativeRunningKernel, RemoteRunningKernel, SshRunningKernel,
+    WslRunningKernel,
 };
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
@@ -464,7 +465,7 @@ impl NotebookEditor {
 
         let kernel_task = match spec {
             KernelSpecification::Jupyter(local_spec) => NativeRunningKernel::new(
-                local_spec,
+                NativeKernelSpecification::Jupyter(local_spec),
                 entity_id,
                 working_directory,
                 fs,
@@ -473,7 +474,7 @@ impl NotebookEditor {
                 cx,
             ),
             KernelSpecification::PythonEnv(env_spec) => NativeRunningKernel::new(
-                env_spec.as_local_spec(),
+                NativeKernelSpecification::PythonEnv(env_spec),
                 entity_id,
                 working_directory,
                 fs,

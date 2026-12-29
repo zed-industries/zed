@@ -18,7 +18,9 @@ pub type CreateProviderSettingsView = Arc<dyn Fn(&mut Window, &mut App) -> AnyVi
 
 pub use crate::api_key::{ApiKey, ApiKeyState, read_credentials, set_credentials_read_gate};
 pub use crate::registry::*;
-pub use crate::request::{LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui};
+pub use crate::request::{
+    LanguageModelImageExt, gpui_size_to_image_size, image_size_to_gpui, raster_image_format,
+};
 pub use env_var::{EnvVar, env_var};
 
 const BACKGROUND_STREAM_BUFFER_SIZE: usize = 32;
@@ -118,6 +120,8 @@ pub struct LanguageModel {
     pub supports_ultrafast_mode: bool,
     /// Whether instruction updates can retain their positions in conversation history.
     pub supports_system_prompt_updates: bool,
+    pub supports_tool_updates: bool,
+    pub supports_incremental_reasoning_effort: bool,
     /// The effort levels that can be used when thinking.
     pub supported_effort_levels: Arc<[LanguageModelEffortLevel]>,
     /// Whether this model supports provider-side automatic context
@@ -216,6 +220,8 @@ impl LanguageModel {
             supports_fast_mode: false,
             supports_ultrafast_mode: false,
             supports_system_prompt_updates: false,
+            supports_tool_updates: false,
+            supports_incremental_reasoning_effort: false,
             supported_effort_levels: Arc::default(),
             supports_server_side_compaction: false,
             supports_explicit_compaction: false,

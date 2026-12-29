@@ -112,12 +112,14 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
     let settings = &all_language_settings(None, cx).edit_predictions;
     let provider = settings.provider;
     match provider {
-        EditPredictionProvider::None => None,
+        EditPredictionProvider::None | EditPredictionProvider::RetiredMercury => None,
         EditPredictionProvider::Copilot => Some(EditPredictionProviderConfig::Copilot),
         EditPredictionProvider::Zed => {
             Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
         }
-        EditPredictionProvider::Codestral => Some(EditPredictionProviderConfig::Codestral),
+        EditPredictionProvider::Codestral => {
+            codestral::codestral_api_url(cx).map(|_| EditPredictionProviderConfig::Codestral)
+        }
         EditPredictionProvider::Ollama | EditPredictionProvider::OpenAiCompatibleApi => {
             let custom_settings = if provider == EditPredictionProvider::Ollama {
                 settings.ollama.as_ref()?
@@ -147,10 +149,6 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
                 ))
             }
         }
-
-        EditPredictionProvider::Mercury => Some(EditPredictionProviderConfig::Zed(
-            EditPredictionModel::Mercury,
-        )),
     }
 }
 
@@ -170,7 +168,6 @@ impl EditPredictionProviderConfig {
                 EditPredictionModel::Zeta => "Zeta",
                 EditPredictionModel::Fim { .. } => "FIM",
                 EditPredictionModel::SweepPrompt => "Sweep Prompt",
-                EditPredictionModel::Mercury => "Mercury",
             },
         }
     }
@@ -296,6 +293,27 @@ mod tests {
     use gpui::{BorrowAppContext, TestAppContext};
     use settings::{EditPredictionPromptFormatContent, EditPredictionProvider, SettingsStore};
     use workspace::AppState;
+
+    #[gpui::test]
+    fn test_saved_mercury_settings_leave_predictions_disconnected(cx: &mut App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        for settings in [
+            r#"{"edit_predictions":{"provider":"mercury","mercury":{"prediction_debounce":75}}}"#,
+            r#"{"edit_predictions":{"provider":{"experimental":"mercury"}}}"#,
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(settings, cx)
+                    .expect("Mercury settings should load");
+            });
+            assert_eq!(
+                all_language_settings(None, cx).edit_predictions.provider,
+                EditPredictionProvider::RetiredMercury
+            );
+            assert!(edit_prediction_provider_config_for_settings(cx).is_none());
+        }
+    }
 
     #[gpui::test]
     async fn test_sweep_prompt_format_routes_to_sweep_prompt_model(cx: &mut TestAppContext) {
@@ -450,6 +468,10 @@ mod tests {
                     settings.project.all_languages.edit_predictions =
                         Some(settings::EditPredictionSettingsContent {
                             provider: Some(EditPredictionProvider::Codestral),
+                            codestral: Some(settings::CodestralSettingsContent {
+                                api_url: Some("https://fim.example".into()),
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         });
                 });

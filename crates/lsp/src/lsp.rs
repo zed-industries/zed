@@ -507,6 +507,21 @@ pub const SEMANTIC_TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
     // Language specific things below.
     // Rust
     SemanticTokenModifier::new("constant"),
+    // Go (gopls v0.24.0+ filters semantic tokens to the client-declared
+    // types/modifiers, see golang/go#80309 and golang/go#80736)
+    SemanticTokenModifier::new("format"),
+    SemanticTokenModifier::new("signature"),
+    SemanticTokenModifier::new("shadowing"),
+    SemanticTokenModifier::new("array"),
+    SemanticTokenModifier::new("bool"),
+    SemanticTokenModifier::new("chan"),
+    SemanticTokenModifier::new("interface"),
+    SemanticTokenModifier::new("map"),
+    SemanticTokenModifier::new("number"),
+    SemanticTokenModifier::new("pointer"),
+    SemanticTokenModifier::new("slice"),
+    SemanticTokenModifier::new("string"),
+    SemanticTokenModifier::new("struct"),
 ];
 
 impl LanguageServer {

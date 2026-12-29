@@ -11,7 +11,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
-use settings::Settings;
+use settings::{IntoGpui, Settings};
 use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
@@ -1159,7 +1159,7 @@ impl Element for TerminalElement {
 
                 let font_family = terminal_settings.font_family.as_ref().map_or_else(
                     || settings.buffer_font.family.clone(),
-                    |font_family| font_family.0.clone().into(),
+                    |font_family| font_family.clone().into_gpui(),
                 );
 
                 let font_fallbacks = terminal_settings
@@ -1220,7 +1220,6 @@ impl Element for TerminalElement {
                     ..Default::default()
                 };
 
-                let text_system = cx.text_system();
                 let player_color = theme.players().local();
                 let match_color = theme.colors().search_match_background;
                 let gutter;
@@ -1228,12 +1227,12 @@ impl Element for TerminalElement {
                     let rem_size = window.rem_size();
                     let font_pixels = text_style.font_size.to_pixels(rem_size);
                     let mut line_height = f32::from(font_pixels) * line_height;
-                    let font_id = cx.text_system().resolve_font(&text_style.font());
-
+                    let text_system = window.text_system();
+                    let font_id = text_system.resolve_font(&text_style.font());
                     let cell_width = text_system
-                        .advance(font_id, font_pixels, 'm')
-                        .unwrap()
-                        .width;
+                        .em_advance(font_id, font_pixels)
+                        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_pixels))
+                        .max(px(1.));
                     gutter = cell_width;
 
                     let mut size = bounds.size;

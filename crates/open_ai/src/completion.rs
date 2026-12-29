@@ -131,6 +131,7 @@ pub fn into_open_ai(
                 MessageContent::Thinking { .. }
                 | MessageContent::RedactedThinking(_)
                 | MessageContent::Compaction(_)
+                | MessageContent::ToolSet(_)
                 | MessageContent::ReasoningEffort { .. } => {}
                 MessageContent::Image(image) => {
                     add_message_content_part(
@@ -259,14 +260,105 @@ pub fn into_open_ai(
                 )),
             })
             .collect::<Result<_>>()?,
-        tool_choice: request.tool_choice.map(|choice| match choice {
-            LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
-            LanguageModelToolChoice::Any => crate::ToolChoice::Required,
-            LanguageModelToolChoice::None => crate::ToolChoice::None,
-        }),
+        tool_choice: request.tool_choice.map(tool_choice),
         reasoning_effort,
         service_tier,
     })
+}
+
+fn tool_choice(choice: LanguageModelToolChoice) -> crate::ToolChoice {
+    match choice {
+        LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
+        LanguageModelToolChoice::Any => crate::ToolChoice::Required,
+        LanguageModelToolChoice::None => crate::ToolChoice::None,
+    }
+}
+
+#[derive(Default)]
+struct AdditionalTools {
+    additions: HashMap<usize, ResponseInputItem>,
+    introduced_at: HashMap<String, usize>,
+    choice: Option<crate::ToolChoice>,
+}
+
+fn additional_tools(request: &mut LanguageModelRequest) -> Result<AdditionalTools> {
+    use crate::responses::{AllowedTool, AllowedTools, AllowedToolsMode};
+
+    let snapshots = language_model_core::tool_snapshots(request);
+    let Some(initial) = snapshots.first() else {
+        return Ok(AdditionalTools::default());
+    };
+    // An opaque Responses window may already declare some of these names.
+    if request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|content| matches!(content, MessageContent::Compaction(_)))
+    {
+        return Ok(AdditionalTools::default());
+    }
+
+    let mut declared = initial.by_name.clone();
+    let mut updates = AdditionalTools::default();
+    for [previous, snapshot] in snapshots.array_windows() {
+        let mut tools = Vec::new();
+        for tool in snapshot.additions_since(previous) {
+            if let Some(definition) = declared.insert(&tool.name, tool) {
+                // Responses only permits one definition per name. Fall back
+                // to the live set without emitting any of the earlier changes.
+                if definition != tool {
+                    return Ok(AdditionalTools::default());
+                }
+            } else {
+                updates
+                    .introduced_at
+                    .insert(tool.name.clone(), snapshot.before_message);
+                tools.push(response_tool_definition(tool.clone())?);
+            }
+        }
+        if !tools.is_empty() {
+            updates.additions.insert(
+                snapshot.before_message,
+                ResponseInputItem::AdditionalTools {
+                    role: crate::Role::Developer,
+                    tools,
+                },
+            );
+        }
+    }
+    // The last snapshot is the live set, so any extra declarations are
+    // withdrawn. Responses only accepts top-level names in allowed_tools,
+    // not additional_tools, tool_search, or tools loaded by a search.
+    if request.tools.is_empty() {
+        updates.choice = Some(crate::ToolChoice::None);
+    } else if declared.len() > request.tools.len()
+        && request.tool_choice != Some(LanguageModelToolChoice::None)
+    {
+        let mut tools = Vec::new();
+        for tool in &request.tools {
+            if tool.loading != LanguageModelToolLoading::Eager
+                || !initial.by_name.contains_key(tool.name.as_str())
+            {
+                return Ok(AdditionalTools::default());
+            }
+            let name = tool.name.clone();
+            tools.push(match tool.input {
+                LanguageModelRequestToolInput::Function { .. } => AllowedTool::Function { name },
+                LanguageModelRequestToolInput::Custom { .. } => AllowedTool::Custom { name },
+            });
+        }
+        let mode = if request.tool_choice == Some(LanguageModelToolChoice::Any) {
+            AllowedToolsMode::Required
+        } else {
+            AllowedToolsMode::Auto
+        };
+        updates.choice = Some(crate::ToolChoice::Allowed(AllowedTools::AllowedTools {
+            mode,
+            tools,
+        }));
+    }
+    request.tools = initial.tools.to_vec();
+    Ok(updates)
 }
 
 /// `compaction_state_owner` identifies the backend this request will be sent
@@ -275,7 +367,7 @@ pub fn into_open_ai(
 /// not interchangeable, so only state owned by this id is replayed; state
 /// owned by any other backend falls back to replaying the full transcript.
 pub fn into_open_ai_response(
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
     model_id: &str,
     supports_parallel_tool_calls: bool,
     supports_prompt_cache_key: bool,
@@ -286,6 +378,15 @@ pub fn into_open_ai_response(
 ) -> Result<ResponseRequest> {
     let max_output_tokens = request.effective_max_output_tokens(max_output_tokens);
     let stream = !model_id.starts_with("o1-");
+    anyhow::ensure!(
+        !request.tools.is_empty() || request.tool_choice != Some(LanguageModelToolChoice::Any),
+        "cannot require a tool from an empty set"
+    );
+    let mut updates = if crate::supports_additional_tools(model_id) {
+        additional_tools(&mut request)?
+    } else {
+        AdditionalTools::default()
+    };
     let deferred_tools = request.deferred_tool_names();
 
     let LanguageModelRequest {
@@ -295,7 +396,7 @@ pub fn into_open_ai_response(
         intent: _,
         messages,
         tools,
-        tool_choice,
+        tool_choice: choice,
         stop: _,
         temperature,
         thinking_allowed,
@@ -324,6 +425,7 @@ pub fn into_open_ai_response(
     let mut tool_use_kinds_by_id = HashMap::default();
     let mut system_instructions = Vec::new();
     let mut in_initial_system_prompt = true;
+    let end = messages.len();
     for (index, message) in messages.into_iter().enumerate() {
         // Collect the initial prompt separately so a compaction window cannot
         // discard it. Later instructions must retain their position.
@@ -340,17 +442,20 @@ pub fn into_open_ai_response(
         if !message.contents_empty() {
             in_initial_system_prompt = false;
         }
+        input_items.extend(updates.additions.remove(&index));
         append_message_to_response_items(
             message,
             index,
             compaction_state_owner,
             tool_search.as_ref(),
+            &updates.introduced_at,
             &mut replayed_reasoning_item_indexes,
             &mut tool_use_kinds_by_id,
             &mut provider_items,
             &mut input_items,
         )?;
     }
+    input_items.extend(updates.additions.remove(&end));
 
     // With client-executed search, deferred tools reach the model only
     // through `tool_search_output`, so they stay out of the cached prefix.
@@ -396,6 +501,10 @@ pub fn into_open_ai_response(
         Vec::new()
     };
 
+    let has_tools = !tools.is_empty()
+        || input_items
+            .iter()
+            .any(|item| matches!(item, ResponseInputItem::AdditionalTools { .. }));
     let mut input = crate::responses::ResponseInput::new(provider_items, input_items);
     if !system_instructions.is_empty() {
         // Match Codex: the current system prompt precedes even a replayed
@@ -418,16 +527,8 @@ pub fn into_open_ai_response(
         temperature: temperature_for_model(model_id, temperature, reasoning_effort),
         top_p: None,
         max_output_tokens,
-        parallel_tool_calls: if tools.is_empty() {
-            None
-        } else {
-            Some(supports_parallel_tool_calls)
-        },
-        tool_choice: tool_choice.map(|choice| match choice {
-            LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
-            LanguageModelToolChoice::Any => crate::ToolChoice::Required,
-            LanguageModelToolChoice::None => crate::ToolChoice::None,
-        }),
+        parallel_tool_calls: has_tools.then_some(supports_parallel_tool_calls),
+        tool_choice: updates.choice.or_else(|| choice.map(tool_choice)),
         tools,
         prompt_cache_key: if supports_prompt_cache_key {
             prompt_cache_key.or(thread_id)
@@ -505,6 +606,7 @@ fn append_message_to_response_items(
     index: usize,
     compaction_state_owner: &LanguageModelProviderId,
     tool_search: Option<&ResponseToolSearch>,
+    introduced_at: &HashMap<String, usize>,
     replayed_reasoning_item_indexes: &mut HashMap<String, usize>,
     tool_use_kinds_by_id: &mut HashMap<LanguageModelToolUseId, ReplayToolKind>,
     provider_items: &mut Vec<serde_json::Value>,
@@ -557,6 +659,7 @@ fn append_message_to_response_items(
                     provider_items.extend(items);
                 }
             }
+            MessageContent::ToolSet(_) => {}
             MessageContent::Compaction(CompactedContext::Summary { .. })
             | MessageContent::ReasoningEffort { .. } => {}
             MessageContent::Image(image) => {
@@ -587,11 +690,12 @@ fn append_message_to_response_items(
                     ));
                     continue;
                 }
-                // OpenAI files each tool a search loads under a namespace named
-                // after the tool, and rejects a replayed call to it without one.
-                let namespace = tool_search
-                    .and_then(|search| search.deferred_tool(&tool_use.name))
-                    .map(|tool| tool.name.clone());
+                // Tools introduced by additional_tools or tool_search_output
+                // live in their own namespace, not the default one.
+                let name = tool_use.name.as_ref();
+                let namespace = (introduced_at.get(name).is_some_and(|&at| at <= index)
+                    || tool_search.is_some_and(|search| search.deferred_tool(name).is_some()))
+                .then(|| name.to_owned());
                 match tool_use.input {
                     LanguageModelToolUseInput::Json(_) => {
                         tool_use_kinds_by_id.insert(tool_use.id, ReplayToolKind::Function);
@@ -1672,14 +1776,16 @@ fn response_content_is_refusal(content: &serde_json::Value) -> bool {
 
 pub fn token_usage_from_response_usage(usage: &ResponsesUsage) -> TokenUsage {
     let cache_read_input_tokens = usage.input_tokens_details.cached_tokens;
+    let cache_creation_input_tokens = usage.input_tokens_details.cache_write_tokens;
 
     TokenUsage {
         input_tokens: usage
             .input_tokens
             .unwrap_or_default()
-            .saturating_sub(cache_read_input_tokens),
+            .saturating_sub(cache_read_input_tokens)
+            .saturating_sub(cache_creation_input_tokens),
         output_tokens: usage.output_tokens.unwrap_or_default(),
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens,
         cache_read_input_tokens,
     }
 }
@@ -1734,6 +1840,98 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn additional_tools_and_withdrawals_control_the_next_call() -> Result<()> {
+        use language_model_core::MessageContent::{ToolSet, ToolUse};
+        let tool = |name: &str| {
+            LanguageModelRequestTool::function(
+                name.into(),
+                name.into(),
+                json!({"type":"object"}),
+                false,
+            )
+        };
+        let convert = |request| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(into_open_ai_response(
+                request,
+                "gpt-5.4",
+                true,
+                true,
+                None,
+                None,
+                false,
+                &OPEN_AI_PROVIDER_ID,
+            )?)?)
+        };
+        let message = |role, block| LanguageModelRequestMessage {
+            role,
+            content: vec![block],
+            cache: false,
+            reasoning_details: None,
+        };
+        let mut request = LanguageModelRequest {
+            tools: vec![tool("edit"), tool("read")],
+            messages: vec![
+                message(Role::User, "Start".into()),
+                message(Role::System, ToolSet(vec![tool("edit")])),
+                message(Role::Assistant, "Ready".into()),
+                message(Role::User, "Review".into()),
+            ],
+            ..Default::default()
+        };
+        let initial = convert(request.clone())?;
+        assert_eq!(
+            initial["input"][3],
+            json!({
+                "type": "additional_tools", "role": "developer",
+                "tools": [{"type":"function", "name":"read", "description":"read",
+                           "parameters":{"type":"object"}, "strict":false}]
+            })
+        );
+        request.messages.extend([
+            message(Role::System, ToolSet(request.tools.clone())),
+            message(
+                Role::Assistant,
+                ToolUse(LanguageModelToolUse {
+                    id: "call".into(),
+                    name: "read".into(),
+                    raw_input: "{}".into(),
+                    input: LanguageModelToolUseInput::Json(json!({})),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            ),
+            message(Role::User, "Continue".into()),
+        ]);
+        request.tools = vec![tool("edit")];
+        request.tool_choice = Some(LanguageModelToolChoice::Any);
+        let wire = convert(request.clone())?;
+        assert_eq!(wire["input"][3], initial["input"][3]);
+        assert_eq!(wire["input"][4]["namespace"], "read");
+        assert_eq!(
+            wire["tool_choice"],
+            json!({
+                "type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"edit"}]
+            })
+        );
+        request.tools.clear();
+        assert!(convert(request.clone()).is_err());
+        request.tool_choice = None;
+        assert_eq!(convert(request.clone())?["tool_choice"], "none");
+
+        // Neither an inline-only allowlist nor a second definition for
+        // the same name is legal. Both must match a request without history.
+        let mut changed = tool("read");
+        changed.description = "Updated".into();
+        for live in [vec![tool("read")], vec![tool("edit"), changed]] {
+            request.tools = live;
+            let mut flat = request.clone();
+            flat.messages.retain(|message| message.role != Role::System);
+            assert_eq!(convert(request.clone())?, convert(flat)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn prompt_cache_key_respects_override_fallback_and_capability() -> Result<()> {
@@ -1857,7 +2055,10 @@ mod tests {
                 response: ResponseSummary {
                     usage: Some(ResponseUsage {
                         input_tokens: Some(5),
-                        input_tokens_details: ResponseInputTokensDetails { cached_tokens: 2 },
+                        input_tokens_details: ResponseInputTokensDetails {
+                            cached_tokens: 2,
+                            cache_write_tokens: 0,
+                        },
                         output_tokens: Some(3),
                         total_tokens: Some(8),
                         ..Default::default()
@@ -1928,6 +2129,31 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 3,
                 cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 2,
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn response_usage_deserializes_cache_write_tokens() -> Result<()> {
+        let usage: ResponseUsage = serde_json::from_value(json!({
+            "input_tokens": 10,
+            "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+            },
+            "output_tokens": 4,
+            "total_tokens": 14,
+        }))?;
+
+        assert_eq!(
+            token_usage_from_response_usage(&usage),
+            TokenUsage {
+                input_tokens: 5,
+                output_tokens: 4,
+                cache_creation_input_tokens: 3,
                 cache_read_input_tokens: 2,
             }
         );
