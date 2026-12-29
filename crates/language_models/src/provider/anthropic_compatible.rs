@@ -288,7 +288,7 @@ impl AnthropicCompatibleLanguageModelProvider {
             )
         });
 
-        let beta_headers = config.beta_headers();
+        let beta_headers = config.beta_headers(&request.messages);
 
         async move {
             let Some(api_key) = api_key else {
