@@ -500,7 +500,10 @@ impl NotebookEditor {
         self.execution_requests.clear();
         for cell in self.cell_map.values() {
             if let Cell::Code(cell) = cell {
-                cell.update(cx, |cell, _| cell.forget_display_ids());
+                cell.update(cx, |cell, cx| {
+                    cell.end_kernel_session();
+                    cx.notify();
+                });
             }
         }
 
@@ -1973,6 +1976,9 @@ impl Item for NotebookEditor {
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
+                // The reloaded cells keep their IDs, so messages for executions
+                // started before the reload would otherwise reach them.
+                this.execution_requests.clear();
                 this.cell_list =
                     ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
                 cx.notify();
@@ -2747,6 +2753,44 @@ mod tests {
         );
 
         assert_eq!(notebook.saved_outputs(0), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_reload_drops_pending_executions(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+
+        let reload = notebook
+            .editor
+            .update_in(notebook.cx, |editor, window, cx| {
+                let project = editor.project.clone();
+                editor.reload(project, window, cx)
+            });
+        reload.await.unwrap();
+        notebook.reply(&run, stdout("late"));
+
+        assert!(notebook.saved_outputs(0).is_empty());
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_restart_finishes_running_cells(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "a"));
+
+        notebook.restart_kernel().await;
+
+        let cell_id = notebook.cell_ids[0].clone();
+        let is_executing = notebook.editor.read_with(notebook.cx, |editor, cx| {
+            let Some(Cell::Code(cell)) = editor.cell_map.get(&cell_id) else {
+                panic!("expected a code cell");
+            };
+            cell.read(cx).is_executing()
+        });
+        assert!(!is_executing, "the cell still shows as running");
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
     }
 
     /// Opening a notebook as a single file (its own worktree) leaves the

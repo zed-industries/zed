@@ -933,12 +933,15 @@ impl CodeCell {
         self.outputs.push(output);
     }
 
-    /// Display IDs belong to one kernel session, so after a restart or a
-    /// kernel change the outputs stay but no longer answer to their old IDs.
-    pub fn forget_display_ids(&mut self) {
+    /// Called when the notebook starts a new kernel. The outputs stay, but
+    /// display IDs belong to the old kernel session, and an execution the old
+    /// kernel was running will never send the reply that finishes it.
+    pub fn end_kernel_session(&mut self) {
         for output in &mut self.outputs {
             output.display = None;
         }
+        self.execution_start_time = None;
+        self.is_executing = false;
     }
 
     /// Applies an `update_display_data` message to every output of this cell
