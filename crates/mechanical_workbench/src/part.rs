@@ -1,10 +1,11 @@
 use std::{collections::HashMap, ops::Range};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use engineering_workbench::camera::{
+    Extent, Plane, Ray, Segment, Vector, Vertex, add, cross, dot, normalized, subtract,
+};
 use gpui::SharedString;
 use serde::Deserialize;
-
-use crate::camera::{Extent, Plane, Ray, Vector, add, cross, dot, normalized, subtract};
 
 const GLB_MAGIC: &[u8] = b"glTF";
 const GLB_HEADER: usize = 12;
@@ -13,22 +14,6 @@ const UNSIGNED_SHORT: u32 = 5123;
 const UNSIGNED_INT: u32 = 5125;
 const FLOAT: u32 = 5126;
 const CIRCLE_STEPS: usize = 64;
-
-/// Matches `PartVertex` in `part.metal`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Vertex {
-    pub position: Vector,
-    pub normal: Vector,
-}
-
-/// A straight line. Matches `Segment` in `part.metal`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Segment {
-    pub start: Vector,
-    pub end: Vector,
-}
 
 /// What the engine sends to be drawn, in millimetres.
 #[derive(Debug, Default)]

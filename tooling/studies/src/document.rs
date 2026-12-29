@@ -39,7 +39,7 @@ pub trait Subject: Clone + PartialEq + Serialize + DeserializeOwned {
 
     /// The parts of a frame that only this kind of study has. The time since
     /// the last frame is zero while the study stands still.
-    fn picture(&self, _results: &mut Self::Results, _elapsed: f64) -> Value {
+    fn picture(&self, _results: &mut Self::Results, _moment: &Moment) -> Value {
         Value::Null
     }
 
@@ -71,6 +71,15 @@ pub trait Subject: Clone + PartialEq + Serialize + DeserializeOwned {
     fn acts() -> &'static [&'static str] {
         &[]
     }
+}
+
+/// What a picture that moves has to know.
+pub struct Moment {
+    pub is_running: bool,
+    /// Since the last frame, in seconds.
+    pub elapsed: f64,
+    /// The shape that Zee has already, by its number.
+    pub known_shape: Option<u64>,
 }
 
 /// All plots of a kind of study, and good choices of them, by their names.
@@ -184,6 +193,8 @@ struct FrameRequest {
     /// In milliseconds.
     #[serde(default)]
     elapsed: f64,
+    #[serde(default)]
+    known_shape: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -455,10 +466,14 @@ impl<S: Subject> Document<S> {
             is_shown: shown.contains(id),
         });
         let plots = plots.collect();
-        let elapsed = if is_running {
-            request.elapsed / 1e3
-        } else {
-            0.
+        let moment = Moment {
+            is_running,
+            elapsed: if is_running {
+                request.elapsed / 1e3
+            } else {
+                0.
+            },
+            known_shape: request.known_shape,
         };
         Ok(Frame {
             revision: self.revision,
@@ -470,7 +485,7 @@ impl<S: Subject> Document<S> {
             layouts: all.layouts.iter().map(|(name, _)| *name).collect(),
             warnings: S::warnings(results),
             sliders,
-            picture: self.design.picture(results, elapsed),
+            picture: self.design.picture(results, &moment),
         })
     }
 }

@@ -38,7 +38,7 @@ The first command includes tests that run the real engines. Without `ZEE_KELVIN`
 
 ## Add a workbench
 
-`engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example. A tool that is only values, charts, and exports needs no new crate: see the studies program below.
+`engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example. Canvases with three dimensions share the camera in `camera.rs` and the Metal code in `depth_canvas.rs`; their native view lies beneath the interface, so it cannot be inside something that scrolls. A tool that is only values, charts, and exports needs no new crate: see the studies program below.
 
 ## Kelvin
 
@@ -95,6 +95,7 @@ A study is a `Subject` in `document.rs`: a list of fields, and what follows from
 - `control`: the plants, both controllers, the simulation, and the exports. Its tests compile the exported C and run the exported Python, so they need `cc` and `python3`.
   `formula.rs` reads transfer functions, `linear.rs` has poles, zeros, and blocks, `plots.rs` draws the charts of the loop, and `optimise.rs` searches. Everything works on factored poles and zeros (`Zpk`), because the coefficients of long polynomials lose their digits.
 - `flow`: `section.rs` for aerofoils, `wing.rs`, `propeller.rs`, and `tunnel.rs` for the picture. The numbers never come from the picture. The constants for stall and friction were fitted to measurements by NACA, so changing them needs a new comparison.
+  `space.rs` is the tunnel with three dimensions. `space/flow.metal` moves the fluid, `space/card.rs` keeps the graphics card busy with short batches, and `space/probe.rs` reads one point. Its tests run on the graphics card for about a minute. Plain relaxation is used on purpose: the regularised kind let sideways waves grow in an empty tunnel.
 
 Exports reply with files, or with commands for SolidCraft. Zee writes files only when none of the names is taken, and copies a part to its place when it is complete.
 

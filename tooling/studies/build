@@ -8,7 +8,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
-sources="$(cd "$here" && cat Cargo.toml Cargo.lock src/*.rs src/*/*.rs | shasum -a 256 | cut -c1-12)"
+sources="$(cd "$here" && cat Cargo.toml Cargo.lock src/*.rs src/*/*.rs src/*/*/* | shasum -a 256 | cut -c1-12)"
 output="$root/bin/zee-studies-$sources"
 
 if [[ "${1:-}" == "--path" ]]; then

@@ -3,7 +3,10 @@
 //! same for every engine. Nothing here names an engine or a discipline.
 
 mod apply;
+pub mod camera;
 mod chart;
+#[cfg(target_os = "macos")]
+pub mod depth_canvas;
 mod design;
 mod field_editor;
 mod live;

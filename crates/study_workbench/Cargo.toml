@@ -28,8 +28,26 @@ theme_settings.workspace = true
 ui.workspace = true
 workspace.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-metal = { workspace = true, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
 [dev-dependencies]
 collections.workspace = true
+engineering_workbench = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
 editor = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }

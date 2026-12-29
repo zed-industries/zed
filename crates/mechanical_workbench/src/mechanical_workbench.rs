@@ -1,6 +1,5 @@
 //! The Mechanical CAD workbench: parts, built up in steps by an engine.
 
-mod camera;
 mod joints;
 mod part;
 mod part_canvas;

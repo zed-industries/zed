@@ -27,7 +27,6 @@ workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-foundation.workspace = true
 objc2-metal = { workspace = true, features = [
     "std",
     "MTLAllocation",
@@ -50,6 +49,7 @@ objc2-metal = { workspace = true, features = [
 
 [dev-dependencies]
 collections.workspace = true
+engineering_workbench = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }

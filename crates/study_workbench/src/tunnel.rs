@@ -27,13 +27,14 @@ pub struct Flow {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-enum View {
+pub enum View {
     Speed,
     Pressure,
     Swirl,
+    Turbulence,
 }
 
-fn from_hexadecimal<'a, D: Deserializer<'a>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+pub fn from_hexadecimal<'a, D: Deserializer<'a>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
     let text = String::deserialize(deserializer)?;
     let digit = |digit: u8| {
         let value = char::from(digit).to_digit(16);
@@ -80,10 +81,10 @@ fn between(stops: &[Rgb; 5], share: f32) -> Rgb {
 }
 
 impl View {
-    fn color(self, value: u8) -> Rgb {
+    pub fn color(self, value: u8) -> Rgb {
         let share = f32::from(value) / 255.;
         match self {
-            Self::Speed => between(&RISING, share),
+            Self::Speed | Self::Turbulence => between(&RISING, share),
             // The pressure of the free flow is at two thirds.
             Self::Pressure if share < 2. / 3. => between(&AROUND, share * 0.75),
             Self::Pressure => between(&AROUND, 0.5 + (share - 2. / 3.) * 1.5),
@@ -97,6 +98,7 @@ impl View {
             Self::Speed => ["Still", "Twice the speed"],
             Self::Pressure => ["Suction", "Pressure"],
             Self::Swirl => ["Clockwise", "Counterclockwise"],
+            Self::Turbulence => ["Even", "Turbulent"],
         }
     }
 }
@@ -147,44 +149,53 @@ impl Flow {
     }
 
     pub fn render_legend(&self, cx: &App) -> impl IntoElement + use<> {
-        let view = self.view;
-        let [start, end] = view.ends();
-        let steps = (0..=16_u8).map(|step| {
-            let [red, green, blue] = view.color(step.saturating_mul(15).saturating_add(step / 2));
-            let color = gpui::Rgba {
-                r: red / 255.,
-                g: green / 255.,
-                b: blue / 255.,
-                a: 1.,
-            };
-            div().w(px(6.)).h(px(8.)).bg(color)
-        });
-        let small = |text: String| Label::new(text).size(LabelSize::XSmall);
-        v_flex()
-            .absolute()
-            .left_2()
-            .bottom_2()
-            .max_w_96()
-            .px_2()
-            .py_1()
-            .gap_0p5()
-            .elevation_2(cx)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(small(start.into()))
-                    .child(h_flex().children(steps))
-                    .child(small(end.into()))
-                    .child(small(format!("at {:.1}°", self.angle)).color(Color::Muted)),
-            )
-            .child(
-                small(format!(
-                    "Drawn at a Reynolds number of {:.0}, so the flow comes off the surface sooner than on the real part. The numbers do not use this picture.",
-                    self.reynolds
-                ))
-                .color(Color::Muted),
-            )
+        let note = format!(
+            "Drawn at a Reynolds number of {:.0}, so the flow comes off the surface sooner than on the real part. The numbers do not use this picture.",
+            self.reynolds
+        );
+        let angle = format!("at {:.1}°", self.angle);
+        let ends = self.view.ends().map(SharedString::from);
+        render_legend(self.view, ends, Some(angle.into()), note.into(), cx)
     }
+}
+
+/// What the colors of a tunnel mean, in its corner.
+pub fn render_legend(
+    view: View,
+    [start, end]: [SharedString; 2],
+    detail: Option<SharedString>,
+    note: SharedString,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let steps = (0..=16_u8).map(|step| {
+        let [red, green, blue] = view.color(step.saturating_mul(15).saturating_add(step / 2));
+        let color = gpui::Rgba {
+            r: red / 255.,
+            g: green / 255.,
+            b: blue / 255.,
+            a: 1.,
+        };
+        div().w(px(6.)).h(px(8.)).bg(color)
+    });
+    let small = |text: SharedString| Label::new(text).size(LabelSize::XSmall);
+    v_flex()
+        .absolute()
+        .left_2()
+        .bottom_2()
+        .max_w_96()
+        .px_2()
+        .py_1()
+        .gap_0p5()
+        .elevation_2(cx)
+        .child(
+            h_flex()
+                .gap_1()
+                .child(small(start))
+                .child(h_flex().children(steps))
+                .child(small(end))
+                .children(detail.map(|detail| small(detail).color(Color::Muted))),
+        )
+        .child(small(note).color(Color::Muted))
 }
 
 #[cfg(test)]

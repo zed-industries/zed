@@ -265,3 +265,55 @@ pub fn sampled_texture(
     *previous = Some(texture.clone());
     Ok(texture)
 }
+
+/// The pixels of a frame, as blue, green, red and alpha.
+#[cfg(any(test, feature = "test-support"))]
+pub fn picture<R: CanvasRenderer>(
+    frame: &R::Frame,
+    width: usize,
+    height: usize,
+) -> Result<Vec<[u8; 4]>> {
+    use gpui::{px, size};
+    use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
+
+    let mut renderer = R::new()?;
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: Tests ask for pictures that are not empty.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+    }
+    descriptor.setPixelFormat(PIXEL_FORMAT);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget);
+    descriptor.setStorageMode(MTLStorageMode::Shared);
+    let target = renderer
+        .device()
+        .newTextureWithDescriptor(&descriptor)
+        .context("there is no room for the picture")?;
+    let area = CanvasArea {
+        size: size(px(width as f32), px(height as f32)),
+        scale_factor: 1.,
+    };
+    let commands = renderer.draw(frame, area, &target)?;
+    commands.commit();
+    commands.waitUntilCompleted();
+    anyhow::ensure!(commands.status() == MTLCommandBufferStatus::Completed);
+    let mut pixels = vec![[0; 4]; width * height];
+    // SAFETY: There is one pixel for each of the region.
+    unsafe {
+        target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::from(pixels.as_mut_slice()).cast(),
+            width * 4,
+            MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            },
+            0,
+        );
+    }
+    Ok(pixels)
+}

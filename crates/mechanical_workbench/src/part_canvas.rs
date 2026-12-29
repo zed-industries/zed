@@ -2,16 +2,19 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft::SolidCraft};
-#[cfg(target_os = "macos")]
-use engineering_workbench::native_canvas::NativeCanvas;
 use engineering_workbench::{
     Design, DesignEvent, Discipline, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    camera::{Camera, Extent, Plane, Segment, Vector, add},
     canvas_error, grid_step,
 };
+#[cfg(target_os = "macos")]
+use engineering_workbench::{
+    depth_canvas::{Lines, color},
+    native_canvas::NativeCanvas,
+};
 use gpui::{
-    Bounds, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent,
-    Pixels, Point, Rgba, ScrollDelta, ScrollEvent, Size, Subscription, Task, actions, canvas,
-    point,
+    Bounds, Entity, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, Size, Subscription, Task, actions, canvas, point,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,11 +22,10 @@ use ui::prelude::*;
 use workspace::WorkbenchKind;
 
 #[cfg(target_os = "macos")]
-use crate::part_renderer::{Frame, Lines, PartRenderer};
+use crate::part_renderer::{Frame, PartRenderer};
 use crate::{
-    camera::{Camera, Extent, Plane, Vector, add},
     joints::Joints,
-    part::{Part, Segment},
+    part::Part,
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
 };
 
@@ -148,11 +150,6 @@ fn rectangle_lines(plane: Plane, [[left, bottom], [right, top]]: [[f32; 2]; 2]) 
 
 fn is_same_point(one: [f32; 2], other: [f32; 2]) -> bool {
     one[0] == other[0] || one[1] == other[1]
-}
-
-fn color(color: Hsla) -> [f32; 4] {
-    let Rgba { r, g, b, a } = color.into();
-    [r, g, b, a]
 }
 
 impl PartCanvas {

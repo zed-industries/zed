@@ -6,7 +6,7 @@ use engineering_workbench::{Chart, LiveFrame, Part, Scope, ValueSlider};
 use serde::Deserialize;
 use ui::SharedString;
 
-use crate::tunnel::Flow;
+use crate::{space::Space, tunnel::Flow};
 
 #[derive(Debug, Deserialize)]
 pub struct StudyFrame {
@@ -35,6 +35,13 @@ pub enum Picture {
         blocks: Vec<(SharedString, SharedString)>,
     },
     Flow(Flow),
+    Space {
+        space: Box<Space>,
+    },
+    /// Why there is no tunnel with three dimensions.
+    Problem {
+        problem: SharedString,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -57,21 +64,54 @@ impl StudyFrame {
     pub fn formats(&self) -> &[Format] {
         match &self.picture {
             Picture::Exports { exports, .. } => exports,
-            Picture::Flow(_) => &[],
+            _ => &[],
         }
     }
 
     pub fn blocks(&self) -> &[(SharedString, SharedString)] {
         match &self.picture {
             Picture::Exports { blocks, .. } => blocks,
-            Picture::Flow(_) => &[],
+            _ => &[],
         }
     }
 
     pub fn flow(&self) -> Option<&Flow> {
         match &self.picture {
             Picture::Flow(flow) => Some(flow),
-            Picture::Exports { .. } => None,
+            _ => None,
+        }
+    }
+
+    /// A frame with nothing but a tunnel.
+    #[cfg(test)]
+    pub fn showing(space: Space) -> Self {
+        Self {
+            revision: 0,
+            is_running: true,
+            can_run: true,
+            sections: Vec::new(),
+            charts: Vec::new(),
+            plots: Vec::new(),
+            layouts: Vec::new(),
+            warnings: Vec::new(),
+            sliders: Vec::new(),
+            picture: Picture::Space {
+                space: Box::new(space),
+            },
+        }
+    }
+
+    pub fn space(&self) -> Option<&Space> {
+        match &self.picture {
+            Picture::Space { space } => Some(space),
+            _ => None,
+        }
+    }
+
+    pub fn space_problem(&self) -> Option<&SharedString> {
+        match &self.picture {
+            Picture::Problem { problem } => Some(problem),
+            _ => None,
         }
     }
 

@@ -5,6 +5,10 @@ mod export;
 mod files;
 mod frame;
 mod optimise;
+mod space;
+#[cfg(target_os = "macos")]
+mod space_renderer;
+mod space_view;
 mod study_canvas;
 mod tunnel;
 

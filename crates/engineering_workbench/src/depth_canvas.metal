@@ -1,19 +1,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Matches `Vertex` in `part.rs`.
+// Matches `Vertex` in `camera.rs`.
 struct PartVertex {
     packed_float3 position;
     packed_float3 normal;
 };
 
-// Matches `Segment` in `part.rs`.
+// Matches `Segment` in `camera.rs`.
 struct Segment {
     packed_float3 start;
     packed_float3 end;
 };
 
-// Matches `View` in `part_renderer.rs`.
+// Matches `View` in `depth_canvas.rs`.
 struct View {
     float4 right;
     float4 up;

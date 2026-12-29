@@ -4,15 +4,19 @@ use anyhow::Result;
 use engineering_engine::DesignDocument;
 use engineering_workbench::{
     Applied as _, Chart, ChartCursor, ChartEvent, ChartHold, Design, DesignEvent, Discipline, Live,
-    LiveCanvas, LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, render_chart,
+    LiveCanvas, LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut,
+    render_chart,
 };
 use gpui::{Entity, FocusHandle, MouseButton, RenderImage, Subscription, Window, canvas, deferred};
 use serde_json::{Map, Value, json};
 use ui::prelude::*;
 
 use crate::{
-    Export, OptimiseController, Study, ToggleRunning, export::Preview, frame::StudyFrame,
+    Export, OptimiseController, Study, ToggleRunning,
+    export::Preview,
+    frame::StudyFrame,
     optimise::Search,
+    space_view::{SpaceView, ZOOM_STEP},
 };
 
 /// Charts smaller than this cannot be read, so the rest scrolls.
@@ -20,15 +24,15 @@ const SMALLEST_CHART: Pixels = px(170.);
 
 #[derive(Clone, Debug)]
 struct Drag {
-    chart: SharedString,
-    handle: SharedString,
-    to: [f64; 2],
+    command: &'static str,
+    arguments: Value,
     is_first: bool,
 }
 
 pub struct StudyCanvas<S> {
-    focus_handle: FocusHandle,
-    live: Live<StudyFrame>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) live: Live<StudyFrame>,
+    pub(crate) space: SpaceView,
     /// The charts of a revision. They stay the same while the fluid flows.
     charts: (u64, Vec<Rc<Chart>>),
     cursor: Option<ChartCursor>,
@@ -38,7 +42,7 @@ pub struct StudyCanvas<S> {
     pub(crate) search: Option<Search>,
     /// The handle of a chart that a person drags.
     hold: Option<ChartHold>,
-    /// The newest place of the handle. It waits until the engine is done with
+    /// The newest place of what is dragged. It waits until the engine is done with
     /// the last one.
     next_drag: Option<Drag>,
     is_dragging: bool,
@@ -60,7 +64,8 @@ impl<S: Study> LiveCanvas for StudyCanvas<S> {
     }
 
     fn frame_arguments(&mut self, _: &mut Context<Self>) -> Map<String, Value> {
-        Map::new()
+        let known = self.space.known_shape();
+        Map::from_iter(known.map(|id| ("known_shape".to_owned(), json!(id))))
     }
 
     fn has_inputs(&self) -> bool {
@@ -78,6 +83,7 @@ impl<S: Study> StudyCanvas<S> {
             self.hold = None;
             self.next_drag = None;
             self.is_dragging = false;
+            self.space.forget_shape();
             self.charts = (0, Vec::new());
         }
     }
@@ -108,17 +114,30 @@ impl<S: Study> StudyCanvas<S> {
                 let Some(hold) = &self.hold else {
                     return;
                 };
-                self.next_drag = Some(Drag {
-                    chart: hold.chart.clone(),
-                    handle: hold.handle.clone(),
-                    to,
-                    is_first: !self.is_drag_known,
-                });
-                self.is_drag_known = true;
-                self.send_drag(cx);
+                let arguments = json!({ "chart": hold.chart, "handle": hold.handle, "to": to });
+                let is_first = !std::mem::replace(&mut self.is_drag_known, true);
+                self.drag("drag", arguments, is_first, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Moves something with the hand. All moves of one drag are one step to undo.
+    pub(crate) fn drag(
+        &mut self,
+        command: &'static str,
+        arguments: Value,
+        is_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // The start of a drag must not be lost when a later move replaces it.
+        let is_first = is_first || self.next_drag.as_ref().is_some_and(|drag| drag.is_first);
+        self.next_drag = Some(Drag {
+            command,
+            arguments,
+            is_first,
+        });
+        self.send_drag(cx);
     }
 
     fn send_drag(&mut self, cx: &mut Context<Self>) {
@@ -129,14 +148,10 @@ impl<S: Study> StudyCanvas<S> {
             return;
         };
         self.is_dragging = true;
-        let arguments = json!({
-            "chart": drag.chart,
-            "handle": drag.handle,
-            "to": drag.to,
-            "is_first": drag.is_first,
-        });
+        let mut arguments = drag.arguments;
+        arguments["is_first"] = drag.is_first.into();
         let design = self.live.design.clone();
-        let dragged = design.update(cx, |design, cx| design.change("drag", arguments, cx));
+        let dragged = design.update(cx, |design, cx| design.change(drag.command, arguments, cx));
         cx.spawn(async move |this, cx| {
             dragged.await;
             let next = this.update(cx, |this, cx| {
@@ -144,7 +159,7 @@ impl<S: Study> StudyCanvas<S> {
                 this.send_drag(cx);
             });
             if let Err(error) = next {
-                log::debug!("the study closed while a handle moved: {error}");
+                log::debug!("the study closed during a drag: {error}");
             }
         })
         .detach();
@@ -240,24 +255,27 @@ impl<S: Study> StudyCanvas<S> {
         )
     }
 
+    pub(crate) fn render_chart(
+        &self,
+        index: usize,
+        chart: Rc<Chart>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let this = cx.weak_entity();
+        let on_event = move |event: ChartEvent, cx: &mut App| {
+            let told = this.update(cx, |this, cx| this.handle_chart_event(event, cx));
+            if let Err(error) = told {
+                log::debug!("the study closed under the mouse: {error}");
+            }
+        };
+        let hold = self.hold.as_ref();
+        render_chart(index, chart, self.cursor, hold, on_event, cx)
+    }
+
     fn render_charts(&self, cx: &mut Context<Self>) -> impl IntoElement + use<S> {
         let border = cx.theme().colors().border;
         let charts = self.charts.1.iter().enumerate().map(|(index, chart)| {
-            let this = cx.weak_entity();
-            let on_event = move |event: ChartEvent, cx: &mut App| {
-                let told = this.update(cx, |this, cx| this.handle_chart_event(event, cx));
-                if let Err(error) = told {
-                    log::debug!("the study closed under the mouse: {error}");
-                }
-            };
-            let chart = render_chart(
-                index,
-                chart.clone(),
-                self.cursor,
-                self.hold.as_ref(),
-                on_event,
-                cx,
-            );
+            let chart = self.render_chart(index, chart.clone(), cx);
             div()
                 .flex_1()
                 .min_w_0()
@@ -301,6 +319,7 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
         Self {
             focus_handle,
             live: Live::new(design),
+            space: SpaceView::default(),
             charts: (0, Vec::new()),
             cursor: None,
             flow: None,
@@ -335,6 +354,13 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
             .on_action(window.listener_for(canvas, Self::toggle_export))
             .on_action(window.listener_for(canvas, Self::toggle_search))
             .on_action(window.listener_for(canvas, Self::cancel))
+            .on_action(window.listener_for(canvas, |this, _: &ZoomIn, _, cx| {
+                this.zoom_by(ZOOM_STEP, cx)
+            }))
+            .on_action(window.listener_for(canvas, |this, _: &ZoomOut, _, cx| {
+                this.zoom_by(1. / ZOOM_STEP, cx)
+            }))
+            .on_action(window.listener_for(canvas, Self::zoom_to_fit))
     }
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
@@ -471,7 +497,8 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
 }
 
 impl<S: Study> Render for StudyCanvas<S> {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let space = self.render_space(window, cx);
         if let Some(frame) = &self.live.frame
             && self.charts.0 != frame.revision()
         {
@@ -492,16 +519,21 @@ impl<S: Study> Render for StudyCanvas<S> {
             .overflow_hidden()
             .child(clock.absolute().size_full())
             .child(
-                v_flex()
-                    .id("study")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
-                    )
-                    .children(self.render_flow(cx))
-                    .child(self.render_charts(cx)),
+                // The 3D tunnel lies beneath the interface, so it cannot scroll.
+                v_flex().size_full().children(space).child(
+                    v_flex()
+                        .id("study")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
+                        )
+                        .children(self.render_flow(cx))
+                        .child(self.render_charts(cx)),
+                ),
             )
             .children(card)
     }
@@ -1008,6 +1040,92 @@ mod tests {
             let files = study.create("glider_part").await;
             is_one_solid(&files[0], &app).await;
         }
+    }
+
+    #[gpui::test]
+    async fn test_moves_the_layer_of_the_3d_tunnel(cx: &mut TestAppContext) {
+        let Some(mut study) = open_study::<Wing>(&WINGS, "glider.wing", cx).await else {
+            return;
+        };
+        study.set(3, "Tunnel", "1");
+        study.wait_until("the tunnel is there", |frame| {
+            frame.space().is_some_and(|space| space.state.is_none())
+        });
+        study.cx.run_until_parked();
+        study.wait_until("the shape came once", |frame| {
+            frame.space().is_some_and(|space| space.shape.is_none())
+        });
+        let layer = |frame: &StudyFrame| frame.space().map(|space| space.layer_share());
+        let before = study.canvas.read_with(study.cx, |canvas, _| {
+            assert!(canvas.space.known_shape().is_some());
+            layer(canvas.live.frame.as_ref().unwrap()).unwrap()
+        });
+
+        // The middle of the layer is where a person takes it.
+        let start = study.canvas.read_with(study.cx, |canvas, _| {
+            let view = &canvas.space;
+            let space = canvas.live.frame.as_ref().unwrap().space().unwrap();
+            let camera = view.camera.unwrap();
+            let side = space.size.map(|side| (side - 1.) / 2.);
+            let place = [before * (space.size[0] - 1.), side[1], side[2]];
+            let offset = engineering_workbench::camera::subtract(place, camera.target);
+            let across = engineering_workbench::camera::dot(offset, camera.right);
+            let up = engineering_workbench::camera::dot(offset, camera.up);
+            let middle = view.bounds.center();
+            middle + gpui::point(px(across * camera.scale), px(-up * camera.scale))
+        });
+        let none = Modifiers::default();
+        study.cx.simulate_mouse_down(start, MouseButton::Left, none);
+        for step in 1..=4 {
+            let to = start + gpui::point(px(10. * step as f32), px(0.));
+            study.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        }
+        let end = start + gpui::point(px(40.), px(0.));
+        study.cx.simulate_mouse_up(end, MouseButton::Left, none);
+        study.wait_for("the layer moved with the flow", |canvas| {
+            let share = canvas.live.frame.as_deref().and_then(layer);
+            let is_sent = !canvas.is_dragging && canvas.next_drag.is_none();
+            is_sent && share.is_some_and(|share| share > before + 0.02)
+        });
+        study.act(Undo);
+        study.wait_until("the layer is back", |frame| {
+            layer(frame).is_some_and(|share| (share - before).abs() < 1e-3)
+        });
+
+        let probe = |frame: &StudyFrame| frame.space().map(|space| space.probe);
+        let last = study.canvas.read_with(study.cx, |canvas, _| {
+            probe(canvas.live.frame.as_ref().unwrap())
+        });
+        let start = start + gpui::point(px(6.), px(-12.));
+        study.cx.simulate_click(start, none);
+        study.wait_until("the probe is on the layer", |frame| {
+            probe(frame) != last
+                && frame.space().is_some_and(|space| {
+                    (space.probe[0] / (space.size[0] - 1.) - before).abs() < 0.01
+                })
+        });
+        study.set(3, "Show", "3");
+        study.wait_until("it shows turbulence and what the probe finds", |frame| {
+            frame.space().is_some_and(|space| {
+                space.view == crate::tunnel::View::Turbulence
+                    && space.charts.len() == 2
+                    && space.readings.len() > 1
+                    && !space.charts[0].lines[0].points.is_empty()
+            })
+        });
+        #[cfg(target_os = "macos")]
+        if let Some(file) = std::env::var_os("ZEE_PICTURE") {
+            let frame = study
+                .canvas
+                .update(study.cx, |canvas, cx| canvas.space_frame(cx).unwrap());
+            let pixels = engineering_workbench::native_canvas::picture::<
+                crate::space_renderer::SpaceRenderer,
+            >(&frame, 900, 750);
+            std::fs::write(file, pixels.unwrap().concat()).unwrap();
+        }
+        study.set(3, "Tunnel", "0");
+        study.wait_until("the section is back", |frame| frame.flow().is_some());
+        study.save().await;
     }
 
     #[gpui::test]

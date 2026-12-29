@@ -43,6 +43,22 @@ pub fn normalized(vector: Vector) -> Vector {
     }
 }
 
+/// Matches `PartVertex` in `depth_canvas.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vertex {
+    pub position: Vector,
+    pub normal: Vector,
+}
+
+/// A straight line. Matches `Segment` in `depth_canvas.metal`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
+    pub start: Vector,
+    pub end: Vector,
+}
+
 /// Where a sketch lies in space.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub struct Plane {

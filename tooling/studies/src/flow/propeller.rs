@@ -17,13 +17,14 @@ use super::{
     option,
     section::{Polar, Section},
     sketch_section,
+    space::{self, Grid, Look, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
-    tunnel::{Tunnel, VIEWS},
+    tunnel::Tunnel,
 };
 use crate::{
     Result,
     chart::{Chart, Line, Tone},
-    document::{Plots, Subject},
+    document::{Moment, Plots, Subject},
     fields::{Field, Kind, Slider, with_unit},
 };
 
@@ -77,6 +78,7 @@ pub struct Test {
     pub speed: f64,
     pub conditions: Conditions,
     view: usize,
+    pub(super) look: Look,
 }
 
 impl Default for Propeller {
@@ -126,6 +128,12 @@ impl Default for Test {
             speed: 8.,
             conditions: Conditions::default(),
             view: 0,
+            look: Look {
+                layer: 1,
+                place: 50.,
+                probe: [45., 50., 75.],
+                ..Look::default()
+            },
         }
     }
 }
@@ -154,8 +162,9 @@ pub struct Flight {
     pub thrust: f64,
     pub torque: f64,
     /// For each piece: its radius, thrust for each metre, angle to the flow,
-    /// speed of the flow, and lowest pressure coefficient.
-    pieces: Vec<[f64; 5]>,
+    /// speed of the flow, lowest pressure coefficient, and the force for each
+    /// metre that holds it back.
+    pieces: Vec<[f64; 6]>,
 }
 
 pub struct Results {
@@ -170,6 +179,7 @@ pub struct Results {
     sweep: Option<Chart>,
     compared: Option<(String, Box<Results>)>,
     tunnel: Option<Tunnel>,
+    space: Option<Shown>,
 }
 
 impl Rotor<'_> {
@@ -228,9 +238,14 @@ impl Rotor<'_> {
             let push_back = density * blades * (vortex * forward + drag * across);
             flight.thrust += thrust * piece.width;
             flight.torque += push_back * piece.radius * piece.width;
-            flight
-                .pieces
-                .push([piece.radius, thrust, angle, own, of_piece.suction]);
+            flight.pieces.push([
+                piece.radius,
+                thrust,
+                angle,
+                own,
+                of_piece.suction,
+                push_back,
+            ]);
         }
         flight
     }
@@ -413,6 +428,8 @@ impl Propeller {
     }
 }
 
+const TUNNELS: &[&str] = &["Section in 2D", "Propeller in 3D"];
+
 const PLOTS: &[(&str, &str)] = &[
     ("efficiency", "Efficiency"),
     ("thrust", "Thrust and Power"),
@@ -453,6 +470,10 @@ impl Measured for Propeller {
     fn import(&mut self, name: &str, text: &str) -> Result<()> {
         self.aerofoil.import(name, text)
     }
+
+    fn look(&mut self) -> &mut Look {
+        &mut self.test.look
+    }
 }
 
 impl Subject for Propeller {
@@ -464,9 +485,7 @@ impl Subject for Propeller {
         if self.version != 1 {
             return Err("The propeller was saved by a newer version of Zee.".into());
         }
-        if self.test.view >= VIEWS.len() {
-            return Err("There is no such view of the flow.".into());
-        }
+        self.test.look.check(TUNNELS.len(), self.test.view)?;
         if self.shape.hub > 0.7 * self.shape.diameter {
             return Err("The hub has to be smaller than 70% of the diameter.".into());
         }
@@ -485,6 +504,7 @@ impl Subject for Propeller {
             "Propeller",
             "Wind Tunnel",
             "Sweep and Comparison",
+            "3D Wind Tunnel",
         ]
     }
 
@@ -538,17 +558,12 @@ impl Subject for Propeller {
             speed,
             conditions,
             view,
+            look,
         } = &mut self.test;
         add(TEST, 0, "Turning Speed", number(turns, "rpm", [1., 1e5]));
         add(TEST, 1, "Forward Speed", number(speed, "m/s", [0., 300.]));
-        let view = Kind::Choice {
-            names: VIEWS.to_vec(),
-            chosen: *view,
-            choose: Box::new(|index| *view = index),
-        };
-        add(TEST, 2, "Show", view);
-        let place = fields.len() - 1;
-        fields.splice(place..place, conditions.fields(TEST));
+        fields.extend(conditions.fields(TEST));
+        fields.extend(look.fields(TEST, TUNNELS, view));
         if let Some(design) = sweeps {
             fields.extend(study::sweep_fields(&design, &mut self.sweep));
         }
@@ -571,7 +586,18 @@ impl Subject for Propeller {
     }
 
     fn solve(&self, last: Option<Results>) -> Results {
-        let (tunnel, compared) = last.map_or((None, None), |last| (last.tunnel, last.compared));
+        let mut last = last;
+        let is_same = last
+            .as_ref()
+            .is_some_and(|last| self.flies_as(&last.propeller));
+        if is_same && let Some(mut results) = last.take() {
+            results.propeller = self.clone();
+            results.space = self.space(results.space, true, &results.now);
+            return results;
+        }
+        let (tunnel, compared, space) = last.map_or((None, None, None), |last| {
+            (last.tunnel, last.compared, last.space)
+        });
         let compared = self.compared.as_ref().map(|wanted| {
             let results = match compared {
                 Some((_, results)) if results.propeller == *wanted.design => results,
@@ -589,6 +615,7 @@ impl Subject for Propeller {
         let outline = self.aerofoil.outline(120, 0.);
         tunnel.place(&outline, results.shown_angle, results.shown_reynolds);
         results.tunnel = Some(tunnel);
+        results.space = self.space(space, false, &results.now);
         results
     }
 
@@ -693,6 +720,7 @@ impl Subject for Propeller {
                 }
                 None => Vec::new(),
             },
+            SPACE => Vec::new(),
             PROPELLER => vec![format!(
                 "Blade angle at 75% = {}",
                 with_unit(propeller.shape.angle(SHOWN), "°")
@@ -732,7 +760,7 @@ impl Subject for Propeller {
         let tip = (propeller.turning() * shape.radius() / 1e3).hypot(test.speed);
         let reynolds = fluid.reynolds(tip * SHOWN, shape.chord(SHOWN) / 1e3);
         let mut warnings = fluid.warnings(tip, reynolds, 0.6);
-        let boils = |piece: &&[f64; 5]| {
+        let boils = |piece: &&[f64; 6]| {
             let limit = fluid.cavitation(piece[3]);
             limit.is_some_and(|limit| -piece[4] > limit)
         };
@@ -755,11 +783,14 @@ impl Subject for Propeller {
         warnings
     }
 
-    fn picture(&self, results: &mut Results, elapsed: f64) -> Value {
+    fn picture(&self, results: &mut Results, moment: &Moment) -> Value {
+        if let Some(space) = &mut results.space {
+            return space::picture(space, moment.is_running, moment.known_shape);
+        }
         let Some(tunnel) = &mut results.tunnel else {
             return Value::Null;
         };
-        tunnel.run(elapsed);
+        tunnel.run(moment.elapsed);
         tunnel.picture(self.test.view, results.shown_angle)
     }
 
@@ -818,6 +849,7 @@ impl Propeller {
             sweep: None,
             compared,
             tunnel: None,
+            space: None,
         }
     }
 
@@ -832,6 +864,156 @@ impl Propeller {
             thrust,
             power,
         ]
+    }
+
+    /// Whether only the look at the flow differs, and nothing has to be
+    /// calculated again.
+    fn flies_as(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.sliders.clone_from(&self.sliders);
+        other.test.view = self.test.view;
+        let (own, look) = (&self.test.look, &other.test.look);
+        let is_same_tunnel = (own.tunnel, own.is_fine) == (look.tunnel, look.is_fine);
+        other.test.look = own.clone();
+        is_same_tunnel && other == *self
+    }
+
+    fn space(&self, last: Option<Shown>, is_same: bool, now: &Flight) -> Option<Shown> {
+        let Test { look, view, .. } = &self.test;
+        space::update(last, is_same, || self.setup(now), look, *view)
+    }
+
+    /// The whole propeller. Its blades are too thin for the cells, so they are
+    /// lines that push the fluid with the calculated forces.
+    pub(super) fn setup(&self, now: &Flight) -> Setup {
+        let diameter = self.shape.diameter / 1e3;
+        let radius = diameter / 2.;
+        let grid = Grid::new(
+            [2.6 * diameter, 2. * diameter, 2. * diameter],
+            &self.test.look,
+        );
+        let cell = grid.cell;
+        let [_, across, up] = grid.size.map(|side| (side - 1) as f64 / 2.);
+        let origin = [0.8 * diameter / cell, across, up];
+        let density = self.fluid.density();
+        let speed = self.test.speed;
+        // The fluid leaves faster than it comes in, most of all at a standstill.
+        let pushed = 2. * now.thrust.max(0.) / (density * PI * radius * radius);
+        let fastest = (speed * speed + pushed)
+            .sqrt()
+            .max(0.05 * self.turning() * radius);
+        let scale = Setup::scale_for(fastest);
+        let station = |index: usize| {
+            let place = (index as f64 + 0.5) / Setup::STATIONS as f64 * radius;
+            let pieces = &now.pieces;
+            let next = pieces.iter().position(|piece| piece[0] > place);
+            // Nothing pushes inside of the hub or beyond the tip.
+            let first = [self.shape.hub / 2e3, 0., 0., 0., 0., 0.];
+            let last = [radius, 0., 0., 0., 0., 0.];
+            let (one, other) = match next {
+                Some(0) => (&first, pieces.first().unwrap_or(&last)),
+                Some(next) => (&pieces[next - 1], &pieces[next]),
+                None => (pieces.last().unwrap_or(&first), &last),
+            };
+            let share = ((place - one[0]) / (other[0] - one[0])).clamp(0., 1.);
+            [1, 5].map(|part| {
+                let force = one[part] + (other[part] - one[part]) * share;
+                let force = force / self.shape.blades as f64;
+                (force / (density * cell * scale * scale)) as f32
+            })
+        };
+        let hub = self.shape.hub / 2e3 / cell;
+        let long = (0.6 * hub).max(1.);
+        let solid = grid.fill(|at| {
+            let [x, y, z]: [f64; 3] = std::array::from_fn(|side| at[side] - origin[side]);
+            (x / (2. * long)).powi(2) + (y * y + z * z) / hub.powi(2) < 1.
+        });
+        let hand = if self.shape.is_left_handed { -1. } else { 1. };
+        let push = Push {
+            by: PushedBy::Blades {
+                count: self.shape.blades,
+                hand: hand as f32,
+                turning: self.turning() * cell / scale,
+            },
+            reach: (radius / cell) as f32,
+            spread: 2.,
+            stations: (0..Setup::STATIONS).map(station).collect(),
+        };
+        let mut surfaces: Vec<Surface> = (0..self.shape.blades)
+            .map(|blade| self.blade(blade, cell, origin, hand))
+            .collect();
+        // Rings around the axis, from the nose to the end.
+        surfaces.push(
+            (0..=12)
+                .map(|ring| {
+                    let (thin, along) = (PI * f64::from(ring) / 12.).sin_cos();
+                    let points = (0..=24).map(|step| {
+                        let (sine, cosine) = (TAU * f64::from(step) / 24.).sin_cos();
+                        let at = [-2. * long * along, hub * thin * sine, hub * thin * cosine];
+                        std::array::from_fn(|side| (at[side] + origin[side]) as f32)
+                    });
+                    points.collect()
+                })
+                .collect(),
+        );
+        let lines = (-5..=5).flat_map(|up| (-5..=5).map(move |across| [across, up]));
+        let lines = lines.map(|at| at.map(|side| f64::from(side) / 5. * 1.1 * radius / cell));
+        let rake = lines
+            .filter(|[y, z]| y.hypot(*z) < 1.2 * radius / cell)
+            .map(|[y, z]| [y + origin[1], z + origin[2]]);
+        Setup {
+            size: grid.size,
+            cell,
+            origin,
+            speed,
+            scale,
+            density,
+            viscosity: 1. / self.fluid.reynolds(1., 1.),
+            turbulence: self.test.conditions.turbulence / 100.,
+            length: diameter / 8. / cell,
+            mirrors: 0,
+            is_open: true,
+            solid,
+            push: Some(push),
+            surfaces,
+            rake: rake.collect(),
+            note: format!(
+                "The blades push the flow with their calculated forces, and their shape is only drawn. The picture has {:.0} cells across the propeller. Thrust and power do not use it.",
+                diameter / cell
+            ),
+        }
+    }
+
+    fn blade(&self, blade: usize, cell: f64, origin: [f64; 3], hand: f64) -> Surface {
+        let shape = &self.shape;
+        let start = shape.hub / shape.diameter;
+        let turned = TAU * blade as f64 / shape.blades as f64;
+        // Along the blade, and where it moves to.
+        let along = [0., turned.sin() * hand, turned.cos()];
+        let forward = [0., turned.cos() * hand, -turned.sin()];
+        let row = |share: f64, height: f64| {
+            let chord = shape.chord(share) / 1e3 / cell;
+            let (sine, cosine) = shape.angle(share).to_radians().sin_cos();
+            let far = share * shape.radius() / 1e3 / cell;
+            let points = self.aerofoil.outline(40, 0.).into_iter();
+            let points = points.map(|[x, y]| {
+                let (back, up) = ((x - 0.25) * chord, y * chord * height);
+                std::array::from_fn(|side| {
+                    let axis = f64::from(side == 0);
+                    let place = origin[side]
+                        + along[side] * far
+                        + back * (axis * sine - forward[side] * cosine)
+                        - up * (axis * cosine + forward[side] * sine);
+                    place as f32
+                })
+            });
+            points.collect()
+        };
+        let mut skin: Surface = (0..=12)
+            .map(|index| row(start + (1. - start) * f64::from(index) / 12., 1.))
+            .collect();
+        skin.push(row(1., 0.));
+        skin
     }
 
     fn shows(&self, plot: &str) -> bool {

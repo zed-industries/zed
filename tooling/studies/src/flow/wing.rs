@@ -11,19 +11,20 @@ use serde_json::{Value, json};
 
 use super::{
     Solid, SolidOption,
-    aerofoil::Aerofoil,
+    aerofoil::{Aerofoil, Sides},
     command,
     fluid::Fluid,
     option,
     section::{Coefficients, Polar, Section},
     sketch_section,
+    space::{self, Grid, Look, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
-    tunnel::{Tunnel, VIEWS},
+    tunnel::Tunnel,
 };
 use crate::{
     Result,
     chart::{Chart, Line, Tone},
-    document::{Plots, Subject},
+    document::{Moment, Plots, Subject},
     fields::{Field, Kind, Slider, rounded, with_unit},
 };
 
@@ -82,7 +83,8 @@ pub struct Test {
     /// The centre of gravity, in metres behind the nose at the root.
     pub centre: Option<f64>,
     pub conditions: Conditions,
-    view: usize,
+    pub(super) view: usize,
+    pub(super) look: Look,
 }
 
 /// Which number sets how fast the fluid flows.
@@ -135,6 +137,7 @@ impl Default for Test {
             centre: None,
             conditions: Conditions::default(),
             view: 0,
+            look: Look::default(),
         }
     }
 }
@@ -162,6 +165,7 @@ pub struct Results {
     sweep: Option<Chart>,
     compared: Option<(String, Box<Results>)>,
     tunnel: Option<Tunnel>,
+    space: Option<Shown>,
 }
 
 impl Wing {
@@ -353,6 +357,8 @@ impl Wing {
     }
 }
 
+const TUNNELS: &[&str] = &["Section in 2D", "Wing in 3D", "Wing Tip in 3D"];
+
 const PLOTS: &[(&str, &str)] = &[
     ("lift", "Lift"),
     ("polar", "Lift and Drag"),
@@ -397,6 +403,10 @@ impl Measured for Wing {
 
     fn import(&mut self, name: &str, text: &str) -> Result<()> {
         self.aerofoil.import(name, text)
+    }
+
+    fn look(&mut self) -> &mut Look {
+        &mut self.test.look
     }
 }
 
@@ -458,6 +468,163 @@ impl Wing {
             sweep: None,
             compared,
             tunnel: None,
+            space: None,
+        }
+    }
+
+    /// Whether only the look at the flow differs, and nothing has to be
+    /// calculated again.
+    fn flies_as(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.sliders.clone_from(&self.sliders);
+        other.test.view = self.test.view;
+        let (own, look) = (&self.test.look, &other.test.look);
+        let is_same_tunnel = (own.tunnel, own.is_fine) == (look.tunnel, look.is_fine);
+        other.test.look = own.clone();
+        is_same_tunnel && other == *self
+    }
+
+    fn space(&self, last: Option<Shown>, is_same: bool, now: &Flight) -> Option<Shown> {
+        let Test { look, view, .. } = &self.test;
+        space::update(last, is_same, || self.setup(now), look, *view)
+    }
+
+    /// Half of the wing beside a wall that acts as a mirror, or its tip alone.
+    pub(super) fn setup(&self, now: &Flight) -> Setup {
+        let Shape {
+            span,
+            root,
+            tip,
+            sweep,
+            twist,
+        } = self.shape;
+        let look = &self.test.look;
+        let half = span / 2.;
+        let is_tip = look.tunnel == 2;
+        // Where the tunnel begins along the span.
+        let start = if is_tip {
+            (half - 2. * tip).max(0.)
+        } else {
+            0.
+        };
+        let slope = sweep.to_radians().tan();
+        let chord = |place: f64| root + (tip - root) * place / half;
+        let widest = chord(start).max(tip);
+        let sides = [
+            6. * widest + (half - start) * slope.abs(),
+            half - start + widest,
+            3. * widest,
+        ];
+        let grid = Grid::new(sides, look);
+        let cell = grid.cell;
+        let ahead = 1.75 * widest + (-slope).max(0.) * (half - start);
+        let origin = [
+            ahead / cell - start * slope / cell,
+            -0.5 - start / cell,
+            (grid.size[2] - 1) as f64 / 2.,
+        ];
+        let angle = |place: f64| (self.test.angle + twist * place / half).to_radians();
+        let sides = Sides::new(&self.aerofoil.outline(160, 0.));
+        let solid = grid.fill(|at| {
+            let place = (at[1] - origin[1]) * cell;
+            if place > half {
+                return false;
+            }
+            let chord = chord(place);
+            let x = (at[0] - origin[0]) * cell - place * slope;
+            let z = (at[2] - origin[2]) * cell;
+            if x.abs().max(z.abs()) > chord {
+                return false;
+            }
+            let (sine, cosine) = angle(place).sin_cos();
+            let along = (x * cosine - z * sine) / chord + 0.25;
+            sides.holds([along, (x * sine + z * cosine) / chord], cell / chord)
+        });
+        let row = |place: f64, height: f64| -> Vec<[f32; 3]> {
+            let chord = chord(place);
+            let (sine, cosine) = angle(place).sin_cos();
+            let points = self.aerofoil.outline(60, 0.).into_iter();
+            let points = points.map(|[x, y]| {
+                let (x, y) = ((x - 0.25) * chord, y * chord * height);
+                let at = [
+                    (x * cosine + y * sine + place * slope) / cell + origin[0],
+                    place / cell + origin[1],
+                    (y * cosine - x * sine) / cell + origin[2],
+                ];
+                at.map(|side| side as f32)
+            });
+            points.collect()
+        };
+        let mut skin: Surface = (0..=8)
+            .map(|index| row(start + (half - start) * f64::from(index) / 8., 1.))
+            .collect();
+        // The tip is flat.
+        skin.push(row(half, 0.));
+        let rake = [-0.5, -0.25, -0.1, 0., 0.1, 0.25]
+            .into_iter()
+            .flat_map(|up| {
+                let lines = (0..14).map(move |index| (f64::from(index) + 0.5) / 14.);
+                let (depth, height) = (grid.size[1] as f64, origin[2]);
+                lines.map(move |share| [share * (depth - 1.), height + up * widest / cell])
+            });
+        let speed = self.speed();
+        let scale = Setup::scale_for(speed);
+        let spread = 0.25 * widest / cell;
+        let station = |index: usize| {
+            let place = (index as f64 + 0.5) / Setup::STATIONS as f64 * half;
+            let next = now.pieces.iter().position(|piece| piece[0] > place);
+            let at = |index: usize| now.pieces.get(index).map(|piece| [piece[0], piece[1]]);
+            // There is no lift beyond the tip.
+            let one = next.or(Some(now.pieces.len()));
+            let one = one.and_then(|next| at(next.checked_sub(1)?));
+            let other = next.and_then(at).unwrap_or([half, 0.]);
+            let one = one.unwrap_or(other);
+            let share = ((place - one[0]) / (other[0] - one[0]).max(1e-9)).clamp(0., 1.);
+            let lift = one[1] + (other[1] - one[1]) * share;
+            let push = -0.5 * lift * chord(place) / cell * (speed / scale).powi(2);
+            let at = [
+                origin[0] + place * slope / cell,
+                origin[1] + place / cell,
+                origin[2],
+            ];
+            if at[1] < 0. {
+                return [0.; 2];
+            }
+            // The fluid goes down where the wing is lifted.
+            let free = grid.free_share(&solid, at, spread).max(0.3);
+            [0., (push / free) as f32]
+        };
+        let push = Push {
+            by: PushedBy::Wing { slope },
+            reach: (half / cell) as f32,
+            spread: spread as f32,
+            stations: (0..Setup::STATIONS).map(station).collect(),
+        };
+        Setup {
+            size: grid.size,
+            cell,
+            origin,
+            speed,
+            scale,
+            density: self.fluid.density(),
+            viscosity: 1. / self.fluid.reynolds(1., 1.),
+            turbulence: self.test.conditions.turbulence / 100.,
+            length: widest / cell,
+            mirrors: 1,
+            is_open: false,
+            solid,
+            push: Some(push),
+            surfaces: vec![skin],
+            rake: rake.collect(),
+            note: format!(
+                "{} The picture has {:.0} cells along the chord, so it shows large swirls and not the thin layer at the surface. Lift and drag do not use it.",
+                if is_tip {
+                    "This is the tip of the wing."
+                } else {
+                    "This is one half of the wing, with a mirror in the middle."
+                },
+                widest / cell
+            ),
         }
     }
 
@@ -476,9 +643,7 @@ impl Subject for Wing {
         if self.version != 1 {
             return Err("The wing was saved by a newer version of Zee.".into());
         }
-        if self.test.view >= VIEWS.len() {
-            return Err("There is no such view of the flow.".into());
-        }
+        self.test.look.check(TUNNELS.len(), self.test.view)?;
         self.aerofoil.check()?;
         study::check_sweep::<Self>(&self.sweep)?;
         // A file can hold anything, and no value may stop the methods.
@@ -505,6 +670,7 @@ impl Subject for Wing {
             "Wing",
             "Wind Tunnel",
             "Sweep and Comparison",
+            "3D Wind Tunnel",
         ]
     }
 
@@ -599,17 +765,7 @@ impl Subject for Wing {
             },
         });
         fields.extend(test.conditions.fields(TEST));
-        let view = &mut test.view;
-        fields.push(Field {
-            section: TEST,
-            row: 3,
-            name: "Show",
-            kind: Kind::Choice {
-                names: VIEWS.to_vec(),
-                chosen: *view,
-                choose: Box::new(|index| *view = index),
-            },
-        });
+        fields.extend(test.look.fields(TEST, TUNNELS, &mut test.view));
         if let Some(design) = sweeps {
             fields.extend(study::sweep_fields(&design, &mut self.sweep));
         }
@@ -632,7 +788,16 @@ impl Subject for Wing {
     }
 
     fn solve(&self, last: Option<Results>) -> Results {
-        let (tunnel, compared) = last.map_or((None, None), |last| (last.tunnel, last.compared));
+        let mut last = last;
+        let is_same = last.as_ref().is_some_and(|last| self.flies_as(&last.wing));
+        if is_same && let Some(mut results) = last.take() {
+            results.wing = self.clone();
+            results.space = self.space(results.space, true, &results.now);
+            return results;
+        }
+        let (tunnel, compared, space) = last.map_or((None, None, None), |last| {
+            (last.tunnel, last.compared, last.space)
+        });
         let compared = self.compared.as_ref().map(|wanted| {
             let results = match compared {
                 Some((_, results)) if results.wing == *wanted.design => results,
@@ -650,6 +815,7 @@ impl Subject for Wing {
         let reynolds = self.fluid.reynolds(self.speed(), self.shape.root);
         tunnel.place(&self.aerofoil.outline(120, 0.), self.test.angle, reynolds);
         results.tunnel = Some(tunnel);
+        results.space = self.space(space, false, &results.now);
         results
     }
 
@@ -771,6 +937,7 @@ impl Subject for Wing {
                 readings.push(format!("Most lift: {} at about {angle:.0}°", rounded(most)));
                 readings
             }
+            SPACE => Vec::new(),
             WING => vec![
                 format!("Area = {}", with_unit(wing.area(), "m²")),
                 format!("Aspect ratio = {}", rounded(wing.aspect())),
@@ -848,11 +1015,14 @@ impl Subject for Wing {
         warnings
     }
 
-    fn picture(&self, results: &mut Results, elapsed: f64) -> Value {
+    fn picture(&self, results: &mut Results, moment: &Moment) -> Value {
+        if let Some(space) = &mut results.space {
+            return space::picture(space, moment.is_running, moment.known_shape);
+        }
         let Some(tunnel) = &mut results.tunnel else {
             return Value::Null;
         };
-        tunnel.run(elapsed);
+        tunnel.run(moment.elapsed);
         tunnel.picture(self.test.view, self.test.angle)
     }
 

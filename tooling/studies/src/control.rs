@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::{
     Result,
     chart::Chart,
-    document::{Plots, Subject},
+    document::{Moment, Plots, Subject},
     fields::{Field, Kind as FieldKind, Slider, rounded, with_unit},
     numbers::{Complex, complex},
     read,
@@ -911,7 +911,7 @@ impl Subject for Design {
         results.warnings.clone()
     }
 
-    fn picture(&self, _: &mut Results, _: f64) -> Value {
+    fn picture(&self, _: &mut Results, _: &Moment) -> Value {
         let blocks: &[_] = if self.controller.kind == Kind::Compensator {
             &BLOCKS
         } else {

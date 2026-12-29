@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::section::Stream;
+use super::{section::Stream, space::Look};
 use crate::{
     Result,
     chart::{Chart, Line, Tone},
@@ -116,6 +116,7 @@ pub trait Measured: Subject + Send + Sync {
     fn compared(&mut self) -> &mut Option<Compared<Self>>;
     fn sweep(&mut self) -> &mut Sweep;
     fn import(&mut self, name: &str, text: &str) -> Result<()>;
+    fn look(&mut self) -> &mut Look;
 
     /// This design without the ones that it is compared with.
     fn alone(&self) -> Self {
@@ -125,7 +126,13 @@ pub trait Measured: Subject + Send + Sync {
     }
 }
 
-pub const ACTS: &[&str] = &["compare", "stop_comparing", "import_aerofoil"];
+pub const ACTS: &[&str] = &[
+    "compare",
+    "stop_comparing",
+    "import_aerofoil",
+    "move_layer",
+    "place_probe",
+];
 
 /// The changes that every design knows.
 pub fn act<T: Measured + DeserializeOwned>(
@@ -142,6 +149,9 @@ pub fn act<T: Measured + DeserializeOwned>(
     if method == "stop_comparing" {
         *design.compared() = None;
         return Ok(());
+    }
+    if matches!(method, "move_layer" | "place_probe") {
+        return design.look().act(method, params);
     }
     let Named { name, text } = read(params)?;
     if method == "import_aerofoil" {

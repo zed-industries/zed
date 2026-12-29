@@ -362,3 +362,49 @@ impl Imported {
         Ok(read)
     }
 }
+
+/// The upper and the lower side as heights, to find out what is inside.
+pub struct Sides {
+    /// The highest and the lowest place for each step along the chord.
+    heights: Vec<[f64; 2]>,
+}
+
+impl Sides {
+    const STEPS: usize = 128;
+
+    pub fn new(outline: &[[f64; 2]]) -> Self {
+        let next = outline.iter().cycle().skip(1);
+        let edges: Vec<_> = outline.iter().zip(next).collect();
+        let heights = (0..=Self::STEPS).map(|step| {
+            // The ends themselves can lie between two edges.
+            let x = (step as f64 / Self::STEPS as f64).clamp(1e-4, 1. - 1e-4);
+            let crossed = edges.iter().filter_map(|(from, to)| {
+                let share = (x - from[0]) / (to[0] - from[0]);
+                (0. ..=1.)
+                    .contains(&share)
+                    .then(|| from[1] + (to[1] - from[1]) * share)
+            });
+            crossed.fold([f64::NEG_INFINITY, f64::INFINITY], |[high, low], y| {
+                [high.max(y), low.min(y)]
+            })
+        });
+        Self {
+            heights: heights.collect(),
+        }
+    }
+
+    /// Whether a point is inside. All is in chords. Where the aerofoil is
+    /// thinner than `least`, it counts as that thick.
+    pub fn holds(&self, [x, y]: [f64; 2], least: f64) -> bool {
+        if !(0. ..=1.).contains(&x) {
+            return false;
+        }
+        let step = x * Self::STEPS as f64;
+        let index = (step as usize).min(Self::STEPS - 1);
+        let part = step - index as f64;
+        let [one, other] = [self.heights[index], self.heights[index + 1]];
+        let [high, low] = [0, 1].map(|side| one[side] + (other[side] - one[side]) * part);
+        let extra = ((least - (high - low)) / 2.).max(0.);
+        low - extra <= y && y <= high + extra
+    }
+}

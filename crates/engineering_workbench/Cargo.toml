@@ -12,6 +12,9 @@ workspace = true
 path = "src/engineering_workbench.rs"
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 db.workspace = true
@@ -36,16 +39,25 @@ objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
+objc2-foundation.workspace = true
 objc2-metal = { workspace = true, features = [
     "std",
     "objc2-core-foundation",
     "MTLAllocation",
     "MTLBuffer",
     "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDepthStencil",
     "MTLDevice",
     "MTLDrawable",
+    "MTLLibrary",
     "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
     "MTLResource",
+    "MTLStageInputOutputDescriptor",
     "MTLTexture",
     "MTLTypes",
 ] }
