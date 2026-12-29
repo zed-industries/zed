@@ -16,10 +16,11 @@ use gpui::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ui::{ListItem, prelude::*};
+use ui::prelude::*;
 
 use crate::{
     PartCanvas,
+    components::notice_for,
     drawing::{Drawing, Position},
     layout::{self, Group, Kind, Operation},
     operation_form::{FormEvent, Names, OperationForm},
@@ -63,13 +64,12 @@ pub struct Tools {
     pub pointer: Point<Pixels>,
     /// The part as it would be with the values in the form.
     pub preview: Option<Arc<Part>>,
+    /// What a cut would take away, with a body for each piece.
+    pub removed: Option<Arc<Part>>,
     pub selection: Vec<Pick>,
     report: Option<Report>,
     pub search: Option<(Entity<SearchPicker>, Subscription)>,
-    components: Vec<Component>,
-    active_component: u64,
     dimension: Option<FieldEditor>,
-    _load_components: Option<Task<()>>,
     _start: Option<Task<()>>,
 }
 
@@ -90,28 +90,6 @@ struct Report {
     rows: Vec<(String, String)>,
 }
 
-/// The reply to SolidCraft's `component.list` command.
-#[derive(Deserialize)]
-struct ComponentList {
-    active: u64,
-    components: Vec<Component>,
-}
-
-#[derive(Deserialize)]
-struct Component {
-    id: u64,
-    name: SharedString,
-    #[serde(default)]
-    bodies: Vec<SharedString>,
-    #[serde(default)]
-    occurrences: Vec<Occurrence>,
-}
-
-#[derive(Deserialize)]
-struct Occurrence {
-    name: SharedString,
-}
-
 /// The reply to SolidCraft's `view.pick` command.
 #[derive(Deserialize)]
 struct PickReply {
@@ -120,6 +98,9 @@ struct PickReply {
 
 #[derive(Deserialize)]
 struct PickHit {
+    /// The way from the design to the body.
+    #[serde(default, rename = "occurrence")]
+    path: Vec<u64>,
     occurrence_name: Option<SharedString>,
 }
 
@@ -225,6 +206,11 @@ fn matching(text: &str) -> Vec<SearchChoice> {
 }
 
 impl Tools {
+    #[cfg(test)]
+    pub(crate) fn awaits_preview(&self) -> bool {
+        self.form.as_ref().is_some_and(|open| open.is_waiting)
+    }
+
     pub fn needs_panel(&self) -> bool {
         self.form.is_some()
             || self.report.is_some()
@@ -251,6 +237,12 @@ impl PartCanvas {
         self.camera.map_or(0., |camera| REACH / camera.scale)
     }
 
+    /// Whether the engine is reading a file that a person chose.
+    pub(crate) fn is_reading_file(&self, cx: &App) -> bool {
+        let open = self.tools.form.as_ref().filter(|open| open.is_running);
+        open.is_some_and(|open| open.form.read(cx).takes_file())
+    }
+
     pub(crate) fn form_in_use(&self) -> Option<&Entity<OperationForm>> {
         let open = self.tools.form.as_ref();
         open.filter(|open| !open.is_running).map(|open| &open.form)
@@ -261,6 +253,7 @@ impl PartCanvas {
         self.tools.drawing = None;
         self.tools.report = None;
         self.tools.preview = None;
+        self.tools.removed = None;
     }
 
     pub(crate) fn unavailable(&self, operation: &Operation, cx: &App) -> Option<SharedString> {
@@ -376,13 +369,10 @@ impl PartCanvas {
 
     fn names(&self, cx: &App) -> Names {
         let mut names = Names {
-            occurrences: self
-                .tools
-                .components
-                .iter()
-                .flat_map(|component| &component.occurrences)
-                .map(|occurrence| occurrence.name.clone())
-                .collect(),
+            occurrences: self.components.occurrence_names(),
+            components: self.components.names(),
+            links: self.components.linked_names(),
+            views: self.components.view_names(),
             joints: self.joints.names(),
             ..Names::default()
         };
@@ -513,6 +503,7 @@ impl PartCanvas {
     pub(crate) fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.tools._start = None;
         self.tools.preview = None;
+        self.tools.removed = None;
         let was_open = self.tools.form.take().is_some();
         if was_open {
             window.focus(&self.focus_handle, cx);
@@ -550,6 +541,7 @@ impl PartCanvas {
         open.is_waiting = false;
         let Some(arguments) = arguments else {
             self.tools.preview = None;
+            self.tools.removed = None;
             return;
         };
         if operation.is_instant {
@@ -563,14 +555,31 @@ impl PartCanvas {
             if !is_dragged {
                 cx.background_executor().timer(PREVIEW_DELAY).await;
             }
+            // As a body of its own, a cut shows what it takes away.
+            let as_body = (arguments["operation"] == "cut").then(|| {
+                let mut arguments = arguments.clone();
+                arguments["operation"] = json!("new");
+                arguments
+            });
             let part = session.update(cx, |session, cx| {
                 session.preview(operation.command, arguments, Part::read, cx)
             });
             let part = part.await;
+            let removed = match as_body {
+                Some(arguments) => {
+                    let whole = session.update(cx, |session, cx| {
+                        session.preview(operation.command, arguments, Part::read, cx)
+                    });
+                    whole.await.ok()
+                }
+                None => None,
+            };
             let shown = this.update(cx, |this, cx| {
                 if let Some(open) = &mut this.tools.form {
                     open.is_waiting = false;
                 }
+                let removed = removed.zip(this.part.as_ref());
+                this.tools.removed = removed.map(|(whole, part)| Arc::new(whole.added_to(part)));
                 let refusal = match part {
                     Ok(part) => {
                         this.tools.preview = Some(Arc::new(part));
@@ -635,9 +644,9 @@ impl PartCanvas {
                     this.tools.selection.clear();
                     this.start_form(operation, None, window, cx);
                 }
-                if let Some(warning) = reply["warning"].as_str() {
+                if let Some(notice) = notice_for(operation.command, &reply) {
                     this.design
-                        .update(cx, |design, cx| design.show_notice(warning.to_owned(), cx));
+                        .update(cx, |design, cx| design.show_notice(notice, cx));
                 }
                 if let Some(step) = reply["feature"].as_u64() {
                     this._load_step = this.show_step(step.to_string().into(), cx);
@@ -659,6 +668,7 @@ impl PartCanvas {
     pub(crate) fn refresh_tools(&mut self, cx: &mut Context<Self>) {
         self.tools.pending.clear();
         self.tools.preview = None;
+        self.tools.removed = None;
         self.tools.selection.clear();
         self.tools.report = None;
         if self.active_plane().is_none() {
@@ -682,31 +692,6 @@ impl PartCanvas {
             open.form.update(cx, |_, cx| cx.notify());
         }
         self.load_components(cx);
-    }
-
-    fn load_components(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session(cx) else {
-            return;
-        };
-        let list = session.update(cx, |session, cx| {
-            session.query_as::<ComponentList>("component.list", json!({}), cx)
-        });
-        self.tools._load_components = Some(cx.spawn(async move |this, cx| {
-            let list = list.await;
-            let shown = this.update(cx, |this, cx| {
-                match list {
-                    Ok(list) => {
-                        this.tools.components = list.components;
-                        this.tools.active_component = list.active;
-                    }
-                    Err(error) => log::warn!("could not read the components: {error:#}"),
-                }
-                cx.notify();
-            });
-            if let Err(error) = shown {
-                log::debug!("the design closed before its components were read: {error}");
-            }
-        }));
     }
 
     /// Enter ends a curve with any number of points, and accepts a form.
@@ -878,6 +863,11 @@ impl PartCanvas {
         }
     }
 
+    pub(crate) fn has_selected_edge(&self) -> bool {
+        let last = self.tools.selection.last();
+        last.is_some_and(|pick| matches!(pick.item, PickedItem::Edge { .. }))
+    }
+
     pub(crate) fn selected_plane(&self) -> Option<SharedString> {
         match &self.tools.selection.last()?.item {
             PickedItem::Plane(name) => Some(name.clone()),
@@ -968,15 +958,22 @@ impl PartCanvas {
         let hits = session.update(cx, |session, cx| {
             session.query_as::<PickReply>("view.pick", rays, cx)
         });
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let hit = hits
                 .await
                 .map(|reply| reply.hits.into_iter().flatten().next());
+            let held = this.read_with(cx, |this, _| match &hit {
+                Ok(Some(hit)) => this.components.held_by_joint(&hit.path),
+                _ => None,
+            });
+            let held = held.ok().flatten();
             form.update(cx, |form, cx| {
                 form.refusal = match hit {
                     Ok(Some(PickHit {
                         occurrence_name: Some(occurrence),
+                        ..
                     })) => {
+                        let occurrence = held.unwrap_or(occurrence);
                         let item = PickedItem::Place {
                             occurrence,
                             kind,
@@ -1336,44 +1333,6 @@ impl PartCanvas {
                 }
             };
             rows = rows.child(row(dimension.title, value, cx));
-        }
-        Some(rows.into_any_element())
-    }
-
-    /// The components of an assembly. New parts go into the active one.
-    pub(crate) fn render_components(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.tools.components.len() < 2 || self.active_plane().is_some() {
-            return None;
-        }
-        let mut rows = v_flex()
-            .w_full()
-            .gap_0p5()
-            .child(ui::Divider::horizontal())
-            .child(Label::new("Components"))
-            .child(
-                Label::new("New parts go into the one that is marked.")
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            );
-        for component in &self.tools.components {
-            let id = component.id;
-            let bodies = match component.bodies.len() {
-                1 => "1 body".into(),
-                count => format!("{count} bodies"),
-            };
-            rows = rows.child(
-                ListItem::new(("component", id))
-                    .toggle_state(id == self.tools.active_component)
-                    .child(Label::new(component.name.clone()).size(LabelSize::Small))
-                    .end_slot(
-                        Label::new(bodies)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.change("component.activate", json!({ "component": id }), cx)
-                    })),
-            );
         }
         Some(rows.into_any_element())
     }

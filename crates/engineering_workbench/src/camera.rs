@@ -147,6 +147,10 @@ impl Extent {
         })
     }
 
+    pub fn size(&self) -> Vector {
+        std::array::from_fn(|axis| self.max[axis] - self.min[axis])
+    }
+
     pub fn middle(&self) -> Vector {
         scaled(add(self.min, self.max), 0.5)
     }

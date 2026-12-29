@@ -53,6 +53,7 @@ db = { workspace = true, features = ["test-support"] }
 editor.workspace = true
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
+mechanical_workbench.workspace = true
 picker.workspace = true
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }

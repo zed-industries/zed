@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 199 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 209 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -15,17 +15,10 @@ Zee has 199 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## ASSEMBLE
 
-- `component.insert_design`
-- `joint.as_built`
 - `joint.cam`
 - `assembly.constraint.create`
-- `contact.enable_sets`
-- `contact.enable_all`
-- `contact.disable_all`
-- `contact.create`
 - `motion.study`
 - `motion.trace`
-- `explode.create`
 
 ## ASSEMBLY
 
@@ -131,7 +124,6 @@ Zee has 199 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `canvas.decal`
 - `canvas.edit`
 - `pointcloud.insert`
-- `file.insert_gerber`
 - `drawing.image`
 - `drawing.sheet_sketch`
 - `drawing.hatch`
@@ -196,11 +188,6 @@ Zee has 199 of the 348 commands that SolidCraft shows on its own toolbar. These 
 ## OUTPUT
 
 - `drawing.print`
-
-## POSITION
-
-- `component.capture_position`
-- `component.revert_position`
 
 ## REFERENCE
 

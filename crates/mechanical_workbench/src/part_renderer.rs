@@ -21,6 +21,9 @@ pub struct Frame {
     pub edge_color: [f32; 4],
     pub selected_faces: Vec<usize>,
     pub selection_color: [f32; 4],
+    /// What a cut would take away, drawn see-through.
+    pub removed: Option<Arc<Part>>,
+    pub removal_color: [f32; 4],
     /// The grid, the sketches and what is being drawn.
     pub lines: Vec<Lines>,
 }
@@ -33,6 +36,8 @@ impl PartialEq for Frame {
             && self.edge_color == other.edge_color
             && self.selected_faces == other.selected_faces
             && self.selection_color == other.selection_color
+            && self.removed.as_ref().map(Arc::as_ptr) == other.removed.as_ref().map(Arc::as_ptr)
+            && self.removal_color == other.removal_color
             && self.lines == other.lines
     }
 }
@@ -43,6 +48,7 @@ type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub struct PartRenderer {
     canvas: DepthCanvas,
     uploaded: Option<UploadedPart>,
+    removed: Option<UploadedPart>,
 }
 
 struct UploadedPart {
@@ -52,6 +58,26 @@ struct UploadedPart {
     edges: Option<Buffer>,
 }
 
+impl UploadedPart {
+    /// Uploads a part, unless `slot` has it already.
+    fn keep<'a>(
+        slot: &'a mut Option<Self>,
+        part: &Arc<Part>,
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<&'a Self> {
+        let is_known = |uploaded: &Self| Arc::ptr_eq(&uploaded.part, part);
+        if !slot.as_ref().is_some_and(is_known) {
+            *slot = Some(Self {
+                vertices: upload(device, &part.vertices)?,
+                indices: upload(device, &part.indices)?,
+                edges: upload(device, &part.edges)?,
+                part: part.clone(),
+            });
+        }
+        slot.as_ref().context("there is nothing to draw")
+    }
+}
+
 impl CanvasRenderer for PartRenderer {
     type Frame = Frame;
 
@@ -59,6 +85,7 @@ impl CanvasRenderer for PartRenderer {
         Ok(Self {
             canvas: DepthCanvas::new("")?,
             uploaded: None,
+            removed: None,
         })
     }
 
@@ -74,23 +101,13 @@ impl CanvasRenderer for PartRenderer {
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let (commands, encoder) = self.canvas.begin(target, frame.background)?;
         let canvas = &self.canvas;
-        if !self
-            .uploaded
-            .as_ref()
-            .is_some_and(|uploaded| Arc::ptr_eq(&uploaded.part, &frame.part))
-        {
-            self.uploaded = Some(UploadedPart {
-                vertices: upload(&canvas.device, &frame.part.vertices)?,
-                indices: upload(&canvas.device, &frame.part.indices)?,
-                edges: upload(&canvas.device, &frame.part.edges)?,
-                part: frame.part.clone(),
-            });
-        }
-        let uploaded = self.uploaded.as_ref().context("there is nothing to draw")?;
-        let corners = frame.part.extent().map(|extent| extent.corners());
+        let uploaded = UploadedPart::keep(&mut self.uploaded, &frame.part, &canvas.device)?;
+        let shown = [Some(&frame.part), frame.removed.as_ref()];
+        let extents = shown.into_iter().flatten().filter_map(|part| part.extent());
+        let corners = extents.map(|extent| extent.corners());
         let lines = frame.lines.iter().flat_map(|lines| &lines.segments);
         let ends = lines.flat_map(|segment| [segment.start, segment.end]);
-        let points = corners.into_iter().flatten().chain(ends);
+        let points = corners.flatten().chain(ends);
         View::new(&frame.camera, points, area).show(&encoder);
         if let (Some(vertices), Some(indices)) = (&uploaded.vertices, &uploaded.indices) {
             encoder.setRenderPipelineState(&canvas.faces);
@@ -118,6 +135,16 @@ impl CanvasRenderer for PartRenderer {
         if let Some(edges) = &uploaded.edges {
             let (count, width) = (frame.part.edges.len(), area.scale_factor);
             canvas.draw_segments(&encoder, edges, count, frame.edge_color, width);
+        }
+        if let Some(removed) = &frame.removed {
+            let uploaded = UploadedPart::keep(&mut self.removed, removed, &canvas.device)?;
+            if let (Some(vertices), Some(indices)) = (&uploaded.vertices, &uploaded.indices) {
+                canvas.begin_overlay(&encoder);
+                // SAFETY: As above.
+                unsafe { encoder.setVertexBuffer_offset_atIndex(Some(vertices), 0, 0) };
+                let all = 0..removed.indices.len();
+                draw_faces(&encoder, indices, all, frame.removal_color);
+            }
         }
         encoder.endEncoding();
         Ok(commands)
@@ -161,6 +188,8 @@ pub mod tests {
             edge_color: [1., 1., 1., 1.],
             selected_faces: Vec::new(),
             selection_color: [0., 1., 0., 1.],
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
             lines: vec![line(0., false)],
         };
         let at = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * 100 + x];
@@ -195,6 +224,8 @@ pub mod tests {
             edge_color: [1., 1., 1., 1.],
             selected_faces: Vec::new(),
             selection_color: [0., 1., 0., 1.],
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
             lines: Vec::new(),
         };
         let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
@@ -209,5 +240,32 @@ pub mod tests {
         let [blue, green, red, _] = at(50, 40);
         assert!(red > 100 && green == 0 && blue == 0, "the hole");
         assert_eq!(at(5, 5), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn test_draws_what_a_cut_takes_away_see_through() {
+        let part = Arc::new(Part::read(&scene(json!({ "active_sketch": null }))).unwrap());
+        let mut frame = Frame {
+            part: part.clone(),
+            camera: Camera::facing(Plane::GROUND, 2.),
+            background: [0., 0., 1., 1.],
+            edge_color: [1., 1., 1., 1.],
+            selected_faces: vec![0],
+            selection_color: [0., 1., 0., 1.],
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
+            lines: Vec::new(),
+        };
+        let at = |pixels: &[[u8; 4]]| pixels[30 * 100 + 70];
+        let whole = at(&picture::<PartRenderer>(&frame, 100, 100).unwrap());
+        // It touches the face that is there already, and still shows.
+        frame.removed = Some(part);
+        let [blue, green, red, _] = at(&picture::<PartRenderer>(&frame, 100, 100).unwrap());
+        assert!(red > 80 && blue == 0, "{red}");
+        assert!(
+            green > 60 && green < whole[1] - 40,
+            "{green} of {}",
+            whole[1]
+        );
     }
 }

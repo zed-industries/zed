@@ -1,4 +1,6 @@
-use engineering_workbench::{SearchChoice, SearchPicker, search_picker};
+use engineering_engine::solidcraft::create_board_model;
+use engineering_workbench::{SearchChoice, SearchPicker, open_files, search_picker};
+use workspace::Workspace;
 
 use super::{
     editing::{Edit, nanometres, snapped},
@@ -31,6 +33,8 @@ actions!(
         DrawOutline,
         /// Brings the parts and nets of the schematic to the board.
         UpdateFromSchematic,
+        /// Opens the board as a solid model in Mechanical CAD.
+        OpenIn3D,
     ]
 );
 
@@ -763,12 +767,95 @@ impl DesignCanvas {
         .detach();
     }
 
+    /// Shows the board in a solid design that stays linked to its file. The
+    /// design is created beside the board the first time.
+    pub(super) fn open_in_3d(&mut self, _: &OpenIn3D, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_board(cx) || self.is_building_model {
+            return;
+        }
+        let (board, is_dirty) = {
+            let design = self.design.read(cx);
+            (design.abs_path().clone(), design.is_dirty(cx))
+        };
+        if is_dirty {
+            self.design.update(cx, |design, cx| {
+                design.show_notice(
+                    "Save the board first. The 3D model is built from the saved file.",
+                    cx,
+                )
+            });
+            return;
+        }
+        let Some(workspace) = Workspace::for_window(window, cx) else {
+            return;
+        };
+        let workspace = workspace.downgrade();
+        let name = board.file_stem().unwrap_or_default().to_string_lossy();
+        let file = board.with_file_name(format!("{name}-3d.sc"));
+        let is_new = !file.exists();
+        if is_new {
+            self.design.update(cx, |design, cx| {
+                design.show_notice(
+                    "Building the 3D model. A board with many parts can take a minute.",
+                    cx,
+                )
+            });
+        }
+        self.is_building_model = true;
+        cx.notify();
+        let executor = cx.background_executor().clone();
+        let built = cx.background_spawn({
+            let file = file.clone();
+            async move {
+                if is_new {
+                    create_board_model(&board, &file, &executor).await
+                } else {
+                    Ok(None)
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = async {
+                let warning = built.await?;
+                let shown = file.file_name().unwrap_or_default().to_string_lossy();
+                let shown = format!(
+                    "The 3D model is in {shown}. After you save changes here, choose Update Links \
+                     there."
+                );
+                open_files(
+                    &workspace,
+                    WorkbenchKind::MechanicalCad,
+                    vec![file.clone()],
+                    cx,
+                )
+                .await?;
+                let warning = warning.map(|warning| format!(" {warning}"));
+                anyhow::Ok(is_new.then(|| shown + &warning.unwrap_or_default()))
+            }
+            .await;
+            let shown = this.update(cx, |this, cx| {
+                this.is_building_model = false;
+                this.design.update(cx, |design, cx| match opened {
+                    Ok(Some(notice)) => design.show_notice(notice, cx),
+                    Ok(None) => {}
+                    Err(error) => design.show_error(&error, cx),
+                });
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the board closed before its model was built: {error}");
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn authoring_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
         view.on_action(window.listener_for(canvas, Self::place_part))
             .on_action(window.listener_for(canvas, Self::place_power))
             .on_action(window.listener_for(canvas, Self::place_label))
             .on_action(window.listener_for(canvas, Self::choose_footprint))
             .on_action(window.listener_for(canvas, Self::update_from_schematic))
+            .on_action(window.listener_for(canvas, Self::open_in_3d))
             .on_action(window.listener_for(canvas, |this, _: &DrawWire, _, cx| {
                 this.start_tool(ToolKind::Wire(Vec::new()), cx)
             }))
@@ -816,6 +903,8 @@ impl DesignCanvas {
                     DrawOutline,
                 )
                 .active(matches!(kind, Some(ToolKind::Outline(_)))),
+                ToolButton::new("open-in-3d", IconName::Box, "Open in 3D", OpenIn3D)
+                    .unavailable(self.is_building_model.then_some("The model is being built")),
             ]
         } else {
             vec![

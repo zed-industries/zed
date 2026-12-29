@@ -390,7 +390,7 @@ impl WorkbenchCanvas for MechanismCanvas {
 
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::MechanismSimulation,
-        engine_for: |design| {
+        engine_for: |design, _| {
             let file = design.to_path_buf();
             Ok((Arc::new(Simulator::locate(&MECHANISMS, file.clone())), file))
         },

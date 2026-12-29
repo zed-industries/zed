@@ -25,6 +25,9 @@ pub struct Names {
     pub steps: Vec<SharedString>,
     pub occurrences: Vec<SharedString>,
     pub joints: Vec<SharedString>,
+    pub components: Vec<SharedString>,
+    pub links: Vec<SharedString>,
+    pub views: Vec<SharedString>,
     pub planes: Vec<SharedString>,
     pub axes: Vec<SharedString>,
 }
@@ -36,6 +39,9 @@ impl Names {
             Source::Steps => &self.steps,
             Source::Occurrences => &self.occurrences,
             Source::Joints => &self.joints,
+            Source::Components => &self.components,
+            Source::Links => &self.links,
+            Source::Views => &self.views,
         }
     }
 }
@@ -115,7 +121,9 @@ impl Row {
             (Some(first), Input::Value) if kind == ValueKind::Toggle => {
                 RowValue::On(first == "true")
             }
-            (Some(first), Input::Value | Input::Vector) => RowValue::Text(first.into()),
+            (Some(first), Input::Value | Input::Vector | Input::Degrees) => {
+                RowValue::Text(first.into())
+            }
             (Some(first), _) => RowValue::Names(vec![first.into()]),
         };
         Self {
@@ -132,7 +140,7 @@ impl Row {
 
     fn is_typed(&self) -> bool {
         match self.input {
-            Input::Vector => true,
+            Input::Vector | Input::Degrees => true,
             Input::Value => !matches!(self.kind, ValueKind::Toggle | ValueKind::Choice(_)),
             _ => false,
         }
@@ -163,6 +171,9 @@ impl Row {
             RowValue::Text(text) => {
                 let text = text.trim();
                 let value = match (self.input, &self.kind) {
+                    (Input::Degrees, _) if text.parse::<f64>().is_ok() => {
+                        json!(format!("{text} deg"))
+                    }
                     (Input::Vector, _) => {
                         json!(
                             text.split(',')
@@ -382,6 +393,11 @@ impl OperationForm {
     }
 
     /// Chooses a name for a row before the form is shown.
+    pub fn takes_file(&self) -> bool {
+        let mut rows = self.rows.iter();
+        rows.any(|row| matches!(row.input, Input::File(_)))
+    }
+
     pub fn choose(&mut self, name: &str, choice: impl Into<SharedString>) {
         if let Some(row) = self.rows.iter_mut().find(|row| row.name == name) {
             row.value = RowValue::Names(vec![choice.into()]);
@@ -510,6 +526,14 @@ impl OperationForm {
     /// Opens the first value for typing, if there is nothing to pick first.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.picking.is_some() {
+            return;
+        }
+        // A file is all that the first step can be, so ask for it right away.
+        if let Some(row) = self.rows.first()
+            && let Input::File(types) = row.input
+            && row.value.is_empty()
+        {
+            self.choose_file(0, types, cx);
             return;
         }
         let first = self

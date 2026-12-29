@@ -87,7 +87,7 @@ fn engine(
 impl Study for Control {
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::ControlDesign,
-        engine_for: |design| Ok(engine(&CONTROLLERS, design)),
+        engine_for: |design, _| Ok(engine(&CONTROLLERS, design)),
         reads_extension: |extension| extension == "control",
     };
     const NAME: &'static str = "ControlView";
@@ -110,7 +110,7 @@ const PART_NOTE: &str = "This creates a new part file. The design stays as it is
 impl Study for Wing {
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::WingDesign,
-        engine_for: |design| Ok(engine(&WINGS, design)),
+        engine_for: |design, _| Ok(engine(&WINGS, design)),
         reads_extension: |extension| extension == "wing",
     };
     const NAME: &'static str = "WingView";
@@ -131,7 +131,7 @@ impl Study for Wing {
 impl Study for Propeller {
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::PropellerDesign,
-        engine_for: |design| Ok(engine(&PROPELLERS, design)),
+        engine_for: |design, _| Ok(engine(&PROPELLERS, design)),
         reads_extension: |extension| extension == "propeller",
     };
     const NAME: &'static str = "PropellerView";

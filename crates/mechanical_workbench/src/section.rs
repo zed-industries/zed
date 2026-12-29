@@ -132,6 +132,7 @@ impl Part {
             }
             cut.bodies.push(Body {
                 name: body.name.clone(),
+                within: body.within.clone(),
                 color: body.color,
                 indices: start..cut.indices.len(),
             });
@@ -498,6 +499,7 @@ pub mod tests {
         }
         part.bodies.push(Body {
             name: "Body1".into(),
+            within: Vec::new(),
             color: [1., 0., 0., 1.],
             indices: 0..part.indices.len(),
         });

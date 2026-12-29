@@ -108,6 +108,8 @@ pub struct DesignCanvas {
     selection_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<DrawingRenderer>,
+    /// Whether the solid model of the board is on its way.
+    is_building_model: bool,
     _find_items: Task<()>,
     _load_selection: Task<()>,
     _inspector_events: Option<Subscription>,
@@ -664,7 +666,7 @@ impl WorkbenchCanvas for DesignCanvas {
 
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::ElectricalCad,
-        engine_for: |design| Ok((Arc::new(Kelvin::locate()), Kelvin::project_file(design)?)),
+        engine_for: |design, _| Ok((Arc::new(Kelvin::locate()), Kelvin::project_file(design)?)),
         reads_extension: |extension| extension.starts_with("kicad_"),
     };
     const NAME: &'static str = "DesignView";
@@ -705,6 +707,7 @@ impl WorkbenchCanvas for DesignCanvas {
             selection_menu: None,
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
+            is_building_model: false,
             _find_items: Task::ready(()),
             _load_selection: Task::ready(()),
             _inspector_events: None,
@@ -861,7 +864,7 @@ mod tests {
         Project,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
     };
-    use workspace::{Item as _, Workspace, item::SaveOptions};
+    use workspace::{Item as _, MultiWorkspace, item::SaveOptions};
 
     use super::{
         authoring::{PlaceLabel, PlacePart, PlacedItem, Placement, ToolKind, UpdateFromSchematic},
@@ -1040,7 +1043,8 @@ mod tests {
             project.project_path_for_absolute_path(&shown, cx).unwrap()
         });
         let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let view = workspace.update_in(cx, |workspace, window, cx| {
             let view =
                 cx.new(|cx| DesignView::new(project.clone(), shown, project_path.clone(), cx));
@@ -1269,6 +1273,54 @@ mod tests {
         canvas.read_with(cx, |canvas, cx| {
             assert!(!canvas.design.read(cx).is_dirty(cx))
         });
+    }
+
+    #[gpui::test]
+    async fn test_builds_a_solid_model_of_the_board(cx: &mut TestAppContext) {
+        let needed = ["ZEE_KELVIN", "ZEE_SOLIDCRAFT"];
+        if needed.iter().any(|name| std::env::var_os(name).is_none()) {
+            eprintln!("skipped: needs ZEE_KELVIN and ZEE_SOLIDCRAFT");
+            return;
+        }
+        let (folder, project, view, cx) = open_untrusted_board(cx).await;
+        cx.update(|_, cx| mechanical_workbench::init(cx));
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        trust(&project, &canvas, cx);
+        // A board without an outline has no solid.
+        let outline = json!({ "start": [0, 0], "end": [40_000_000, 30_000_000],
+            "layer": "Edge.Cuts" });
+        let design = canvas.read_with(cx, |canvas, _| canvas.design.clone());
+        design
+            .update(cx, |design, cx| {
+                design.change("board_add_rectangle", outline, cx)
+            })
+            .detach();
+        wait_until(&canvas, cx, |canvas, cx| {
+            canvas.design.read(cx).is_dirty(cx)
+        });
+        let open = |cx: &mut VisualTestContext| {
+            canvas.update_in(cx, |canvas, window, cx| {
+                canvas.open_in_3d(&authoring::OpenIn3D, window, cx)
+            })
+        };
+        open(cx);
+        design.read_with(cx, |design, _| {
+            assert!(design.notice_text().unwrap().starts_with("Save the board"));
+        });
+        let save = view.update_in(cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project.clone(), window, cx)
+        });
+        save.await.unwrap();
+
+        let model = folder.path().join("a-3d.sc");
+        assert!(!model.exists());
+        open(cx);
+        wait_until(&canvas, cx, |canvas, _| !canvas.is_building_model);
+        design.read_with(cx, |design, _| {
+            let notice = design.notice_text().unwrap();
+            assert!(notice.starts_with("The 3D model is in a-3d.sc"), "{notice}");
+        });
+        assert!(model.exists());
     }
 
     const SHEET: &str = r#"(kicad_sch

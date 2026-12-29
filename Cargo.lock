@@ -5653,6 +5653,7 @@ dependencies = [
  "futures 0.3.34",
  "gpui",
  "log",
+ "mechanical_workbench",
  "menu",
  "objc2 0.6.3",
  "objc2-foundation 0.3.2",

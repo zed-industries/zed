@@ -21,9 +21,9 @@ use workspace::{WorkbenchKind, item::SaveOptions};
 #[derive(Clone, Copy)]
 pub struct Discipline {
     pub kind: WorkbenchKind,
-    /// The engine for a design, and the file that it opens. Designs with the
-    /// same file share a session.
-    pub engine_for: fn(&Path) -> Result<(Arc<dyn EngineAdapter>, PathBuf)>,
+    /// The engine for a design in the folder of a project, and the file that it
+    /// opens. Designs with the same file share a session.
+    pub engine_for: fn(&Path, &Path) -> Result<(Arc<dyn EngineAdapter>, PathBuf)>,
     /// Whether the engine reads files with this extension.
     pub reads_extension: fn(&str) -> bool,
 }
@@ -60,6 +60,8 @@ pub enum DesignEvent {
     Changed,
     /// Only something about the design changed, such as whether it is saved.
     Updated,
+    /// Other files of the project changed, which the design can link to.
+    FilesChanged,
 }
 
 impl EventEmitter<DesignEvent> for Design {}
@@ -141,9 +143,13 @@ impl Design {
         }
         let design = self.abs_path.clone();
         let engine_for = self.discipline.engine_for;
+        let project = self.project.read(cx);
+        let worktree = project.worktree_for_id(self.project_path.worktree_id, cx);
+        let folder = worktree.map(|worktree| worktree.read(cx).abs_path());
+        let folder = folder.unwrap_or_else(|| design.clone());
         self._connect = cx.spawn(async move |this, cx| {
             let engine = cx
-                .background_spawn(async move { engine_for(&design) })
+                .background_spawn(async move { engine_for(&design, &folder) })
                 .await;
             if let Err(error) = this.update(cx, |this, cx| {
                 match engine {
@@ -456,6 +462,7 @@ impl Design {
         let project::Event::WorktreeUpdatedEntries(_, changes) = event else {
             return;
         };
+        cx.emit(DesignEvent::FilesChanged);
         let is_design = changes.iter().any(|(path, _, _)| {
             path.extension()
                 .is_some_and(self.discipline.reads_extension)

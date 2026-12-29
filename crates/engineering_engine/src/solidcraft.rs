@@ -35,6 +35,10 @@ const INSERTS: [&str; 4] = [
     "sketch.insert_svg",
     "sketch.insert_dxf",
 ];
+/// Commands that link a file to the design, and their parameter with its path.
+/// The design keeps the way to the file, so a copy would not do.
+const LINKS: [(&str, &str); 2] = [("component.insert_design", "path"), (INSERT_BOARD, "set")];
+const INSERT_BOARD: &str = "file.insert_gerber";
 const EXPORT: &str = "file.export";
 const SHEET_EXPORT: &str = "drawing.export";
 /// Marks the design that a preview or playback goes back to.
@@ -46,6 +50,8 @@ pub struct SolidCraft {
     executable: PathBuf,
     /// The one design of a process, in a folder that it may write to.
     design: PathBuf,
+    /// The folder of the project, whose files the design can link to.
+    project_folder: Option<PathBuf>,
     /// Holds the shapes on their way to a canvas.
     exchange: OnceLock<TempDir>,
     /// What the file was like when the engine last read or wrote it.
@@ -128,6 +134,7 @@ impl SolidCraft {
         Self {
             executable,
             design,
+            project_folder: None,
             exchange: OnceLock::new(),
             known_file: Mutex::default(),
             turn: Arc::default(),
@@ -142,6 +149,41 @@ impl SolidCraft {
             None => paths::data_dir().join("engines").join("solidcraft-cli"),
         };
         Self::new(executable, design)
+    }
+
+    /// Lets the design link to files of the project outside its own folder.
+    pub fn within(mut self, project_folder: &Path) -> Self {
+        self.project_folder = Some(project_folder.to_owned());
+        self
+    }
+
+    fn linked_folders(&self) -> impl Iterator<Item = &Path> {
+        let project = self.project_folder.as_deref();
+        self.design
+            .parent()
+            .into_iter()
+            .chain(project.filter(|folder| folder.is_dir()))
+    }
+
+    fn check_link(&self, command: &str, parameters: &Value) -> Result<()> {
+        let Some((_, name)) = LINKS.iter().find(|(link, _)| *link == command) else {
+            return Ok(());
+        };
+        let file = parameters[name].as_str().context("Choose a file.")?;
+        let path = Path::new(file)
+            .canonicalize()
+            .with_context(|| format!("could not read {file}"))?;
+        let is_inside = self.linked_folders().any(|folder| {
+            let folder = folder.canonicalize();
+            folder.is_ok_and(|folder| path.starts_with(folder))
+        });
+        ensure!(
+            is_inside,
+            "{} is outside this project. Move it into the project folder first: the design only \
+             links to the file, and reads it again when it changes.",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        Ok(())
     }
 
     /// Writes an empty design to the file of this adapter, which must not exist.
@@ -387,6 +429,50 @@ pub async fn create_part(
     crate::copy_new(&draft_file, file)
 }
 
+/// Creates a design with a circuit board, which stays linked to the file of the
+/// board. Returns what the engine could not show, if anything. The design
+/// appears only when it is complete, and nothing is replaced.
+pub async fn create_board_model(
+    board: &Path,
+    file: &Path,
+    executor: &BackgroundExecutor,
+) -> Result<Option<String>> {
+    ensure!(!file.exists(), "{} already exists.", file.display());
+    let folder = board.parent().context("the board has no folder")?;
+    let engine = SolidCraft::locate(file.to_owned()).within(folder);
+    let connection = engine.connect(executor)?;
+    mcp::handshake(&connection).await?;
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    engine
+        .tool(&connection, "new_design", json!({ "name": name }))
+        .await?;
+    let reply = engine
+        .run_raw(&connection, INSERT_BOARD, json!({ "set": board }))
+        .await
+        .context("SolidCraft could not build the board")?;
+    engine
+        .tool(&connection, "save", json!({ "path": file }))
+        .await?;
+    Ok(warning_in(&serde_json::from_str(&reply)?))
+}
+
+/// What a reply of the engine warns about, in a few words.
+pub fn warning_in(reply: &Value) -> Option<String> {
+    const MOST_WARNINGS: usize = 2;
+    if let Some(warning) = reply["warning"].as_str() {
+        return Some(warning.to_owned());
+    }
+    let warnings = reply["warnings"].as_array()?;
+    let warnings: Vec<_> = warnings.iter().filter_map(Value::as_str).collect();
+    let shown = warnings.get(..MOST_WARNINGS).unwrap_or(&warnings);
+    let mut text = shown.join(" ");
+    let more = warnings.len() - shown.len();
+    if more > 0 {
+        text.push_str(&format!(" And {more} more like this."));
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 impl EngineAdapter for SolidCraft {
     fn name(&self) -> SharedString {
         "SolidCraft".into()
@@ -398,11 +484,13 @@ impl EngineAdapter for SolidCraft {
             "SolidCraft is not installed at {}. Get it with tooling/solidcraft/fetch.",
             self.executable.display()
         );
-        let folder = self.design.parent().context("the design has no folder")?;
+        ensure!(self.design.parent().is_some(), "the design has no folder");
         let mut command = new_command(&self.executable);
         // Without `--headless` it would join a SolidCraft window that is open.
         command.args(["mcp", "--headless", "--all-tools", "--structured"]);
-        command.arg("--allow-path").arg(folder);
+        for folder in self.linked_folders() {
+            command.arg("--allow-path").arg(folder);
+        }
         command.arg("--allow-path").arg(self.exchange()?);
         Connection::spawn(command, executor)
     }
@@ -556,6 +644,7 @@ impl EngineAdapter for SolidCraft {
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         async move {
             let _turn = self.turn.lock().await;
+            self.check_link(command, &arguments)?;
             self.exchange_file(command, &mut arguments)?;
             self.visit(connection, async {
                 self.execute(connection, command, arguments).await?;
@@ -608,7 +697,9 @@ impl EngineAdapter for SolidCraft {
         command: &str,
         mut arguments: Value,
     ) -> BoxFuture<'static, Result<String>> {
-        let exchanged = self.exchange_file(command, &mut arguments);
+        let exchanged = self
+            .check_link(command, &arguments)
+            .and_then(|()| self.exchange_file(command, &mut arguments));
         let turn = self.turn.clone();
         let requests = connection.requests().clone();
         let command = command.to_owned();

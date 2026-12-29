@@ -26,6 +26,7 @@ use workspace::WorkbenchKind;
 #[cfg(target_os = "macos")]
 use crate::part_renderer::{Frame, PartRenderer};
 use crate::{
+    components::Components,
     drawing::{Drawing, Position, rounded},
     handles::Dragged,
     joints::Joints,
@@ -47,6 +48,9 @@ const DRAG_THRESHOLD: f32 = 3.;
 const GRID_LINES: i32 = 40;
 /// How far the mark of a point reaches to each side, in pixels.
 const POINT_MARK: f32 = 3.;
+/// How much of what lies behind the area of a cut its color covers.
+#[cfg(target_os = "macos")]
+const REMOVAL_ALPHA: f32 = 0.35;
 /// How near the pointer has to be to a point of the sketch to take it, in
 /// pixels.
 const SNAP: f32 = 8.;
@@ -106,6 +110,7 @@ pub struct PartCanvas {
     pub(crate) is_over_handle: bool,
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
     pub(crate) joints: Joints,
+    pub(crate) components: Components,
     pub(crate) sheets: Sheets,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
@@ -532,7 +537,13 @@ impl PartCanvas {
         self.release_drawing(event.position, cx);
         if let Some(gesture) = self.gesture.take().filter(|gesture| !gesture.has_moved) {
             match gesture.button {
-                MouseButton::Left => self.click_at(event.position, event.modifiers.shift, cx),
+                MouseButton::Left => {
+                    let is_selecting = !self.tools.is_in_use();
+                    self.click_at(event.position, event.modifiers.shift, cx);
+                    if is_selecting && event.click_count == 2 && self.has_selected_edge() {
+                        self.open_item_menu(event.position, window, cx);
+                    }
+                }
                 MouseButton::Right => self.open_item_menu(event.position, window, cx),
                 _ => {}
             }
@@ -638,6 +649,16 @@ impl PartCanvas {
             });
         }
         let is_playing = self.playback.is_some();
+        let removed = self.tools.removed.clone().filter(|_| !is_playing);
+        let removal = color(cx.theme().status().error);
+        if let Some(removed) = &removed {
+            lines.push(Lines {
+                segments: removed.edges.clone(),
+                color: removal,
+                width: 1.5,
+                on_top: true,
+            });
+        }
         let mut selected_faces = Vec::new();
         if !is_playing {
             lines.push(sketch_lines(self.drafts(), true));
@@ -691,12 +712,17 @@ impl PartCanvas {
             edge_color: color(colors.text),
             selected_faces,
             selection_color: accent,
+            removed,
+            removal_color: [removal[0], removal[1], removal[2], REMOVAL_ALPHA],
             lines,
         }
     }
 
     /// What to do next, for a person who sees the workbench for the first time.
-    fn hint(&self) -> Option<&'static str> {
+    fn hint(&self, cx: &App) -> Option<&'static str> {
+        if self.is_reading_file(cx) {
+            return Some("Reading the file… A board with many parts can take a minute.");
+        }
         let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
         if let Some(drawing) = &self.tools.drawing {
             return Some(if let Some(hint) = drawing.hint() {
@@ -729,7 +755,7 @@ impl PartCanvas {
                 .child(Label::new(text).size(LabelSize::Small))
         };
         let hint = self
-            .hint()
+            .hint(cx)
             .map(|hint| label(hint.into()).top_2().left_2().into_any_element());
         let size = self.tools.drawing.as_ref().and_then(Drawing::size);
         let size = size.map(|size| {
@@ -815,9 +841,12 @@ impl WorkbenchCanvas for PartCanvas {
 
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::MechanicalCad,
-        engine_for: |design| {
+        engine_for: |design, folder| {
             let file = design.to_path_buf();
-            Ok((Arc::new(SolidCraft::locate(file.clone())), file))
+            Ok((
+                Arc::new(SolidCraft::locate(file.clone()).within(folder)),
+                file,
+            ))
         },
         reads_extension: |extension| extension == "sc",
     };
@@ -825,11 +854,13 @@ impl WorkbenchCanvas for PartCanvas {
     const PANEL_TITLE: &'static str = "Properties";
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
-        let design_events = cx.subscribe(&design, |this, _, event, cx| {
-            if *event == DesignEvent::Changed {
+        let design_events = cx.subscribe(&design, |this, _, event, cx| match event {
+            DesignEvent::Changed => {
                 this._load_step = this.load_step(cx);
                 this.refresh_sheets(cx);
             }
+            DesignEvent::FilesChanged if this.has_links() => this.load_links(cx),
+            DesignEvent::FilesChanged | DesignEvent::Updated => {}
         });
         Self {
             design,
@@ -854,6 +885,7 @@ impl WorkbenchCanvas for PartCanvas {
             is_over_handle: false,
             inspector: None,
             joints: Joints::default(),
+            components: Components::default(),
             sheets: Sheets::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
@@ -1333,7 +1365,7 @@ mod tests {
                 let is_shown = self.canvas.read_with(self.cx, |canvas, cx| {
                     let form = canvas.form().unwrap().read(cx);
                     assert_eq!(form.refusal, None);
-                    canvas.tools.preview.is_some()
+                    canvas.tools.preview.is_some() && !canvas.tools.awaits_preview()
                 });
                 if is_shown {
                     return;
@@ -1800,6 +1832,10 @@ mod tests {
         });
         part.drag_rectangle([[-20., -10.], [20., 10.]]);
         part.act(Extrude);
+        // The view turns back when the sketch closes, and the preview starts anew.
+        part.wait_until("the sketch is closed", |canvas, _| {
+            canvas.active_plane().is_none()
+        });
         part.wait_for_preview();
         let top = |canvas: &PartCanvas| {
             let shown = canvas.tools.preview.as_ref().or(canvas.part.as_ref());
@@ -2909,5 +2945,278 @@ mod tests {
             let origin = [0, 1, 2].map(|axis| origin[axis].as_f64().unwrap().round());
             assert_eq!(origin, [6., 6., 5.], "{frame}");
         }
+    }
+
+    fn occurrence_names(part: &mut TestPart) -> Vec<SharedString> {
+        part.canvas
+            .read_with(part.cx, |canvas, _| canvas.components.occurrence_names())
+    }
+
+    fn body_count(canvas: &PartCanvas) -> usize {
+        canvas.part.as_ref().unwrap().bodies.len()
+    }
+
+    #[gpui::test]
+    async fn test_a_cut_shows_what_it_takes_away(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 40, "width": 40, "height": 10, "corner": [0, 0, 0] }),
+        );
+        for (command, parameters) in [
+            ("sketch.create", json!({ "plane": "XY" })),
+            (
+                "sketch.rectangle.two_point",
+                json!({ "p0": [10, 10], "p1": [20, 30] }),
+            ),
+            ("sketch.finish", json!({})),
+        ] {
+            part.change(command, parameters);
+        }
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+        part.run(layout::EXTRUDE);
+        part.wait_for_preview();
+        part.canvas
+            .read_with(part.cx, |canvas, _| assert!(canvas.tools.removed.is_none()));
+        part.click_on("choice-cut");
+        part.wait_for_preview();
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.tools.preview.as_ref().unwrap().bodies.len(), 1);
+            let removed = canvas.tools.removed.as_ref().unwrap();
+            let extent = removed.solid_extent().unwrap();
+            assert_eq!((removed.bodies.len(), removed.faces.len()), (1, 6));
+            assert_eq!(extent.min, [10., 10., 0.]);
+            assert_eq!(extent.max[..2], [20., 30.]);
+        });
+        part.click_on("choice-join");
+        part.wait_for_preview();
+        part.canvas
+            .read_with(part.cx, |canvas, _| assert!(canvas.tools.removed.is_none()));
+        part.click_on("choice-cut");
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the part has a hole", |canvas, _| {
+            canvas.part.as_ref().unwrap().faces.len() > 6 && canvas.tools.removed.is_none()
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_double_click_offers_the_tools_for_an_edge(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 20, "width": 20, "height": 10, "corner": [0, 0, 0] }),
+        );
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+        part.look_down();
+        let double_click = |part: &mut TestPart, at: [f32; 2]| {
+            let position = part.on_screen(at);
+            for click_count in [1, 2] {
+                part.cx.simulate_event(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count,
+                    ..MouseDownEvent::default()
+                });
+                part.cx.simulate_event(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    click_count,
+                    ..MouseUpEvent::default()
+                });
+            }
+            part.cx.run_until_parked();
+        };
+        double_click(&mut part, [10., 10.]);
+        assert!(!part.shows_entry("Zoom to Fit"), "a face opens nothing");
+        double_click(&mut part, [19.6, 10.]);
+        for entry in ["Chamfer", "Axis Through Edge", "Plane at Angle"] {
+            assert!(part.shows_entry(entry), "{entry} is missing");
+        }
+        part.click_on("MENU_ITEM-Fillet");
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the edge is round", |canvas, _| {
+            canvas.part.as_ref().unwrap().faces.len() == 7
+        });
+    }
+
+    fn board(width: u32) -> String {
+        format!(
+            r#"(kicad_pcb
+	(version 20241229)
+	(generator "pcbnew")
+	(generator_version "9.0")
+	(general (thickness 1.6))
+	(paper "A4")
+	(layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+	(net 0 "")
+	(gr_rect (start 0 0) (end {width} 30) (stroke (width 0.1) (type solid)) (fill no)
+		(layer "Edge.Cuts") (uuid "00000000-0000-4000-8000-000000000001"))
+)
+"#
+        )
+    }
+
+    #[gpui::test]
+    async fn test_assembles_designs_and_boards(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let folder = part.file.parent().unwrap().to_owned();
+        let executor = part.cx.executor();
+        let plate = folder.join("plate.sc");
+        let box_command = |height: u32| {
+            json!({ "command": "solid.box", "params": {
+                "length": 60, "width": 40, "height": height, "corner": [0, 0, 0],
+            } })
+        };
+        let create = engineering_engine::solidcraft::create_part;
+        create(vec![box_command(5)], false, &plate, &executor)
+            .await
+            .unwrap();
+        std::fs::create_dir(folder.join("electronics")).unwrap();
+        let board_file = folder.join("electronics/main.kicad_pcb");
+        std::fs::write(&board_file, board(50)).unwrap();
+
+        let insert = |part: &mut TestPart, command: &'static str, file: &std::path::Path| {
+            part.run(command);
+            part.wait_until("a file is asked for", |canvas, _| canvas.form().is_some());
+            part.cx.run_until_parked();
+            let file = file.to_owned();
+            part.cx.simulate_path_prompt_response(|_| Some(vec![file]));
+        };
+        // A link to something outside the project would break elsewhere.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let outside = elsewhere.path().join("other.sc");
+        std::fs::copy(&plate, &outside).unwrap();
+        insert(&mut part, "component.insert_design", &outside);
+        part.wait_until("the link is refused", |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            notice.is_some_and(|notice| notice.contains("outside this project"))
+        });
+        assert!(occurrence_names(&mut part).is_empty());
+
+        insert(&mut part, "component.insert_design", &plate);
+        part.wait_until("the plate is there", |canvas, _| body_count(canvas) == 1);
+        insert(&mut part, "file.insert_gerber", &board_file);
+        part.wait_until("the board is there", |canvas, _| {
+            body_count(canvas) > 1 && canvas.components.occurrence_names().len() == 2
+        });
+        assert_eq!(occurrence_names(&mut part), ["plate:1", "main:1"]);
+        let all_bodies = part
+            .canvas
+            .read_with(part.cx, |canvas, _| body_count(canvas));
+
+        // Another copy, which a joint then holds where it is.
+        let right_click_row = |part: &mut TestPart, selector: &'static str| {
+            part.cx.run_until_parked();
+            let at = part.cx.debug_bounds(selector).unwrap().center();
+            let (right, none) = (MouseButton::Right, Modifiers::default());
+            part.cx.simulate_mouse_down(at, right, none);
+            part.cx.simulate_mouse_up(at, right, none);
+            part.cx.run_until_parked();
+        };
+        part.wait_until("the links are known", |canvas, _| canvas.has_links());
+        right_click_row(&mut part, "component-plate:1");
+        assert!(part.shows_entry("Open plate.sc"));
+        part.click_on("MENU_ITEM-Place Another Copy");
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("there are two plates", |canvas, _| {
+            canvas.components.occurrence_names().len() == 3
+        });
+        assert_eq!(
+            occurrence_names(&mut part),
+            ["plate:1", "main:1", "plate:2"]
+        );
+
+        // A turn takes degrees.
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            let name = "plate:2".into();
+            canvas.start_named("occurrence.move", "occurrence", &name, window, cx);
+        });
+        part.wait_for_form();
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            let form = canvas.form().unwrap().clone();
+            form.update(cx, |form, cx| form.edit_named("angle", window, cx));
+        });
+        part.cx.run_until_parked();
+        part.cx.simulate_input("90");
+        part.wait_for_preview();
+        part.confirm();
+        let size_of = |canvas: &PartCanvas, name: &str| {
+            let part = canvas.part.as_ref().unwrap();
+            let name = SharedString::new(name);
+            let bodies = part.bodies.iter();
+            let bodies = bodies.filter(|body| body.within.contains(&name));
+            let corners = bodies.flat_map(|body| part.indices[body.indices.clone()].iter());
+            let corners = corners.map(|corner| part.vertices[*corner as usize].position);
+            Extent::around(corners).unwrap().size().map(f32::round)
+        };
+        part.wait_until("the second plate is turned", |canvas, _| {
+            size_of(canvas, "plate:2") == [40., 60., 5.]
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(size_of(canvas, "plate:1"), [60., 40., 5.]);
+        });
+
+        right_click_row(&mut part, "component-main:1");
+        part.click_on("MENU_ITEM-Hide main:1");
+        part.wait_until("the board is hidden", |canvas, _| body_count(canvas) == 2);
+        right_click_row(&mut part, "component-main:1");
+        part.click_on("MENU_ITEM-Show main:1");
+        part.wait_until("the board is back", |canvas, _| {
+            body_count(canvas) == all_bodies + 1
+        });
+
+        part.change(
+            "joint.as_built",
+            json!({ "type": "rigid", "a": "main:1", "b": "plate:1" }),
+        );
+        part.change("explode.create", json!({ "name": "Apart" }));
+        part.wait_until("the view is listed", |canvas, _| {
+            !canvas.components.view_names().is_empty()
+        });
+        let height = |canvas: &PartCanvas| {
+            let extent = canvas.part.as_ref().unwrap().solid_extent().unwrap();
+            extent.size()
+        };
+        let together = part.canvas.read_with(part.cx, |canvas, _| height(canvas));
+        part.click_on("exploded-Apart");
+        part.wait_until("the parts are apart", |canvas, _| {
+            height(canvas) != together && canvas.shows_exploded_view()
+        });
+        part.click_on("exploded-Apart");
+        part.wait_until("the parts are together", |canvas, _| {
+            height(canvas) == together
+        });
+
+        // The file of the board changes, and the design follows when asked to.
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(size_of(canvas, "main:1")[0], 50.);
+        });
+        std::fs::write(&board_file, board(70)).unwrap();
+        part.wait_until("the change is noticed", |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            notice.is_some_and(|notice| notice.starts_with("main has changed"))
+        });
+        part.click_on("update-links");
+        part.wait_until("the board has grown", |canvas, _| {
+            size_of(canvas, "main:1")[0] == 70.
+        });
+        part.wait_until("it says what was updated", |canvas, cx| {
+            canvas.design.read(cx).notice_text() == Some("Updated main.")
+        });
+
+        let project = part.project.clone();
+        let save = part.view.update_in(part.cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project, window, cx)
+        });
+        save.await.unwrap();
     }
 }

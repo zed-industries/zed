@@ -25,6 +25,13 @@ const FACE_TOOLS: [&str; 5] = [
     "face.delete",
 ];
 const EDGE_TOOLS: [&str; 2] = ["solid.fillet", "solid.chamfer"];
+/// Further tools that start from an edge.
+const EDGE_REFERENCES: [&str; 4] = [
+    "construct.axis.edge",
+    "construct.plane.at_angle",
+    "construct.plane.along_path",
+    "construct.point.center",
+];
 const BODY_TOOLS: [&str; 4] = [
     "solid.move",
     "material.assign",
@@ -178,7 +185,10 @@ impl PartCanvas {
                 }]);
                 groups.push(tools(&FACE_TOOLS));
             }
-            Some(PickedItem::Edge { .. }) => groups.push(tools(&EDGE_TOOLS)),
+            Some(PickedItem::Edge { .. }) => {
+                groups.push(tools(&EDGE_TOOLS));
+                groups.push(tools(&EDGE_REFERENCES));
+            }
             Some(PickedItem::Plane(name)) => {
                 groups.push(vec![
                     start_sketch(format!("Sketch on {name}").into()),
@@ -215,8 +225,21 @@ impl PartCanvas {
             }
         }
         groups.extend(self.body_choices(cx));
+        if let Some(component) = self.selected_component() {
+            groups.extend(self.component_choices(&component, cx));
+        }
         groups.push(self.view_choices(cx));
         groups
+    }
+
+    /// The name of the innermost component that the selection is on, as the
+    /// panel lists it.
+    fn selected_component(&self) -> Option<SharedString> {
+        let part = self.seen_part()?;
+        let body = part.body_of(self.tools.selection.last()?)?;
+        let listed = self.components.occurrence_names();
+        let mut within = part.bodies.get(body)?.within.iter().rev();
+        within.find(|name| listed.contains(name)).cloned()
     }
 
     /// What can be done with the bodies that the selection is on.
@@ -268,7 +291,12 @@ impl PartCanvas {
         Some(choices)
     }
 
-    fn show_items(&mut self, is_visible: bool, names: &[SharedString], cx: &mut Context<Self>) {
+    pub(crate) fn show_items(
+        &mut self,
+        is_visible: bool,
+        names: &[SharedString],
+        cx: &mut Context<Self>,
+    ) {
         let names: Vec<_> = names.iter().map(|name| name.as_ref()).collect();
         let items = json!({ "visible": is_visible, "items": names });
         self.change("browser.visibility", items, cx);

@@ -94,6 +94,7 @@ pub struct DepthCanvas {
     lines: Pipeline,
     nearest: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     always: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    behind_nothing: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     samples: Option<Texture>,
     depth: Option<Texture>,
 }
@@ -122,6 +123,7 @@ impl DepthCanvas {
             lines: pipeline(&device, &library, "line_vertex", "line_fragment")?,
             nearest: depth_state(MTLCompareFunction::LessEqual, true)?,
             always: depth_state(MTLCompareFunction::Always, false)?,
+            behind_nothing: depth_state(MTLCompareFunction::LessEqual, false)?,
             library,
             device,
             queue,
@@ -173,6 +175,14 @@ impl DepthCanvas {
             .context("could not create a Metal encoder")?;
         encoder.setDepthStencilState(Some(&self.nearest));
         Ok((commands, encoder))
+    }
+
+    /// What follows until the picture ends is see-through: it hides nothing, and
+    /// shows where it touches faces that are there already.
+    pub fn begin_overlay(&self, encoder: &Encoder) {
+        encoder.setRenderPipelineState(&self.faces);
+        encoder.setDepthStencilState(Some(&self.behind_nothing));
+        encoder.setDepthBias_slopeScale_clamp(-200., -1., 0.);
     }
 
     pub fn draw_lines(&self, encoder: &Encoder, lines: &Lines, area: CanvasArea) -> Result<()> {

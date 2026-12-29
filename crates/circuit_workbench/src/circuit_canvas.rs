@@ -424,7 +424,7 @@ impl WorkbenchCanvas for CircuitCanvas {
 
     const DISCIPLINE: Discipline = Discipline {
         kind: WorkbenchKind::ElectronicsSimulation,
-        engine_for: |design| {
+        engine_for: |design, _| {
             let file = design.to_path_buf();
             Ok((Arc::new(Simulator::locate(&CIRCUITS, file.clone())), file))
         },

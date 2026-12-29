@@ -66,6 +66,8 @@ pub enum Input {
     Choice(&'static [&'static str]),
     /// Three lengths with commas between them.
     Vector,
+    /// An angle, for commands that would take a bare number as radians.
+    Degrees,
     Pick(Target),
     PickMany(Target),
     /// As many as given here.
@@ -116,6 +118,11 @@ pub enum Source {
     Steps,
     Occurrences,
     Joints,
+    Components,
+    /// Components that come from another file.
+    Links,
+    /// Exploded views.
+    Views,
 }
 
 pub struct Menu {
@@ -844,8 +851,8 @@ const PLASTIC: Menu = Menu {
     ],
 };
 
-const ASSEMBLE: Menu = Menu {
-    title: "Assemble",
+const COMPONENTS: Menu = Menu {
+    title: "Components",
     operations: &[
         form(
             "component.create",
@@ -853,6 +860,116 @@ const ASSEMBLE: Menu = Menu {
             &[field("name", "Name", Input::Value).optional()],
         )
         .icon(IconName::Box),
+        INSERT_DESIGN,
+        INSERT_BOARD,
+        form("component.from_bodies", "Components from Bodies", &[BODIES]),
+        form(
+            "occurrence.copy",
+            "Place Another Copy",
+            &[
+                OCCURRENCE,
+                field("translate", "Distance X, Y, Z", Input::Vector).first("20, 0, 0"),
+            ],
+        ),
+        form(
+            "component.rename",
+            "Rename Component",
+            &[
+                field("component", "Component", Input::Name(Source::Components)),
+                field("name", "New Name", Input::Value),
+            ],
+        ),
+        instant("component.update_links", "Update Links", &[]),
+        form(
+            "component.break_link",
+            "Break Link",
+            &[field("component", "Component", Input::Name(Source::Links))],
+        ),
+    ],
+};
+
+/// These run without a preview, because a board can take long to build.
+const INSERT_DESIGN: Operation = instant(
+    "component.insert_design",
+    "Insert Design",
+    &[field("path", "Design", Input::File(&["sc"]))],
+)
+.icon(IconName::Part);
+const INSERT_BOARD: Operation = instant(
+    "file.insert_gerber",
+    "Insert Circuit Board",
+    &[field("set", "KiCad Board", Input::File(&["kicad_pcb"]))],
+)
+.icon(IconName::Footprint);
+
+const OCCURRENCE: Field = field("occurrence", "Component", Input::Name(Source::Occurrences));
+
+const PLACE: Menu = Menu {
+    title: "Position",
+    operations: &[
+        form(
+            "occurrence.move",
+            "Move or Turn Component",
+            &[
+                OCCURRENCE,
+                field("translate", "Distance X, Y, Z", Input::Vector).first("10, 0, 0"),
+                field("axis", "Turn Around", Input::Direction).first("Z"),
+                field("angle", "Angle", Input::Degrees).first("0"),
+                field("space", "Directions of", Input::Choice(&["world", "local"])).first("world"),
+            ],
+        )
+        .icon(IconName::HandMove),
+        form(
+            "occurrence.ground",
+            "Fix in Place or Release",
+            &[OCCURRENCE],
+        ),
+        instant("component.capture_position", "Keep This Position", &[]),
+        instant("component.revert_position", "Go Back to Kept Position", &[]),
+    ],
+};
+
+const CONTACT: Menu = Menu {
+    title: "Contact",
+    operations: &[
+        form(
+            "contact.create",
+            "Contact Set",
+            &[OCCURRENCES, field("name", "Name", Input::Value).optional()],
+        ),
+        instant("contact.enable_sets", "Stop at Contact in Sets", &[]),
+        instant("contact.enable_all", "Stop at Every Contact", &[]),
+        instant("contact.disable_all", "Ignore Contact", &[]),
+    ],
+};
+
+const EXPLODE: Menu = Menu {
+    title: "Exploded View",
+    operations: &[
+        form(
+            "explode.create",
+            "New Exploded View",
+            &[
+                field("name", "Name", Input::Value).optional(),
+                value("scale", "Distance", "1"),
+            ],
+        ),
+        form("explode.show", "Show Exploded View", &[VIEW]),
+        form("explode.delete", "Delete Exploded View", &[VIEW]),
+    ],
+};
+
+const VIEW: Field = field("view", "View", Input::Name(Source::Views));
+const OCCURRENCES: Field = field(
+    "occurrences",
+    "Components",
+    Input::Names(Source::Occurrences),
+);
+const JOINT: Field = field("joint", "Joint", Input::Name(Source::Joints));
+
+const ASSEMBLE: Menu = Menu {
+    title: "Joints",
+    operations: &[
         form(
             "joint.create",
             "Joint",
@@ -867,14 +984,21 @@ const ASSEMBLE: Menu = Menu {
         )
         .icon(IconName::LinkageJoint),
         form(
-            "joint.rigid_group",
-            "Rigid Group",
-            &[field(
-                "occurrences",
-                "Components",
-                Input::Names(Source::Occurrences),
-            )],
+            "joint.as_built",
+            "Joint Where They Are",
+            &[
+                field("type", "Motion", Input::Choice(JOINTS)).first("rigid"),
+                field("a", "Moving Part", Input::Name(Source::Occurrences)),
+                field("b", "Joins To", Input::Name(Source::Occurrences)),
+            ],
         ),
+        form("joint.rigid_group", "Rigid Group", &[OCCURRENCES]),
+        form(
+            "joint.limits",
+            "Joint Limits",
+            &[JOINT, option("min", "Lowest"), option("max", "Highest")],
+        ),
+        form("joint.delete", "Delete Joint", &[JOINT]),
         form(
             "joint.motion_link",
             "Motion Link",
@@ -909,6 +1033,8 @@ const JOINT_B: Field = field("b", "Second Joint", Input::Name(Source::Joints));
 const INSERT: Menu = Menu {
     title: "Insert",
     operations: &[
+        INSERT_DESIGN,
+        INSERT_BOARD,
         form(
             "file.insert_step",
             "STEP or CAD File",
@@ -997,7 +1123,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         title: "Assemble",
-        menus: &[ASSEMBLE],
+        menus: &[COMPONENTS, ASSEMBLE, PLACE, CONTACT, EXPLODE],
     },
     Group {
         title: "Insert",

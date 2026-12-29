@@ -51,6 +51,8 @@ pub struct NamedPlane {
 #[derive(Debug)]
 pub struct Body {
     pub name: SharedString,
+    /// The names of the placed components that it is in, from the outside.
+    pub within: Vec<SharedString>,
     pub color: [f32; 4],
     pub indices: Range<usize>,
 }
@@ -413,7 +415,7 @@ impl Part {
                     .get(*node)
                     .context("the shapes lack a node")?;
                 for child in &node.children {
-                    part.read_node(&glb, *child, Placement::NONE, 0)?;
+                    part.read_node(&glb, *child, Placement::NONE, &[])?;
                 }
             }
         }
@@ -458,9 +460,15 @@ impl Part {
         }
     }
 
-    fn read_node(&mut self, glb: &Glb, node: usize, outer: Placement, depth: usize) -> Result<()> {
+    fn read_node(
+        &mut self,
+        glb: &Glb,
+        node: usize,
+        outer: Placement,
+        within: &[SharedString],
+    ) -> Result<()> {
         ensure!(
-            depth <= glb.gltf.nodes.len(),
+            within.len() <= glb.gltf.nodes.len(),
             "the shapes contain themselves"
         );
         let node = glb.gltf.nodes.get(node).context("the shapes lack a node")?;
@@ -473,11 +481,13 @@ impl Part {
                 .context("the shapes lack a body")?;
             for primitive in &mesh.primitives {
                 let name = node.name.clone().unwrap_or_default();
-                self.read_body(glb, primitive, name, placement)?;
+                self.read_body(glb, primitive, name, within, placement)?;
             }
         }
+        let name = node.name.clone().unwrap_or_default();
+        let within = [within, &[name]].concat();
         for child in &node.children {
-            self.read_node(glb, *child, placement, depth + 1)?;
+            self.read_node(glb, *child, placement, &within)?;
         }
         Ok(())
     }
@@ -487,6 +497,7 @@ impl Part {
         glb: &Glb,
         primitive: &Primitive,
         name: SharedString,
+        within: &[SharedString],
         placement: Placement,
     ) -> Result<()> {
         let positions = glb.vectors(primitive.attributes.position)?;
@@ -556,6 +567,7 @@ impl Part {
         let [red, green, blue, alpha] = color;
         self.bodies.push(Body {
             name,
+            within: within.to_vec(),
             color: [screen(red), screen(green), screen(blue), alpha],
             indices: start..self.indices.len(),
         });
@@ -568,6 +580,58 @@ impl Part {
         let ends = segments.flat_map(|segment| [segment.start, segment.end]);
         let corners = self.vertices.iter().map(|vertex| vertex.position);
         Extent::around(corners.chain(ends))
+    }
+
+    /// The names of the bodies in a component, by the name of its place.
+    pub fn bodies_within(&self, placed: &SharedString) -> Vec<SharedString> {
+        let bodies = self.bodies.iter();
+        bodies
+            .filter(|body| body.within.contains(placed))
+            .map(|body| body.name.clone())
+            .collect()
+    }
+
+    /// Only the bodies that another part does not have.
+    pub fn added_to(&self, other: &Self) -> Self {
+        let mut known: HashMap<(&str, usize), usize> = HashMap::new();
+        for body in &other.bodies {
+            let key = (body.name.as_ref(), body.indices.len());
+            *known.entry(key).or_default() += 1;
+        }
+        let mut added = Self::default();
+        for (index, body) in self.bodies.iter().enumerate() {
+            if let Some(count) = known.get_mut(&(body.name.as_ref(), body.indices.len()))
+                && *count > 0
+            {
+                *count -= 1;
+                continue;
+            }
+            let start = added.indices.len();
+            for face in self.faces.iter().filter(|face| face.body == index) {
+                let (first, first_edge) = (added.indices.len(), added.edges.len());
+                let corners = self.indices.get(face.indices.clone()).unwrap_or_default();
+                for corner in corners {
+                    if let Some(vertex) = self.vertices.get(*corner as usize) {
+                        added.indices.push(added.vertices.len() as u32);
+                        added.vertices.push(*vertex);
+                    }
+                }
+                let edges = self.edges.get(face.edges.clone()).unwrap_or_default();
+                added.edges.extend_from_slice(edges);
+                added.faces.push(Face {
+                    body: added.bodies.len(),
+                    indices: first..added.indices.len(),
+                    edges: first_edge..added.edges.len(),
+                });
+            }
+            added.bodies.push(Body {
+                name: body.name.clone(),
+                within: body.within.clone(),
+                color: body.color,
+                indices: start..added.indices.len(),
+            });
+        }
+        added
     }
 
     /// Around the bodies only.
