@@ -21,6 +21,14 @@ const THINNEST_WALL: f64 = 1.;
 const MOST_TRIES: usize = 200_000;
 /// How many steps a turn of the motor has in the motion study.
 const TURN_STEPS: i32 = 72;
+/// The least material around the teeth of a ring gear.
+const RING_WALL: f64 = 6.;
+/// The directions of the spokes that hold a ring gear, in degrees.
+const SPOKES: [f64; 3] = [90., 210., 330.];
+/// How far a turn may be from a fixed share of the motor's, in degrees.
+const SAME_TURN: f64 = 0.1;
+/// What holds the wheels that are on the ground, in place of a link.
+const GROUND: usize = usize::MAX;
 const FRAME: &str = "Frame";
 const CAM: &str = "Cam";
 
@@ -40,6 +48,8 @@ pub struct SolidSource {
     wheels: Vec<SourceWheel>,
     #[serde(default)]
     cams: Vec<SourceCam>,
+    #[serde(default)]
+    racks: Vec<SourceRack>,
     /// How thick each link is.
     thicknesses: Vec<f64>,
     /// How far each joint may turn from its first position, if it has limits.
@@ -68,6 +78,8 @@ struct SourceGears {
     joints: [u32; 2],
     links: [Option<u32>; 2],
     teeth: [u32; 2],
+    #[serde(default)]
+    is_internal: bool,
 }
 
 /// A toothed wheel. The joint and the link are places in the design.
@@ -88,6 +100,18 @@ struct SourceCam {
     link: usize,
     follower: usize,
     roller: f64,
+    outline: Vec<Position>,
+}
+
+/// A bar with teeth. Links are places in the design.
+#[derive(Clone, Debug, Deserialize)]
+struct SourceRack {
+    id: u32,
+    name: String,
+    link: usize,
+    bar: usize,
+    /// How the bar moves when the wheel turns once.
+    travel: Position,
     outline: Vec<Position>,
 }
 
@@ -178,6 +202,7 @@ pub struct Plan {
     pub motion: Option<Motion>,
     pub gears: Vec<PlannedGears>,
     pub cams: Vec<PlannedCam>,
+    pub links: Vec<PlannedLink>,
     /// What has no solid, and why.
     pub left_out: Vec<(String, &'static str)>,
     pub warnings: Vec<String>,
@@ -208,6 +233,74 @@ pub struct Part {
     rollers: Vec<(Position, f64, usize)>,
     /// Shafts between layers, with their radius.
     hubs: Vec<(Position, f64, [usize; 2])>,
+    /// The edges of its racks, with their layers.
+    racks: Vec<(Vec<Position>, usize)>,
+    /// What holds its racks in another layer: edges between two layers.
+    webs: Vec<(Vec<Position>, [usize; 2])>,
+    rings: Vec<Ring>,
+}
+
+impl Part {
+    fn new(name: String, layer: usize, thickness: f64) -> Self {
+        Self {
+            name,
+            layer,
+            thickness,
+            plate: Vec::new(),
+            bars: Vec::new(),
+            pins: Vec::new(),
+            slots: Vec::new(),
+            wheels: Vec::new(),
+            cams: Vec::new(),
+            rollers: Vec::new(),
+            hubs: Vec::new(),
+            racks: Vec::new(),
+            webs: Vec::new(),
+            rings: Vec::new(),
+        }
+    }
+}
+
+/// A gear whose teeth look inward. Posts hold it on the spokes of its part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ring {
+    center: Position,
+    /// The edge of the opening.
+    outline: Vec<Position>,
+    layer: usize,
+    rim: f64,
+}
+
+/// How far a ring gear reaches, from the edge of its opening.
+struct RingSize {
+    opening: f64,
+    /// The circle on which its posts are.
+    posts: f64,
+    post: f64,
+    rim: f64,
+}
+
+impl RingSize {
+    fn of(outline: &[Position], center: Position) -> Self {
+        let radii = outline.iter().map(|at| distance(*at, center));
+        let root = radii.clone().fold(0., f64::max);
+        Self {
+            opening: radii.fold(f64::INFINITY, f64::min),
+            posts: root + RING_WALL / 2.,
+            post: RING_WALL / 2. - THINNEST_WALL / 2.,
+            rim: root + RING_WALL,
+        }
+    }
+
+    fn spokes(&self, center: Position) -> [Position; 3] {
+        SPOKES.map(|angle| {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            [
+                center[0] + self.posts * cosine,
+                center[1] + self.posts * sine,
+            ]
+        })
+    }
 }
 
 /// Two joints that gears turn together. The first one turns the second one.
@@ -215,6 +308,15 @@ pub struct Part {
 pub struct PlannedGears {
     joints: [usize; 2],
     teeth: [u32; 2],
+    is_internal: bool,
+}
+
+/// A joint that moves by a fixed share of another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedLink {
+    joints: [usize; 2],
+    /// In degrees or millimetres for each degree.
+    ratio: f64,
 }
 
 /// A joint whose cam moves another joint.
@@ -380,52 +482,72 @@ impl Pivot<'_> {
 }
 
 /// What an item covers of the plane at one moment.
+#[derive(Clone, Default)]
 struct Shape {
+    /// The corners of an area without dents, or the ends of a bar.
     corners: Vec<Position>,
-    /// The middle of a wheel, a cam, or a roller, and how far it reaches.
-    disc: Option<(Position, f64)>,
+    /// How far it reaches around the corners.
+    margin: f64,
+    /// A disc with its middle, the radius of its opening, and its own radius.
+    disc: Option<(Position, f64, f64)>,
 }
 
 impl Shape {
-    fn is_near_point(&self, point: Position, room: f64, sizes: Sizes) -> bool {
-        distance_to_shape(point, &self.corners) < sizes.width / 2. + room
-            || self
-                .disc
-                .is_some_and(|(center, radius)| distance(center, point) < radius + room)
+    fn disc(center: Position, radius: f64) -> Self {
+        Self::ring(center, 0., radius)
     }
 
-    /// Whether two items are too near for one layer. Mates are made to touch.
-    fn is_near(&self, other: &Self, are_mates: bool, sizes: Sizes) -> bool {
-        let is_disc_near = |disc: Option<(Position, f64)>, corners: &[Position]| {
-            disc.is_some_and(|(center, radius)| {
-                distance_to_shape(center, corners) < radius + sizes.width / 2. + PASSING_ROOM
-            })
+    fn ring(center: Position, opening: f64, radius: f64) -> Self {
+        Self {
+            disc: Some((center, opening, radius)),
+            ..Self::default()
+        }
+    }
+
+    /// Whether another shape is closer than the room that both need.
+    fn is_near(&self, other: &Self, room: f64) -> bool {
+        self.is_disc_near(other, room)
+            || other.is_disc_near(self, room)
+            || self.are_discs_near(other, room)
+            || distance_between(&self.corners, &other.corners) < self.margin + other.margin + room
+    }
+
+    fn are_discs_near(&self, other: &Self, room: f64) -> bool {
+        self.disc.zip(other.disc).is_some_and(|(one, two)| {
+            let apart = distance(one.0, two.0);
+            let is_inside = apart + one.2 + room <= two.1 || apart + two.2 + room <= one.1;
+            !is_inside && apart < one.2 + two.2 + room
+        })
+    }
+
+    fn is_disc_near(&self, other: &Self, room: f64) -> bool {
+        let Some((center, opening, radius)) = self.disc else {
+            return false;
         };
-        let are_discs_near = self
-            .disc
-            .zip(other.disc)
-            .is_some_and(|(one, other)| distance(one.0, other.0) < one.1 + other.1 + PASSING_ROOM);
-        distance_between(&self.corners, &other.corners) < sizes.width + PASSING_ROOM
-            || is_disc_near(self.disc, &other.corners)
-            || is_disc_near(other.disc, &self.corners)
-            || !are_mates && are_discs_near
+        let far = other.corners.iter().map(|corner| distance(*corner, center));
+        let reaches = far.fold(0., f64::max) + other.margin + room;
+        reaches > opening
+            && distance_to_shape(center, &other.corners) < radius + other.margin + room
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Round {
     Wheel,
+    Ring,
     Cam,
     Roller,
+    Rack,
 }
 
 /// A wheel, a cam, or a roller of a link. It can be in another layer than the
 /// link, and then a hub holds them together.
 struct Body {
     round: Round,
+    /// The place of its link, or `GROUND`.
     link: usize,
-    /// The place in the design of the joint in its middle.
-    joint: usize,
+    /// The place in the design of the joint in its middle. A rack has none.
+    joint: Option<usize>,
     outline: Vec<Position>,
     reach: f64,
     /// The radius of the hub.
@@ -446,21 +568,105 @@ impl Body {
         Self {
             round,
             link,
-            joint,
+            joint: Some(joint),
             reach: radii.fold(0., f64::max),
             hub: nearest.min(sizes.width / 2.),
             outline,
         }
+    }
+
+    /// What it covers itself, and what its way to its link covers.
+    fn shapes(&self, first: Position, center: Position, moved: &Moved) -> [Shape; 2] {
+        match self.round {
+            Round::Ring => {
+                let size = RingSize::of(&self.outline, first);
+                let posts = [size.posts - size.post, size.posts + size.post];
+                [
+                    Shape::ring(center, size.opening, size.rim),
+                    Shape::ring(center, posts[0], posts[1]),
+                ]
+            }
+            Round::Rack => {
+                [hull(&self.outline), hull(&web_of(&self.outline))].map(|corners| Shape {
+                    corners: corners.into_iter().map(|at| moved.place(at)).collect(),
+                    ..Shape::default()
+                })
+            }
+            Round::Wheel | Round::Cam | Round::Roller => {
+                [self.reach, self.hub].map(|radius| Shape::disc(center, radius))
+            }
+        }
+    }
+}
+
+/// The solid part of a rack, behind its teeth. The simulator starts and ends
+/// the outline with its corners.
+fn web_of(outline: &[Position]) -> Vec<Position> {
+    match outline {
+        [back, front, .., other_front, other_back] => {
+            vec![*back, *front, *other_front, *other_back]
+        }
+        _ => outline.to_vec(),
+    }
+}
+
+/// How a link has moved from its first position.
+struct Moved {
+    from: Position,
+    to: Position,
+    turn: f64,
+}
+
+impl Moved {
+    /// From the first two joints of a link.
+    fn of(joints: &[usize], start: &[Position], pose: &[Position]) -> Self {
+        let [Some(&one), other] = [joints.first(), joints.get(1)] else {
+            return Self {
+                from: [0.; 2],
+                to: [0.; 2],
+                turn: 0.,
+            };
+        };
+        let direction = |pose: &[Position]| {
+            let [x, y] = other.map_or([1., 0.], |other| minus(pose[*other], pose[one]));
+            y.atan2(x)
+        };
+        Self {
+            from: start[one],
+            to: pose[one],
+            turn: direction(pose) - direction(start),
+        }
+    }
+
+    fn place(&self, at: Position) -> Position {
+        let [x, y] = minus(at, self.from);
+        let (sine, cosine) = self.turn.sin_cos();
+        [
+            self.to[0] + x * cosine - y * sine,
+            self.to[1] + x * sine + y * cosine,
+        ]
     }
 }
 
 /// Something that gets a layer. The links come first, then the bodies.
 struct Item {
     link: usize,
-    /// The joint in the middle of a body, and the radius of its hub.
-    body: Option<(usize, f64)>,
+    /// What it is, and the joint in its middle, if it is not a link.
+    body: Option<(Round, Option<usize>)>,
     /// One for each pose.
     shapes: Vec<Shape>,
+    /// What holds a body on its link if it is in another layer.
+    holds: Vec<Shape>,
+}
+
+impl Item {
+    fn joint(&self) -> Option<usize> {
+        self.body?.1
+    }
+
+    fn is(&self, round: Round) -> bool {
+        self.body.is_some_and(|(own, _)| own == round)
+    }
 }
 
 /// Which parts would hit each other if they were in the same layer.
@@ -476,7 +682,7 @@ struct Clashes {
     pins_at_hubs: Vec<Vec<bool>>,
     /// Bodies that touch, which have to be in one layer.
     mates: Vec<[usize; 2]>,
-    /// The link of each item, and the joint in the middle of a body.
+    /// The link of each item, and for a body the joint that tells where it is.
     owners: Vec<(usize, Option<usize>)>,
 }
 
@@ -490,29 +696,39 @@ impl Clashes {
         source: &SolidSource,
         sizes: Sizes,
     ) -> Self {
-        let joint_of = |item: &Item| item.body.map(|(joint, _)| joint);
         let is_near = |one: usize, other: usize| {
             let are_mates = mates.contains(&[one, other]) || mates.contains(&[other, one]);
             let [first, second] = [&items[one], &items[other]];
-            if one == other {
+            if one == other || are_mates {
                 return false;
             }
             if first.link == second.link {
-                return joint_of(first).is_some() && joint_of(first) == joint_of(second);
+                // The spokes of a ring gear and its opening are at one place.
+                let is_ring_of =
+                    |one: &Item, other: &Item| one.is(Round::Ring) && other.body.is_none();
+                return first.joint().is_some() && first.joint() == second.joint()
+                    || is_ring_of(first, second)
+                    || is_ring_of(second, first);
             }
             let mut shapes = first.shapes.iter().zip(&second.shapes);
-            shapes.any(|(one, other)| one.is_near(other, are_mates, sizes))
+            shapes.any(|(one, other)| one.is_near(other, PASSING_ROOM))
         };
         let places = |joint: usize| source.poses.iter().map(move |pose| pose[joint]);
-        let near_pin = sizes.pin / 2. + PASSING_ROOM;
+        let pin_at = |at: Position| Shape::disc(at, sizes.pin / 2.);
         let is_near_pin = |pivot: &Pivot, place: usize| {
             let item = &items[place];
-            let is_own = pivot.links.contains(&item.link)
-                && (item.body.is_none() || joint_of(item) == Some(pivot.index));
+            let is_centered = item.joint() == Some(pivot.index) && !item.is(Round::Ring);
+            let is_own = match item.link {
+                GROUND => is_centered && pivot.is_grounded(),
+                link => {
+                    let is_on = item.body.is_none() || is_centered || item.is(Round::Rack);
+                    is_on && pivot.links.contains(&link)
+                }
+            };
             let mut shapes = places(pivot.index).zip(&item.shapes);
             !is_own
                 && !followers.contains(&(pivot.index, place))
-                && shapes.any(|(pin, shape)| shape.is_near_point(pin, near_pin, sizes))
+                && shapes.any(|(pin, shape)| shape.is_near(&pin_at(pin), PASSING_ROOM))
         };
         let are_pins_near = |one: &Pivot, other: &Pivot| {
             let mut both = places(one.index).zip(places(other.index));
@@ -520,18 +736,20 @@ impl Clashes {
                 && both.any(|(one, other)| distance(one, other) < sizes.pin + PASSING_ROOM)
         };
         let is_near_hub = |item: &Item, other: &Item| {
-            item.link != other.link
-                && item.body.is_some_and(|(joint, hub)| {
-                    let mut shapes = places(joint).zip(&other.shapes);
-                    shapes.any(|(at, shape)| shape.is_near_point(at, hub + PASSING_ROOM, sizes))
-                })
+            let mut shapes = item.holds.iter().zip(&other.shapes);
+            item.link != other.link && shapes.any(|(hold, shape)| hold.is_near(shape, PASSING_ROOM))
         };
         let is_pin_near_hub = |item: &Item, pivot: &Pivot| {
-            item.body.is_some_and(|(joint, hub)| {
-                let mut both = places(joint).zip(places(pivot.index));
-                joint != pivot.index
-                    && both.any(|(one, other)| distance(one, other) < hub + near_pin)
-            })
+            let mut shapes = item.holds.iter().zip(places(pivot.index));
+            let is_own = item.joint() == Some(pivot.index)
+                || item.is(Round::Rack) && pivot.links.contains(&item.link);
+            !is_own && shapes.any(|(hold, pin)| hold.is_near(&pin_at(pin), PASSING_ROOM))
+        };
+        // A rack has no joint in its middle, so messages name one at its end.
+        let place_of = |item: &Item| {
+            let ends = || pivots.iter().find(|pivot| pivot.links.contains(&item.link));
+            item.body?;
+            item.joint().or_else(|| Some(ends()?.index))
         };
         let count = items.len();
         Self {
@@ -566,7 +784,7 @@ impl Clashes {
                 .collect(),
             owners: items
                 .iter()
-                .map(|item| (item.link, joint_of(item)))
+                .map(|item| (item.link, place_of(item)))
                 .collect(),
             mates,
         }
@@ -601,7 +819,7 @@ impl Clashes {
             let (link, Some(joint)) = self.owners[item] else {
                 continue;
             };
-            let of_link = layer_of[link];
+            let of_link = layer_of.get(link).copied().unwrap_or(0);
             let between = (of_link.min(*layer) + 1)..of_link.max(*layer);
             for (other, layer) in layer_of.iter().enumerate() {
                 if self.hubs[item][other] && between.contains(layer) {
@@ -785,48 +1003,38 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         hull(&points)
     };
     let link_of = |id: Option<u32>| design.links.iter().position(|link| Some(link.id) == id);
-    let mates_of = |gears: &SourceGears| -> Option<[usize; 2]> {
-        Some([link_of(gears.links[0])?, link_of(gears.links[1])?])
-    };
     // Teeth only touch if both wheels are in one layer, so the gears whose links
     // are in the way there have no solid.
     let mut left_out: Vec<(String, &str)> = Vec::new();
-    let mut geared: Vec<&SourceGears> = Vec::new();
-    for gears in &design.gears {
-        let is_ring = |wheel: &SourceWheel| wheel.is_ring && wheel.gears.contains(&gears.id);
-        if source.wheels.iter().any(is_ring) {
-            left_out.push((gears.name.clone(), "Ring gears have no solid part yet"));
-        } else if mates_of(gears).is_none() {
-            left_out.push((
-                gears.name.clone(),
-                "A wheel on the ground has no solid part yet",
-            ));
-        } else {
-            geared.push(gears);
-        }
-    }
+    let mut geared: Vec<&SourceGears> = design.gears.iter().collect();
+    let mut racks: Vec<&SourceRack> = source.racks.iter().collect();
     let mut cams: Vec<&SourceCam> = source.cams.iter().collect();
-    let planned = |geared: &[&SourceGears], cams: &[&SourceCam]| {
-        let is_made =
-            |wheel: &&SourceWheel| geared.iter().any(|gears| wheel.gears.contains(&gears.id));
+    let first_pose: Vec<_> = design.joints.iter().map(|joint| joint.at).collect();
+    let planned = |geared: &[&SourceGears], racks: &[&SourceRack], cams: &[&SourceCam]| {
+        let is_made = |wheel: &&SourceWheel| {
+            let gears = geared.iter().map(|gears| gears.id);
+            let mut ids = gears.chain(racks.iter().map(|rack| rack.id));
+            ids.any(|id| wheel.gears.contains(&id))
+        };
         let wheels: Vec<_> = source.wheels.iter().filter(is_made).collect();
         let mut bodies = Vec::new();
         let mut mates = Vec::new();
         let mut followers = Vec::new();
         let count = design.links.len();
         for wheel in &wheels {
-            if let Some(link) = wheel.link {
-                let center = design.joints[wheel.joint].at;
-                let outline = wheel.outline.clone();
-                bodies.push(Body::new(
-                    Round::Wheel,
-                    link,
-                    wheel.joint,
-                    center,
-                    outline,
-                    sizes,
-                ));
-            }
+            let round = if wheel.is_ring {
+                Round::Ring
+            } else {
+                Round::Wheel
+            };
+            bodies.push(Body::new(
+                round,
+                wheel.link.unwrap_or(GROUND),
+                wheel.joint,
+                design.joints[wheel.joint].at,
+                wheel.outline.clone(),
+                sizes,
+            ));
         }
         for gears in geared {
             let has_teeth = |(_, wheel): &(usize, &&SourceWheel)| wheel.gears.contains(&gears.id);
@@ -834,6 +1042,18 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
             if let [one, other] = places.map(|(place, _)| count + place).collect::<Vec<_>>()[..] {
                 mates.push([one, other]);
             }
+        }
+        for rack in racks {
+            let wheel = wheels.iter().position(|it| it.gears.contains(&rack.id))?;
+            mates.push([count + wheel, count + bodies.len()]);
+            bodies.push(Body {
+                round: Round::Rack,
+                link: rack.bar,
+                joint: None,
+                outline: rack.outline.clone(),
+                reach: 0.,
+                hub: 0.,
+            });
         }
         for cam in cams {
             let id = design.joints[cam.follower].id;
@@ -857,35 +1077,53 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
             bodies.push(Body {
                 round: Round::Roller,
                 link: lifted,
-                joint: cam.follower,
+                joint: Some(cam.follower),
                 outline: Vec::new(),
                 reach: cam.roller,
                 hub: cam.roller.min(sizes.pin / 2.),
             });
         }
-        let links = design.links.iter().enumerate().map(|(index, link)| Item {
-            link: index,
-            body: None,
-            shapes: source
-                .poses
+        let links = design.links.iter().enumerate().map(|(index, link)| {
+            // The spokes that hold a ring gear reach as far as its rim.
+            let mut rings = bodies
                 .iter()
-                .map(|pose| Shape {
-                    corners: corners_at(link, pose),
-                    disc: None,
-                })
-                .collect(),
+                .filter(|body| body.round == Round::Ring && body.link == index);
+            let ring = rings.next().and_then(|body| {
+                let joint = body.joint?;
+                Some((joint, RingSize::of(&body.outline, first_pose[joint]).rim))
+            });
+            let shapes = source.poses.iter().map(|pose| Shape {
+                corners: corners_at(link, pose),
+                margin: sizes.width / 2.,
+                disc: ring.map(|(joint, rim)| (pose[joint], 0., rim)),
+            });
+            Item {
+                link: index,
+                body: None,
+                shapes: shapes.collect(),
+                holds: Vec::new(),
+            }
         });
-        let rounds = bodies.iter().map(|body| Item {
-            link: body.link,
-            body: Some((body.joint, body.hub)),
-            shapes: source
-                .poses
-                .iter()
-                .map(|pose| Shape {
-                    corners: Vec::new(),
-                    disc: Some((pose[body.joint], body.reach)),
-                })
-                .collect(),
+        let rounds = bodies.iter().map(|body| {
+            let joints = design.links.get(body.link).map(|link| {
+                let joints = design.joints.iter().enumerate();
+                let own = joints.filter(|(_, joint)| link.joints.contains(&joint.id));
+                own.map(|(index, _)| index).collect::<Vec<_>>()
+            });
+            let joints = joints.unwrap_or_default();
+            let both = source.poses.iter().map(|pose| {
+                let moved = Moved::of(&joints, &first_pose, pose);
+                let [first, center] =
+                    [&first_pose, pose].map(|pose| body.joint.map_or([0.; 2], |joint| pose[joint]));
+                body.shapes(first, center, &moved)
+            });
+            let (shapes, holds) = both.map(|[shape, hold]| (shape, hold)).unzip();
+            Item {
+                link: body.link,
+                body: Some((body.round, body.joint)),
+                shapes,
+                holds,
+            }
         });
         let items: Vec<_> = links.chain(rounds).collect();
         let clashes = Clashes::find(&items, mates, &followers, &pivots, source, sizes);
@@ -893,55 +1131,77 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         Some((clashes, layer_of, bodies))
     };
     let (clashes, layer_of, bodies) = loop {
-        if let Some(found) = planned(&geared, &cams) {
+        if let Some(found) = planned(&geared, &racks, &cams) {
             break found;
         }
-        let name = match geared.pop() {
-            Some(gears) => gears.name.clone(),
-            None => {
-                let cam = cams.pop().context("The links cannot be put into layers.")?;
-                cam.name.clone()
-            }
+        let name = if let Some(gears) = geared.pop() {
+            gears.name.clone()
+        } else if let Some(rack) = racks.pop() {
+            rack.name.clone()
+        } else {
+            let cam = cams.pop().context("The links cannot be put into layers.")?;
+            cam.name.clone()
         };
         left_out.push((name, "Other parts are in its way"));
     };
 
-    let first_pose: Vec<_> = design.joints.iter().map(|joint| joint.at).collect();
     let link_names = distinct(design.links.iter().map(|link| link.name.clone()), &[FRAME]);
-    let mut parts = vec![frame(&pivots, source, sizes)];
+    let on_ground = bodies.iter().filter(|body| body.link == GROUND);
+    let on_ground = on_ground.filter_map(|body| Some(first_pose[body.joint?]));
+    let mut parts = vec![frame(&pivots, source, on_ground, sizes)];
     let links = design.links.iter().zip(&source.thicknesses);
     for (((link, thickness), name), layer) in links.zip(&link_names).zip(&layer_of) {
         let corners = corners_at(link, &first_pose);
         let bars = edges(&corners);
         parts.push(Part {
-            name: name.clone(),
-            layer: *layer,
-            thickness: *thickness,
             plate: if corners.len() > 2 {
                 corners
             } else {
                 Vec::new()
             },
             bars,
-            pins: Vec::new(),
-            slots: Vec::new(),
-            wheels: Vec::new(),
-            cams: Vec::new(),
-            rollers: Vec::new(),
-            hubs: Vec::new(),
+            ..Part::new(name.clone(), *layer, *thickness)
         });
     }
     let body_layers = layer_of.iter().skip(design.links.len());
     for (body, layer) in bodies.iter().zip(body_layers.clone()) {
-        let part = &mut parts[body.link + 1];
-        let at = design.joints[body.joint].at;
+        let part = &mut parts[part_of(body.link)];
+        let layers = [part.layer.min(*layer), part.layer.max(*layer)];
+        let is_apart = *layer != part.layer;
+        let outline = body.outline.clone();
+        let Some(at) = body.joint.map(|joint| first_pose[joint]) else {
+            if is_apart {
+                part.webs.push((web_of(&outline), layers));
+            }
+            part.racks.push((outline, *layer));
+            continue;
+        };
         match body.round {
-            Round::Wheel => part.wheels.push((body.outline.clone(), *layer)),
-            Round::Cam => part.cams.push((body.outline.clone(), *layer)),
+            Round::Ring => {
+                let size = RingSize::of(&outline, at);
+                let spokes = size.spokes(at);
+                part.bars.extend(spokes.map(|end| [at, end]));
+                if is_apart {
+                    part.hubs.extend(spokes.map(|end| (end, size.post, layers)));
+                }
+                part.rings.push(Ring {
+                    center: at,
+                    outline,
+                    layer: *layer,
+                    rim: size.rim,
+                });
+                continue;
+            }
+            Round::Wheel | Round::Rack => part.wheels.push((outline, *layer)),
+            Round::Cam => part.cams.push((outline, *layer)),
             Round::Roller => part.rollers.push((at, body.reach, *layer)),
         }
-        if *layer != part.layer {
-            let layers = [part.layer.min(*layer), part.layer.max(*layer)];
+        if body.link == GROUND {
+            // The pin of another link goes through the wheel to the frame.
+            let holes = part.slots.iter_mut().filter(|(ends, _)| *ends == [at, at]);
+            holes.for_each(|(_, layers)| layers[1] = layers[1].max(*layer));
+        }
+        if is_apart {
             part.hubs.push((at, body.hub, layers));
         }
     }
@@ -963,7 +1223,10 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
                 parts[link + 1].pins.push((at, lowest));
             } else {
                 let own = bodies.iter().zip(body_layers.clone());
-                let own = own.filter(|(body, _)| body.link == *link && body.joint == pivot.index);
+                let own = own.filter(|(body, _)| {
+                    let is_there = body.joint == Some(pivot.index) && body.round != Round::Ring;
+                    is_there && body.link == *link
+                });
                 let mut layers = [layer_of[*link]; 2];
                 for (body, layer) in own {
                     layers = [layers[0].min(*layer), layers[1].max(*layer)];
@@ -1049,7 +1312,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         let Some(lifted) = links.position(|link| link.joints.contains(&follower)) else {
             continue;
         };
-        let [turned, lifted] = [cam.link + 1, lifted + 1];
+        let [turned, lifted] = [cam.link, lifted].map(part_of);
         let joint_of = |part: usize| joints.iter().position(|joint| joint.parts == [0, part]);
         let edge = edges_of[turned];
         edges_of[turned] += 1;
@@ -1073,10 +1336,14 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
     // Each wheel turns the next one, away from the motor.
     let mut gears = Vec::new();
     let mut turned: Vec<_> = motion.iter().map(|motion| motion.joint).collect();
+    let mut linked = Vec::new();
+    let motor = turned.first().copied();
+    let turns = Turns::of(source, &first_pose);
     let mut waiting = geared;
     while !waiting.is_empty() {
+        let ends_of = |gears: &SourceGears| gears.links.map(|id| link_of(id).map_or(0, part_of));
         let joints_of = |gears: &SourceGears| -> Option<[usize; 2]> {
-            let ends = mates_of(gears)?.map(|link| link + 1);
+            let ends = ends_of(gears);
             let centers = gears
                 .joints
                 .map(|id| design.joints.iter().find(|it| it.id == id));
@@ -1095,21 +1362,73 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         };
         let next = waiting.remove(waiting.iter().position(is_next).unwrap_or(0));
         let Some(mut ends) = joints_of(next) else {
-            left_out.push((
-                format!("The motion of {}", next.name),
-                "Wheels on a moving link turn freely",
-            ));
+            // A wheel that also goes around another one follows the motor
+            // itself, as do the links that carry it.
+            let wheels = ends_of(next);
+            let carriers = joints
+                .iter()
+                .filter(|joint| wheels.contains(&joint.parts[1]));
+            let carriers: Vec<_> = carriers.map(|joint| joint.parts[0]).collect();
+            let mut is_missing = false;
+            for (index, joint) in joints.iter().enumerate() {
+                let is_involved = [&wheels[..], &carriers].concat().contains(&joint.parts[1]);
+                if !is_involved || joint.slides.is_some() || turned.contains(&index) {
+                    continue;
+                }
+                let ratio = motor.and_then(|motor| turns.ratio(&joints[motor], joint));
+                match motor.zip(ratio) {
+                    Some((motor, ratio)) => {
+                        turned.push(index);
+                        linked.push(PlannedLink {
+                            joints: [motor, index],
+                            ratio,
+                        });
+                    }
+                    None => is_missing = true,
+                }
+            }
+            if is_missing {
+                left_out.push((
+                    format!("The motion of {}", next.name),
+                    "Its wheels turn freely, as they do not follow one motor",
+                ));
+            }
             continue;
         };
         let mut teeth = next.teeth;
-        if turned.contains(&ends[1]) && !turned.contains(&ends[0]) {
-            ends.reverse();
-            teeth.reverse();
+        match ends.map(|end| turned.contains(&end)) {
+            [true, true] => continue,
+            [false, true] => {
+                ends.reverse();
+                teeth.reverse();
+            }
+            _ => {}
         }
         turned.extend(ends);
         gears.push(PlannedGears {
             joints: ends,
             teeth,
+            is_internal: next.is_internal,
+        });
+    }
+    for rack in racks {
+        let joint_of = |link: usize, slides: bool| {
+            joints.iter().position(|joint| {
+                joint.parts == [0, part_of(link)] && joint.slides.is_some() == slides
+            })
+        };
+        let ends = joint_of(rack.link, false).zip(joint_of(rack.bar, true));
+        let Some((wheel, bar)) = ends else {
+            left_out.push((
+                format!("The motion of {}", rack.name),
+                "Its wheel rolls and turns freely",
+            ));
+            continue;
+        };
+        let (sine, cosine) = joints[bar].slides.unwrap_or(0.).to_radians().sin_cos();
+        linked.push(PlannedLink {
+            joints: [wheel, bar],
+            ratio: (rack.travel[0] * cosine + rack.travel[1] * sine) / 360.,
         });
     }
 
@@ -1118,7 +1437,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         let joint = &design.joints[joint].name;
         let name_of = |item: usize| {
             let (link, _) = clashes.owners[item];
-            &parts[link + 1].name
+            &parts[part_of(link)].name
         };
         match obstacle {
             Obstacle::Pin(Hit::Item(item)) => {
@@ -1141,7 +1460,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
     let owners = clashes
         .owners
         .iter()
-        .map(|(link, _)| parts[link + 1].thickness);
+        .map(|(link, _)| parts[part_of(*link)].thickness);
     let mut heights = vec![sizes.frame_thickness];
     for (thickness, layer) in owners.zip(&layer_of) {
         if heights.len() <= *layer {
@@ -1161,6 +1480,7 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
         motion,
         gears,
         cams: planned_cams,
+        links: linked,
         heights,
         left_out: {
             let springs = design.springs.iter();
@@ -1173,7 +1493,62 @@ pub fn plan(source: &SolidSource, sizes: Sizes) -> Result<Plan> {
     })
 }
 
-fn frame(pivots: &[Pivot], source: &SolidSource, sizes: Sizes) -> Part {
+/// The place of a link in the plan.
+fn part_of(link: usize) -> usize {
+    if link == GROUND { 0 } else { link + 1 }
+}
+
+/// How far each part has turned in each pose, in degrees.
+struct Turns(Vec<Vec<f64>>);
+
+impl Turns {
+    fn of(source: &SolidSource, start: &[Position]) -> Self {
+        let joints_of = |link: &SourceLink| {
+            let joints = source.design.joints.iter().enumerate();
+            let own = joints.filter(|(_, joint)| link.joints.contains(&joint.id));
+            own.map(|(index, _)| index).collect::<Vec<_>>()
+        };
+        let turns = source.design.links.iter().map(|link| {
+            let joints = joints_of(link);
+            let mut last = 0.;
+            let turns = source.poses.iter().map(|pose| {
+                let turn = Moved::of(&joints, start, pose).turn.to_degrees();
+                last = turn - 360. * ((turn - last) / 360.).round();
+                last
+            });
+            turns.collect()
+        });
+        Self(
+            std::iter::once(vec![0.; source.poses.len()])
+                .chain(turns)
+                .collect(),
+        )
+    }
+
+    /// How much a joint turns for each degree of another one, if that is always
+    /// the same.
+    fn ratio(&self, motor: &PlannedJoint, joint: &PlannedJoint) -> Option<f64> {
+        let turns = |joint: &PlannedJoint| -> Vec<f64> {
+            let [base, part] = joint.parts.map(|part| &self.0[part]);
+            let turns: Vec<_> = part.iter().zip(base).map(|(one, two)| one - two).collect();
+            let first = turns.first().copied().unwrap_or(0.);
+            turns.into_iter().map(|turn| turn - first).collect()
+        };
+        let [motor, joint] = [motor, joint].map(turns);
+        let whole = motor.last().filter(|turn| turn.abs() > 1.)?;
+        let ratio = joint.last()? / whole;
+        let mut both = motor.iter().zip(&joint);
+        both.all(|(motor, joint)| (motor * ratio - joint).abs() < SAME_TURN)
+            .then_some(ratio)
+    }
+}
+
+fn frame(
+    pivots: &[Pivot],
+    source: &SolidSource,
+    wheels: impl Iterator<Item = Position>,
+    sizes: Sizes,
+) -> Part {
     let mut points: Vec<Position> = Vec::new();
     let mut guides = Vec::new();
     let mut slots = Vec::new();
@@ -1200,21 +1575,18 @@ fn frame(pivots: &[Pivot], source: &SolidSource, sizes: Sizes) -> Part {
             }
         }
     }
+    for center in wheels {
+        if !points.contains(&center) {
+            points.push(center);
+        }
+    }
     points.dedup();
     let mut bars = connected(&points);
     bars.extend(guides);
     Part {
-        name: FRAME.into(),
-        layer: 0,
-        thickness: sizes.frame_thickness,
-        plate: Vec::new(),
         bars,
-        pins: Vec::new(),
         slots,
-        wheels: Vec::new(),
-        cams: Vec::new(),
-        rollers: Vec::new(),
-        hubs: Vec::new(),
+        ..Part::new(FRAME.into(), 0, sizes.frame_thickness)
     }
 }
 
@@ -1309,7 +1681,20 @@ impl Plan {
             let [teeth, other_teeth] = gears.teeth;
             commands.push(command(
                 "joint.gear",
-                json!({ "a": one, "b": other, "ra": teeth, "rb": other_teeth }),
+                json!({
+                    "a": one,
+                    "b": other,
+                    "ra": teeth,
+                    "rb": other_teeth,
+                    "internal": gears.is_internal,
+                }),
+            ));
+        }
+        for link in &self.links {
+            let [one, other] = link.joints.map(|joint| &self.joints[joint].name);
+            commands.push(command(
+                "joint.motion_link",
+                json!({ "a": one, "b": other, "ratio": link.ratio }),
             ));
         }
         for cam in &self.cams {
@@ -1397,9 +1782,28 @@ impl Plan {
             let curves = vec![slot(*bar, sizes.width)];
             extrude("Bar", bottom, part.thickness, false, curves);
         }
-        for (outline, layer) in &part.wheels {
+        let edge = |outline: &[Position]| {
             let points = json!({ "points": outline, "closed": true });
-            let curves = vec![command("sketch.line", points)];
+            vec![command("sketch.line", points)]
+        };
+        for ring in &part.rings {
+            let bottom = self.bottom(ring.layer);
+            let disc = vec![slot([ring.center; 2], ring.rim * 2.)];
+            extrude("Ring", bottom, part.thickness, false, disc);
+            let opening = edge(&ring.outline);
+            extrude("Ring Teeth", bottom, part.thickness, true, opening);
+        }
+        for (outline, layer) in &part.racks {
+            let curves = edge(outline);
+            extrude("Rack", self.bottom(*layer), part.thickness, false, curves);
+        }
+        for (outline, [lowest, highest]) in &part.webs {
+            let start = self.bottom(*lowest);
+            let height = self.bottom(*highest) + part.thickness - start;
+            extrude("Web", start, height, false, edge(outline));
+        }
+        for (outline, layer) in &part.wheels {
+            let curves = edge(outline);
             extrude("Gear", self.bottom(*layer), part.thickness, false, curves);
         }
         for (outline, layer) in &part.cams {
@@ -1478,6 +1882,7 @@ mod tests {
             motor_angles: None,
             wheels: Vec::new(),
             cams: Vec::new(),
+            racks: Vec::new(),
             limits: vec![None; joints.len()],
             thicknesses: vec![4.; links.len()],
             design: SourceDesign {

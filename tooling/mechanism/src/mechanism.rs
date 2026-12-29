@@ -1,7 +1,7 @@
 //! One open mechanism: its file, its editing, and what a canvas shows of it.
 
 use std::{
-    f64::consts::TAU,
+    f64::consts::{PI, TAU},
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     design::{
-        Cam, Design, Gears, Ground, Joint, Link, Motor, Plot, Position, Quantity, Result, Slider,
-        Spring, distance,
+        Cam, Design, Gears, Ground, Joint, Link, Motor, Plot, Position, Quantity, Rack, Result,
+        Slider, Spring, distance,
     },
     hinge::{EXACT, Hinge, PUSHED, outside},
-    mesh::{self, Track, Wheel},
+    mesh::{self, Track, Wheel, off_rack},
     motion::{Curve, CurvePoint, Sweep},
     simulation::{Item, RATE, Simulation, link_angles, sweep_of},
     solver::{Drive, Grip, Rules, base_of, with_lengths},
@@ -52,6 +52,8 @@ const MOTOR_SPEED: f64 = 60.;
 /// Angles for one cycle of a motor with limits.
 const CYCLE_STEPS: usize = 72;
 const CURVE_PIECES: usize = 60;
+/// Points of a curve that are closer than this share cannot be told apart.
+const LEAST_APART: f64 = 0.02;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +70,8 @@ pub enum Tool {
     Spring,
     /// Connects two joints with toothed wheels.
     Gears,
+    /// Moves a bar with a toothed wheel.
+    Rack,
     /// Lifts a joint with a cam around another one.
     Cam,
     /// Draws the paths of joints.
@@ -197,14 +201,16 @@ struct Part {
     motion: Option<ShownMotion>,
 }
 
-/// The curve of a motor with limits.
+/// The curve of a motor with limits, or the lift of a cam.
 #[derive(Serialize)]
 struct ShownMotion {
+    kind: &'static str,
     points: Vec<CurvePoint>,
-    /// The speed and the acceleration along the way, as shares of the largest.
+    /// The speed or the lift along the way, and the acceleration, as shares of
+    /// the largest.
     speeds: Vec<f64>,
     accelerations: Vec<f64>,
-    /// Where on the curve the motor is, and whether it is on its way back.
+    /// Where on the curve the motor or the cam is.
     now: Option<f64>,
     facts: Vec<String>,
 }
@@ -276,6 +282,7 @@ pub struct SolidSource<'a> {
     motor_angles: Option<Vec<f64>>,
     wheels: Vec<SolidWheel>,
     cams: Vec<SolidCam>,
+    racks: Vec<SolidRack>,
 }
 
 /// A wheel at its first position. The joint and the link are places in their
@@ -298,6 +305,19 @@ struct SolidCam {
     link: usize,
     follower: usize,
     roller: f64,
+    outline: Vec<Position>,
+}
+
+/// A bar with teeth at its first position. Links are places in their list.
+#[derive(Serialize)]
+struct SolidRack {
+    id: u32,
+    name: String,
+    /// The links with the wheel and with the bar.
+    link: usize,
+    bar: usize,
+    /// How the bar moves when the wheel turns once.
+    travel: Position,
     outline: Vec<Position>,
 }
 
@@ -411,7 +431,7 @@ impl Analysis {
             let mut drive = Drive::new(design);
             let mut poses = Vec::new();
             let mut reached = 0.;
-            let turns = if design.gears.is_empty() {
+            let turns = if design.gears.is_empty() && design.racks.is_empty() {
                 1
             } else {
                 MOST_TURNS
@@ -494,7 +514,15 @@ impl Analysis {
         }
         let blocked = self.turn.as_ref().filter(|turn| turn.is_blocked);
         if let Some([lowest, highest]) = blocked.and_then(|turn| turn.range) {
-            if design.joints.iter().any(|joint| joint.limits.is_some()) {
+            let is_limited = design.joints.iter().any(|joint| joint.limits.is_some());
+            if let Some(rack) = design.racks.first().filter(|_| !is_limited) {
+                return Some(format!(
+                    "{} ends when the motor has turned to {lowest:.0}° or {highest:.0}°. Limit \
+                     the angle of the motor to make it go back and forth.",
+                    rack.name
+                ));
+            }
+            if is_limited {
                 return Some(format!(
                     "The motor cannot go all the way. It can turn from {lowest:.0}° to \
                      {highest:.0}° from where it starts."
@@ -825,8 +853,9 @@ impl Mechanism {
         let joints = design.joints.iter().map(|joint| joint.id);
         let gears = design.gears.iter().map(|gears| gears.id);
         let cams = design.cams.iter().map(|cam| cam.id);
-        let items = links.chain(springs).chain(gears).chain(cams).chain(joints);
-        self.selected = items.collect();
+        let racks = design.racks.iter().map(|rack| rack.id);
+        let items = links.chain(springs).chain(gears).chain(cams).chain(racks);
+        self.selected = items.chain(joints).collect();
     }
 
     pub fn delete(&mut self) -> Result<()> {
@@ -937,7 +966,7 @@ impl Mechanism {
             }
             Some(Item::Link(_)) => vec![Angle, AngularSpeed],
             Some(Item::Spring(_)) => vec![Force, Length],
-            Some(Item::Gears(_) | Item::Cam(_)) => vec![Force],
+            Some(Item::Gears(_) | Item::Cam(_) | Item::Rack(_)) => vec![Force],
             None => Vec::new(),
         }
     }
@@ -981,7 +1010,25 @@ impl Mechanism {
             thicknesses: self.design.links.iter().map(Link::thickness).collect(),
             wheels: self.solid_wheels(),
             cams: self.solid_cams(),
+            racks: self.solid_racks(),
         }
+    }
+
+    fn solid_racks(&self) -> Vec<SolidRack> {
+        let start = self.design.positions();
+        let (_, racks) = mesh::all_teeth(&self.design);
+        let solid = racks.into_iter().filter_map(|teeth| {
+            let rack = self.design.rack(teeth.rack)?;
+            Some(SolidRack {
+                id: rack.id,
+                name: rack.name.clone(),
+                link: teeth.bar.links[0],
+                bar: teeth.bar.links[1],
+                travel: teeth.bar.travel(&start),
+                outline: teeth.outline(&start, PLAY),
+            })
+        });
+        solid.collect()
     }
 
     fn solid_wheels(&self) -> Vec<SolidWheel> {
@@ -1016,7 +1063,16 @@ impl Mechanism {
     fn shown_wheels(&self) -> Vec<ShownWheel> {
         let turns = link_angles(&self.design, &self.joints);
         let mut shown = Vec::new();
-        for wheel in mesh::wheels(&self.design) {
+        let (wheels, racks) = mesh::all_teeth(&self.design);
+        for rack in racks {
+            shown.push(ShownWheel {
+                id: rack.rack,
+                link: Some(rack.bar.links[1]),
+                outline: rack.outline(&self.joints, 0.),
+                is_solid: true,
+            });
+        }
+        for wheel in wheels {
             let center = self.joints[wheel.joint];
             let turn = wheel.link.map_or(0., |link| turns[link]);
             let mut show = |outline, is_solid| {
@@ -1112,6 +1168,16 @@ impl Mechanism {
                 self.stopped = Some(format!(
                     "Joint {} is at its limit, so the links cannot go on. Reset to start again.",
                     self.design.joints[joint].name
+                ));
+                break;
+            }
+            if step % STEPS_PER_SAMPLE == 0
+                && let Some(rack) = off_rack(&self.design, &simulation.positions())
+            {
+                self.is_running = false;
+                self.stopped = Some(format!(
+                    "The wheel is at the end of {}. Reset to start again.",
+                    self.design.racks[rack].name
                 ));
                 break;
             }
@@ -1238,7 +1304,7 @@ impl Mechanism {
                 self.take_by_hand(at, request);
                 Ok(())
             }
-            Some(Tool::Link | Tool::Spring | Tool::Gears | Tool::Cam) => {
+            Some(Tool::Link | Tool::Spring | Tool::Gears | Tool::Rack | Tool::Cam) => {
                 let from = self.snapped(at, request);
                 self.gesture = Gesture::Draw { from, to: from };
                 Ok(())
@@ -1335,7 +1401,7 @@ impl Mechanism {
                 Some(Item::Spring(spring)) => {
                     self.design.indices(&self.design.springs[spring].joints)
                 }
-                Some(Item::Gears(_) | Item::Cam(_)) | None => Vec::new(),
+                Some(Item::Gears(_) | Item::Cam(_) | Item::Rack(_)) | None => Vec::new(),
             };
             for joint in joints {
                 if !moved.contains(&joint) {
@@ -1418,7 +1484,7 @@ impl Mechanism {
                 let pulled = Rules::of(&self.design).pull(&self.joints, *grip, at);
                 let is_stopped = outside(&self.design, &pulled, EXACT).is_some()
                     && outside(&self.design, &self.joints, PUSHED).is_none();
-                if !is_stopped {
+                if !is_stopped && off_rack(&self.design, &pulled).is_none() {
                     self.joints = pulled;
                 }
                 // The motors go on from where the hand leaves the links.
@@ -1474,6 +1540,7 @@ impl Mechanism {
             added = match tool {
                 Some(Tool::Spring) => add_spring(design, ends)?,
                 Some(Tool::Gears) => add_gears(design, ends)?,
+                Some(Tool::Rack) => add_rack(design, ends)?,
                 Some(Tool::Cam) => add_cam(design, ends)?,
                 _ => add_link(design, ends)?,
             };
@@ -1680,6 +1747,17 @@ impl Mechanism {
                 let fact = |track: Track| format!("Pressure angle up to {:.0}°", track.steepest());
                 track.map(fact).into_iter().collect()
             }
+            Item::Rack(index) => {
+                let rack = &self.design.racks[index];
+                let Some(bar) = mesh::Bar::of(&self.design, rack) else {
+                    return Vec::new();
+                };
+                let travel = bar.pitch * f64::from(rack.teeth);
+                vec![
+                    format!("One turn moves it by {} mm", values::rounded(travel)),
+                    format!("Module = {} mm", values::rounded(bar.pitch / PI)),
+                ]
+            }
             _ => Vec::new(),
         }
     }
@@ -1703,9 +1781,59 @@ impl Mechanism {
         Some(angles.collect())
     }
 
+    /// The lift of a cam over one turn.
+    fn shown_lift(&self, cam: usize) -> Option<ShownMotion> {
+        let cam = &self.design.cams[cam];
+        let track = Track::of(&self.design, cam)?;
+        // A hair before the end, which is the start again.
+        let places: Vec<_> = (0..=CURVE_PIECES)
+            .map(|piece| TAU * (piece as f64 / CURVE_PIECES as f64).min(1. - 1e-9))
+            .collect();
+        let accelerations: Vec<_> = places.iter().map(|it| track.distance(*it)[2]).collect();
+        let most = |numbers: &[f64]| {
+            numbers
+                .iter()
+                .fold(1e-9, |most: f64, it| most.max(it.abs()))
+        };
+        let steepest = most(&accelerations);
+        let turning = link_angles(&self.design, &self.joints)[track.link];
+        let toward = mesh::direction(self.joints[track.center], self.joints[track.follower]);
+        Some(ShownMotion {
+            kind: "lift",
+            points: if cam.profile.is_empty() {
+                let [rise, rest, fall] = cam.angles.map(|angle| angle / 360.);
+                let ends = [
+                    [rise, 1.],
+                    [rise + rest, 1.],
+                    [rise + rest + fall, 0.],
+                    [1., 0.],
+                ];
+                let mut points = vec![[0., 0.]];
+                for point in ends {
+                    let last = points.last().map_or(0., |[at, _]| *at);
+                    if point[0] - last >= LEAST_APART {
+                        points.push(point);
+                    }
+                }
+                if let Some(last) = points.last_mut() {
+                    *last = [1., 0.];
+                }
+                points
+            } else {
+                cam.profile.clone()
+            },
+            speeds: places.iter().map(|it| track.height(*it)).collect(),
+            accelerations: accelerations.iter().map(|it| it / steepest).collect(),
+            now: Some(track.place(toward, turning) / TAU),
+            facts: vec![format!("Pressure angle up to {:.0}°", track.steepest())],
+        })
+    }
+
     fn shown_motion(&self, item: Item) -> Option<ShownMotion> {
-        let Item::Joint(joint) = item else {
-            return None;
+        let joint = match item {
+            Item::Joint(joint) => joint,
+            Item::Cam(cam) => return self.shown_lift(cam),
+            _ => return None,
         };
         let sweep = self.sweep(joint)?;
         let curve: &Curve = sweep.curve();
@@ -1732,9 +1860,11 @@ impl Mechanism {
         }
         let now = self.simulation.as_ref().and_then(|simulation| {
             let place = self.design.motors().position(|(motor, _)| motor == joint)?;
-            simulation.sweep_time(place)
+            // The second half of the time is the way back.
+            Some(simulation.sweep_time(place)? * 2. % 1.)
         });
         Some(ShownMotion {
+            kind: "motion",
             points,
             speeds: times.map(|time| curve.speed(time)).collect(),
             accelerations: accelerations.iter().map(|it| it / steepest).collect(),
@@ -1768,12 +1898,16 @@ impl Mechanism {
         })
     }
 
-    /// Changes how a motor moves between its limits. A drag of a point is one
-    /// step to undo.
-    pub fn set_curve(&mut self, joint: u32, points: Vec<CurvePoint>, is_first: bool) -> Result<()> {
+    /// Changes how a motor moves between its limits, or how a cam lifts. A drag
+    /// of a point is one step to undo.
+    pub fn set_curve(&mut self, item: u32, points: Vec<CurvePoint>, is_first: bool) -> Result<()> {
         let undo = self.undo.len();
         self.change(|design| {
-            let joint = design.joint_mut(joint).ok_or("The item does not exist.")?;
+            if let Some(cam) = design.cam_mut(item) {
+                cam.profile = points;
+                return Ok(());
+            }
+            let joint = design.joint_mut(item).ok_or("The item does not exist.")?;
             if joint.motor.is_none() || joint.limits.is_none() {
                 return Err("Only a motor with limits has a curve.".into());
             }
@@ -1995,6 +2129,10 @@ fn add_joint(design: &mut Design, at: Position) -> u32 {
         motion: None,
         friction: 0.,
         slider_friction: 0.,
+        coefficient: 0.,
+        pin_diameter: None,
+        drag: 0.,
+        slider_drag: 0.,
     });
     id
 }
@@ -2133,6 +2271,75 @@ fn add_gears(design: &mut Design, joints: [u32; 2]) -> Result<u32> {
     Ok(id)
 }
 
+/// Adds a rack across the end of a line from the middle of a wheel.
+fn add_rack(design: &mut Design, [joint, end]: [u32; 2]) -> Result<u32> {
+    let bars = design
+        .links_at(end)
+        .filter(|link| !link.joints.contains(&joint));
+    let known = bars.map(|link| link.id).next();
+    let index = design
+        .joint_index(joint)
+        .ok_or("The joint does not exist.")?;
+    let link = link_for_wheel(design, joint, end);
+    let wheels = mesh::wheels(design);
+    let wheel = wheels.iter().find(|wheel| {
+        let turns_with = wheel.link.map(|link| design.links[link].id);
+        wheel.joint == index && link.is_some() && turns_with == link && !wheel.is_ring
+    });
+    let teeth = wheel.map_or(TEETH, |wheel| wheel.teeth);
+    let ends = [joint, end].map(|id| design.joint(id).map(|joint| joint.at));
+    let [Some(from), Some(to)] = ends else {
+        return Err("The joint does not exist.".into());
+    };
+    // A wheel that is there already keeps its size.
+    let radius = wheel.map_or(distance(from, to), |wheel| wheel.radius);
+    let link = match link {
+        Some(link) => link,
+        None => add_handle(design, joint, radius * HANDLE)?,
+    };
+    let bar = match known {
+        Some(bar) => bar,
+        None => {
+            fix(design, joint);
+            let toward = mesh::direction(from, to);
+            let (sine, cosine) = toward.sin_cos();
+            // Half a turn of the wheel fits on each side.
+            let corner = |way: f64| {
+                let along = way * PI * radius;
+                [
+                    from[0] + radius * cosine - along * sine,
+                    from[1] + radius * sine + along * cosine,
+                ]
+            };
+            let angle = toward.to_degrees() + 90.;
+            let angle = if angle > 90. { angle - 180. } else { angle };
+            let other = add_joint(design, corner(1.));
+            for (id, at) in [(end, corner(-1.)), (other, corner(1.))] {
+                if let Some(joint) = design.joint_mut(id) {
+                    joint.at = at;
+                    joint.ground = Ground::Slider { angle };
+                }
+            }
+            let bar = add_link(design, [end, other])?;
+            if let Some(bar) = design.link_mut(bar) {
+                bar.name = "Bar".into();
+            }
+            bar
+        }
+    };
+    let id = design.next_id();
+    let name = free_name("Rack", design.racks.iter().map(|rack| &rack.name));
+    design.racks.push(Rack {
+        id,
+        name,
+        joint,
+        link,
+        bar,
+        teeth,
+    });
+    Ok(id)
+}
+
 fn add_cam(design: &mut Design, [joint, follower]: [u32; 2]) -> Result<u32> {
     let length = design.length_of([joint, follower]);
     let link = match link_for_wheel(design, joint, follower) {
@@ -2172,6 +2379,7 @@ fn add_cam(design: &mut Design, [joint, follower]: [u32; 2]) -> Result<u32> {
         roller: (length / 5.).min(6.),
         lift: length / 4.,
         angles: [120., 60., 120.],
+        profile: Vec::new(),
     });
     Ok(id)
 }

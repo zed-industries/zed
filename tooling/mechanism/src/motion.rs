@@ -53,6 +53,31 @@ impl Preset {
     }
 }
 
+/// What the graph of a cam can start from.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiftPreset {
+    /// As the angles of the cam say.
+    Angles,
+    Even,
+    Twice,
+    SlowRise,
+    SlowFall,
+}
+
+impl LiftPreset {
+    /// Shares of the turn and of the lift. None are left to the angles.
+    pub fn points(self) -> Vec<CurvePoint> {
+        match self {
+            Self::Angles => Vec::new(),
+            Self::Even => vec![[0., 0.], [0.5, 1.], [1., 0.]],
+            Self::Twice => vec![[0., 0.], [0.25, 1.], [0.5, 0.], [0.75, 1.], [1., 0.]],
+            Self::SlowRise => vec![[0., 0.], [0.7, 1.], [1., 0.]],
+            Self::SlowFall => vec![[0., 0.], [0.3, 1.], [1., 0.]],
+        }
+    }
+}
+
 impl Motion {
     pub fn points(&self) -> Vec<CurvePoint> {
         if self.curve.is_empty() {
@@ -77,12 +102,13 @@ impl Motion {
     }
 }
 
-fn check_points(points: &[CurvePoint]) -> Result<()> {
+/// Checks a curve that starts and ends at zero.
+pub fn check_points(points: &[CurvePoint]) -> Result<()> {
     let (Some([first, start]), Some([last, end])) = (points.first(), points.last()) else {
         return Err("The curve has no points.".into());
     };
     if [*first, *start, *last, *end] != [0., 0., 1., 0.] {
-        return Err("The motor has to stand still at both limits.".into());
+        return Err("The curve has to start and end at zero.".into());
     }
     if points.len() > MOST_POINTS {
         return Err(format!("A curve can have at most {MOST_POINTS} points."));
@@ -92,10 +118,10 @@ fn check_points(points: &[CurvePoint]) -> Result<()> {
         return Err("Two points of the curve are too close.".into());
     }
     if !points.iter().all(|[_, speed]| (0. ..=1.).contains(speed)) {
-        return Err("The speed has to stay between zero and the speed of the motor.".into());
+        return Err("The curve has to stay between nothing and the most.".into());
     }
     if points.iter().all(|[_, speed]| *speed < LEAST_PEAK) {
-        return Err("The motor would hardly move with this curve.".into());
+        return Err("Hardly anything would move with this curve.".into());
     }
     Ok(())
 }

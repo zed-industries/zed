@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::{
-    design::{Design, Gears, Ground, Result, are_limits},
+    design::{Design, Gears, Ground, Joint, Rack, Result, are_limits},
     hinge::Hinge,
     mechanism::set_length,
 };
@@ -37,6 +37,11 @@ const LIFT: usize = 28;
 const ROLLER: usize = 29;
 /// The rise, the rest at the top, and the fall.
 const CAM_ANGLES: [usize; 3] = [30, 31, 32];
+const COEFFICIENT: usize = 33;
+const PIN_DIAMETER: usize = 34;
+const DRAG: usize = 35;
+const SLIDER_DRAG: usize = 36;
+const RACK_TEETH: usize = 37;
 
 /// How far a joint can turn each way when its limits are switched on.
 const FIRST_LIMIT: f64 = 45.;
@@ -95,6 +100,7 @@ pub fn name(design: &Design, id: u32) -> Option<String> {
         .or_else(spring)
         .or_else(gears)
         .or_else(cam)
+        .or_else(|| design.rack(id).map(|rack| rack.name.clone()))
 }
 
 /// The number in a row, without its unit.
@@ -112,6 +118,10 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
             HIGHEST => joint.limits.map(|[_, highest]| highest),
             FRICTION => Some(joint.friction),
             SLIDER_FRICTION => Some(joint.slider_friction),
+            COEFFICIENT => Some(joint.coefficient),
+            PIN_DIAMETER => Some(joint.pin_diameter()),
+            DRAG => Some(joint.drag),
+            SLIDER_DRAG => Some(joint.slider_drag),
             _ => None,
         };
     }
@@ -139,6 +149,9 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
             }
         };
     }
+    if let Some(rack) = design.rack(id) {
+        return (row == RACK_TEETH).then_some(f64::from(rack.teeth));
+    }
     let spring = design.spring(id)?;
     match row {
         STIFFNESS => Some(spring.stiffness),
@@ -153,8 +166,9 @@ pub fn range(row: usize, value: f64) -> [f64; 2] {
     match row {
         X | Y => [value - 50., value + 50.],
         SLIDER_ANGLE => [-180., 180.],
-        FRICTION => [0., (value * 2.).max(100.)],
-        SLIDER_FRICTION => [0., (value * 2.).max(10.)],
+        FRICTION | DRAG => [0., (value * 2.).max(100.)],
+        SLIDER_FRICTION | SLIDER_DRAG => [0., (value * 2.).max(10.)],
+        COEFFICIENT => [0., (value * 2.).max(0.5)],
         MOTOR_SPEED => {
             let most = value.abs().max(60.) * 2.;
             [-most, most]
@@ -169,7 +183,11 @@ pub fn range(row: usize, value: f64) -> [f64; 2] {
 pub fn of(design: &Design, id: u32) -> Vec<Value> {
     let text = |row: usize, name: &str, unit: &str| {
         let number = number(design, id, row).unwrap_or_default();
-        let space = if unit == "°" { "" } else { " " };
+        let space = if unit.is_empty() || unit == "°" {
+            ""
+        } else {
+            " "
+        };
         Value {
             row,
             name: name.to_owned(),
@@ -269,10 +287,7 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
             }
         }
         if design.links_at(id).next().is_some() {
-            values.push(text(FRICTION, "Friction", "mN·m"));
-            if matches!(joint.ground, Ground::Slider { .. }) {
-                values.push(text(SLIDER_FRICTION, "Sliding Friction", "N"));
-            }
+            values.extend(friction_values(joint, text));
         }
         values.push(Value {
             row: TRACE,
@@ -306,14 +321,26 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
             can_slide: false,
             ..text(row, title, unit)
         };
-        return vec![
+        let mut values = vec![
             name(&cam.name),
             text(LIFT, "Lift", "mm"),
             text(ROLLER, "Roller Radius", "mm"),
-            fixed(CAM_ANGLES[0], "Rises For", "°"),
-            fixed(CAM_ANGLES[1], "Rests For", "°"),
-            fixed(CAM_ANGLES[2], "Falls For", "°"),
         ];
+        if cam.profile.is_empty() {
+            values.extend([
+                fixed(CAM_ANGLES[0], "Rises For", "°"),
+                fixed(CAM_ANGLES[1], "Rests For", "°"),
+                fixed(CAM_ANGLES[2], "Falls For", "°"),
+            ]);
+        }
+        return values;
+    }
+    if let Some(rack) = design.rack(id) {
+        let teeth = Value {
+            can_slide: false,
+            ..text(RACK_TEETH, "Teeth of the Wheel", "")
+        };
+        return vec![name(&rack.name), teeth];
     }
     let Some(spring) = design.spring(id) else {
         return Vec::new();
@@ -324,6 +351,23 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
         text(REST_LENGTH, "Rest Length", "mm"),
         text(DAMPING, "Damping", "N·s/mm"),
     ]
+}
+
+fn friction_values(joint: &Joint, text: impl Fn(usize, &str, &str) -> Value) -> Vec<Value> {
+    let is_slider = matches!(joint.ground, Ground::Slider { .. });
+    let mut values = vec![text(FRICTION, "Friction", "mN·m")];
+    if is_slider {
+        values.push(text(SLIDER_FRICTION, "Sliding Friction", "N"));
+    }
+    values.push(text(COEFFICIENT, "Friction Coefficient", ""));
+    if joint.coefficient > 0. {
+        values.push(text(PIN_DIAMETER, "Pin Diameter", "mm"));
+    }
+    values.push(text(DRAG, "Drag", "mN·m·s"));
+    if is_slider {
+        values.push(text(SLIDER_DRAG, "Sliding Drag", "N·s/m"));
+    }
+    values
 }
 
 /// The links at the middle of a wheel that it can turn with. The ground is
@@ -429,6 +473,22 @@ fn set_cam(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
     Ok(())
 }
 
+fn set_rack(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
+    if row != RACK_TEETH {
+        return Err("The rack has no such value.".into());
+    }
+    let rack = design.rack(id).ok_or("The rack does not exist.")?;
+    let rack = Rack {
+        teeth: parse(text)?.round().max(0.) as u32,
+        ..rack.clone()
+    };
+    design.check_rack(&rack)?;
+    if let Some(changed) = design.rack_mut(id) {
+        *changed = rack;
+    }
+    Ok(())
+}
+
 /// Reads a number that may have its unit behind it.
 pub fn parse(text: &str) -> Result<f64> {
     let digits = text
@@ -468,6 +528,8 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
             gears.name = name;
         } else if let Some(cam) = design.cam_mut(id) {
             cam.name = name;
+        } else if let Some(rack) = design.rack_mut(id) {
+            rack.name = name;
         }
         return Ok(());
     }
@@ -476,6 +538,9 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
     }
     if design.cam(id).is_some() {
         return set_cam(design, id, row, text);
+    }
+    if design.rack(id).is_some() {
+        return set_rack(design, id, row, text);
     }
     if design.link(id).is_some() {
         let number = parse(text)?;
@@ -576,15 +641,18 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
                 motion.most_torque = most;
             }
         }
-        FRICTION | SLIDER_FRICTION => {
+        PIN_DIAMETER => joint.pin_diameter = Some(above_zero(parse(text)?, "diameter")?),
+        FRICTION | SLIDER_FRICTION | COEFFICIENT | DRAG | SLIDER_DRAG => {
             let friction = parse(text)?;
             if friction < 0. {
                 return Err("The friction cannot be less than zero.".into());
             }
-            if row == FRICTION {
-                joint.friction = friction;
-            } else {
-                joint.slider_friction = friction;
+            match row {
+                FRICTION => joint.friction = friction,
+                SLIDER_FRICTION => joint.slider_friction = friction,
+                COEFFICIENT => joint.coefficient = friction,
+                DRAG => joint.drag = friction,
+                _ => joint.slider_drag = friction,
             }
         }
         TRACE => joint.is_traced = text == "1",

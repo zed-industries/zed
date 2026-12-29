@@ -6,7 +6,7 @@
 use crate::{
     design::{Design, Ground, Position, distance},
     hinge::{EXACT, Hinge},
-    mesh::{Mesh, Track, base_of_link, direction, turn_of},
+    mesh::{Bar, Mesh, OnBar, Track, base_of_link, direction, off_rack, turn_of},
 };
 
 const MOST_ROUNDS: usize = 60;
@@ -34,6 +34,8 @@ enum Rule {
     Meshed(Mesh, [Option<[usize; 2]>; 2]),
     /// A roller stays on a cam, which turns with the pair of joints.
     Tracked(Track, [usize; 2]),
+    /// The teeth of a wheel, which turns with the pair of joints, stay on a bar.
+    Racked(Bar, [usize; 2]),
 }
 
 /// One equation: how far it is off, and how each joint changes that.
@@ -130,12 +132,18 @@ impl Rules {
                 Some(Rule::Tracked(track, base))
             }));
         }
+        for rack in &design.racks {
+            let bar = Bar::of(design, rack);
+            added.extend(bar.and_then(|bar| {
+                let base = base(bar.links[0])?;
+                Some(Rule::Racked(bar, base))
+            }));
+        }
         rules.rules.extend(added);
         rules
     }
 
     /// The rules of the links alone, whose teeth fit wherever they start.
-
     fn without_link(design: &Design, left_out: Option<u32>) -> Self {
         let positions = design.positions();
         let mut rules = Vec::new();
@@ -231,6 +239,24 @@ impl Rules {
                     }
                     equations.push(Equation {
                         error: missing + apart(before, joints),
+                        slopes,
+                    });
+                }
+                Rule::Racked(bar, base) => {
+                    let apart = |from: &[Position], to: &[Position]| {
+                        let turn = turn_of(*base, from, to) - turn_of(bar.ends, from, to);
+                        bar.apart(turn, bar.seen(to).along)
+                    };
+                    let missing = bar.to_nearest(apart(&self.start, before));
+                    let along = bar.seen(before).along;
+                    let OnBar { way, height, .. } = bar.seen(joints);
+                    // A turn of the bar also moves the wheel along it, and by as
+                    // much as the teeth go back.
+                    let mut slopes = turning(*base, joints, height);
+                    slopes.push((bar.center, way));
+                    slopes.push((bar.ends[0], way.map(|side| -side)));
+                    equations.push(Equation {
+                        error: missing + apart(before, joints) - bar.apart(0., along),
                         slopes,
                     });
                 }
@@ -545,7 +571,8 @@ impl<'a> Drive<'a> {
         let Some(next) = found.or_else(|| self.rules.solve(&self.joints)) else {
             return false;
         };
-        if !self.stops.iter().all(|hinge| hinge.is_within(&next, EXACT)) {
+        let is_within = self.stops.iter().all(|hinge| hinge.is_within(&next, EXACT));
+        if !is_within || off_rack(self.design, &next).is_some() {
             return false;
         }
         self.last = std::mem::replace(&mut self.joints, next);

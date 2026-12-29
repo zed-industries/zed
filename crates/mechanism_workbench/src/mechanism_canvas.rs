@@ -63,6 +63,8 @@ actions!(
         Spring,
         /// Connects joints with toothed wheels.
         DrawGears,
+        /// Moves a toothed bar with a wheel.
+        DrawRack,
         /// Lifts a joint with a cam around another one.
         DrawCam,
         /// Draws the paths of joints.
@@ -353,6 +355,7 @@ impl MechanismCanvas {
             Some("motor") => "Click a fixed joint to turn a link there. Escape stops.",
             Some("spring") => "Drag from one joint to another. Escape stops.",
             Some("gears") => "Drag from the middle of one wheel to the middle of the other.",
+            Some("rack") => "Drag from the middle of the wheel to the bar that it moves.",
             Some("cam") => "Drag from the middle of the cam to the joint that it lifts.",
             Some("trace") => "Click a joint to draw its path, or to stop that.",
             Some("hand") => "Drag a link to move it by hand. The design stays as it is.",
@@ -456,6 +459,7 @@ impl WorkbenchCanvas for MechanismCanvas {
             Motor => "motor",
             Spring => "spring",
             DrawGears => "gears",
+            DrawRack => "rack",
             DrawCam => "cam",
             DrawPath => "trace"
         )
@@ -519,6 +523,7 @@ impl WorkbenchCanvas for MechanismCanvas {
             self.tool_button("motor", IconName::Motor, "Motor", Motor),
             self.tool_button("spring", IconName::Spring, "Spring", Spring),
             self.tool_button("gears", IconName::LinkageGear, "Gears", DrawGears),
+            self.tool_button("rack", IconName::LinkageRack, "Rack", DrawRack),
             self.tool_button("cam", IconName::LinkageCam, "Cam", DrawCam),
             self.tool_button("trace", IconName::JointPath, "Draw Path", DrawPath),
             Tool::Separator,
@@ -1038,9 +1043,27 @@ mod tests {
         mechanism.wait_until("a cam lifts a rod", |frame| {
             frame.wheels.len() == 4 && frame.links.len() == 3
         });
+        // The cam is selected, so its lift is shown and can be changed.
+        let lift = |frame: &Frame, count: usize| {
+            let motion = frame.part.as_ref().and_then(|part| part.motion.as_ref());
+            motion.is_some_and(|motion| motion.points.len() == count)
+        };
+        mechanism.wait_until("its lift is shown", move |frame| lift(frame, 5));
+        mechanism.cx.run_until_parked();
+        let graph = mechanism.cx.debug_bounds("motion-graph").unwrap();
+        // Between the end of the fall and the end of the turn.
+        let at = graph.origin + point(graph.size.width * 0.92, graph.size.height * 0.5);
+        mechanism.cx.simulate_click(at, Modifiers::default());
+        mechanism.wait_until("the lift has another point", move |frame| lift(frame, 6));
+        mechanism.act(Undo);
         mechanism.act(Undo);
         mechanism.wait_until("the cam is gone", |frame| {
             frame.wheels.len() == 2 && frame.links.len() == 2
+        });
+        mechanism.act(DrawRack);
+        mechanism.drag([-40., 0.], [-40., -30.]);
+        mechanism.wait_until("the first wheel moves a rack", |frame| {
+            frame.wheels.len() == 3 && frame.links.len() == 3
         });
     }
 

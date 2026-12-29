@@ -201,6 +201,7 @@ pub enum IconName {
     LinkageBar,
     LinkageCam,
     LinkageGear,
+    LinkageRack,
     LinkageGround,
     LinkageJoint,
     LinkageSlider,

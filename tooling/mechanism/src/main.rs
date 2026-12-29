@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 
 use design::{Quantity, Result};
 use mechanism::{FrameRequest, Mechanism, Tool};
-use motion::{CurvePoint, Preset};
+use motion::{CurvePoint, LiftPreset, Preset};
 
 #[derive(Deserialize)]
 struct Request {
@@ -58,15 +58,16 @@ struct Row {
 
 #[derive(Deserialize)]
 struct Curve {
-    joint: u32,
+    item: u32,
     points: Vec<CurvePoint>,
     is_first: bool,
 }
 
 #[derive(Deserialize)]
-struct Chosen {
-    joint: u32,
-    preset: Preset,
+#[serde(untagged)]
+enum Chosen {
+    Motion { joint: u32, preset: Preset },
+    Lift { cam: u32, preset: LiftPreset },
 }
 
 #[derive(Deserialize)]
@@ -149,15 +150,18 @@ pub(crate) fn answer(
         }
         "set_curve" => {
             let Curve {
-                joint,
+                item,
                 points,
                 is_first,
             } = read(params)?;
-            mechanism.set_curve(joint, points, is_first)?;
+            mechanism.set_curve(item, points, is_first)?;
         }
         "choose_curve" => {
-            let Chosen { joint, preset } = read(params)?;
-            mechanism.set_curve(joint, preset.points(), true)?;
+            let (item, points) = match read(params)? {
+                Chosen::Motion { joint, preset } => (joint, preset.points()),
+                Chosen::Lift { cam, preset } => (cam, preset.points()),
+            };
+            mechanism.set_curve(item, points, true)?;
         }
         "set_typed_length" => {
             mechanism.set_typed_length(&read::<Typed>(params)?.text)?;

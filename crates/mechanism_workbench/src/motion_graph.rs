@@ -1,5 +1,5 @@
-//! The curve of a motor with limits: a person drags its points, and sees the
-//! speed and the acceleration that come out of it.
+//! The curve of a motor with limits, or the lift of a cam: a person drags its
+//! points, and sees the speed or the lift and the acceleration that come out.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -30,15 +30,31 @@ const PRESETS: [(&str, &str); 4] = [
     ("Gentle Stop", "gentle_stop"),
 ];
 
+const LIFT_PRESETS: [(&str, &str); 5] = [
+    ("Rise, Rest, and Fall", "angles"),
+    ("Even Rise and Fall", "even"),
+    ("Two Lifts", "twice"),
+    ("Slow Rise, Quick Fall", "slow_rise"),
+    ("Quick Rise, Slow Fall", "slow_fall"),
+];
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum CurveKind {
+    Motion,
+    Lift,
+}
+
 /// The time and the speed, as shares of the whole.
 type CurvePoint = [f32; 2];
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ShownMotion {
+    kind: CurveKind,
     pub points: Vec<CurvePoint>,
     speeds: Vec<f32>,
     accelerations: Vec<f32>,
-    /// The share of the time there and back that has passed.
+    /// Where on the curve the motor or the cam is.
     now: Option<f32>,
     facts: Vec<SharedString>,
 }
@@ -46,7 +62,7 @@ pub struct ShownMotion {
 /// The points while a person changes them, before the simulator has them.
 #[derive(Debug, Default)]
 pub struct CurveEdit {
-    joint: usize,
+    item: usize,
     points: Vec<CurvePoint>,
     held: Option<usize>,
     is_first: bool,
@@ -146,14 +162,14 @@ fn point_near(points: &[CurvePoint], bounds: Bounds<Pixels>, at: Point<Pixels>) 
 impl MechanismCanvas {
     pub(crate) fn render_motion(
         &self,
-        joint: usize,
+        item: usize,
         motion: &ShownMotion,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let edit = self
             .curve_edit
             .as_ref()
-            .filter(|edit| edit.joint == joint)
+            .filter(|edit| edit.item == item)
             .map(|edit| (edit.points.clone(), edit.held));
         let shown = motion.clone();
         let (points, held) = edit.unwrap_or_else(|| (motion.points.clone(), None));
@@ -182,7 +198,7 @@ impl MechanismCanvas {
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     let is_double = event.click_count == 2;
                     let (at, points) = (event.position, start_points.clone());
-                    this.press_curve(joint, points, bounds.get(), at, is_double, cx);
+                    this.press_curve(item, points, bounds.get(), at, is_double, cx);
                 }),
             )
             .on_drag(CurveDrag, |_, _, _, cx| cx.new(|_| Empty))
@@ -200,6 +216,10 @@ impl MechanismCanvas {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.let_go_of_curve(cx)),
             );
+        let (title, line, target, choices) = match motion.kind {
+            CurveKind::Motion => ("Motion", "Speed", "joint", &PRESETS[..]),
+            CurveKind::Lift => ("Lift over One Turn", "Lift", "cam", &LIFT_PRESETS[..]),
+        };
         let this = cx.weak_entity();
         let presets = PopoverMenu::new("motion-presets")
             .trigger(
@@ -210,10 +230,10 @@ impl MechanismCanvas {
             .menu(move |window, cx| {
                 let this = this.clone();
                 Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                    PRESETS.into_iter().fold(menu, |menu, (name, preset)| {
+                    choices.iter().fold(menu, |menu, (name, preset)| {
                         let this = this.clone();
-                        menu.entry(name, None, move |_, cx| {
-                            let arguments = json!({ "joint": joint, "preset": preset });
+                        menu.entry(*name, None, move |_, cx| {
+                            let arguments = json!({ target: item, "preset": preset });
                             let chosen = this
                                 .update(cx, |this, cx| this.change("choose_curve", arguments, cx));
                             if let Err(error) = chosen {
@@ -231,14 +251,14 @@ impl MechanismCanvas {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .child(Label::new("Motion").size(LabelSize::Small))
+                    .child(Label::new(title).size(LabelSize::Small))
                     .child(presets),
             )
             .child(graph)
             .child(
                 h_flex()
                     .gap_2()
-                    .child(small("Speed".into()).color(Color::Accent))
+                    .child(small(line.into()).color(Color::Accent))
                     .child(small("Acceleration".into()).color(Color::Warning)),
             )
             .children(motion.facts.iter().cloned().map(small))
@@ -251,7 +271,7 @@ impl MechanismCanvas {
 
     fn press_curve(
         &mut self,
-        joint: usize,
+        item: usize,
         points: Vec<CurvePoint>,
         bounds: Bounds<Pixels>,
         at: Point<Pixels>,
@@ -262,9 +282,9 @@ impl MechanismCanvas {
         let mut edit = self
             .curve_edit
             .take()
-            .filter(|edit| edit.joint == joint)
+            .filter(|edit| edit.item == item)
             .unwrap_or_else(|| CurveEdit {
-                joint,
+                item,
                 points,
                 ..Default::default()
             });
@@ -333,7 +353,7 @@ impl MechanismCanvas {
         edit.is_waiting = false;
         edit.is_sending = true;
         let arguments = json!({
-            "joint": edit.joint,
+            "item": edit.item,
             "points": edit.points,
             "is_first": std::mem::take(&mut edit.is_first),
         });
@@ -392,7 +412,7 @@ fn paint(
     );
     paint_line(&motion.speeds, bounds, speed_color, window);
     if let Some(now) = motion.now {
-        let at = on_graph(bounds, [(now * 2.) % 1., 1.]);
+        let at = on_graph(bounds, [now, 1.]);
         let line = Bounds::new(at, size(px(1.), area.size.height));
         window.paint_quad(fill(line, point_color.opacity(0.6)));
     }

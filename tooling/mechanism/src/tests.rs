@@ -575,7 +575,7 @@ fn test_a_person_shapes_the_motion_of_a_limited_motor() {
     let undo = number(&test.state()["undo"]);
     for (step, speed) in [0.4, 0.5, 0.6].into_iter().enumerate() {
         let points = json!([[0., 0.], [0.5, speed], [1., 0.]]);
-        let curve = json!({ "joint": id, "points": points, "is_first": step == 0 });
+        let curve = json!({ "item": id, "points": points, "is_first": step == 0 });
         test.ask("set_curve", curve);
     }
     assert_eq!(number(&test.state()["undo"]), undo + 1.);
@@ -585,7 +585,7 @@ fn test_a_person_shapes_the_motion_of_a_limited_motor() {
         json!([[0., 0.], [0.5, 0.01], [1., 0.]]),
         json!([[0., 0.], [0.5, 0.5], [0.501, 0.5], [1., 0.]]),
     ] {
-        let curve = json!({ "joint": id, "points": wrong, "is_first": true });
+        let curve = json!({ "item": id, "points": wrong, "is_first": true });
         assert!(test.try_to("set_curve", curve).is_err());
     }
 
@@ -642,11 +642,10 @@ fn test_draws_gears_and_a_cam_that_run() {
     set(&mut test, &gears, 24, "48").unwrap();
     let frame = test.frame(0, json!([]));
     assert_eq!(frame["part"]["readings"][0], "Ratio = 2 : 1, opposite ways");
-    assert_eq!(
+    assert!(
         set(&mut test, &gears, 24, "3")
             .unwrap_err()
-            .contains("teeth"),
-        true
+            .contains("teeth")
     );
 
     // A third wheel gets teeth of the same size, and meshes with the second.
@@ -691,4 +690,80 @@ fn test_draws_gears_and_a_cam_that_run() {
     test.ask("delete", json!({}));
     let frame = test.frame(0, json!([]));
     assert_eq!(frame["wheels"], json!([]));
+}
+
+#[test]
+fn test_draws_a_rack_that_goes_back_and_forth() {
+    let mut test = Test::new(EMPTY);
+    test.take("rack");
+    let frame = test.drag([0., 0.], [0., -20.]);
+    assert_eq!(frame["part"]["name"], "Rack 1", "{frame}");
+    assert_eq!(
+        frame["part"]["readings"][0],
+        "One turn moves it by 125.664 mm"
+    );
+    assert_eq!(frame["wheels"].as_array().unwrap().len(), 2);
+    test.take("motor");
+    test.click([0., 0.]);
+    test.put_back();
+    let frame = test.frame(0, json!([]));
+    let advice = frame["advice"].as_str().unwrap();
+    assert!(advice.contains("-180° or 180°"), "{advice}");
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..60 {
+        test.frame(20, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    assert!(
+        frame["stopped"].as_str().unwrap().contains("end of Rack 1"),
+        "{frame}"
+    );
+    test.ask("reset", json!({}));
+    test.click([0., 0.]);
+    test.set("Limit Angle", "1").unwrap();
+    test.set("Friction Coefficient", "0.2").unwrap();
+    test.set("Pin Diameter", "8 mm").unwrap();
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["advice"], Value::Null, "{frame}");
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..60 {
+        test.frame(20, json!([]));
+    }
+    assert_eq!(test.frame(0, json!([]))["stopped"], Value::Null);
+    let source = test.ask("solid_source", json!({}));
+    assert_eq!(source["racks"].as_array().unwrap().len(), 1);
+    test.ask("save", json!({}));
+    test.open();
+
+    // A bar that no longer slides past its wheel loses its teeth.
+    test.take("ground");
+    test.click([-62.83185307179586, -20.]);
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["wheels"], json!([]), "{frame}");
+}
+
+#[test]
+fn test_a_person_draws_the_profile_of_a_cam() {
+    let mut test = Test::new(EMPTY);
+    test.take("cam");
+    let frame = test.drag([0., 0.], [0., 40.]);
+    let id = frame["part"]["index"].clone();
+    let lift = &frame["part"]["motion"];
+    assert_eq!(lift["kind"], "lift");
+    assert_eq!(lift["points"].as_array().unwrap().len(), 5, "{lift}");
+    let points = json!([[0., 0.], [0.3, 0.5], [0.6, 1.], [1., 0.]]);
+    let curve = json!({ "item": id, "points": points, "is_first": true });
+    test.ask("set_curve", curve);
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["part"]["motion"]["points"], points);
+    let has_angles = |frame: &Value| frame["part"]["values"].to_string().contains("Rises For");
+    assert!(!has_angles(&frame));
+    let wrong = json!({ "item": id, "points": [[0., 0.2], [1., 0.]], "is_first": true });
+    assert!(test.try_to("set_curve", wrong).is_err());
+    test.ask("choose_curve", json!({ "cam": id, "preset": "twice" }));
+    test.ask("save", json!({}));
+    test.open();
+    test.ask("select", json!([id]));
+    test.ask("choose_curve", json!({ "cam": id, "preset": "angles" }));
+    assert!(has_angles(&test.frame(0, json!([]))));
 }

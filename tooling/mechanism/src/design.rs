@@ -8,7 +8,11 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{mesh, motion::Motion};
+use crate::{
+    mesh,
+    motion::{CurvePoint, Motion, check_points},
+    solver::base_of,
+};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Position = [f64; 2];
@@ -19,6 +23,10 @@ const VERSION: u32 = 1;
 const GRAMS_PER_SQUARE_MILLIMETRE: f64 = 0.0378;
 /// The mass of a wheel or a cam for each cubic millimetre: aluminium.
 const GRAMS_PER_CUBIC_MILLIMETRE: f64 = 0.0027;
+/// Directions whose sine differs by less than this are parallel.
+const PARALLEL: f64 = 1e-6;
+/// How thick a pin is unless a person says otherwise, in millimetres.
+const PIN_DIAMETER: f64 = 5.;
 /// The numbers of teeth that a wheel can have.
 const TEETH: std::ops::RangeInclusive<u32> = 6..=1000;
 /// How thick a link is unless a person says otherwise, in millimetres.
@@ -39,6 +47,8 @@ pub struct Design {
     pub gears: Vec<Gears>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cams: Vec<Cam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub racks: Vec<Rack>,
     #[serde(default)]
     pub plots: Vec<Plot>,
     #[serde(default)]
@@ -69,6 +79,32 @@ pub struct Joint {
     /// The force that it takes to move the joint on its slider, in N.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub slider_friction: f64,
+    /// The friction for each newton that the pin or the slider carries.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub coefficient: f64,
+    /// How thick the pin is that rubs, in millimetres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_diameter: Option<f64>,
+    /// The torque that the joint takes for its speed, in N·mm·s.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub drag: f64,
+    /// The force that the slider takes for its speed, in N·s/m.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slider_drag: f64,
+}
+
+impl Joint {
+    pub fn pin_diameter(&self) -> f64 {
+        self.pin_diameter.unwrap_or(PIN_DIAMETER)
+    }
+
+    pub fn turns_with_friction(&self) -> bool {
+        self.friction > 0. || self.coefficient > 0. || self.drag > 0.
+    }
+
+    pub fn slides_with_friction(&self) -> bool {
+        self.slider_friction > 0. || self.coefficient > 0. || self.slider_drag > 0.
+    }
 }
 
 /// How a joint is held by the ground.
@@ -165,6 +201,26 @@ pub struct Cam {
     pub lift: f64,
     /// How far the cam turns for the rise, the rest at the top, and the fall.
     pub angles: [f64; 3],
+    /// Points of a profile that a person drew: shares of the turn and of the
+    /// lift. It takes the place of the angles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile: Vec<CurvePoint>,
+}
+
+/// A bar with teeth that a wheel moves along, or that a wheel rolls on.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rack {
+    pub id: u32,
+    pub name: String,
+    /// The middle of the wheel.
+    pub joint: u32,
+    /// The link that turns with the wheel.
+    pub link: u32,
+    /// The link with the teeth, which go from one of its ends to the other.
+    pub bar: u32,
+    /// How many teeth the wheel has.
+    pub teeth: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -244,6 +300,7 @@ impl Default for Design {
             springs: Vec::new(),
             gears: Vec::new(),
             cams: Vec::new(),
+            racks: Vec::new(),
             plots: Vec::new(),
             sliders: Vec::new(),
         }
@@ -286,7 +343,14 @@ impl Design {
             {
                 return Err(format!("Joint {} has a wrong number.", joint.name));
             }
-            let frictions = [joint.friction, joint.slider_friction];
+            let frictions = [
+                joint.friction,
+                joint.slider_friction,
+                joint.coefficient,
+                joint.drag,
+                joint.slider_drag,
+                joint.pin_diameter(),
+            ];
             if !frictions.iter().all(|friction| is_size(*friction)) {
                 return Err(format!("The friction of joint {} is wrong.", joint.name));
             }
@@ -337,6 +401,9 @@ impl Design {
         }
         for cam in &self.cams {
             self.check_cam(cam)?;
+        }
+        for rack in &self.racks {
+            self.check_rack(rack)?;
         }
         for plot in &self.plots {
             if !ids.contains(&plot.item) || !is_positive(plot.seconds) {
@@ -421,6 +488,10 @@ impl Design {
         if self.length_of([cam.joint, cam.follower]) <= cam.roller {
             return Err(format!("The roller of {name} is too large."));
         }
+        if !cam.profile.is_empty() {
+            return check_points(&cam.profile)
+                .map_err(|error| format!("The profile of {name} is wrong: {error}"));
+        }
         let [rise, rest, fall] = cam.angles;
         let is_round =
             is_positive(rise) && is_size(rest) && is_positive(fall) && rise + rest + fall <= 360.;
@@ -428,6 +499,49 @@ impl Design {
             return Err(format!(
                 "The rise and the fall of {name} need some of its turn, and all of it is 360°."
             ));
+        }
+        Ok(())
+    }
+
+    /// The ends of the teeth of a rack: the joints that are farthest apart.
+    pub fn ends_of_bar(&self, bar: u32) -> Option<[usize; 2]> {
+        base_of(&self.indices(&self.link(bar)?.joints), &self.positions())
+    }
+
+    pub fn check_rack(&self, rack: &Rack) -> Result<()> {
+        let name = &rack.name;
+        self.check_joints(name, &[rack.joint])?;
+        let is_on = |link: u32| {
+            let link = self.link(link);
+            link.is_some_and(|link| link.joints.contains(&rack.joint))
+        };
+        if !is_on(rack.link) || is_on(rack.bar) {
+            return Err(format!("{name} needs a link to turn its wheel."));
+        }
+        let ends = self.ends_of_bar(rack.bar);
+        let ends = ends.ok_or(format!("{name} has no bar."))?;
+        let [one, other] = ends.map(|joint| self.joints[joint].at);
+        let along = mesh::direction(one, other);
+        let is_along = |ground: Ground| match ground {
+            Ground::Slider { angle } => (angle.to_radians() - along).sin().abs() < PARALLEL,
+            Ground::Free | Ground::Fixed => false,
+        };
+        let ends = ends.map(|joint| self.joints[joint].ground);
+        let middle = self.joint(rack.joint).map(|joint| joint.ground);
+        let slides = middle == Some(Ground::Fixed) && ends.into_iter().all(is_along);
+        let is_rolled_on = middle.is_some_and(is_along) && ends == [Ground::Fixed; 2];
+        if !slides && !is_rolled_on {
+            return Err(format!(
+                "Both ends of {name} have to slide along it past a fixed wheel, or be fixed while \
+                 the wheel slides along."
+            ));
+        }
+        if mesh::Bar::of(self, rack).is_none() {
+            return Err(format!("The wheel of {name} is on the bar."));
+        }
+        if !TEETH.contains(&rack.teeth) {
+            let [least, most] = [TEETH.start(), TEETH.end()];
+            return Err(format!("A wheel needs between {least} and {most} teeth."));
         }
         Ok(())
     }
@@ -445,7 +559,9 @@ impl Design {
         let springs = self.springs.iter().map(|spring| spring.id);
         let gears = self.gears.iter().map(|gears| gears.id);
         let cams = self.cams.iter().map(|cam| cam.id);
-        joints.chain(links).chain(springs).chain(gears).chain(cams)
+        let racks = self.racks.iter().map(|rack| rack.id);
+        let items = joints.chain(links).chain(springs);
+        items.chain(gears).chain(cams).chain(racks)
     }
 
     /// Numbers are not used again while the item with the highest one exists.
@@ -511,6 +627,14 @@ impl Design {
 
     pub fn cam_mut(&mut self, id: u32) -> Option<&mut Cam> {
         self.cams.iter_mut().find(|cam| cam.id == id)
+    }
+
+    pub fn rack(&self, id: u32) -> Option<&Rack> {
+        self.racks.iter().find(|rack| rack.id == id)
+    }
+
+    pub fn rack_mut(&mut self, id: u32) -> Option<&mut Rack> {
+        self.racks.iter_mut().find(|rack| rack.id == id)
     }
 
     pub fn links_at(&self, joint: u32) -> impl Iterator<Item = &Link> {
@@ -591,6 +715,7 @@ impl Design {
             .retain(|spring| is_held(&spring.id) && spring.joints.iter().all(is_held));
         self.gears.retain(|gears| is_held(&gears.id));
         self.cams.retain(|cam| is_held(&cam.id));
+        self.racks.retain(|rack| is_held(&rack.id));
         // A joint that was only there for what is removed goes with it.
         let used: HashSet<_> = self
             .links
@@ -603,7 +728,7 @@ impl Design {
         self.drop_loose();
     }
 
-    /// Removes gears, cams, motors, plots, and sliders without the item they belong to.
+    /// Removes gears, cams, racks, motors, plots, and sliders without the item they belong to.
     pub fn drop_loose(&mut self) {
         let mut gears = std::mem::take(&mut self.gears);
         gears.retain(|gears| self.check_gears(gears).is_ok());
@@ -611,6 +736,9 @@ impl Design {
         let mut cams = std::mem::take(&mut self.cams);
         cams.retain(|cam| self.check_cam(cam).is_ok());
         self.cams = cams;
+        let mut racks = std::mem::take(&mut self.racks);
+        racks.retain(|rack| self.check_rack(rack).is_ok());
+        self.racks = racks;
         let links = &self.links;
         for joint in &mut self.joints {
             let turns = |motor: &Motor| {

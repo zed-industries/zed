@@ -6,7 +6,8 @@
 use std::f64::consts::{PI, TAU};
 
 use crate::{
-    design::{Cam, Design, Gears, Position, distance},
+    design::{Cam, Design, Gears, Position, Rack, distance},
+    motion::CurvePoint,
     solver::base_of,
 };
 
@@ -21,6 +22,8 @@ const RIM: f64 = 3.;
 const FLANK_PIECES: usize = 4;
 /// Wheels with more teeth than this are drawn as circles.
 const MOST_DRAWN_TEETH: u32 = 200;
+/// How far a wheel may pass the end of its rack, in millimetres.
+const OFF_BAR: f64 = 1e-3;
 const CAM_PIECES: usize = 180;
 /// Two teeth that are this close, as a share of their distance, are the same.
 const SAME_PHASE: f64 = 1e-6;
@@ -91,6 +94,166 @@ impl Mesh {
     }
 }
 
+/// A wheel with teeth on a bar with teeth. The bar goes from one end to the
+/// other, and the wheel rolls on the line between them.
+#[derive(Clone, Debug)]
+pub struct Bar {
+    pub center: usize,
+    /// The link that turns with the wheel, and the one with the bar.
+    pub links: [usize; 2],
+    pub ends: [usize; 2],
+    pub pitch: f64,
+    /// How far the middle of the wheel is on the left of the bar, and how far
+    /// along it.
+    height: f64,
+    along: f64,
+}
+
+/// Where the middle of a wheel is, seen from its bar.
+pub struct OnBar {
+    /// The direction of the bar.
+    pub way: [f64; 2],
+    pub height: f64,
+    pub along: f64,
+    length: f64,
+}
+
+impl Bar {
+    pub fn of(design: &Design, rack: &Rack) -> Option<Self> {
+        let start = design.positions();
+        let link = |id: u32| design.links.iter().position(|link| link.id == id);
+        let mut bar = Self {
+            center: design.joint_index(rack.joint)?,
+            links: [link(rack.link)?, link(rack.bar)?],
+            ends: design.ends_of_bar(rack.bar)?,
+            pitch: 0.,
+            height: 0.,
+            along: 0.,
+        };
+        let OnBar { height, along, .. } = bar.seen(&start);
+        if height.abs() < LEAST_DISTANCE {
+            return None;
+        }
+        bar.pitch = TAU * height.abs() / f64::from(rack.teeth);
+        (bar.height, bar.along) = (height, along);
+        Some(bar)
+    }
+
+    pub fn seen(&self, joints: &[Position]) -> OnBar {
+        let [one, other] = self.ends;
+        Self::seen_from([self.center, one, other].map(|joint| joints[joint]))
+    }
+
+    /// The same from the middle of the wheel and the ends of the bar.
+    pub fn seen_from([center, one, other]: [Position; 3]) -> OnBar {
+        let length = distance(one, other).max(f64::MIN_POSITIVE);
+        let [x, y] = [0, 1].map(|axis| (other[axis] - one[axis]) / length);
+        let from = [0, 1].map(|axis| center[axis] - one[axis]);
+        OnBar {
+            way: [x, y],
+            height: from[1] * x - from[0] * y,
+            along: from[0] * x + from[1] * y,
+            length,
+        }
+    }
+
+    /// How far the teeth are apart, when the wheel has turned by this angle more
+    /// than the bar and is this far along it.
+    pub fn apart(&self, turn: f64, along: f64) -> f64 {
+        self.height * turn + along - self.along
+    }
+
+    pub fn to_nearest(&self, apart: f64) -> f64 {
+        apart - self.pitch * (apart / self.pitch).round()
+    }
+
+    /// How a turn of the wheel moves the bar.
+    pub fn travel(&self, joints: &[Position]) -> Position {
+        let OnBar { way, height, .. } = self.seen(joints);
+        way.map(|side| side * height * TAU)
+    }
+
+    /// Whether the wheel is still where the bar has teeth.
+    pub fn is_on(&self, joints: &[Position]) -> bool {
+        let OnBar { along, length, .. } = self.seen(joints);
+        along >= -OFF_BAR && along <= length + OFF_BAR
+    }
+}
+
+/// The first rack that its wheel has left at an end.
+pub fn off_rack(design: &Design, joints: &[Position]) -> Option<usize> {
+    let is_off = |rack: &Rack| Bar::of(design, rack).is_some_and(|bar| !bar.is_on(joints));
+    design.racks.iter().position(is_off)
+}
+
+/// A smooth lift through the points of a person. It never leaves the room
+/// between two of them, and its acceleration never jumps.
+#[derive(Clone, Debug)]
+struct Profile {
+    points: Vec<CurvePoint>,
+    slopes: Vec<f64>,
+    bends: Vec<f64>,
+}
+
+impl Profile {
+    fn new(points: &[CurvePoint]) -> Self {
+        let pieces: Vec<_> = points
+            .windows(2)
+            .map(|pair| (pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]))
+            .collect();
+        // The last piece leads to the first one again.
+        let around = |index: usize| {
+            let before = (index + pieces.len() - 1) % pieces.len();
+            [pieces[before], pieces[index % pieces.len()]]
+        };
+        let slope = |index: usize| {
+            let [before, after] = around(index).map(|(width, rise)| rise / width);
+            if before * after > 0. {
+                2. * before * after / (before + after)
+            } else {
+                0.
+            }
+        };
+        let bend = |index: usize| {
+            let [(before, risen), (after, rises)] = around(index);
+            // A top or a bottom is round, unless one side of it is level.
+            if risen * rises < 0. {
+                let steep = (risen.abs() / (before * before)).min(rises.abs() / (after * after));
+                6. * steep * rises.signum()
+            } else {
+                0.
+            }
+        };
+        Self {
+            slopes: (0..points.len()).map(slope).collect(),
+            bends: (0..points.len()).map(bend).collect(),
+            points: points.to_vec(),
+        }
+    }
+
+    /// The height at a share of the turn, and its first two slopes.
+    fn at(&self, share: f64) -> [f64; 3] {
+        let after = self.points.partition_point(|[at, _]| *at <= share);
+        let index = after.clamp(1, self.points.len() - 1) - 1;
+        let [[from, low], [to, high]] = [self.points[index], self.points[index + 1]];
+        let width = to - from;
+        let t = ((share - from) / width).clamp(0., 1.);
+        let [start, end] = [index, index + 1].map(|index| self.slopes[index] * width);
+        let [first, last] = [index, index + 1].map(|index| self.bends[index] * width * width);
+        // The polynomial with these heights, slopes, and bends at its ends.
+        let rest = high - low - start - first / 2.;
+        let slope = end - start - first;
+        let bend = last - first;
+        let cube = 10. * rest - 4. * slope + bend / 2.;
+        let fourth = -15. * rest + 7. * slope - bend;
+        let fifth = 6. * rest - 3. * slope + bend / 2.;
+        let height = low + t * (start + t * (first / 2. + t * (cube + t * (fourth + t * fifth))));
+        let slope = start + t * (first + t * (3. * cube + t * (4. * fourth + t * 5. * fifth)));
+        let bend = first + t * (6. * cube + t * (12. * fourth + t * 20. * fifth));
+        [height, slope / width, bend / (width * width)]
+    }
+}
+
 /// How the distance of a roller from the middle of its cam changes.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -103,6 +266,8 @@ pub struct Track {
     lift: f64,
     /// The ends of the rise, of the rest at the top, and of the fall.
     ends: [f64; 3],
+    /// What a person drew instead.
+    profile: Option<Profile>,
 }
 
 impl Track {
@@ -122,6 +287,7 @@ impl Track {
             start: direction(from, to),
             lift: cam.lift,
             ends: [rise, rise + rest, rise + rest + fall],
+            profile: (cam.profile.len() > 1).then(|| Profile::new(&cam.profile)),
         })
     }
 
@@ -133,6 +299,14 @@ impl Track {
 
     /// The distance at a part of the profile, and its first two slopes.
     pub fn distance(&self, place: f64) -> [f64; 3] {
+        if let Some(profile) = &self.profile {
+            let [height, slope, bend] = profile.at(place / TAU);
+            return [
+                self.base + self.lift * height,
+                self.lift * slope / TAU,
+                self.lift * bend / (TAU * TAU),
+            ];
+        }
         // A cycloid starts and ends without a jump of the acceleration.
         let rise = |share: f64, over: f64| {
             let (sine, cosine) = (TAU * share).sin_cos();
@@ -167,6 +341,12 @@ impl Track {
         let steep = 1_f64.hypot(share);
         let normal = [cosine - sine * share, sine + cosine * share];
         (normal.map(|side| side / steep), steep)
+    }
+
+    /// The share of the lift at a part of the profile.
+    pub fn height(&self, place: f64) -> f64 {
+        let [distance, ..] = self.distance(place);
+        (distance - self.base) / self.lift
     }
 
     fn places() -> impl Iterator<Item = f64> {
@@ -301,6 +481,8 @@ impl Wheel {
         // Half of the angle that a tooth takes at a radius.
         let half = |radius: f64| {
             let radius = radius.max(base);
+            // A space is wider where the teeth beside it are thinner.
+            let play = if self.is_ring { -play } else { play };
             let thinner = play * module / self.radius;
             (half_step / 2. - thinner + involute(self.radius) - involute(radius)).max(0.)
         };
@@ -328,7 +510,61 @@ pub fn circle(center: Position, radius: f64) -> Vec<Position> {
         .collect()
 }
 
+/// The teeth of a rack at the start.
+#[derive(Clone, Debug)]
+pub struct Teeth {
+    pub bar: Bar,
+    pub rack: u32,
+    module: f64,
+    /// How far along the bar the middle of one tooth is.
+    phase: f64,
+}
+
+impl Teeth {
+    /// The edge of the bar with its teeth, where its ends are now. Each side of
+    /// a tooth is thinner by the play, in modules.
+    pub fn outline(&self, joints: &[Position], play: f64) -> Vec<Position> {
+        let OnBar {
+            way: [x, y],
+            length,
+            ..
+        } = self.bar.seen(joints);
+        let [corner, _] = self.bar.ends.map(|joint| joints[joint]);
+        let side = self.bar.height.signum();
+        let at = |along: f64, up: f64| {
+            let up = up * side;
+            [
+                corner[0] + along * x - up * y,
+                corner[1] + along * y + up * x,
+            ]
+        };
+        let module = self.module;
+        let (tip, root) = (module * ADDENDUM, -module * DEDENDUM);
+        let half =
+            |up: f64| self.bar.pitch / 4. - up * PRESSURE_ANGLE.to_radians().tan() - play * module;
+        let mut outline = vec![at(0., -module * RIM), at(0., root)];
+        let first = ((half(root) - self.phase) / self.bar.pitch).ceil();
+        let last = ((length - half(root) - self.phase) / self.bar.pitch).floor();
+        let count = (last - first + 1.).max(0.) as u32;
+        if count <= MOST_DRAWN_TEETH {
+            for tooth in 0..count {
+                let middle = self.phase + self.bar.pitch * (first + f64::from(tooth));
+                for (side, up) in [(-1., root), (-1., tip), (1., tip), (1., root)] {
+                    outline.push(at(middle + side * half(up), up));
+                }
+            }
+        }
+        outline.extend([at(length, root), at(length, -module * RIM)]);
+        outline
+    }
+}
+
 pub fn wheels(design: &Design) -> Vec<Wheel> {
+    all_teeth(design).0
+}
+
+/// All wheels, and the racks that some of them are on.
+pub fn all_teeth(design: &Design) -> (Vec<Wheel>, Vec<Teeth>) {
     let mut wheels: Vec<Wheel> = Vec::new();
     for gears in &design.gears {
         let Some(mesh) = Mesh::of(design, gears) else {
@@ -379,7 +615,49 @@ pub fn wheels(design: &Design) -> Vec<Wheel> {
             });
         }
     }
-    wheels
+    let mut racks = Vec::new();
+    for rack in &design.racks {
+        let Some(bar) = Bar::of(design, rack) else {
+            continue;
+        };
+        let radius = bar.height.abs();
+        let OnBar { way: [x, y], .. } = bar.seen(&design.positions());
+        // The direction from the middle of the wheel to the bar.
+        let toward = y.atan2(x) - PI / 2. * bar.height.signum();
+        let found = wheels.iter().position(|wheel| {
+            wheel.joint == bar.center
+                && wheel.link == Some(bar.links[0])
+                && wheel.teeth == rack.teeth
+                && !wheel.is_ring
+                && (wheel.radius - radius).abs() < radius * SAME_PHASE
+        });
+        let phase = match found {
+            Some(index) => {
+                wheels[index].gears.push(rack.id);
+                wheels[index].phase
+            }
+            None => {
+                wheels.push(Wheel {
+                    joint: bar.center,
+                    link: Some(bar.links[0]),
+                    radius,
+                    teeth: rack.teeth,
+                    is_ring: false,
+                    phase: toward,
+                    gears: vec![rack.id],
+                });
+                toward
+            }
+        };
+        // A tooth of the wheel is in the middle of a space of the bar.
+        racks.push(Teeth {
+            rack: rack.id,
+            module: 2. * radius / f64::from(rack.teeth),
+            phase: bar.along + bar.height * wrapped(phase - toward) + bar.pitch / 2.,
+            bar,
+        });
+    }
+    (wheels, racks)
 }
 
 /// How each link has turned from its first position.

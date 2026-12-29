@@ -388,6 +388,96 @@ mod tests {
         check_solid_parts(gear_train(), 1440., None, 1e-3, cx).await;
     }
 
+    /// A motor that moves a rack, and one wheel in a ring gear that turns.
+    fn rack_and_ring() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0., 0.], "ground": "fixed",
+                  "motor": { "link": 7, "speed": 60. }, "limits": [0., 180.] },
+                { "id": 2, "name": "B", "at": [0., 9.] },
+                { "id": 3, "name": "C", "at": [-80., -15.], "ground": { "slider": { "angle": 0. } } },
+                { "id": 4, "name": "D", "at": [80., -15.], "ground": { "slider": { "angle": 0. } } },
+                { "id": 5, "name": "E", "at": [0., 40.], "ground": "fixed" },
+                { "id": 6, "name": "F", "at": [0., 25.] },
+            ],
+            "links": [
+                { "id": 7, "name": "Pinion", "joints": [1, 2] },
+                { "id": 8, "name": "Bar", "joints": [3, 4] },
+                { "id": 9, "name": "Ring", "joints": [5, 6] },
+            ],
+            "gears": [
+                { "id": 10, "name": "Inside", "joints": [1, 5], "links": [7, 9],
+                  "teeth": [20, 60], "is_internal": true },
+            ],
+            "racks": [
+                { "id": 11, "name": "Rack", "joint": 1, "link": 7, "bar": 8, "teeth": 20 },
+            ],
+        })
+    }
+
+    #[gpui::test]
+    async fn test_a_solid_rack_and_a_ring_gear_move_like_the_mechanism(cx: &mut TestAppContext) {
+        check_solid_parts(rack_and_ring(), 180., None, 1e-3, cx).await;
+    }
+
+    /// A sun, a planet on a carrier, and a ring gear on the ground.
+    fn planetary() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": false,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0., 0.], "ground": "fixed",
+                  "motor": { "link": 5, "speed": 60. } },
+                { "id": 2, "name": "B", "at": [40., 0.] },
+                { "id": 3, "name": "C", "at": [40., 10.] },
+                { "id": 4, "name": "D", "at": [0., 10.] },
+            ],
+            "links": [
+                { "id": 5, "name": "Sun", "joints": [1, 4] },
+                { "id": 6, "name": "Carrier", "joints": [1, 2] },
+                { "id": 7, "name": "Planet", "joints": [2, 3] },
+            ],
+            "gears": [
+                { "id": 8, "name": "Inner", "joints": [1, 2], "links": [5, 7], "teeth": [20, 20] },
+                { "id": 9, "name": "Outer", "joints": [2, 1], "links": [7, null],
+                  "teeth": [20, 60], "is_internal": true },
+            ],
+        })
+    }
+
+    #[gpui::test]
+    async fn test_solid_planets_go_around_like_the_mechanism(cx: &mut TestAppContext) {
+        check_solid_parts(planetary(), 1440., None, 1e-3, cx).await;
+    }
+
+    /// A planet that rolls around a wheel on the ground.
+    fn sun_on_the_ground() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": false,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0., 0.], "ground": "fixed",
+                  "motor": { "link": 5, "speed": 60. } },
+                { "id": 2, "name": "B", "at": [45., 0.] },
+                { "id": 3, "name": "C", "at": [45., 8.] },
+            ],
+            "links": [
+                { "id": 5, "name": "Carrier", "joints": [1, 2] },
+                { "id": 6, "name": "Planet", "joints": [2, 3] },
+            ],
+            "gears": [
+                { "id": 7, "name": "Gears", "joints": [1, 2], "links": [null, 6], "teeth": [30, 15] },
+            ],
+        })
+    }
+
+    #[gpui::test]
+    async fn test_a_solid_wheel_on_the_ground_stays(cx: &mut TestAppContext) {
+        check_solid_parts(sun_on_the_ground(), 360., None, 1e-3, cx).await;
+    }
+
     #[gpui::test]
     async fn test_the_solid_parts_move_like_the_mechanism(cx: &mut TestAppContext) {
         // The rocker starts at 108.435° from a level line.
@@ -420,7 +510,8 @@ mod tests {
         simulator.open(&connection, &mechanism).await.unwrap();
         let source = simulator.run_raw(&connection, "solid_source", json!({}));
         let source: SolidSource = serde_json::from_str(&source.await.unwrap()).unwrap();
-        assert_eq!(source.motor_range, Some([0., turns]));
+        let [lowest, highest] = source.motor_range.unwrap();
+        assert_eq!(highest - lowest, turns);
         let plan = Arc::new(plan(&source, Sizes::default()).unwrap());
         assert_eq!(plan.warnings, Vec::<String>::new());
         assert!(plan.left_out.is_empty(), "{:?}", plan.left_out);
@@ -447,7 +538,7 @@ mod tests {
         let joints = &source.design.joints;
         let turn = source.poses.len() - 1;
         for index in (0..turn).step_by(turn / 12) {
-            let angle = turns * index as f64 / turn as f64;
+            let angle = lowest + turns * index as f64 / turn as f64;
             let drive = json!({ "joint": "A", "value": angle });
             ask(&engine, &connection, "joint.drive", drive).await;
             let hits = ask(&engine, &connection, "inspect.interference", json!({})).await;

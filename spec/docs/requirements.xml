@@ -65,6 +65,7 @@
           <item ref="WB-19" status="available">Propeller Design</item>
           <item ref="WB-07">Fluid Dynamics (CFD)</item>
         </group>
+        <item ref="WB-21">Heat Transfer</item>
       </group>
       <group title="Electronics">
         <item ref="WB-06" status="available">Electronics Simulation</item>
@@ -273,6 +274,14 @@
       <engine role="mesh-generation" status="selected" href="https://gmsh.info/">Gmsh for finite element mesh generation, with explicit geometry-to-mesh group mapping and license review for distribution.</engine>
       <candidate href="https://github.com/tangency-labs/fieldcraft">FieldCraft: Rust, MIT or Apache-2.0, from the makers of SolidCraft. Its documentation says that it opens SolidCraft designs, meshes them, solves, and serves the same commands over a command line and MCP, and that contact and buckling are not done yet. It fits ENG-08 better than CalculiX with Gmsh. Not yet run by this project; compare it with CalculiX on known cases before choosing.</candidate>
     </workbench>
+    <workbench id="WB-21" title="Heat transfer">
+      <requirement status="planned" title="Quick estimates" progress="todo">Calculate common cases at once, without a mesh: heat through walls of several layers, along fins, and from a surface to still or moving air or water, and by radiation. Show the case as a network of thermal resistances with the temperature at each point, steady or over time.</requirement>
+      <requirement status="planned" title="Heat in a part from Mechanical CAD" progress="todo">Open a part or an assembly from Mechanical CAD, take conductivity, heat capacity, and density from its materials, and let the person set heat sources, fixed temperatures, and cooled faces, and how well parts that touch pass heat on. Show temperature and heat flow on the part and in a cut, steady and over time, with the hottest point and a warning above the limit of a material.</requirement>
+      <requirement status="planned" title="Cooling of electronics" progress="todo">Take the losses of components from Electronics Simulation or typed values, and the copper and outline of the board from Electrical CAD. Estimate the temperature of each component, and size a heat sink or a fan.</requirement>
+      <requirement status="planned" title="Heat with flow and with stress" progress="todo">Hand temperatures to WB-08 for the stress of parts that expand, and couple with WB-07 where the flow decides the cooling.</requirement>
+      <requirement progress="missing-info" remaining="The engine: a comparison of CalculiX, OpenFOAM, and FieldCraft on known cases.">Prefer an engine that WB-07 or WB-08 uses already. CalculiX solves heat conduction, and OpenFOAM solves flow together with heat in solids. Whether FieldCraft covers heat has not been checked.</requirement>
+      <acceptance>A wall of two layers, a fin, and a cooling block agree with the textbook formulas, and the statement of accuracy names the cases that were compared.</acceptance>
+    </workbench>
     <workbench id="WB-09" title="Computer-aided manufacturing (CAM)">
       <requirement progress="missing-info" remaining="How manufacturing is organized; see Q-14.">Turn a model into a manufacturing setup, generate and preview toolpaths, and export machine-specific instructions for review. Generating a file does not authorize running a machine.</requirement>
       <requirement status="undecided" progress="missing-info" remaining="A decision; see Q-14. This is a large job of its own, set aside until then.">Consider one manufacturing interface for circuit boards, 3D printing, laser cutting, and CNC, with a different engine behind each: choose a machine or a factory, set up, preview, check, export. How to divide and order this work is open; see Q-14.</requirement>
@@ -310,9 +319,9 @@
       <requirement progress="completed">Give each link a thickness in its properties. It counts for the mass and carries over to the solid part.</requirement>
       <requirement progress="completed">Give any joint a lowest and a highest angle in its properties, and show the allowed range on the drawing. A motor with limits goes there and back between them. Any other joint stops there, and Zee says which joint holds the mechanism. The limits carry over to the joints in 3D.</requirement>
       <requirement title="Motion of a motor" progress="completed">Let a person shape how a motor with limits moves: drag points on a graph of its speed over the time of one way, or start from constant speed, smooth, gentle start, or gentle stop. The motor always stands still at both limits, and its speed never jumps, so that no endless force is needed. Show the acceleration that follows from the curve, the top speed, and the time for one way. A largest acceleration slows the whole motion down until it is met. A largest torque gives a warning that says how much the motor would need. The motion study in 3D follows the same curve.</requirement>
-      <requirement title="Friction" progress="completed">Simulate friction in pivots and sliders, with a value for each joint, and show its effect on motor torque and on where a mechanism sticks.</requirement>
-      <requirement title="Gears" progress="in-progress" remaining="Racks, and ring gears and wheels on the ground in 3D.">Add gear pairs, racks, and gear trains with tooth counts and ratios. In 2D they keep the ratio between turning links; in 3D they become parts with teeth.</requirement>
-      <requirement title="Cams" progress="in-progress" remaining="Profiles that a person draws, and followers that turn or have a flat face.">Add cams with a profile that a person draws or derives from a wanted motion, and followers that stay on it. Report where a follower lifts off or the profile is too sharp.</requirement>
+      <requirement title="Friction" progress="completed">Simulate friction in pivots and sliders, with a value for each joint, and show its effect on motor torque and on where a mechanism sticks. Besides a part that stays the same, friction can grow with the load, by a coefficient and the diameter of the pin, and with the speed, as drag in oil or grease does.</requirement>
+      <requirement title="Gears" progress="completed">Add gear pairs, racks, and gear trains with tooth counts and ratios. In 2D they keep the ratio between turning links; in 3D they become parts with teeth.</requirement>
+      <requirement title="Cams" progress="in-progress" remaining="Followers with a flat face.">Add cams with a profile that a person draws or derives from a wanted motion, and followers that stay on it. Report where a follower lifts off or the profile is too sharp.</requirement>
       <requirement status="planned" title="Collisions" progress="todo">Detect links that hit each other or the ground, with a choice for each pair between passing in another layer, reporting the hit, and pushing back.</requirement>
       <requirement status="planned" title="Springs in 3D" progress="todo">Carry springs over to 3D as parts with their ends on the links, instead of leaving them out.</requirement>
       <requirement progress="completed">Mechanisms with closed loops, such as a four-bar linkage, are the first case to support, and positions must be accurate enough to design from.</requirement>
@@ -321,13 +330,14 @@
       <candidate href="https://github.com/tangency-labs/solidcraft">SolidCraft's joints and motion studies, for moving an assembly that is already modeled.</candidate>
       <candidate href="https://mujoco.readthedocs.io/">MuJoCo, planned for WB-13, if one engine should serve both workbenches.</candidate>
       <limits as-of="2026-12-28">
-        <limit>There are no racks, belts, linear actuators, or slots on moving links yet.</limit>
+        <limit>There are no belts, linear actuators, or slots on moving links yet.</limit>
         <limit>Gears have straight teeth with a pressure angle of 20 degrees and no play in 2D. In 3D each side of a tooth is a little thinner, so that the wheels turn.</limit>
-        <limit>A cam lifts its follower along a cycloid, rests, and lets it down again. The follower is a roller on a straight slide in line with the cam.</limit>
-        <limit>In 3D, ring gears and wheels on the ground are left out, and wheels on a moving link have teeth but turn freely.</limit>
+        <limit>The follower of a cam is a roller, on a straight slide in line with the cam or on an arm that turns.</limit>
+        <limit>A rack ends where its bar ends. Zee stops the mechanism there and names the rack.</limit>
+        <limit>In 3D, a wheel that rolls along a rack on the ground is left out of the linked joints: it rolls and turns freely, because SolidCraft cannot link a joint to itself.</limit>
         <limit>The paths cover at most ten turns of the motor. A gear train that takes longer to come back is checked for those only.</limit>
         <limit>Links pass through each other in 2D. Contact is not simulated. Collisions are planned above.</limit>
-        <limit>Friction has the same size at any speed and load, and starting takes no more than moving. Gears and cams have none.</limit>
+        <limit>Starting takes no more force than moving, so nothing sticks harder at rest. Gears, racks, and cams have no friction of their own.</limit>
         <limit>The limits of an angle are hard stops without bounce. At a joint of more than two links, they are for the first two only.</limit>
         <limit>The curve of a motor is the same on the way there and on the way back, and a mechanism with several motors has no curve in its 3D motion study. A largest torque only warns: the motor in the simulation is as strong as it has to be.</limit>
         <limit>Lengths can be typed on the drawing, but angles are only shown.</limit>

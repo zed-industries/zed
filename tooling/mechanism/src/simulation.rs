@@ -7,7 +7,7 @@ use rapier2d_f64::prelude::*;
 use crate::{
     design::{Design, Ground, Position, Quantity, distance},
     hinge::Hinge,
-    mesh::{self, Mesh, Track},
+    mesh::{self, Bar, Mesh, Track},
     motion::Sweep,
     solver::{Drive, base_of, size_of},
 };
@@ -91,6 +91,8 @@ enum ContactKind {
         is_internal: bool,
     },
     Cam(Track),
+    /// A wheel first, and then its bar.
+    Rack(Bar),
 }
 
 /// One connection of a joint, between the ground or a link and another link.
@@ -98,13 +100,50 @@ struct Pin {
     joint: usize,
     handle: ImpulseJointHandle,
     is_slot: bool,
+    turning: Friction,
+    sliding: Friction,
+}
+
+/// What holds a moving part back, in the units of the engine.
+#[derive(Clone, Copy, Default)]
+struct Friction {
+    steady: f64,
+    /// For each part of the force that goes through the joint.
+    for_load: f64,
+    /// For each part of the speed.
+    for_speed: f64,
+}
+
+impl Friction {
+    /// Around the pin of a joint.
+    fn turning(joint: &crate::design::Joint) -> Self {
+        Self {
+            steady: joint.friction * 1000.,
+            for_load: joint.coefficient * joint.pin_diameter() / 2.,
+            for_speed: joint.drag * 1000.,
+        }
+    }
+
+    /// Along the slider of a joint.
+    fn sliding(joint: &crate::design::Joint) -> Self {
+        Self {
+            steady: joint.slider_friction * 1000.,
+            for_load: joint.coefficient,
+            for_speed: joint.slider_drag,
+        }
+    }
+
+    fn at(&self, load: f64, speed: f64) -> f64 {
+        self.steady + self.for_load * load + self.for_speed * speed.abs()
+    }
 }
 
 struct MotorDrive {
     joint: usize,
     link: usize,
-    /// In the units of the engine.
-    friction: f64,
+    friction: Friction,
+    /// How fast it turned in the last step.
+    turning: f64,
     speed: f64,
     angle: f64,
     sweep: Option<Sweep>,
@@ -238,8 +277,9 @@ impl Simulation {
         world.integration_parameters.num_solver_iterations = 1;
         // Friction and the pins of a joint change each other, so that a joint at
         // rest would creep if they were only solved once.
-        let has_friction =
-            |joint: &crate::design::Joint| joint.friction > 0. || joint.slider_friction > 0.;
+        let has_friction = |joint: &crate::design::Joint| {
+            joint.turns_with_friction() || joint.slides_with_friction()
+        };
         if design.joints.iter().any(has_friction) {
             world.integration_parameters.num_internal_pgs_iterations = FRICTION_ROUNDS;
         }
@@ -277,7 +317,8 @@ impl Simulation {
                     drives.push(MotorDrive {
                         joint,
                         link: index,
-                        friction: design.joints[joint].friction * 1000.,
+                        friction: Friction::turning(&design.joints[joint]),
+                        turning: 0.,
                         speed,
                         angle: sweep.as_ref().map_or(turned, |sweep| sweep.state().0),
                         sweep,
@@ -336,7 +377,7 @@ impl Simulation {
                     .local_anchor1(one)
                     .local_anchor2(other)
                     .contacts_enabled(false);
-                let pin = if joint.friction > 0. {
+                let pin = if joint.turns_with_friction() {
                     pin.motor_model(MotorModel::ForceBased)
                         .motor_velocity(0., RIGID)
                         .motor_max_force(joint.friction * 1000.)
@@ -356,6 +397,8 @@ impl Simulation {
                     joint: index,
                     handle,
                     is_slot,
+                    turning: Friction::turning(joint),
+                    sliding: Friction::sliding(joint),
                 });
             };
             match joint.ground {
@@ -373,11 +416,15 @@ impl Simulation {
                         .local_anchor2(at - places[first])
                         .contacts_enabled(false);
                     let mut slot: GenericJoint = slot.into();
-                    for (axis, friction) in [
-                        (JointAxis::LinX, joint.slider_friction),
-                        (JointAxis::AngX, joint.friction),
+                    for (axis, has_friction, friction) in [
+                        (
+                            JointAxis::LinX,
+                            joint.slides_with_friction(),
+                            joint.slider_friction,
+                        ),
+                        (JointAxis::AngX, joint.turns_with_friction(), joint.friction),
                     ] {
-                        if friction > 0. {
+                        if has_friction {
                             slot.set_motor_model(axis, MotorModel::ForceBased)
                                 .set_motor_velocity(axis, 0., RIGID)
                                 .set_motor_max_force(axis, friction * 1000.);
@@ -425,7 +472,12 @@ impl Simulation {
             let links = [Some(roller), Some(track.link)];
             Some((ContactKind::Cam(track), links))
         });
-        let contacts: Vec<_> = teeth.chain(cams).collect();
+        let racks = design.racks.iter().filter_map(|rack| {
+            let bar = Bar::of(design, rack)?;
+            let links = bar.links.map(Some);
+            Some((ContactKind::Rack(bar), links))
+        });
+        let contacts: Vec<_> = teeth.chain(cams).chain(racks).collect();
         let shares = |link: &Option<usize>| {
             let is_on = |(_, links): &&(ContactKind, [Option<usize>; 2])| links.contains(link);
             link.map_or(1, |_| contacts.iter().filter(is_on).count())
@@ -525,6 +577,9 @@ impl Simulation {
         for joint in 0..self.joints.len() {
             self.last_speeds[joint] = self.joint_speed(joint);
         }
+        for index in 0..self.drives.len() {
+            self.drives[index].turning = self.body(self.drives[index].link).angvel();
+        }
         for drive in &mut self.drives {
             match &mut drive.sweep {
                 Some(sweep) => {
@@ -536,6 +591,7 @@ impl Simulation {
             let handle = self.links[drive.link].handle;
             self.world.bodies[handle].set_next_kinematic_rotation(Rotation::new(drive.angle));
         }
+        self.rub();
         for body in &self.links {
             let body = &mut self.world.bodies[body.handle];
             body.reset_forces(true);
@@ -593,6 +649,32 @@ impl Simulation {
         }
     }
 
+    /// Fits the friction to the forces and the speeds of the last step. As much
+    /// as holds a joint at rest also slows it down while it moves.
+    fn rub(&mut self) {
+        for index in 0..self.pins.len() {
+            let pin = &self.pins[index];
+            let changes = |friction: &Friction| friction.for_load > 0. || friction.for_speed > 0.;
+            if !changes(&pin.turning) && !(pin.is_slot && changes(&pin.sliding)) {
+                continue;
+            }
+            let Some(joint) = self.world.impulse_joints.get(pin.handle) else {
+                continue;
+            };
+            let [one, other] = [joint.body1(), joint.body2()].map(|body| &self.world.bodies[body]);
+            let load = self.pin_force(pin).length();
+            let turning = pin.turning.at(load, other.angvel() - one.angvel());
+            let sliding = pin.sliding.at(load, self.joint_speed(pin.joint).length());
+            let (handle, is_slot) = (pin.handle, pin.is_slot);
+            if let Some(joint) = self.world.impulse_joints.get_mut(handle, true) {
+                joint.data.set_motor_max_force(JointAxis::AngX, turning);
+                if is_slot {
+                    joint.data.set_motor_max_force(JointAxis::LinX, sliding);
+                }
+            }
+        }
+    }
+
     /// Pushes the two sides of a contact, so that they stay together.
     fn push_apart(&mut self, index: usize) {
         let contact = &self.contacts[index];
@@ -630,6 +712,24 @@ impl Simulation {
                 let [wanted, ..] = track.distance(place);
                 let gap = (from.length() - wanted) / steep;
                 (roller, vector(normal), gap, Vector::ZERO)
+            }
+            ContactKind::Rack(bar) => {
+                let mut joints = [[0.; 2]; 3];
+                for (place, joint) in [bar.center, bar.ends[0], bar.ends[1]].iter().enumerate() {
+                    let at = self.joint(*joint);
+                    joints[place] = [at.x, at.y];
+                }
+                let turn = bar.links.map(|link| self.angle_of(&self.links[link]));
+                let on_bar = Bar::seen_from(joints);
+                let way = vector(on_bar.way);
+                let gap = bar.to_nearest(bar.apart(turn[0] - turn[1], on_bar.along));
+                let away = Vector::new(-way.y, way.x) * on_bar.height;
+                (
+                    vector(joints[0]) - away,
+                    way,
+                    gap,
+                    away.normalize_or_zero() * SEPARATION,
+                )
             }
         };
         let speed = |link: Option<usize>| {
@@ -741,14 +841,13 @@ impl Simulation {
         let center = self.joint(drive.joint);
         let handle = self.links[drive.link].handle;
         let mut torque = 0.;
-        // What the pins take, and what the motor loses in its own joint.
-        let turning = self.body(drive.link).angvel();
-        let mut held = if turning == 0. {
-            0.
-        } else {
-            drive.friction * turning.signum()
+        // What the pins take.
+        let mut held = 0.;
+        let mut loads = Vector::ZERO;
+        let mut add = |force: Vector, at: Vector| {
+            torque -= cross(at - center, force);
+            loads += force;
         };
-        let mut add = |force: Vector, at: Vector| torque -= cross(at - center, force);
         for pin in &self.pins {
             let Some(joint) = self.world.impulse_joints.get(pin.handle) else {
                 continue;
@@ -785,6 +884,16 @@ impl Simulation {
         let body = self.body(drive.link);
         let weight = self.world.gravity * self.links[drive.link].mass;
         add(weight, body.center_of_mass());
+        let turning = body.angvel();
+        if turning != 0. {
+            // What the motor loses in its own joint, which also carries what
+            // moves the mass of the link around.
+            let out = body.center_of_mass() - center;
+            let speeding = (turning - drive.turning) * RATE;
+            let change = Vector::new(-out.y, out.x) * speeding - out * (turning * turning);
+            let load = (change * self.links[drive.link].mass - loads).length();
+            held += drive.friction.at(load, turning) * turning.signum();
+        }
         torque + held
     }
 
@@ -833,10 +942,12 @@ impl Simulation {
             },
             Item::Gears(index) => self.contact_force(index, quantity),
             Item::Cam(index) => {
-                let is_teeth =
-                    |contact: &&Contact| matches!(contact.kind, ContactKind::Teeth { .. });
-                let gears = self.contacts.iter().filter(is_teeth).count();
-                self.contact_force(gears + index, quantity)
+                let is_cam = |contact: &Contact| matches!(contact.kind, ContactKind::Cam(_));
+                self.contact_force(self.contacts.iter().position(is_cam)? + index, quantity)
+            }
+            Item::Rack(index) => {
+                let is_rack = |contact: &Contact| matches!(contact.kind, ContactKind::Rack(_));
+                self.contact_force(self.contacts.iter().position(is_rack)? + index, quantity)
             }
         }
     }
@@ -850,6 +961,7 @@ pub enum Item {
     Spring(usize),
     Gears(usize),
     Cam(usize),
+    Rack(usize),
 }
 
 impl Item {
@@ -858,6 +970,7 @@ impl Item {
         let spring = || design.springs.iter().position(|spring| spring.id == id);
         let gears = || design.gears.iter().position(|gears| gears.id == id);
         let cam = || design.cams.iter().position(|cam| cam.id == id);
+        let rack = || design.racks.iter().position(|rack| rack.id == id);
         design
             .joint_index(id)
             .map(Self::Joint)
@@ -865,5 +978,6 @@ impl Item {
             .or_else(|| spring().map(Self::Spring))
             .or_else(|| gears().map(Self::Gears))
             .or_else(|| cam().map(Self::Cam))
+            .or_else(|| rack().map(Self::Rack))
     }
 }

@@ -1769,6 +1769,7 @@
       "m": "mechanism_workbench::Motor",
       "k": "mechanism_workbench::Spring",
       "e": "mechanism_workbench::DrawGears",
+      "r": "mechanism_workbench::DrawRack",
       "c": "mechanism_workbench::DrawCam",
       "t": "mechanism_workbench::DrawPath",
       "backspace": "mechanism_workbench::Delete",
