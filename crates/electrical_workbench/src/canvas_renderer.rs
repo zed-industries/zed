@@ -54,7 +54,9 @@ struct Camera {
 #[derive(Clone)]
 pub struct Frame {
     pub drawing: Arc<Drawing>,
-    /// Drawn over the drawing.
+    /// Lines over the drawing that show what is not connected.
+    pub connections: Option<Arc<Drawing>>,
+    /// Drawn over everything else.
     pub highlight: Option<Arc<Drawing>>,
     /// How far the highlight is dragged, in millimetres.
     pub highlight_offset: [f32; 2],
@@ -64,13 +66,15 @@ pub struct Frame {
 
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
-        let is_same_highlight = match (&self.highlight, &other.highlight) {
+        let is_same = |one: &Option<Arc<Drawing>>, other: &Option<Arc<Drawing>>| match (one, other)
+        {
             (Some(one), Some(other)) => Arc::ptr_eq(one, other),
             (None, None) => true,
             _ => false,
         };
         Arc::ptr_eq(&self.drawing, &other.drawing)
-            && is_same_highlight
+            && is_same(&self.connections, &other.connections)
+            && is_same(&self.highlight, &other.highlight)
             && self.highlight_offset == other.highlight_offset
             && self.hidden_layers == other.hidden_layers
             && self.viewport == other.viewport
@@ -120,6 +124,7 @@ impl CanvasRenderer for DrawingRenderer {
         let highlight = frame.highlight.as_ref();
         let highlight = highlight.map(|highlight| (highlight, frame.highlight_offset));
         let mut drawings = vec![(&frame.drawing, [0.; 2])];
+        drawings.extend(frame.connections.as_ref().map(|lines| (lines, [0.; 2])));
         drawings.extend(highlight);
         let is_visible = |layer: &Layer| {
             let name = layer.name.as_ref();

@@ -5,7 +5,7 @@ use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{BackgroundExecutor, SharedString};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use util::command::new_command;
+use util::command::{Command, new_command};
 
 use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, OpenedProject,
@@ -101,6 +101,60 @@ struct SummarySheet {
     page: String,
     path: String,
 }
+
+/// A manufacturer whose limits a board is checked against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoardHouse {
+    Jlcpcb,
+    PcbWay,
+    OshPark,
+}
+
+impl BoardHouse {
+    pub const ALL: [Self; 3] = [Self::Jlcpcb, Self::PcbWay, Self::OshPark];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jlcpcb => "JLCPCB",
+            Self::PcbWay => "PCBWay",
+            Self::OshPark => "OSH Park",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Jlcpcb => "jlcpcb",
+            Self::PcbWay => "pcbway",
+            Self::OshPark => "oshpark",
+        }
+    }
+}
+
+/// What the checks of a board house found while its files were written.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FabricationReport {
+    pub checks: Vec<FabricationCheck>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct FabricationCheck {
+    pub title: SharedString,
+    pub detail: SharedString,
+    pub level: CheckLevel,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckLevel {
+    Pass,
+    Info,
+    Warn,
+    #[serde(alias = "FAIL")]
+    Fail,
+}
+
+/// The exit code of a run that wrote all files and found faults.
+const FOUND_FAULTS: i32 = 5;
 
 /// The reply to `erc_markers` and `drc_markers`.
 #[derive(Deserialize)]
@@ -252,15 +306,49 @@ impl Kelvin {
         Ok(serde_json::from_value::<NewProject>(created)?.project)
     }
 
+    /// Writes what a board house needs to make a saved board: Gerber and drill
+    /// files, also as one archive, the parts list, and the placements.
+    pub async fn fabricate(
+        &self,
+        board: &Path,
+        house: BoardHouse,
+        folder: &Path,
+    ) -> Result<FabricationReport> {
+        let mut command = self.command()?;
+        command.args(["pcb", "fab"]).arg(board);
+        command
+            .args(["--preset", house.id(), "--output"])
+            .arg(folder);
+        let output = command.output().await?;
+        let is_written = output.status.success() || output.status.code() == Some(FOUND_FAULTS);
+        ensure!(
+            is_written,
+            "The files for {} were not written. {}",
+            house.name(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let name = board.file_stem().unwrap_or_default().to_string_lossy();
+        let report = folder.join(format!("{name}-{}-report.json", house.id()));
+        let report = std::fs::read(&report)
+            .with_context(|| format!("could not read {}", report.display()))?;
+        Ok(serde_json::from_slice(&report)?)
+    }
+
     fn start(&self, arguments: &[&str], executor: &BackgroundExecutor) -> Result<Connection> {
+        let mut command = self.command()?;
+        command.args(["mcp", "--full-tools", "--host"]);
+        command.args(arguments);
+        Connection::spawn(command, executor)
+    }
+
+    /// Kelvin with the libraries of KiCad.
+    fn command(&self) -> Result<Command> {
         ensure!(
             self.executable.is_file(),
             "Kelvin is not installed at {}. Build it with tooling/kelvin/build.",
             self.executable.display()
         );
         let mut command = new_command(&self.executable);
-        command.args(["mcp", "--full-tools", "--host"]);
-        command.args(arguments);
         if let Some(settings) = &self.settings
             && settings.refresh()?
         {
@@ -274,7 +362,7 @@ impl Kelvin {
                 command.env(PACKAGES_VARIABLE, packages);
             }
         }
-        Connection::spawn(command, executor)
+        Ok(command)
     }
 
     async fn commands(connection: &Connection) -> Result<Vec<CommandDefinition>> {

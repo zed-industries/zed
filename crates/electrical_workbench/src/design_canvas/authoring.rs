@@ -4,6 +4,7 @@ use workspace::Workspace;
 
 use super::{
     editing::{Edit, nanometres, snapped},
+    routing::Route,
     *,
 };
 
@@ -21,7 +22,8 @@ actions!(
         PlacePart,
         /// Places a power symbol, such as ground or a supply voltage.
         PlacePower,
-        /// Draws wires, from click to click.
+        /// Draws wires on a schematic, or routes tracks on a board, from click
+        /// to click.
         DrawWire,
         /// Places a label that names a net.
         PlaceLabel,
@@ -42,9 +44,10 @@ actions!(
 
 /// What the next click does, instead of selecting.
 pub(super) struct ActiveTool {
-    kind: ToolKind,
-    /// The point of the grid under the mouse.
-    pointer: Option<[f32; 2]>,
+    pub(super) kind: ToolKind,
+    /// The point under the mouse, on the grid. The router finds the pads near
+    /// the mouse by itself, and gets the exact point.
+    pub(super) pointer: Option<[f32; 2]>,
     /// Where the pointer was for the preview that the canvas shows.
     previewed_at: Option<[f32; 2]>,
     _preview: Task<()>,
@@ -57,6 +60,12 @@ pub(super) enum ToolKind {
     Wire(Vec<[f32; 2]>),
     /// The first corner.
     Outline(Option<[f32; 2]>),
+    Route(Route),
+    /// The corners of a copper area that is not finished.
+    Area {
+        net: SharedString,
+        corners: Vec<[f32; 2]>,
+    },
 }
 
 /// An item that follows the mouse until a click places it.
@@ -188,6 +197,7 @@ impl ToolKind {
                     ("board_add_rectangle", arguments)
                 })
             }
+            ToolKind::Route(_) | ToolKind::Area { .. } => None,
         }
     }
 
@@ -195,7 +205,7 @@ impl ToolKind {
         match self {
             ToolKind::Place(placement) => matches!(placement.item, PlacedItem::Footprint(_)),
             ToolKind::Wire(_) => false,
-            ToolKind::Outline(_) => true,
+            ToolKind::Outline(_) | ToolKind::Route(_) | ToolKind::Area { .. } => true,
         }
     }
 
@@ -217,6 +227,17 @@ impl ToolKind {
             }
             ToolKind::Outline(None) => "Click one corner of the board. Escape stops.",
             ToolKind::Outline(Some(_)) => "Click the opposite corner of the board.",
+            ToolKind::Route(route) if route.is_started => {
+                "Click to add a corner, or a pad to finish. V adds a via, / flips the corner, \
+                 Backspace goes back, Escape stops."
+            }
+            ToolKind::Route(_) => {
+                "Click a pad or a track to start. V changes the layer, Escape stops."
+            }
+            ToolKind::Area { .. } => {
+                "Click the corners of the area. Click the first one again, or press Enter, to \
+                 finish."
+            }
         }
     }
 }
@@ -365,7 +386,7 @@ impl DesignCanvas {
         cx.notify();
     }
 
-    fn end_tool(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn end_tool(&mut self, cx: &mut Context<Self>) {
         self.tool = None;
         self.highlight = None;
         self.highlight_offset = [0.; 2];
@@ -374,6 +395,10 @@ impl DesignCanvas {
 
     fn pointer_on_grid(&self, cx: &App) -> Option<[f32; 2]> {
         let position = self.position_of(self.pointer?)?;
+        let kind = self.tool.as_ref().map(|tool| &tool.kind);
+        if matches!(kind, Some(ToolKind::Route(_))) {
+            return Some(position);
+        }
         Some(snapped(position, self.grid(cx)))
     }
 
@@ -393,6 +418,11 @@ impl DesignCanvas {
         let Some(tool) = &self.tool else {
             return;
         };
+        match tool.kind {
+            ToolKind::Route(_) => return self.move_route(cx),
+            ToolKind::Area { .. } => return self.preview_area(),
+            _ => {}
+        }
         let (Some(session), Some(pointer)) = (session, tool.pointer) else {
             return;
         };
@@ -473,6 +503,8 @@ impl DesignCanvas {
         {
             placement.turn(edit);
             self.refresh_preview(cx);
+        } else if edit == Edit::Delete {
+            self.take_back_corner(cx);
         }
     }
 
@@ -506,6 +538,8 @@ impl DesignCanvas {
                     self.finish_wire(cx);
                 }
             }
+            ToolKind::Route(_) => self.click_route(pointer, cx),
+            ToolKind::Area { .. } => self.click_area(pointer, cx),
             ToolKind::Outline(start @ None) => *start = Some(pointer),
             ToolKind::Outline(Some(_)) => {
                 if let Some((command, arguments)) = tool.kind.command(pointer) {
@@ -515,6 +549,44 @@ impl DesignCanvas {
             }
         }
         cx.notify();
+    }
+
+    /// Undoes the last click of a route or of a copper area.
+    fn take_back_corner(&mut self, cx: &mut Context<Self>) {
+        match self.tool.as_mut().map(|tool| &mut tool.kind) {
+            Some(ToolKind::Route(route)) if route.is_started => {
+                self.step_route("route_undo_segment", json!({}), cx)
+            }
+            Some(ToolKind::Area { corners, .. }) => {
+                corners.pop();
+                self.preview_area();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_line(&mut self, cx: &mut Context<Self>) {
+        match self.tool.as_ref().map(|tool| &tool.kind) {
+            Some(ToolKind::Route(route)) if route.is_started => {
+                self.step_route("route_finish", json!({}), cx)
+            }
+            Some(ToolKind::Area { .. }) => self.finish_area(cx),
+            _ => self.finish_wire(cx),
+        }
+    }
+
+    /// Ends the tool with whatever it has begun.
+    pub(super) fn close_tool(&mut self, cx: &mut Context<Self>) {
+        if let Some(ActiveTool {
+            kind: ToolKind::Route(route),
+            ..
+        }) = &self.tool
+            && route.is_started
+        {
+            self.step_route("route_cancel", json!({}), cx);
+        }
+        self.end_tool(cx);
     }
 
     fn finish_wire(&mut self, cx: &mut Context<Self>) {
@@ -549,11 +621,22 @@ impl DesignCanvas {
                 self.highlight = None;
                 cx.notify();
             }
+            ToolKind::Route(route) if route.is_started => {
+                self.step_route("route_cancel", json!({}), cx)
+            }
+            ToolKind::Area { corners, .. } if !corners.is_empty() => {
+                corners.clear();
+                self.preview_area();
+                cx.notify();
+            }
             _ => self.end_tool(cx),
         }
     }
 
     pub(super) fn hint(&self, cx: &App) -> Option<&'static str> {
+        if self.routing.is_autorouting() {
+            return Some("Autorouting. A large board can take two minutes.");
+        }
         if let Some(tool) = &self.tool {
             return Some(tool.kind.hint());
         }
@@ -567,7 +650,7 @@ impl DesignCanvas {
         })
     }
 
-    fn open_search(
+    pub(super) fn open_search(
         &mut self,
         placeholder: &'static str,
         search: impl Fn(
@@ -771,12 +854,12 @@ impl DesignCanvas {
 
     /// Whether the board can be built from its file. A person is told to save it
     /// first.
-    fn is_board_saved(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn is_board_saved(&mut self, cx: &mut Context<Self>) -> bool {
         let is_dirty = self.design.read(cx).is_dirty(cx);
         if is_dirty {
             self.design.update(cx, |design, cx| {
                 design.show_notice(
-                    "Save the board first. The 3D model is built from the saved file.",
+                    "Save the board first. Files are made from the saved board.",
                     cx,
                 )
             });
@@ -915,7 +998,12 @@ impl DesignCanvas {
             .on_action(window.listener_for(canvas, Self::open_in_3d))
             .on_action(window.listener_for(canvas, Self::export_step))
             .on_action(window.listener_for(canvas, |this, _: &DrawWire, _, cx| {
-                this.start_tool(ToolKind::Wire(Vec::new()), cx)
+                let kind = if this.is_board(cx) {
+                    ToolKind::Route(Route::default())
+                } else {
+                    ToolKind::Wire(Vec::new())
+                };
+                this.start_tool(kind, cx)
             }))
             .on_action(
                 window.listener_for(canvas, |this, _: &PlaceNoConnect, _, cx| {
@@ -928,7 +1016,7 @@ impl DesignCanvas {
             }))
             .on_action(
                 window.listener_for(canvas, |this, _: &menu::Confirm, _, cx| {
-                    this.finish_wire(cx)
+                    this.finish_line(cx)
                 }),
             )
     }

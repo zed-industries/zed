@@ -51,6 +51,7 @@ objc2-metal = { workspace = true, features = [
 collections.workspace = true
 db = { workspace = true, features = ["test-support"] }
 editor.workspace = true
+engineering_workbench = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 mechanical_workbench.workspace = true

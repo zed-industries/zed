@@ -964,7 +964,7 @@ impl WorkbenchCanvas for PartCanvas {
                 this.refresh_sheets(cx);
             }
             DesignEvent::FilesChanged if this.has_links() => this.load_links(cx),
-            DesignEvent::FilesChanged | DesignEvent::Updated => {}
+            DesignEvent::FilesChanged | DesignEvent::Updated | DesignEvent::CheckNeeded => {}
         });
         Self {
             design,

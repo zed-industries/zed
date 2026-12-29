@@ -271,10 +271,10 @@ index 0000000..fed0f88
 +}
 diff --git a/crates/cli/src/host_scene.rs b/crates/cli/src/host_scene.rs
 new file mode 100644
-index 0000000..cb4baf0
+index 0000000..b96bbbf
 --- /dev/null
 +++ b/crates/cli/src/host_scene.rs
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,356 @@
 +//! The shapes of a board or a schematic sheet, for a host that draws them itself.
 +
 +use std::collections::HashSet;
@@ -285,6 +285,7 @@ index 0000000..cb4baf0
 +use kelvin_engine::kiid::Kiid;
 +use kelvin_engine::pcb::board::Board;
 +use kelvin_engine::pcb::layer::PcbLayerId;
++use kelvin_engine::router::pns_kicad_iface::{PreviewItem, PreviewShape};
 +use kelvin_render::pcb::layers::{is_pcb_layer, required_layer};
 +use kelvin_render::pcb::{BoardScene, ItemId, Palette, ViewOptions, board_items};
 +use kelvin_render::{Corners, Shape};
@@ -299,14 +300,15 @@ index 0000000..cb4baf0
 +const PIXELS_PER_NM: f64 = 1e-5;
 +const CORNER_STEPS: usize = 8;
 +
-+pub const DESCRIPTION: &str = "Returns the shapes that draw the board or one schematic sheet, in KiCad's default colours. `layers` go from the bottom to the top. Each item has its id, the id of the footprint that holds it, and its shapes: [layer, pixels per mm above which it shows, kind, numbers...], in file units (`units_per_mm`). Kinds: line [ax, ay, bx, by, width], arc [cx, cy, radius, sx, sy, ex, ey, width] with the angle growing from s to e, disc [cx, cy, radius], ring [cx, cy, radius, width], rect [cx, cy, w, h, radius, radians], polygon [[x, y, ...], ...] with the outline first and then its holes, cross [x, y], image [x1, y1, x2, y2]. A width of 0 is one pixel.";
++pub const DESCRIPTION: &str = "Returns the shapes that draw the board or one schematic sheet, in KiCad's default colours. `layers` go from the bottom to the top. Each item has its id, the id of the footprint that holds it, and its shapes: [layer, pixels per mm above which it shows, kind, numbers...], in file units (`units_per_mm`). Kinds: line [ax, ay, bx, by, width], arc [cx, cy, radius, sx, sy, ex, ey, width] with the angle growing from s to e, disc [cx, cy, radius], ring [cx, cy, radius, width], rect [cx, cy, w, h, radius, radians], polygon [[x, y, ...], ...] with the outline first and then its holes, cross [x, y], image [x1, y1, x2, y2]. A width of 0 is one pixel. The view `route` returns the track that is being routed or dragged, after its end moved to `to`. Its layers have the class `Route`, `Collision` for what breaks a rule, or `Replaced` for the tracks as they were before the route moved them, and no colour of their own.";
 +
 +pub fn schema() -> Value {
 +    json!({
 +        "type": "object",
 +        "properties": {
-+            "view": { "type": "string", "enum": ["schematic", "board"] },
++            "view": { "type": "string", "enum": ["schematic", "board", "route"] },
 +            "sheet": { "type": "string", "description": "The page number of the sheet. Default: the first sheet." },
++            "to": { "type": "array", "items": { "type": "integer" }, "minItems": 2, "maxItems": 2, "description": "Only with the view route: where the mouse is, in nanometres." },
 +            "ids": { "type": "array", "items": { "type": "string" }, "description": "Only these items, and the parts of these footprints. Default: every item." },
 +        },
 +        "required": ["view"],
@@ -315,6 +317,9 @@ index 0000000..cb4baf0
 +}
 +
 +pub fn scene(session: &mut Session, _: &str, args: Value) -> Result<ToolOutput, String> {
++    if args["view"] == "route" {
++        return output(route(engine(session)?, &args["to"])?);
++    }
 +    let engine = &*engine(session)?;
 +    let ids = args["ids"]
 +        .as_array()
@@ -407,6 +412,54 @@ index 0000000..cb4baf0
 +        .collect();
 +    let background = [drawn.background.r, drawn.background.g, drawn.background.b, 1.0];
 +    Ok(json!({ "units_per_mm": PCB_IU_PER_MM, "background": background, "layers": layers, "items": entries }))
++}
++
++/// Moves the end of the route in progress, and returns what the router would draw.
++fn route(engine: &mut Engine, to: &Value) -> Result<Value, String> {
++    let is_routing = match to {
++        Value::Null => engine.route_unfinished(),
++        to => engine.route_step("route.move", &json!({ "at": to })).map_err(|error| error.to_string())?.routing,
++    };
++    let preview = if is_routing { engine.route_preview().unwrap_or_default() } else { Default::default() };
++    let mut layers: Vec<(String, &str)> = Vec::new();
++    let mut place = |name: String, class| {
++        layers.iter().position(|layer| *layer == (name.clone(), class)).unwrap_or_else(|| {
++            layers.push((name, class));
++            layers.len() - 1
++        })
++    };
++    let mut items = Vec::new();
++    if !preview.hidden.is_empty() {
++        let replaced = board(engine, Some(&preview.hidden.iter().copied().collect()))?;
++        for item in replaced["items"].as_array().into_iter().flatten() {
++            let shapes = item["shapes"].as_array().into_iter().flatten().filter_map(|shape| {
++                let from = &replaced["layers"][shape[0].as_u64()? as usize];
++                // Names on tracks have layers of their own, and would only blur the picture.
++                let name = from["board_layer"].as_str().filter(|_| shape[1].as_f64() == Some(0.0))?;
++                let mut shape = shape.clone();
++                shape[0] = json!(place(name.to_owned(), "Replaced"));
++                Some(shape)
++            });
++            items.push(json!({ "id": item["id"], "shapes": shapes.collect::<Vec<_>>() }));
++        }
++    }
++    for item in &preview.items {
++        let layer = place(item.layer.name().to_owned(), if item.collision { "Collision" } else { "Route" });
++        items.push(json!({ "id": null, "shapes": shapes_of_route(layer, item) }));
++    }
++    let layers: Vec<Value> = layers.iter().map(|(name, class)| json!({ "board_layer": name, "class": class, "color": [1.0, 1.0, 1.0, 1.0] })).collect();
++    Ok(json!({ "units_per_mm": PCB_IU_PER_MM, "background": [0.0, 0.0, 0.0, 1.0], "layers": layers, "items": items, "revision": engine.revision() }))
++}
++
++fn shapes_of_route(layer: usize, item: &PreviewItem) -> Vec<Value> {
++    match &item.shape {
++        PreviewShape::Chain { points, width } => vec![json!([layer, 0.0, "polyline", flat(points), width])],
++        PreviewShape::Via { center, diameter, drill } => {
++            let width = (diameter - drill) / 2;
++            vec![json!([layer, 0.0, "ring", center.x, center.y, (diameter - width) / 2, width])]
++        }
++        PreviewShape::Solid { outlines } => outlines.iter().map(|outline| json!([layer, 0.0, "polygon", [flat(outline)]])).collect(),
++    }
 +}
 +
 +fn owners(board: &Board, item: ItemId) -> [Option<Kiid>; 2] {
@@ -534,6 +587,29 @@ index 0000000..cb4baf0
 +        let shape = one["items"][0]["shapes"].as_array().unwrap().iter().find(|shape| shape[2] == "line" && shape[7] == 200_000).unwrap();
 +        assert_eq!(shape.as_array().unwrap()[3..7], [json!(0), json!(1_000_000), json!(1_000_000), json!(1_000_000)]);
 +        assert_eq!(one["layers"][shape[0].as_u64().unwrap() as usize]["board_layer"], "F.Cu");
++        drop(session);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
++    #[test]
++    fn the_route_view_follows_the_mouse_until_the_route_ends() {
++        let dir = crate::replay::scratch("host-route");
++        let engine = Engine::open(&crate::replay::empty_board(&dir)).unwrap();
++        let mut session = Session::new(Some(engine));
++        let mut look = |session: &mut Session, args: Value| -> Value { serde_json::from_str(&scene(session, "scene", args).unwrap().text).unwrap() };
++        let nothing = look(&mut session, json!({ "view": "route", "to": [1_000_000, 0] }));
++        assert!(nothing["items"].as_array().unwrap().is_empty());
++        let step = |session: &mut Session, name: &str, args: Value| session.engine.as_mut().unwrap().route_step(name, &args).unwrap();
++        step(&mut session, "route.start", json!({ "at": [0, 0], "layer": "B.Cu" }));
++        let drawn = look(&mut session, json!({ "view": "route", "to": [5_000_000, 0] }));
++        assert_eq!((&drawn["layers"][0]["board_layer"], &drawn["layers"][0]["class"]), (&json!("B.Cu"), &json!("Route")), "{drawn}");
++        let points = &drawn["items"][0]["shapes"][0][3];
++        assert_eq!(points.as_array().unwrap()[2], 5_000_000, "{drawn}");
++        assert_eq!(session.engine.as_ref().unwrap().revision(), 0);
++        step(&mut session, "route.finish", json!({}));
++        let done = look(&mut session, json!({ "view": "route" }));
++        assert!(done["items"].as_array().unwrap().is_empty(), "{done}");
++        assert_eq!(session.engine.as_ref().unwrap().design().board.as_ref().unwrap().1.tracks.len(), 1);
 +        drop(session);
 +        std::fs::remove_dir_all(dir).unwrap();
 +    }

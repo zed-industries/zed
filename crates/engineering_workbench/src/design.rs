@@ -63,6 +63,8 @@ pub enum DesignEvent {
     Updated,
     /// Other files of the project changed, which the design can link to.
     FilesChanged,
+    /// The engine made a change that a person has to see checked.
+    CheckNeeded,
 }
 
 impl EventEmitter<DesignEvent> for Design {}

@@ -31,10 +31,16 @@ use crate::{
 
 mod authoring;
 mod editing;
+mod manufacturing;
+mod net_rules;
+mod routing;
 
 pub(crate) use authoring::ChooseFootprint;
 use authoring::{ActiveTool, OpenSearch};
 use editing::Drag;
+use manufacturing::Manufacturing;
+use net_rules::NetRules;
+use routing::Routing;
 
 const ZOOM_STEP: f32 = 1.25;
 /// How far a scroll has to go to zoom by a factor of e.
@@ -95,6 +101,10 @@ pub struct DesignCanvas {
     inspector: Option<Result<Entity<Inspector>, SharedString>>,
     drag: Option<Drag>,
     tool: Option<ActiveTool>,
+    routing: Routing,
+    manufacturing: Manufacturing,
+    /// The widths and clearances of a board, which its panel edits.
+    net_rules: Option<Entity<NetRules>>,
     search: Option<OpenSearch>,
     /// Whether the next fitted view shows everything, not only the board.
     fits_content: bool,
@@ -129,8 +139,20 @@ struct ItemsAtPoint {
     ids: Vec<SharedString>,
 }
 
+/// The color that KiCad gives a copper layer.
+fn usual_copper_color(name: &str) -> Option<[f32; 4]> {
+    let [red, green, blue] = match name {
+        "F.Cu" => [200., 52., 52.],
+        "B.Cu" => [77., 127., 196.],
+        _ if name.ends_with(".Cu") => [127., 200., 127.],
+        _ => return None,
+    };
+    Some([red / 255., green / 255., blue / 255., 1.])
+}
+
 /// The color of each board layer. Its parts can differ in color: the largest has
-/// the usual one, but text only counts on a layer that holds nothing else.
+/// the usual one, but text only counts on a layer that holds nothing else, and
+/// not on copper, where it is white.
 fn layer_colors(layers: &[Layer]) -> Vec<(SharedString, [f32; 4])> {
     let mut chosen: BTreeMap<&SharedString, ((bool, usize), [f32; 4])> = BTreeMap::new();
     for layer in layers.iter().filter(|layer| !layer.is_names) {
@@ -145,7 +167,10 @@ fn layer_colors(layers: &[Layer]) -> Vec<(SharedString, [f32; 4])> {
     }
     chosen
         .into_iter()
-        .map(|(name, (_, color))| (name.clone(), color))
+        .map(|(name, ((is_drawn, _), color))| {
+            let usual = usual_copper_color(name).filter(|_| !is_drawn);
+            (name.clone(), usual.unwrap_or(color))
+        })
         .collect()
 }
 
@@ -552,6 +577,7 @@ impl DesignCanvas {
         {
             let frame = Frame {
                 drawing,
+                connections: self.shown_connections(),
                 highlight: self.highlight.clone(),
                 highlight_offset: self.highlight_offset,
                 hidden_layers: self.hidden_layers.clone(),
@@ -608,6 +634,10 @@ impl DesignCanvas {
             None => panel,
         };
         let layers = self.board_layers();
+        if self.selection.is_empty() {
+            panel = panel.children(self.net_rules.clone());
+        }
+        panel = panel.children(self.render_manufacturing(cx));
         panel.when(!layers.is_empty(), |panel| {
             panel
                 .child(div().pt_3().child(Label::new("Layers")))
@@ -697,6 +727,9 @@ impl WorkbenchCanvas for DesignCanvas {
             inspector: None,
             drag: None,
             tool: None,
+            routing: Routing::new(),
+            manufacturing: Manufacturing::default(),
+            net_rules: None,
             search: None,
             fits_content: false,
             problem_place: None,
@@ -731,11 +764,15 @@ impl WorkbenchCanvas for DesignCanvas {
 
     fn show_scene(&mut self, scene: Arc<Drawing>, cx: &mut Context<Self>) {
         self.drawing = Some(scene);
+        self.load_connections(cx);
+        self.load_net_rules(cx);
+        self.outdate_manufacturing();
         cx.notify();
     }
 
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
         let view = Self::edit_actions(canvas, view, window);
+        let view = Self::routing_actions(canvas, view, window);
         Self::authoring_actions(canvas, view, window)
             .on_action(window.listener_for(canvas, Self::zoom_in))
             .on_action(window.listener_for(canvas, Self::zoom_out))
@@ -745,6 +782,11 @@ impl WorkbenchCanvas for DesignCanvas {
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
         let mut tools = self.authoring_tools(cx);
+        if self.is_board(cx) {
+            tools.extend(self.routing_tools(cx));
+            tools.push(self.manufacturing_menu(cx));
+            tools.push(Tool::Separator);
+        }
         tools.extend(self.edit_tools(cx));
         tools
     }
@@ -772,7 +814,8 @@ impl WorkbenchCanvas for DesignCanvas {
     }
 
     fn is_typing(&self, cx: &App) -> bool {
-        if self.search.is_some() {
+        let is_editing_rules = |rules: &Entity<NetRules>| rules.read(cx).is_editing();
+        if self.search.is_some() || self.net_rules.as_ref().is_some_and(is_editing_rules) {
             return true;
         }
         match &self.inspector {
@@ -857,7 +900,7 @@ mod tests {
     use std::time::Duration;
 
     use collections::HashSet;
-    use engineering_engine::EngineStatus;
+    use engineering_engine::{EngineStatus, kelvin::BoardHouse};
     use engineering_workbench::WorkbenchView;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
@@ -867,9 +910,14 @@ mod tests {
     use workspace::{Item as _, MultiWorkspace, item::SaveOptions};
 
     use super::{
+        authoring::DrawWire,
+        routing::{Autoroute, PlaceVia},
+    };
+    use super::{
         authoring::{PlaceLabel, PlacePart, PlacedItem, Placement, ToolKind, UpdateFromSchematic},
         *,
     };
+    use crate::drawing::LayerRole;
 
     type DesignView = WorkbenchView<DesignCanvas>;
 
@@ -933,6 +981,7 @@ mod tests {
             name: Some(name.to_string().into()),
             is_names: false,
             is_text,
+            role: LayerRole::Usual,
             color: [color, 0., 0., 1.],
             shapes: 0..count,
             corners: 0..0,
@@ -950,6 +999,8 @@ mod tests {
                 ("F.Cu".into(), [0.8, 0., 0., 1.]),
             ]
         );
+        let [(_, unrouted)] = layer_colors(&layers[1..2]).try_into().unwrap();
+        assert_eq!(Some(unrouted), usual_copper_color("F.Cu"));
     }
 
     #[test]
@@ -1581,5 +1632,139 @@ mod tests {
         let saved = std::fs::read_to_string(root.join("a.kicad_pcb")).unwrap();
         assert_eq!(saved.matches("(footprint \"zee_test:R_Small\"").count(), 2);
         assert!(saved.matches("\"/SENSE\"").count() >= 2, "{saved}");
+    }
+
+    const ROUTED_BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "zee")
+  (general (thickness 1.6)) (paper "A4")
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (38 "B.Mask" user) (39 "F.Mask" user)
+    (36 "B.SilkS" user) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "/OUT") (net 2 "GND")
+  (gr_rect (start 0 0) (end 40 30) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts")
+    (uuid "00000000-0000-4000-8000-000000000009"))
+  (footprint "zee:A" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000001") (at 8 15)
+    (property "Reference" "J1" (at 0 -8) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+    (pad "1" thru_hole circle (at 0 -5) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (net 1 "/OUT")
+      (uuid "00000000-0000-4000-8000-000000000002"))
+    (pad "2" thru_hole circle (at 0 5) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (net 2 "GND")
+      (uuid "00000000-0000-4000-8000-000000000003")))
+  (footprint "zee:A" (layer "F.Cu") (uuid "00000000-0000-4000-8000-000000000004") (at 32 15)
+    (property "Reference" "J2" (at 0 -8) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+    (pad "1" thru_hole circle (at 0 -5) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (net 1 "/OUT")
+      (uuid "00000000-0000-4000-8000-000000000005"))
+    (pad "2" thru_hole circle (at 0 5) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask") (net 2 "GND")
+      (uuid "00000000-0000-4000-8000-000000000006")))
+)
+"#;
+
+    #[gpui::test]
+    async fn test_routes_a_board_and_makes_its_fabrication_files(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let (folder, project, view, cx) =
+            open_untrusted(&[("a.kicad_pcb", ROUTED_BOARD)], cx).await;
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        trust(&project, &canvas, cx);
+        let has_open = |count| {
+            move |canvas: &DesignCanvas, _: &App| canvas.routing.open_connections() == Some(count)
+        };
+        let is_routing = |canvas: &DesignCanvas| {
+            let tool = canvas.tool.as_ref().map(|tool| &tool.kind);
+            matches!(tool, Some(ToolKind::Route(route)) if route.is_started)
+        };
+        let shows_track_on = |layer: &'static str| {
+            move |canvas: &DesignCanvas, _: &App| {
+                let drawing = canvas.highlight.as_ref();
+                drawing.is_some_and(|drawing| {
+                    let mut layers = drawing.layers.iter();
+                    layers.any(|it| it.name.as_deref() == Some(layer) && !it.shapes.is_empty())
+                })
+            }
+        };
+        wait_until(&canvas, cx, has_open(2));
+
+        // By hand: on the front to the middle, through a via, and on the back.
+        cx.dispatch_action(DrawWire);
+        click(&canvas, cx, [8., 10.]);
+        wait_until(&canvas, cx, |canvas, _| is_routing(canvas));
+        move_to(&canvas, cx, [20., 10.]);
+        wait_until(&canvas, cx, shows_track_on("F.Cu"));
+        cx.dispatch_action(PlaceVia);
+        click(&canvas, cx, [20., 10.]);
+        move_to(&canvas, cx, [26., 10.]);
+        // Quicker than the engine draws the track.
+        click(&canvas, cx, [32., 10.]);
+        wait_until(&canvas, cx, has_open(1));
+        wait_until(&canvas, cx, |canvas, _| !is_routing(canvas));
+        cx.dispatch_action(menu::Cancel);
+        canvas.read_with(cx, |canvas, _| assert!(canvas.tool.is_none()));
+
+        canvas.update(cx, |canvas, cx| {
+            let area = ToolKind::Area {
+                net: "GND".into(),
+                corners: Vec::new(),
+            };
+            canvas.start_tool(area, cx)
+        });
+        for corner in [[1., 1.], [39., 1.], [39., 29.], [1., 29.], [1., 1.]] {
+            click(&canvas, cx, corner);
+        }
+        wait_until(&canvas, cx, |canvas, _| canvas.tool.is_none());
+
+        // Kelvin also reports on the copper area, which it fills again.
+        cx.dispatch_action(Autoroute);
+        wait_until(&canvas, cx, |canvas, cx| {
+            has_open(0)(canvas, cx) && !canvas.routing.is_autorouting()
+        });
+        // What the autorouter did is checked without being asked.
+        view.read_with(cx, |view, _| assert!(view.has_check()));
+        canvas.read_with(cx, |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            assert!(
+                notice.is_some_and(|text| text.contains("route")),
+                "{notice:?}"
+            );
+        });
+
+        // The width of all nets without a class of their own.
+        let width = cx.debug_bounds("net-rule-0-0").unwrap().center();
+        cx.simulate_click(width, Modifiers::default());
+        cx.simulate_input("0.35");
+        cx.dispatch_action(menu::Confirm);
+
+        // The files are made from the saved board only.
+        canvas.update(cx, |canvas, cx| canvas.manufacture(BoardHouse::Jlcpcb, cx));
+        canvas.read_with(cx, |canvas, cx| {
+            assert!(canvas.design.read(cx).is_dirty(cx));
+            assert!(canvas.manufactured().is_none());
+        });
+        let save = view.update_in(cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project.clone(), window, cx)
+        });
+        save.await.unwrap();
+        let saved = std::fs::read_to_string(folder.path().join("a.kicad_pcb")).unwrap();
+        assert_eq!(saved.matches("(via").count(), 1, "{saved}");
+        for layer in ["F.Cu", "B.Cu"] {
+            let track = format!("(layer \"{layer}\")");
+            assert!(saved.matches(&track).count() > 0, "{saved}");
+        }
+        assert!(saved.contains("(filled_polygon"), "{saved}");
+        let rules = std::fs::read_to_string(folder.path().join("a.kicad_pro")).unwrap();
+        assert!(rules.contains("\"track_width\": 0.35"), "{rules}");
+
+        canvas.update(cx, |canvas, cx| canvas.manufacture(BoardHouse::Jlcpcb, cx));
+        wait_until(&canvas, cx, |canvas, _| canvas.manufactured().is_some());
+        canvas.read_with(cx, |canvas, _| {
+            let (passed, files) = canvas.manufactured().unwrap();
+            assert!(passed > 0);
+            assert!(files.join("a-jlcpcb-gerbers.zip").is_file(), "{files:?}");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("manufacturing").is_some());
+
+        let design = canvas.read_with(cx, |canvas, _| canvas.design.clone());
+        design.update(cx, |design, cx| design.undo(cx));
+        wait_until(&canvas, cx, |canvas, _| canvas.manufactured().is_none());
     }
 }

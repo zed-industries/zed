@@ -57,8 +57,20 @@ impl SheetItem {
     }
 }
 
+/// What the layer of a route shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LayerRole {
+    #[default]
+    Usual,
+    /// Copper that breaks a rule.
+    Collision,
+    /// Tracks as they were before the route moved them.
+    Replaced,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Layer {
+    pub role: LayerRole,
     /// The board layer, unless the shapes belong to no single one.
     pub name: Option<SharedString>,
     /// Whether it holds only the names of nets and pads, whose color is not
@@ -500,6 +512,11 @@ impl From<Scene> for Drawing {
             drawing.shapes.append(&mut shapes.shapes);
             drawing.corners.append(&mut shapes.corners);
             drawing.layers.push(Layer {
+                role: match layer.class.as_str() {
+                    "Collision" => LayerRole::Collision,
+                    "Replaced" => LayerRole::Replaced,
+                    _ => LayerRole::Usual,
+                },
                 name: layer.board_layer.clone().map(Into::into),
                 is_names: !shapes.has_always_shown,
                 is_text: matches!(layer.class.as_str(), "Text" | "Field"),
@@ -513,6 +530,26 @@ impl From<Scene> for Drawing {
 }
 
 impl Drawing {
+    /// Lines of one pixel, in millimetres.
+    pub fn of_lines(lines: impl Iterator<Item = [[f32; 2]; 2]>, color: [f32; 4]) -> Self {
+        let shapes: Vec<_> = lines
+            .map(|[start, end]| Shape::line(start, end, 0.))
+            .collect();
+        Self {
+            layers: vec![Layer {
+                role: LayerRole::Usual,
+                name: None,
+                is_names: false,
+                is_text: false,
+                color,
+                shapes: 0..shapes.len(),
+                corners: 0..0,
+            }],
+            shapes,
+            ..Self::default()
+        }
+    }
+
     /// The shapes of a layer that show at a zoom, which come first in it.
     pub fn visible_shapes(&self, layer: &Layer, pixels_per_millimetre: f32) -> Range<usize> {
         let shapes = self.shapes.get(layer.shapes.clone()).unwrap_or_default();

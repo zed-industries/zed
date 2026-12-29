@@ -63,8 +63,7 @@ impl Property {
             (Value::Bool(false), _) => "No".into(),
             (Value::String(text), _) => text.clone(),
             (Value::Number(number), Some("nm")) => match number.as_f64() {
-                // `f64` prints the fewest digits that name the same number.
-                Some(nanometres) => format!("{} mm", nanometres / 1_000_000.),
+                Some(nanometres) => length_text(nanometres),
                 None => format!("{number} nm"),
             },
             (Value::Number(number), Some("deg")) => match number.as_f64() {
@@ -99,36 +98,59 @@ impl Property {
             }
             bail!("{} needs a value.", self.name);
         }
-        let is_length = self.unit.as_deref() == Some("nm");
-        let digits = text.trim_end_matches(|letter: char| {
-            letter.is_alphabetic() || letter.is_whitespace() || matches!(letter, '°' | '"')
-        });
-        let number: f64 = digits
-            .replace(',', ".")
-            .parse()
-            .ok()
-            .filter(|number: &f64| number.is_finite())
-            .with_context(|| format!("“{text}” is not a number."))?;
-        let unit = text.get(digits.len()..).unwrap_or_default().trim();
-        let number = match unit {
-            "" | "mm" if is_length => number * NANOMETRES,
-            "um" | "µm" | "μm" if is_length => number * 1_000.,
-            "mil" | "mils" if is_length => number * 25_400.,
-            "in" | "\"" if is_length => number * 25_400_000.,
-            "" => number,
-            "°" | "deg" if self.unit.as_deref() == Some("deg") => number,
-            _ => bail!("“{unit}” is not a unit of {}.", self.name),
-        };
-        if !self.value_type.starts_with("integer") {
-            return Ok(json!(number));
+        if self.unit.as_deref() == Some("nm") {
+            let length = parse_length(&self.name, text)?;
+            let step = if is_on_sheet && self.value_type.starts_with("integer") {
+                SHEET_STEP
+            } else {
+                1.
+            };
+            return Ok(json!(((length as f64 / step).round() * step) as i64));
         }
-        let step = if is_length && is_on_sheet {
-            SHEET_STEP
-        } else {
-            1.
-        };
-        Ok(json!(((number / step).round() * step) as i64))
+        let (number, unit) = number_and_unit(text)?;
+        match unit {
+            "" => {}
+            "°" | "deg" if self.unit.as_deref() == Some("deg") => {}
+            _ => bail!("“{unit}” is not a unit of {}.", self.name),
+        }
+        if self.value_type.starts_with("integer") {
+            return Ok(json!(number.round() as i64));
+        }
+        Ok(json!(number))
     }
+}
+
+fn number_and_unit(text: &str) -> Result<(f64, &str)> {
+    let digits = text.trim_end_matches(|letter: char| {
+        letter.is_alphabetic() || letter.is_whitespace() || matches!(letter, '°' | '"')
+    });
+    let number: f64 = digits
+        .replace(',', ".")
+        .parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
+        .with_context(|| format!("“{text}” is not a number."))?;
+    let unit = text.get(digits.len()..).unwrap_or_default().trim();
+    Ok((number, unit))
+}
+
+/// Reads a typed length, in nanometres. Without a unit it is in millimetres.
+pub(crate) fn parse_length(name: &str, text: &str) -> Result<i64> {
+    let (number, unit) = number_and_unit(text.trim())?;
+    let nanometres = match unit {
+        "" | "mm" => number * NANOMETRES,
+        "um" | "µm" | "μm" => number * 1_000.,
+        "mil" | "mils" => number * 25_400.,
+        "in" | "\"" => number * 25_400_000.,
+        _ => bail!("“{unit}” is not a unit of {name}."),
+    };
+    Ok(nanometres.round() as i64)
+}
+
+/// A length in nanometres as a person reads it.
+pub(crate) fn length_text(nanometres: f64) -> String {
+    // `f64` prints the fewest digits that name the same number.
+    format!("{} mm", nanometres / NANOMETRES)
 }
 
 impl ItemProperties {

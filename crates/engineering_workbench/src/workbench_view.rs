@@ -288,6 +288,9 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             self.stop_playback(cx);
             self.load_scene(cx);
         }
+        if *event == DesignEvent::CheckNeeded {
+            self.check(cx);
+        }
         cx.emit(WorkbenchViewEvent::UpdateTab);
     }
 
@@ -335,6 +338,10 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
     }
 
     fn check_design(&mut self, _: &CheckDesign, _: &mut Window, cx: &mut Context<Self>) {
+        self.check(cx);
+    }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
         let design = self.design.read(cx);
         let (Some(session), Some(document)) = (design.session().cloned(), design.document(cx))
         else {
@@ -373,6 +380,11 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             _run: run,
         });
         cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_check(&self) -> bool {
+        self.check.is_some()
     }
 
     /// Shows where a problem is, in this file or in another one.
