@@ -10,6 +10,7 @@ mod layout;
 mod motion;
 mod operation_form;
 mod operations;
+mod overlap;
 mod part;
 mod part_canvas;
 #[cfg(target_os = "macos")]

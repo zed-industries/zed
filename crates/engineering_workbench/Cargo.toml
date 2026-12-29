@@ -35,8 +35,9 @@ util.workspace = true
 workspace.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
 objc2.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSResponder", "NSView", "objc2-core-foundation", "objc2-quartz-core"] }
+objc2-app-kit = { workspace = true, features = ["NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "block2", "objc2-core-foundation", "objc2-quartz-core"] }
 objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
 objc2-foundation.workspace = true

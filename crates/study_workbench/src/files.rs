@@ -4,8 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use engineering_workbench::{Applied as _, LiveCanvas as _};
-use gpui::PathPromptOptions;
+use engineering_workbench::{Applied as _, LiveCanvas as _, choose_file};
 use serde::Deserialize;
 use serde_json::json;
 use ui::prelude::*;
@@ -33,14 +32,10 @@ fn read_text(path: &Path) -> Result<String> {
 impl<S: Study> StudyCanvas<S> {
     /// Lets a person choose a file, and sends its name and text to the engine.
     pub(crate) fn choose_file(&mut self, command: &'static str, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
+        let folder = self.live().design.read(cx).project_folder(cx);
+        let chosen = choose_file(folder.as_deref(), "Import", cx);
         cx.spawn(async move |this, cx| {
-            let path = async { anyhow::Ok(chosen.await??.and_then(|mut paths| paths.pop())) };
+            let path = async { anyhow::Ok(chosen.await??) };
             let sent = match path.await {
                 Ok(Some(path)) => {
                     let sent = this.update(cx, |this, cx| this.send_file(command, path, cx));

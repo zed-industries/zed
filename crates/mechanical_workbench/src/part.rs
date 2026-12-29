@@ -806,7 +806,7 @@ fn faces_of(triangles: &[[u32; 3]], corner_count: usize) -> Vec<Vec<[u32; 3]>> {
 }
 
 /// How far along a line it meets a triangle, seen from either side.
-fn distance_to(ray: Ray, [one, two, three]: [Vector; 3]) -> Option<f32> {
+pub fn distance_to(ray: Ray, [one, two, three]: [Vector; 3]) -> Option<f32> {
     let (first, second) = (subtract(two, one), subtract(three, one));
     let across = cross(ray.direction, second);
     let area = dot(first, across);

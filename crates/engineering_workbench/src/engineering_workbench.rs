@@ -9,6 +9,7 @@ mod chart;
 pub mod depth_canvas;
 mod design;
 mod field_editor;
+mod file_chooser;
 mod live;
 #[cfg(target_os = "macos")]
 pub mod native_canvas;
@@ -43,6 +44,7 @@ pub use chart::{
 };
 pub use design::{Design, DesignEvent, Discipline, require_trust};
 pub use field_editor::{FieldEditor, editable_value};
+pub use file_chooser::choose_file;
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};

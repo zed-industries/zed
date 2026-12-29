@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, Divider, PopoverMenu, ToggleState, Tooltip, prelude::*};
 
 use crate::{
-    PartCanvas, components::ComponentList, joints::JointValue, part::Part, picking::PickedItem,
-    step_inspector::row,
+    PartCanvas, components::ComponentList, joints::JointValue, operations::Verdict, part::Part,
+    picking::PickedItem, step_inspector::row,
 };
 
 /// The engine counts steps, and Zee shows them as time.
@@ -140,6 +140,29 @@ struct Collision {
     a: SharedString,
     b: SharedString,
     first_step: f64,
+    last_step: f64,
+    #[serde(default)]
+    depth_mm: Option<f64>,
+    /// The first and the last step of each time that they meet.
+    #[serde(default)]
+    steps: Vec<[f64; 2]>,
+}
+
+impl Collision {
+    fn times(&self) -> Vec<[f64; 2]> {
+        if self.steps.is_empty() {
+            vec![[self.first_step, self.last_step]]
+        } else {
+            self.steps.clone()
+        }
+    }
+
+    fn is_at(&self, step: f64) -> bool {
+        // The engine looks at whole steps only.
+        let step = step.round();
+        let mut times = self.times().into_iter();
+        times.any(|[first, last]| (first..=last).contains(&step))
+    }
 }
 
 /// The reply to SolidCraft's `motion.trace` command.
@@ -168,14 +191,29 @@ impl Quantity {
     }
 }
 
+/// The reply to SolidCraft's `contact.list` command.
+#[derive(Deserialize)]
+struct Contacts {
+    enabled: bool,
+    #[serde(default)]
+    sets: Vec<Value>,
+}
+
+/// The first step that a contact or a closed loop holds back.
+#[derive(Clone, Debug, PartialEq)]
+struct Stop {
+    step: usize,
+    /// The two components that touch.
+    between: Option<[SharedString; 2]>,
+}
+
 /// Where the components are at every step, by their names.
 #[derive(Default)]
 struct Poses {
     /// Where the design has them, by the names on the way to them.
     present: HashMap<String, Placement>,
     samples: Vec<HashMap<String, Placement>>,
-    /// The first step that a contact or a closed loop holds back.
-    stopped: Option<usize>,
+    stopped: Option<Stop>,
 }
 
 struct Shown {
@@ -189,6 +227,8 @@ struct Shown {
     cursor: Option<ChartCursor>,
     /// `None` before a person asked.
     collisions: Option<Interference>,
+    /// What runs into what at the time that shows, as a line to read.
+    collision_now: Option<Verdict>,
     trace: Vec<Vector>,
     play: Option<Task<()>>,
     is_checking: bool,
@@ -199,12 +239,14 @@ pub struct Studies {
     list: Vec<Study>,
     shown: Option<Shown>,
     repeats: bool,
+    contacts: Option<Contacts>,
     typing: Option<FieldEditor>,
     _load: Option<Task<()>>,
 }
 
 struct Loaded {
     list: Vec<Study>,
+    contacts: Contacts,
     poses: Poses,
     plot: Plot,
 }
@@ -309,9 +351,18 @@ impl Study {
 impl Poses {
     fn new(present: HashMap<String, Placement>, export: Export) -> Self {
         let is_held = |value: &Value| !matches!(value, Value::Null | Value::Bool(false));
-        let stopped = export.samples.iter().position(|sample| {
-            is_held(&sample.stopped_by_contact) || is_held(&sample.stopped_by_loop)
-        });
+        let stopped = export
+            .samples
+            .iter()
+            .enumerate()
+            .find_map(|(step, sample)| {
+                let contact = &sample.stopped_by_contact;
+                let name =
+                    |side: &str| Some(SharedString::from(contact[side].as_str()?.to_owned()));
+                let between = name("a").zip(name("b")).map(|(a, b)| [a, b]);
+                (is_held(contact) || is_held(&sample.stopped_by_loop))
+                    .then_some(Stop { step, between })
+            });
         let samples = export.samples.into_iter().map(|sample| {
             let positions = sample.positions.into_iter();
             positions
@@ -347,6 +398,31 @@ impl Poses {
             let now = find(from)?.toward(&find(to)?, share);
             Some(self.present.get(&path)?.inverse().within(&now))
         })
+    }
+}
+
+impl Shown {
+    fn colliding(&self) -> Vec<[SharedString; 2]> {
+        let found = self.collisions.iter().flat_map(|found| &found.collisions);
+        let found = found.filter(|collision| collision.is_at(self.step));
+        let found = found.map(|collision| [collision.a.clone(), collision.b.clone()]);
+        let stopped = self.poses.stopped.as_ref();
+        let stopped = stopped.filter(|stop| self.step >= stop.step as f64);
+        let touching = stopped.and_then(|stop| stop.between.clone());
+        found.chain(touching).collect()
+    }
+
+    fn note_collision(&mut self) {
+        let is_stopped = self.poses.stopped.is_some();
+        let pair = self.colliding().into_iter().next();
+        self.collision_now = pair.map(|[one, other]| Verdict {
+            is_good: false,
+            text: if is_stopped {
+                format!("{one} touches {other} and stops there.")
+            } else {
+                format!("{one} runs into {other}.")
+            },
+        });
     }
 }
 
@@ -424,11 +500,15 @@ async fn load(
     let list = session.update(cx, |session, cx| {
         session.query_as::<StudyList>("motion.list", json!({}), cx)
     });
-    let list = list.await?.studies;
+    let contacts = session.update(cx, |session, cx| {
+        session.query_as::<Contacts>("contact.list", json!({}), cx)
+    });
+    let (list, contacts) = (list.await?.studies, contacts.await?);
     let study = list.iter().find(|study| Some(study.id) == shown);
     let Some(study) = study.filter(|study| !study.keys.is_empty()) else {
         return Ok(Loaded {
             list,
+            contacts,
             poses: Poses::default(),
             plot: Plot::default(),
         });
@@ -449,6 +529,7 @@ async fn load(
         poses: Poses::new(components.await?.placements(), export.await?),
         plot: plot.await?,
         list,
+        contacts,
     })
 }
 
@@ -467,6 +548,34 @@ impl Studies {
     }
 }
 
+/// Marks under the time when parts run into each other.
+fn collision_times(shown: &Shown, steps: f64, cx: &App) -> Option<AnyElement> {
+    let found = shown.collisions.iter().flat_map(|found| &found.collisions);
+    let stopped = shown.poses.stopped.as_ref();
+    let stopped = stopped.map(|stop| [stop.step as f64, steps]);
+    let times: Vec<_> = found.flat_map(Collision::times).chain(stopped).collect();
+    if times.is_empty() {
+        return None;
+    }
+    let marks = times.into_iter().map(|[first, last]| {
+        div()
+            .absolute()
+            .h_full()
+            .min_w(px(3.))
+            .left(relative((first / steps) as f32))
+            .w(relative(((last - first) / steps) as f32))
+            .rounded_full()
+            .bg(cx.theme().status().error)
+    });
+    let marks = div()
+        .debug_selector(|| "collision-times".into())
+        .relative()
+        .w_full()
+        .h(px(4.))
+        .children(marks);
+    Some(marks.into_any_element())
+}
+
 impl PartCanvas {
     /// Reads the studies again, after the design or one of them changed.
     pub(crate) fn load_motion(&mut self, cx: &mut Context<Self>) {
@@ -481,6 +590,7 @@ impl PartCanvas {
                 match loaded {
                     Ok(loaded) => {
                         this.motion.list = loaded.list;
+                        this.motion.contacts = Some(loaded.contacts);
                         let study = this.motion.study().map(|study| f64::from(study.steps));
                         match (study, &mut this.motion.shown) {
                             (Some(steps), Some(shown)) => {
@@ -490,6 +600,7 @@ impl PartCanvas {
                                 // They belong to the motion as it was.
                                 shown.collisions = None;
                                 shown.trace.clear();
+                                shown.note_collision();
                             }
                             _ => {
                                 this.hide_motion(cx);
@@ -523,6 +634,7 @@ impl PartCanvas {
             quantity: Quantity::default(),
             cursor: None,
             collisions: None,
+            collision_now: None,
             trace: Vec::new(),
             play: None,
             is_checking: false,
@@ -595,6 +707,7 @@ impl PartCanvas {
         if let Some(shown) = &mut self.motion.shown {
             shown.step = step;
             shown.play = None;
+            shown.note_collision();
             cx.notify();
         }
     }
@@ -634,6 +747,7 @@ impl PartCanvas {
                     if is_over {
                         shown.play = None;
                     }
+                    shown.note_collision();
                     cx.notify();
                     !is_over
                 });
@@ -656,6 +770,7 @@ impl PartCanvas {
         });
         self.await_motion(study, found, cx, |shown, found| {
             shown.collisions = Some(found);
+            shown.note_collision();
         });
     }
 
@@ -735,6 +850,45 @@ impl PartCanvas {
                 moved.unwrap_or(Placement::NONE)
             })
             .collect()
+    }
+
+    /// The bodies that run into each other at the time that shows.
+    pub(crate) fn colliding_bodies(&self, part: &Part) -> Vec<usize> {
+        let pairs = self.motion.shown.iter().flat_map(Shown::colliding);
+        pairs
+            .flatten()
+            .flat_map(|name| part.body_indices_within(&name))
+            .collect()
+    }
+
+    pub(crate) fn collision_outline(&self, part: &Part, placements: &[Placement]) -> Vec<Segment> {
+        let pairs = self.motion.shown.iter().flat_map(Shown::colliding);
+        pairs
+            .flat_map(|names| {
+                let [one, other] = names.map(|name| part.body_indices_within(&name));
+                part.overlap(placements, [&one, &other])
+            })
+            .collect()
+    }
+
+    pub(crate) fn collision_now(&self) -> Option<&Verdict> {
+        self.motion.shown.as_ref()?.collision_now.as_ref()
+    }
+
+    /// Lets the parts stop where they touch, or go through each other.
+    fn stop_at_contact(&mut self, stops: bool, cx: &mut Context<Self>) {
+        let has_sets = self
+            .motion
+            .contacts
+            .as_ref()
+            .is_some_and(|contacts| !contacts.sets.is_empty());
+        let (command, parameters) = match (stops, has_sets) {
+            (false, _) => ("contact.disable_all", json!({})),
+            // A design from SolidCraft can say which parts matter.
+            (true, true) => ("contact.enable_sets", json!({ "enabled": true })),
+            (true, false) => ("contact.enable_all", json!({})),
+        };
+        self.change_study(command, parameters, cx);
     }
 
     pub(crate) fn motion_trace(&self) -> Vec<Segment> {
@@ -944,31 +1098,48 @@ impl PartCanvas {
                 }
                 cx.notify();
             }));
+        let stops = self.motion.contacts.as_ref().is_some_and(|it| it.enabled);
+        let stop =
+            Checkbox::new("stop-at-contact", ToggleState::from(stops)).on_click(cx.listener(
+                |this, state: &ToggleState, _, cx| this.stop_at_contact(state.selected(), cx),
+            ));
+        let stop = div()
+            .debug_selector(|| "stop-at-contact".into())
+            .child(stop);
         let mut rows = v_flex()
             .w_full()
             .gap_1()
             .child(transport)
+            .children(collision_times(shown, steps, cx))
             .child(row(
                 "Length",
                 self.motion_field(LENGTH, study.seconds(), "s", cx),
                 cx,
             ))
             .child(row("Repeat", repeat, cx))
+            .child(row("Stop at Contact", stop, cx))
             .child(note(
                 "Go to a time, then click a value to set where the joint is by then.".into(),
             ));
         for (place, joint) in self.joints.values().iter().enumerate() {
             rows = rows.child(self.render_motion_joint(place, joint, study, shown, cx));
         }
-        if let Some(stopped) = shown.poses.stopped {
-            let time = stopped as f64 / STEPS_PER_SECOND;
-            rows = rows.child(
-                Label::new(format!(
+        if let Some(stopped) = &shown.poses.stopped {
+            let time = stopped.step as f64 / STEPS_PER_SECOND;
+            let text = match &stopped.between {
+                Some([one, other]) => format!(
+                    "From {time:.2} s on, {one} and {other} touch, so the parts do not reach \
+                     every value."
+                ),
+                None => format!(
                     "From {time:.2} s on, something holds the parts back, so they do not reach \
                      every value."
-                ))
-                .size(LabelSize::Small)
-                .color(Color::Warning),
+                ),
+            };
+            rows = rows.child(
+                Label::new(text)
+                    .size(LabelSize::Small)
+                    .color(Color::Warning),
             );
         }
         if let Some(chart) = self.render_motion_chart(shown, cx) {
@@ -1035,8 +1206,15 @@ impl PartCanvas {
             }
             for (place, collision) in found.collisions.iter().enumerate() {
                 let step = collision.first_step;
-                let time = step / STEPS_PER_SECOND;
-                let text = format!("{} hits {} at {time:.2} s", collision.a, collision.b);
+                let times = collision.times().into_iter().map(|[first, last]| {
+                    let [first, last] = [first, last].map(|step| step / STEPS_PER_SECOND);
+                    format!("{first:.2}–{last:.2} s")
+                });
+                let times = times.collect::<Vec<_>>().join(", ");
+                let text = format!("{} hits {}: {times}", collision.a, collision.b);
+                let depth = collision.depth_mm.map(|depth| {
+                    note(format!("They go up to {depth:.1} mm into each other.").into())
+                });
                 rows = rows.child(
                     Button::new(("collision", place), text)
                         .label_size(LabelSize::Small)
@@ -1044,6 +1222,7 @@ impl PartCanvas {
                         .truncate(true)
                         .on_click(cx.listener(move |this, _, _, cx| this.move_to_step(step, cx))),
                 );
+                rows = rows.children(depth);
             }
         }
         rows.into_any_element()
@@ -1061,7 +1240,11 @@ impl PartCanvas {
         let keys = study.keys_of(joint);
         let is_key = keys.is_some_and(|keys| keys.points.iter().any(|point| point.0 == step));
         let plotted = shown.plot.of(joint);
-        let value = plotted.and_then(|plotted| plotted.value.get(step as usize));
+        // The values end where a contact stops the parts.
+        let value = plotted.and_then(|plotted| {
+            let values = &plotted.value;
+            values.get(step as usize).or(values.last())
+        });
         let value = value.copied().unwrap_or(joint.value);
         let toggled = joint.clone();
         let key = IconButton::new(("motion-key", place), IconName::Circle)

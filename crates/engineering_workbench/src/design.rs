@@ -140,6 +140,13 @@ impl Design {
         &self.project
     }
 
+    /// The top folder of the project that the file is in.
+    pub fn project_folder(&self, cx: &App) -> Option<PathBuf> {
+        let project = self.project.read(cx);
+        let worktree = project.worktree_for_id(self.project_path.worktree_id, cx)?;
+        Some(worktree.read(cx).abs_path().to_path_buf())
+    }
+
     pub(crate) fn notice(&self) -> Option<&Notice> {
         self.notice.as_ref()
     }

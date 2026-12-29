@@ -27,7 +27,7 @@ use ui::prelude::*;
 use workspace::{CombineFiles, WorkbenchKind};
 
 #[cfg(target_os = "macos")]
-use crate::part_renderer::{Frame, PartRenderer};
+use crate::part_renderer::{Frame, Marks, PartRenderer};
 use crate::{
     components::Components,
     drawing::{Drawing, Position, rounded},
@@ -35,7 +35,7 @@ use crate::{
     joints::Joints,
     layout,
     motion::Studies,
-    operations::Tools,
+    operations::{Tools, render_verdict},
     part::{Part, SketchCurve, segments_along},
     picking::plane_outline,
     section::Section,
@@ -93,7 +93,7 @@ pub struct PartCanvas {
     /// The version of the design that the part belongs to.
     pub(crate) scene_version: u64,
     /// An earlier step of the part, while its history is played.
-    playback: Option<Arc<Part>>,
+    pub(crate) playback: Option<Arc<Part>>,
     pub(crate) camera: Option<Camera>,
     /// Where the view returns when the sketch ends.
     camera_before_sketch: Option<Camera>,
@@ -748,7 +748,23 @@ impl PartCanvas {
                 .into_iter()
                 .filter(|it| !it.segments.is_empty()),
         );
+        let status = cx.theme().status();
+        let bodies = self.colliding_bodies(&part);
+        let overlap = Lines {
+            segments: self.collision_outline(&part, &placements),
+            color: color(colors.text),
+            width: 3.,
+            on_top: true,
+        };
+        lines.extend(Some(overlap).filter(|it| !it.segments.is_empty()));
+        let marks = Marks {
+            faces: self.report_faces(&part),
+            face_color: color(status.warning),
+            bodies,
+            body_color: color(status.error),
+        };
         Frame {
+            marks,
             outlined,
             placements,
             part,
@@ -806,9 +822,38 @@ impl PartCanvas {
                 .elevation_2(cx)
                 .child(Label::new(text).size(LabelSize::Small))
         };
-        let hint = self
-            .hint(cx)
-            .map(|hint| label(hint.into()).top_2().left_2().into_any_element());
+        let corner = |content: AnyElement| {
+            div()
+                .absolute()
+                .top_2()
+                .left_2()
+                .max_w(px(360.))
+                .px_2()
+                .py_0p5()
+                .elevation_2(cx)
+                .child(content)
+                .into_any_element()
+        };
+        let verdict = self.report_verdict().or(self.collision_now());
+        let hint = match verdict {
+            Some(verdict) => Some(corner(render_verdict(verdict))),
+            None => self
+                .hint(cx)
+                .map(|hint| label(hint.into()).top_2().left_2().into_any_element()),
+        };
+        let found = self.camera.into_iter().flat_map(|camera| {
+            let size = self.bounds.size;
+            let labels = self.report_labels().into_iter();
+            labels.map(move |(text, at)| (text, camera.shown_at(at, size)))
+        });
+        let found: Vec<_> = found
+            .map(|(text, place)| {
+                label(text)
+                    .left(place.x + px(10.))
+                    .top(place.y + px(6.))
+                    .into_any_element()
+            })
+            .collect();
         let size = self.tools.drawing.as_ref().and_then(Drawing::size);
         let size = size.map(|size| {
             let position = self.tools.pointer - self.bounds.origin;
@@ -846,7 +891,8 @@ impl PartCanvas {
                     .into_any_element()
             })
             .collect();
-        hint.into_iter().chain(size).chain(dragged).chain(names)
+        let labels = hint.into_iter().chain(size).chain(dragged);
+        labels.chain(names).chain(found)
     }
 }
 
@@ -904,7 +950,10 @@ impl WorkbenchCanvas for PartCanvas {
     };
     const NAME: &'static str = "PartView";
     const PANEL_TITLE: &'static str = "Properties";
-    const COMBINE: Option<CombineFiles> = Some(crate::assembly::combine);
+    const COMBINE: Option<CombineFiles> = Some(CombineFiles {
+        fits: crate::assembly::fits,
+        offer: crate::assembly::combine,
+    });
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, |this, _, event, cx| match event {
@@ -1157,7 +1206,8 @@ impl Render for PartCanvas {
             .id("part-canvas")
             .absolute()
             .inset_0()
-            .occlude()
+            // What is dragged has to reach the pane behind.
+            .when(!cx.has_active_drag(), |input| input.occlude())
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
@@ -1222,7 +1272,8 @@ mod tests {
         Project, ProjectPath,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
     };
-    use workspace::{Item as _, MultiWorkspace, item::SaveOptions};
+    use project_panel::ProjectPanel;
+    use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
     use super::*;
     use crate::{
@@ -1276,6 +1327,8 @@ mod tests {
         /// Waits until the project knows of a file that was just written.
         fn wait_for_file(&mut self, file: &std::path::Path) -> ProjectPath {
             for _ in 0..500 {
+                // The project collects changes for a moment before it reads them.
+                self.cx.executor().advance_clock(Duration::from_millis(100));
                 self.cx.run_until_parked();
                 let path = self.project.read_with(self.cx, |project, cx| {
                     let path = project.project_path_for_absolute_path(file, cx)?;
@@ -3156,6 +3209,102 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_shows_collisions_and_stops_at_them(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let parts = [
+            ("plate", [60, 60, 5]),
+            ("lever", [40, 6, 5]),
+            ("post", [4, 4, 20]),
+        ];
+        for (name, sides) in parts {
+            let file = create_box(&mut part, name, sides).await;
+            part.change("component.insert_design", json!({ "path": file }));
+        }
+        // The lever turns around the middle of the plate, and the post stands
+        // in its way.
+        part.change(
+            "occurrence.move",
+            json!({ "occurrence": "post:1", "translate": [28, 42, 5] }),
+        );
+        part.change(
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "a": { "occurrence": "lever:1", "face": [20, 3, 0] },
+                "b": { "occurrence": "plate:1", "face": [30, 30, 5] },
+            }),
+        );
+        part.wait_until("there is a joint", |canvas, _| {
+            canvas.joint_values().len() == 1
+        });
+        part.click_on("new-study");
+        part.wait_until("the study is shown", |canvas, _| {
+            canvas.motion.names() == ["Motion 1"] && canvas.motion.is_shown()
+        });
+        let time = part.cx.debug_bounds("motion-time").unwrap();
+        let place = |share: f32| point(time.left() + time.size.width * share, time.center().y);
+        let (start, end) = (place(0.01), place(0.99));
+        part.cx.simulate_click(end, Modifiers::default());
+        part.click_on("motion-value-1");
+        part.cx.simulate_input("90");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the motion is known", |canvas, _| canvas.motion.has_poses());
+        assert!(!part.shows("collision-times"));
+
+        let names = |canvas: &PartCanvas| -> Vec<String> {
+            let shown = canvas.part.as_ref().unwrap();
+            let bodies = canvas.colliding_bodies(shown).into_iter();
+            let mut names: Vec<_> = bodies.map(|it| shown.bodies[it].within.join("/")).collect();
+            names.sort();
+            names
+        };
+        let text = |canvas: &PartCanvas| canvas.collision_now().map(|it| it.text.clone());
+        part.click_on("check-motion");
+        part.wait_until("the collision is found", |canvas, _| {
+            canvas.motion.collisions() == Some(1)
+        });
+        part.cx.run_until_parked();
+        assert!(part.shows("collision-times"));
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(names(canvas), ["lever:1", "post:1"]);
+            assert!(text(canvas).unwrap().contains("runs into"));
+            let shown = canvas.part.as_ref().unwrap();
+            let outline = canvas.collision_outline(shown, &canvas.motion_of(shown));
+            let ends = outline.iter().flat_map(|line| [line.start, line.end]);
+            let extent = Extent::around(ends).expect("an outline");
+            // The post, up to the height of the lever.
+            assert_eq!(extent.min.map(f32::round), [28., 42., 5.]);
+            assert_eq!(extent.max.map(f32::round), [32., 46., 10.]);
+        });
+        part.cx.simulate_click(start, Modifiers::default());
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(names(canvas), Vec::<String>::new());
+            assert_eq!(text(canvas), None);
+        });
+
+        part.cx.simulate_click(end, Modifiers::default());
+        part.click_on("stop-at-contact");
+        part.wait_until("the lever stops at the post", |canvas, _| {
+            text(canvas).is_some_and(|text| text.contains("stops there"))
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(names(canvas), ["lever:1", "post:1"]);
+            let shown = canvas.part.as_ref().unwrap();
+            let turned = canvas.motion_of(shown);
+            // At 90 degrees, its long side would lie along the Y axis.
+            let least = turned.iter().map(|placement| placement.columns[0][0]);
+            let least = least.fold(1., f32::min);
+            assert!((0.1..0.9).contains(&least), "{least}");
+        });
+        part.click_on("stop-at-contact");
+        part.wait_until("the lever goes on again", |canvas, _| {
+            text(canvas).is_none()
+        });
+    }
+
+    #[gpui::test]
     async fn test_aligns_components_and_marks_joint_origins(cx: &mut TestAppContext) {
         let Some(mut part) = open_part(cx).await else {
             return;
@@ -3227,6 +3376,19 @@ mod tests {
                 "{}",
                 canvas.report_text()
             );
+            let shown = canvas.part.as_ref().unwrap();
+            let [face] = canvas.report_faces(shown)[..] else {
+                panic!("one face leans out");
+            };
+            for corner in &shown.indices[shown.faces[face].indices.clone()] {
+                assert_eq!(shown.vertices[*corner as usize].position[2], 15.);
+            }
+            let verdict = canvas.report_verdict().unwrap();
+            assert_eq!(
+                verdict.text,
+                "1 face leans out more than 45° and needs support."
+            );
+            assert_eq!(canvas.report_labels()[0].0, "90°");
         });
 
         part.run("inspect.thickness");
@@ -3241,6 +3403,86 @@ mod tests {
         part.wait_until("the thin plate is found", |canvas, _| {
             canvas.report_text().contains("1 mm") && marks(canvas) > 0
         });
+        let verdict = "Walls are thinner than 2 mm. The thinnest is 1 mm.";
+        part.canvas.update(part.cx, |canvas, cx| {
+            // The engine counts the check as a change and sends the part again.
+            canvas.refresh_tools(cx);
+            assert_eq!(canvas.report_verdict().unwrap().text, verdict);
+            let shown = canvas.part.as_ref().unwrap();
+            let mut heights: Vec<_> = canvas
+                .report_faces(shown)
+                .into_iter()
+                .map(|face| {
+                    let corners = shown.indices[shown.faces[face].indices.clone()].iter();
+                    let heights = corners.map(|it| shown.vertices[*it as usize].position[2]);
+                    let heights: Vec<_> = heights.collect();
+                    assert!(heights.iter().all(|height| *height == heights[0]));
+                    heights[0]
+                })
+                .collect();
+            heights.sort_by(f32::total_cmp);
+            assert_eq!(heights, [15., 16.]);
+        });
+        part.change("solid.box", json!({ "length": 5, "width": 5, "height": 5 }));
+        part.wait_until("the check is out of date", |canvas, _| {
+            canvas.report_verdict().is_none()
+        });
+    }
+
+    /// Drags with the mouse, as a person does.
+    fn drag(part: &mut TestPart, from: Point<Pixels>, to: Point<Pixels>) {
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        part.cx.simulate_mouse_down(from, left, none);
+        for share in [0.1, 0.5, 0.9, 1.] {
+            let on_the_way = from + (to - from) * share;
+            part.cx.simulate_mouse_move(on_the_way, left, none);
+            part.cx.run_until_parked();
+        }
+        part.cx.simulate_mouse_up(to, left, none);
+        part.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_files_dragged_from_the_project_panel(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.cx.update(|_, cx| crate::init(cx));
+        for name in ["plate", "post"] {
+            let file = create_box(&mut part, name, [60, 40, 5]).await;
+            part.wait_for_file(&file);
+        }
+        let workspace = part
+            .cx
+            .update(|window, cx| Workspace::for_window(window, cx));
+        let workspace = workspace.unwrap();
+        let panel_context = part.cx.update(|window, cx| window.to_async(cx));
+        let panel = ProjectPanel::load(workspace.downgrade(), panel_context).await;
+        workspace.update_in(part.cx, |workspace, window, cx| {
+            workspace.add_panel(panel.unwrap(), window, cx);
+            workspace.open_panel::<ProjectPanel>(window, cx);
+        });
+        part.cx.run_until_parked();
+        let row = |part: &mut TestPart, selector: &'static str| {
+            part.cx.debug_bounds(selector).unwrap().center()
+        };
+        let plate = row(&mut part, "project-panel-entry-plate.sc");
+        let post = row(&mut part, "project-panel-entry-post.sc");
+
+        drag(&mut part, plate, post);
+        let (question, _) = part.cx.pending_prompt().expect("a file dropped on a file");
+        assert_eq!(question, "Start an assembly with post.sc and plate.sc?");
+        part.cx.simulate_prompt_answer("Cancel");
+        part.cx.run_until_parked();
+
+        let middle = part.canvas.read_with(part.cx, |it, _| it.bounds.center());
+        drag(&mut part, plate, middle);
+        let (question, _) = part
+            .cx
+            .pending_prompt()
+            .expect("a file dropped on the part");
+        assert_eq!(question, "Put bracket.sc and plate.sc together?");
+        part.cx.simulate_prompt_answer("Cancel");
     }
 
     #[gpui::test]

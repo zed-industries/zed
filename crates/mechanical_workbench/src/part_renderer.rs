@@ -13,6 +13,15 @@ use objc2_metal::{
 
 use crate::part::Part;
 
+/// What a check found, in colours of its own.
+#[derive(Clone, Default, PartialEq)]
+pub struct Marks {
+    pub faces: Vec<usize>,
+    pub face_color: [f32; 4],
+    pub bodies: Vec<usize>,
+    pub body_color: [f32; 4],
+}
+
 #[derive(Clone)]
 pub struct Frame {
     pub part: Arc<Part>,
@@ -29,6 +38,7 @@ pub struct Frame {
     /// What a cut would take away, drawn see-through.
     pub removed: Option<Arc<Part>>,
     pub removal_color: [f32; 4],
+    pub marks: Marks,
     /// The grid, the sketches and what is being drawn.
     pub lines: Vec<Lines>,
 }
@@ -45,6 +55,7 @@ impl PartialEq for Frame {
             && self.placements == other.placements
             && self.removed.as_ref().map(Arc::as_ptr) == other.removed.as_ref().map(Arc::as_ptr)
             && self.removal_color == other.removal_color
+            && self.marks == other.marks
             && self.lines == other.lines
     }
 }
@@ -134,7 +145,12 @@ impl CanvasRenderer for PartRenderer {
             unsafe { encoder.setVertexBuffer_offset_atIndex(Some(vertices), 0, 0) };
             for (index, body) in frame.part.bodies.iter().enumerate() {
                 view_of(index).show(&encoder);
-                draw_faces(&encoder, indices, body.indices.clone(), body.color);
+                let is_marked = frame.marks.bodies.contains(&index);
+                let color = match is_marked {
+                    true => frame.marks.body_color,
+                    false => body.color,
+                };
+                draw_faces(&encoder, indices, body.indices.clone(), color);
             }
             view.show(&encoder);
             for cap in &frame.part.caps {
@@ -142,6 +158,11 @@ impl CanvasRenderer for PartRenderer {
                     let color = mixed(body.color, frame.edge_color);
                     draw_faces(&encoder, indices, cap.indices.clone(), color);
                 }
+            }
+            let marked = frame.marks.faces.iter();
+            for face in marked.filter_map(|face| frame.part.faces.get(*face)) {
+                let color = frame.marks.face_color;
+                draw_faces(&encoder, indices, face.indices.clone(), color);
             }
             let selected = frame.selected_faces.iter();
             for face in selected.filter_map(|face| frame.part.faces.get(*face)) {
@@ -219,6 +240,7 @@ pub mod tests {
             placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
             lines: vec![line(0., false)],
         };
         let at = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * 100 + x];
@@ -238,6 +260,25 @@ pub mod tests {
         assert_eq!(at(&pixels, 70, 40), [255, 0, 0, 255]);
         let [blue, green, red, _] = at(&pixels, 70, 30);
         assert!(green > 150 && red == 0 && blue == 0);
+
+        frame.selected_faces.clear();
+        for marks in [
+            Marks {
+                faces: vec![0],
+                face_color: [0., 0., 1., 1.],
+                ..Marks::default()
+            },
+            Marks {
+                bodies: vec![0],
+                body_color: [0., 0., 1., 1.],
+                ..Marks::default()
+            },
+        ] {
+            frame.marks = marks;
+            let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
+            let [blue, green, red, _] = at(&pixels, 70, 30);
+            assert!(blue > 150 && red == 0 && green == 0);
+        }
     }
 
     #[test]
@@ -254,6 +295,7 @@ pub mod tests {
             placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
             lines: Vec::new(),
         };
         let draw = |frame: &Frame| picture::<PartRenderer>(frame, 200, 200).unwrap();
@@ -295,6 +337,7 @@ pub mod tests {
             placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
             lines: Vec::new(),
         };
         let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
@@ -325,6 +368,7 @@ pub mod tests {
             placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
             lines: Vec::new(),
         };
         let at = |pixels: &[[u8; 4]]| pixels[30 * 100 + 70];

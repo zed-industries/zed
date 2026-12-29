@@ -2,9 +2,11 @@
 //! the engine's own description adds the kinds of the values and all further
 //! options.
 
+use std::path::PathBuf;
+
 use anyhow::{Result, bail, ensure};
-use engineering_workbench::{FieldEditor, editable_value};
-use gpui::{EventEmitter, PathPromptOptions, SharedString, Window};
+use engineering_workbench::{FieldEditor, choose_file, editable_value};
+use gpui::{EventEmitter, SharedString, Window};
 use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
 
@@ -21,6 +23,8 @@ const MOST_CHOICES_IN_SIGHT: usize = 5;
 /// The names that a design offers to choose from.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
+    /// Where the files are that a person can choose.
+    pub folder: Option<PathBuf>,
     pub sketches: Vec<SharedString>,
     pub steps: Vec<SharedString>,
     pub occurrences: Vec<SharedString>,
@@ -620,15 +624,10 @@ impl OperationForm {
         types: &'static [&'static str],
         cx: &mut Context<Self>,
     ) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Insert".into()),
-        });
+        let chosen = choose_file(self.names.folder.as_deref(), "Insert", cx);
         cx.spawn(async move |this, cx| {
             let chosen = chosen.await??;
-            let Some(file) = chosen.and_then(|files| files.into_iter().next()) else {
+            let Some(file) = chosen else {
                 return anyhow::Ok(());
             };
             this.update(cx, |this, cx| {

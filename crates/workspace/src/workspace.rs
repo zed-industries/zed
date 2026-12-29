@@ -1254,8 +1254,30 @@ pub struct Workbench {
 
 /// Takes the project, the file that a person dropped, and the one it fell on.
 /// Returns whether the two fit together.
-pub type CombineFiles =
-    fn(&Entity<Project>, &ProjectPath, &ProjectPath, &mut Window, &mut App) -> bool;
+#[derive(Clone, Copy)]
+pub struct CombineFiles {
+    /// Whether the two fit together, by their names.
+    pub fits: fn(dropped: &Path, target: &Path) -> bool,
+    /// Asks what to make of them.
+    pub offer: fn(&Entity<Project>, &ProjectPath, &ProjectPath, &mut Window, &mut App) -> bool,
+}
+
+fn file_combiners(dropped: &ProjectPath, target: &ProjectPath, cx: &App) -> Vec<CombineFiles> {
+    let registry = cx.try_global::<WorkbenchRegistry>();
+    let workbenches = registry
+        .into_iter()
+        .flat_map(|registry| registry.0.values());
+    let combiners = workbenches.filter_map(|it| it.combine);
+    let (dropped, target) = (dropped.path.as_std_path(), target.path.as_std_path());
+    combiners
+        .filter(|combine| (combine.fits)(dropped, target))
+        .collect()
+}
+
+/// Whether a workbench makes something of a file that is dropped on another.
+pub fn can_combine_files(dropped: &ProjectPath, target: &ProjectPath, cx: &App) -> bool {
+    dropped != target && !file_combiners(dropped, target, cx).is_empty()
+}
 
 /// Asks the workbenches what to make of a file that was dropped on another.
 /// Returns whether one of them took it.
@@ -1266,14 +1288,9 @@ pub fn combine_files(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
-    let registry = cx.try_global::<WorkbenchRegistry>();
-    let workbenches = registry
+    file_combiners(dropped, target, cx)
         .into_iter()
-        .flat_map(|registry| registry.0.values());
-    let combine: Vec<_> = workbenches.filter_map(|it| it.combine).collect();
-    combine
-        .into_iter()
-        .any(|combine| combine(project, dropped, target, window, cx))
+        .any(|combine| (combine.offer)(project, dropped, target, window, cx))
 }
 
 #[derive(Default)]

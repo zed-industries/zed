@@ -16,7 +16,7 @@ use gpui::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ui::prelude::*;
+use ui::{Tooltip, prelude::*};
 
 use crate::{
     PartCanvas,
@@ -24,6 +24,7 @@ use crate::{
     drawing::{Drawing, Position},
     layout::{self, Group, Kind, Operation},
     operation_form::{FormEvent, Names, OperationForm},
+    overlap::Fault,
     part::{Part, Sketch, segments_along},
     part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
     picking::{Pick, Pickable, PickedItem},
@@ -36,6 +37,8 @@ use crate::{
 const REACH: f32 = 6.;
 /// How many thin places a check looks for on each body.
 const MOST_PLACES: u32 = 64;
+/// More labels than this would hide the part.
+const MOST_LABELS: usize = 12;
 /// How far the mark of a found place reaches to each side, in pixels.
 const PLACE_MARK: f32 = 7.;
 const PREVIEW_DELAY: Duration = Duration::from_millis(150);
@@ -91,9 +94,30 @@ struct OpenForm {
 
 struct Report {
     title: &'static str,
+    /// The answer in one line.
+    verdict: Option<Verdict>,
     rows: Vec<(String, String)>,
-    /// The places that it found, to show them on the part.
-    marks: Vec<Vector>,
+    places: Vec<Place>,
+    /// The part that it is about, and the faces to colour of what a person saw
+    /// of it.
+    part: Option<Arc<Part>>,
+    seen: Option<Arc<Part>>,
+    faces: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Verdict {
+    pub is_good: bool,
+    pub text: String,
+}
+
+/// A place on the part that a report is about.
+struct Place {
+    body: String,
+    at: Vector,
+    label: String,
+    /// What is wrong with the face there.
+    fault: Option<Fault>,
 }
 
 /// The reply to SolidCraft's `view.pick` command.
@@ -108,6 +132,31 @@ struct PickHit {
     #[serde(default, rename = "occurrence")]
     path: Vec<u64>,
     occurrence_name: Option<SharedString>,
+}
+
+fn faulty_faces(places: &[Place], part: &Part) -> Vec<usize> {
+    let faces = places
+        .iter()
+        .filter_map(|place| part.faulty_face(&place.body, place.at, place.fault?));
+    faces.collect()
+}
+
+pub(crate) fn render_verdict(verdict: &Verdict) -> AnyElement {
+    let (icon, tone) = if verdict.is_good {
+        (IconName::Check, Color::Success)
+    } else {
+        (IconName::Warning, Color::Warning)
+    };
+    h_flex()
+        .items_start()
+        .gap_1p5()
+        .child(Icon::new(icon).size(IconSize::Small).color(tone))
+        .child(
+            div()
+                .min_w_0()
+                .child(Label::new(verdict.text.clone()).size(LabelSize::Small)),
+        )
+        .into_any_element()
 }
 
 fn first_line(error: &anyhow::Error) -> SharedString {
@@ -189,7 +238,7 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
                 }
                 let places = list(&body["thin_places"]).len();
                 if places > 0 {
-                    rows.push(("Too Thin".into(), format!("{places} places, marked")));
+                    rows.push(("Too Thin".into(), format!("{places} faces, coloured")));
                 }
             }
             if reply["complete"] == false {
@@ -207,7 +256,7 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
             rows.push(if faces.is_empty() {
                 ("Overhangs".into(), "None".into())
             } else {
-                ("All, Marked".into(), format!("{total} mm²"))
+                ("All, Coloured".into(), format!("{total} mm²"))
             });
             if reply["complete"] == false {
                 rows.push(("Not Finished".into(), "Some faces were not checked".into()));
@@ -218,22 +267,111 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
     rows
 }
 
-fn report_places(command: &str, reply: &Value) -> Vec<Vector> {
-    let places = |list: &Value, name: &str| -> Vec<Vector> {
-        let list = list.as_array().into_iter().flatten();
-        list.filter_map(|place| Vector::deserialize(&place[name]).ok())
-            .collect()
+fn rounded(value: &Value) -> f64 {
+    (value.as_f64().unwrap_or_default() * 100.).round() / 100.
+}
+
+fn listed(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn report_places(command: &str, reply: &Value) -> Vec<Place> {
+    let place = |body: &Value, at: &Value, label: String, fault| {
+        Some(Place {
+            body: body.as_str().unwrap_or_default().to_owned(),
+            at: Vector::deserialize(at).ok()?,
+            label,
+            fault,
+        })
     };
     match command {
         "inspect.thickness" => {
-            let bodies = reply["bodies"].as_array().into_iter().flatten();
-            bodies
-                .flat_map(|body| places(&body["thin_places"], "point"))
-                .collect()
+            let bodies = listed(&reply["bodies"]);
+            let places = bodies.flat_map(|body| {
+                listed(&body["thin_places"]).filter_map(|thin| {
+                    let label = format!("{} mm", rounded(&thin["thickness"]));
+                    place(&body["body"], &thin["point"], label, Some(Fault::Thin))
+                })
+            });
+            places.collect()
         }
-        "inspect.overhang.report" => places(&reply["faces"], "steepest_point_mm"),
+        "inspect.overhang.report" => {
+            let up = Vector::deserialize(&reply["direction"]).unwrap_or([0., 0., 1.]);
+            let faces = listed(&reply["faces"]).filter_map(|face| {
+                let label = format!("{}°", rounded(&face["steepest_angle_deg"]));
+                let fault = Some(Fault::Overhang(up));
+                place(&face["body"], &face["steepest_point_mm"], label, fault)
+            });
+            faces.collect()
+        }
+        "inspect.interference" => {
+            let overlaps = listed(&reply["interferences"]).filter_map(|overlap| {
+                let label = format!("{} mm³", rounded(&overlap["volume_mm3"]));
+                place(&overlap["a"], &overlap["center"], label, None)
+            });
+            overlaps.collect()
+        }
         _ => Vec::new(),
     }
+}
+
+fn report_verdict(command: &str, reply: &Value) -> Option<Verdict> {
+    let is_complete = reply["complete"] != false;
+    let (is_good, text) = match command {
+        "inspect.thickness" => {
+            let wanted = rounded(&reply["analysis"]["min"]);
+            let thinnest = &reply["thinnest"]["thickness"];
+            let is_thin =
+                listed(&reply["bodies"]).any(|body| listed(&body["thin_places"]).next().is_some());
+            let measured = thinnest
+                .is_number()
+                .then(|| format!(" The thinnest is {} mm.", rounded(thinnest)));
+            let measured = measured.unwrap_or_default();
+            if is_thin {
+                (
+                    false,
+                    format!("Walls are thinner than {wanted} mm.{measured}"),
+                )
+            } else {
+                (
+                    true,
+                    format!("No wall is thinner than {wanted} mm.{measured}"),
+                )
+            }
+        }
+        "inspect.overhang.report" => {
+            let angle = rounded(&reply["angle_deg"]);
+            match listed(&reply["faces"]).count() {
+                0 => (true, format!("No face leans out more than {angle}°.")),
+                1 => (
+                    false,
+                    format!("1 face leans out more than {angle}° and needs support."),
+                ),
+                count => (
+                    false,
+                    format!("{count} faces lean out more than {angle}° and need support."),
+                ),
+            }
+        }
+        "inspect.interference" => match listed(&reply["interferences"]).count() {
+            0 => (true, "No bodies are inside each other.".to_owned()),
+            1 => (false, "2 bodies are inside each other.".to_owned()),
+            count => (
+                false,
+                format!("{count} pairs of bodies are inside each other."),
+            ),
+        },
+        _ => return None,
+    };
+    let is_checked = is_complete && listed(&reply["unchecked"]).next().is_none();
+    Some(if is_checked {
+        Verdict { is_good, text }
+    } else {
+        Verdict {
+            is_good: false,
+            text: format!("{text} Some places could not be checked."),
+        }
+    })
 }
 
 fn matching(text: &str) -> Vec<SearchChoice> {
@@ -415,10 +553,17 @@ impl PartCanvas {
             let shown = this.update(cx, |this, cx| {
                 match reply {
                     Ok(reply) => {
+                        let seen = this.seen_part();
+                        let places = report_places(operation.command, &reply);
+                        let faces = seen.as_ref().map(|seen| faulty_faces(&places, seen));
                         this.tools.report = Some(Report {
                             title: operation.title,
+                            verdict: report_verdict(operation.command, &reply),
                             rows: report_rows(operation.command, &reply),
-                            marks: report_places(operation.command, &reply),
+                            places,
+                            part: this.part.clone(),
+                            seen,
+                            faces: faces.unwrap_or_default(),
                         });
                     }
                     Err(error) => this
@@ -435,6 +580,7 @@ impl PartCanvas {
 
     fn names(&self, cx: &App) -> Names {
         let mut names = Names {
+            folder: self.design.read(cx).project_folder(cx),
             occurrences: self.components.occurrence_names(),
             components: self.components.names(),
             links: self.components.linked_names(),
@@ -745,7 +891,14 @@ impl PartCanvas {
         self.tools.preview = None;
         self.tools.removed = None;
         self.tools.selection.clear();
-        self.tools.report = None;
+        // Some checks count as a change for the engine, but the part is the same.
+        let is_about = |report: &Report| {
+            let parts = report.part.as_ref().zip(self.part.as_ref());
+            parts.is_some_and(|(before, now)| now.has_shape_of(before))
+        };
+        if !self.tools.report.as_ref().is_some_and(is_about) {
+            self.tools.report = None;
+        }
         if self.active_plane().is_none() {
             self.tools.drawing = None;
             self.tools.dimension = None;
@@ -1091,23 +1244,49 @@ impl PartCanvas {
 
     /// Crosses at the places that a check found, as large at every zoom.
     pub(crate) fn report_marks(&self, camera: &Camera) -> Vec<Segment> {
-        let report = self
-            .tools
-            .report
-            .as_ref()
-            .filter(|_| !self.motion.is_shown());
-        let marks = report.map(|report| report.marks.as_slice());
+        let places = self.report_shown().map(|report| report.places.as_slice());
         let size = PLACE_MARK / camera.scale;
         let (right, up) = (scaled(camera.right, size), scaled(camera.up, size));
         let arms = [add(right, up), subtract(right, up)];
-        let marks = marks.unwrap_or_default().iter();
-        marks
-            .flat_map(|at| {
+        let places = places.unwrap_or_default().iter();
+        places
+            .flat_map(|place| {
                 arms.map(|arm| Segment {
-                    start: subtract(*at, arm),
-                    end: add(*at, arm),
+                    start: subtract(place.at, arm),
+                    end: add(place.at, arm),
                 })
             })
+            .collect()
+    }
+
+    fn report_shown(&self) -> Option<&Report> {
+        let report = self.tools.report.as_ref();
+        report.filter(|_| !self.motion.is_shown() && self.playback.is_none())
+    }
+
+    pub(crate) fn report_verdict(&self) -> Option<&Verdict> {
+        self.report_shown()?.verdict.as_ref()
+    }
+
+    /// The faces that a report is about, by their numbers in a part.
+    pub(crate) fn report_faces(&self, part: &Arc<Part>) -> Vec<usize> {
+        let Some(report) = self.report_shown() else {
+            return Vec::new();
+        };
+        let is_seen = report.seen.as_ref().is_some_and(|it| Arc::ptr_eq(it, part));
+        if is_seen {
+            report.faces.clone()
+        } else {
+            faulty_faces(&report.places, part)
+        }
+    }
+
+    pub(crate) fn report_labels(&self) -> Vec<(SharedString, Vector)> {
+        let places = self.report_shown().into_iter();
+        places
+            .flat_map(|report| &report.places)
+            .take(MOST_LABELS)
+            .map(|place| (place.label.clone().into(), place.at))
             .collect()
     }
 
@@ -1402,7 +1581,22 @@ impl PartCanvas {
             );
         }
         let report = self.tools.report.as_ref()?;
-        let mut rows = v_flex().w_full().gap_0p5().child(Label::new(report.title));
+        let close = IconButton::new("close-report", IconName::Close)
+            .icon_size(IconSize::Small)
+            .tooltip(Tooltip::text("Close"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tools.report = None;
+                cx.notify();
+            }));
+        let title = h_flex()
+            .w_full()
+            .justify_between()
+            .child(Label::new(report.title))
+            .child(close);
+        let mut rows = v_flex().w_full().gap_0p5().child(title);
+        if let Some(verdict) = &report.verdict {
+            rows = rows.child(render_verdict(verdict));
+        }
         for (name, value) in &report.rows {
             let value = Label::new(value.clone()).size(LabelSize::Small);
             rows = rows.child(row(name.clone(), value, cx));

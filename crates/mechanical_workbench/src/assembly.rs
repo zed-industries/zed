@@ -89,6 +89,14 @@ fn assemble(
     })
 }
 
+/// Whether an assembly can start with two files.
+pub fn fits(dropped: &Path, target: &Path) -> bool {
+    // Two boards have no solid between them that a person could mean.
+    insertion(dropped).is_some()
+        && insertion(target).is_some()
+        && !(is_board(dropped) && is_board(target))
+}
+
 /// Offers to start an assembly from two files of the project panel.
 pub fn combine(
     project: &Entity<Project>,
@@ -101,14 +109,6 @@ pub fn combine(
     let (Some(dropped_file), Some(target_file)) = (absolute(dropped), absolute(target)) else {
         return false;
     };
-    let fits = |file: &Path| insertion(file).is_some();
-    // Two boards have no solid between them that a person could mean.
-    if !fits(&dropped_file)
-        || !fits(&target_file)
-        || (is_board(&dropped_file) && is_board(&target_file))
-    {
-        return false;
-    }
     let Some(workspace) = Workspace::for_window(window, cx) else {
         return false;
     };
@@ -225,9 +225,10 @@ impl PartCanvas {
                 .update(cx, |design, cx| design.show_notice(notice, cx));
             return;
         }
-        let (Some(workspace), Some(folder)) =
-            (Workspace::for_window(window, cx), self.project_folder(cx))
-        else {
+        let (Some(workspace), Some(folder)) = (
+            Workspace::for_window(window, cx),
+            self.design.read(cx).project_folder(cx),
+        ) else {
             return;
         };
         let built = assemble(workspace.downgrade(), [own, file], folder, window, cx);
@@ -278,12 +279,5 @@ impl PartCanvas {
             }
         })
         .detach();
-    }
-
-    fn project_folder(&self, cx: &App) -> Option<PathBuf> {
-        let design = self.design.read(cx);
-        let project = design.project().read(cx);
-        let worktree = project.worktree_for_id(design.project_path().worktree_id, cx)?;
-        Some(worktree.read(cx).abs_path().to_path_buf())
     }
 }

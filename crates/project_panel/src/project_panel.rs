@@ -6188,6 +6188,15 @@ impl ProjectPanel {
                 .project
                 .read(cx)
                 .path_for_entry(drag_state.active_selection.entry_id, cx)?;
+            let target_path = ProjectPath {
+                worktree_id: target_worktree.id(),
+                path: target_entry.path.clone(),
+            };
+            if target_entry.is_file()
+                && workspace::can_combine_files(&active_entry_path, &target_path, cx)
+            {
+                return Some(target_entry.id);
+            }
 
             if let Some(active_parent_path) = active_entry_path.path.parent() {
                 // Do not highlight active entry parent
@@ -6418,6 +6427,7 @@ impl ProjectPanel {
 
         div()
             .id(id.clone())
+            .debug_selector(|| format!("project-panel-entry-{file_name}"))
             .relative()
             .group(GROUP_NAME)
             .when(incompatible, |this| {

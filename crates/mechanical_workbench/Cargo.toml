@@ -58,6 +58,7 @@ db = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
+project_panel.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 theme.workspace = true

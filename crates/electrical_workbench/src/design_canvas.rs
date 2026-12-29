@@ -800,7 +800,8 @@ impl Render for DesignCanvas {
                     .id("design-canvas")
                     .absolute()
                     .inset_0()
-                    .occlude()
+                    // What is dragged has to reach the pane behind.
+                    .when(!cx.has_active_drag(), |input| input.occlude())
                     .on_scroll(cx.listener(Self::handle_scroll))
                     .on_pinch(cx.listener(Self::handle_pinch))
                     .on_click(cx.listener(Self::handle_click))
