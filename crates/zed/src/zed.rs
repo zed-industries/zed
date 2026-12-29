@@ -6179,6 +6179,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_linux_open_remote_binding_is_not_shadowed(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+
+        for context_stack in ["Workspace", "Workspace > Pane > Editor"] {
+            for (keystroke, action) in [
+                ("ctrl-alt-shift-o", "projects::OpenRemote"),
+                ("ctrl-alt-shift-d", "dev::ResetFrameOverlayStats"),
+            ] {
+                assert_eq!(
+                    base_keymap_bindings_for(
+                        "keymaps/default-linux.json",
+                        "keymaps/linux/vscode.json",
+                        keystroke,
+                        context_stack,
+                        cx,
+                    ),
+                    [action],
+                    "{keystroke} in {context_stack}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
     async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
         let executor = cx.executor();
         let app_state = init_keymap_test(cx);
