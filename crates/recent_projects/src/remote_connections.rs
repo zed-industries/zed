@@ -122,11 +122,12 @@ impl Settings for RemoteSettings {
 
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
-    paths: Vec<PathBuf>,
+    mut paths: Vec<PathBuf>,
     app_state: Arc<AppState>,
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    trim_trailing_slashes(&mut paths);
     let created_new_window = open_options.requesting_window.is_none();
 
     let existing = find_existing_workspace(
@@ -494,6 +495,19 @@ pub(crate) async fn determine_paths_with_positions(
         paths_with_positions.push(PathWithPosition::from_path(path.clone()))
     }
     (paths, paths_with_positions)
+}
+
+/// Saved workspaces are looked up by the text of their paths, which have no trailing slash.
+fn trim_trailing_slashes(paths: &mut [PathBuf]) {
+    for path in paths {
+        if let Some(path_str) = path.to_str() {
+            let trimmed = path_str.trim_end_matches('/');
+            // Keep the slash of `/` and `C:/`, which are different paths without it.
+            if trimmed.len() < path_str.len() && !trimmed.is_empty() && !trimmed.ends_with(':') {
+                *path = PathBuf::from(trimmed);
+            }
+        }
+    }
 }
 
 /// `ssh://` URL paths are converted here rather than when the URL is parsed, because the remote's
@@ -1431,6 +1445,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_trim_trailing_slashes() {
+        for (path, expected) in [
+            ("/project", "/project"),
+            ("/project/", "/project"),
+            ("/project//", "/project"),
+            ("/~/project/", "/~/project"),
+            ("/", "/"),
+            ("/C:/", "/C:/"),
+            ("C:/", "C:/"),
+        ] {
+            let mut paths = [PathBuf::from(path)];
+            trim_trailing_slashes(&mut paths);
+            assert_eq!(paths[0].to_str(), Some(expected), "{path}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_trailing_slash_restores_saved_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let (opts, _paths, app_state, window, _headless) =
+            open_connected_remote_project(cx, server_cx).await;
+        let saved_id = window_workspace_id(window, cx);
+        assert!(saved_id.is_some());
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let new_window = open_remote_project(
+            opts,
+            vec![PathBuf::from(format!("{}/", path!("/project")))],
+            app_state,
+            workspace::OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(window_workspace_id(new_window, cx), saved_id);
+    }
+
     fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
             let state = AppState::test(cx);
@@ -1498,6 +1556,17 @@ mod tests {
             .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         (opts, paths, app_state, window, headless)
+    }
+
+    fn window_workspace_id(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) -> Option<workspace::WorkspaceId> {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).database_id()
+            })
+            .unwrap()
     }
 
     fn window_remote_client(
