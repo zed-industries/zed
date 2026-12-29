@@ -3,7 +3,7 @@ use base64::{
     Engine as _, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
-use gpui::{App, ClipboardItem, Image, ImageFormat, Pixels, RenderImage, Window, img};
+use gpui::{App, ClipboardItem, Image, ImageFormat, ObjectFit, Pixels, RenderImage, Window, img};
 use settings::Settings as _;
 use std::sync::Arc;
 use ui::{IntoElement, Styled, prelude::*};
@@ -125,7 +125,19 @@ impl Render for ImageView {
 
         let image = self.image.clone();
 
-        img(image).w(width).h(height)
+        // With an explicit aspect ratio and a width, `img` leaves its height to
+        // layout, so the image shrinks with the output area. Layout has already
+        // applied the ratio, so `Fill` paints the laid-out bounds; `Contain`
+        // would apply it again to pixel-rounded bounds and shrink thin images.
+        // GPUI skips painting a zero-height image, so a very wide, thin image
+        // keeps at least one device pixel of height.
+        img(image)
+            .w_full()
+            .max_w(width)
+            .min_w(px(0.))
+            .min_h(px(1. / window.scale_factor()))
+            .aspect_ratio(f32::from(width) / f32::from(height))
+            .object_fit(ObjectFit::Fill)
     }
 }
 
@@ -142,6 +154,9 @@ impl OutputContent for ImageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AvailableSpace, TestAppContext, VisualTestContext, point, px, size};
+    use settings::SettingsStore;
+    use std::{cell::RefCell, rc::Rc};
 
     fn encode_test_image(width: u32, height: u32) -> String {
         let image_buffer =
@@ -188,5 +203,138 @@ mod tests {
 
         assert_eq!(f32::from(width), 200.0);
         assert_eq!(f32::from(height), 120.0);
+    }
+
+    /// Lays out image outputs the way a notebook code cell stacks them: beside
+    /// a gutter in a row, inside the flex wrappers of `CodeCell::render`.
+    /// `output_width` is the room left for outputs. Returns each image's size
+    /// and checks that none extends past the cell.
+    fn laid_out_sizes(
+        images: &[(u32, u32)],
+        output_width: f32,
+        scale_factor: f32,
+        cx: &mut TestAppContext,
+    ) -> Vec<(f32, f32)> {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let cx: &mut VisualTestContext = cx.add_empty_window();
+        cx.update(|window, _| window.set_scale_factor(scale_factor));
+        let image_views = images
+            .iter()
+            .map(|&(image_width, image_height)| {
+                let encoded = encode_test_image(image_width, image_height);
+                cx.update(|_, cx| {
+                    cx.new(|_| match ImageView::from(&encoded) {
+                        Ok(view) => view,
+                        Err(error) => panic!("failed to decode image view: {error}"),
+                    })
+                })
+            })
+            .collect::<Vec<_>>();
+        let image_bounds = Rc::new(RefCell::new(vec![None; images.len()]));
+        let gutter_width = 24.0;
+        let gap = 8.0;
+        let cell_width = gutter_width + gap + output_width;
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(
+                AvailableSpace::Definite(px(cell_width)),
+                AvailableSpace::MinContent,
+            ),
+            {
+                let image_bounds = image_bounds.clone();
+                move |_, _| {
+                    h_flex()
+                        .w(px(cell_width))
+                        .items_start()
+                        .gap(px(gap))
+                        .child(div().w(px(gutter_width)).flex_none())
+                        .child(
+                            div().w_full().child(
+                                v_flex().size_full().flex_1().child(div().w_full().children(
+                                    image_views.into_iter().enumerate().map(
+                                        |(index, image_view)| {
+                                            let image_bounds = image_bounds.clone();
+                                            div()
+                                                .on_children_prepainted(
+                                                    move |children_bounds, _, _| {
+                                                        image_bounds.borrow_mut()[index] =
+                                                            children_bounds.first().copied();
+                                                    },
+                                                )
+                                                .child(image_view)
+                                        },
+                                    ),
+                                )),
+                            ),
+                        )
+                }
+            },
+        );
+        image_bounds
+            .borrow()
+            .iter()
+            .map(|bounds| match bounds {
+                Some(bounds) => {
+                    assert!(
+                        f32::from(bounds.right()) <= cell_width,
+                        "image output extends past the cell: {bounds:?}"
+                    );
+                    (f32::from(bounds.size.width), f32::from(bounds.size.height))
+                }
+                None => panic!("image output was not laid out"),
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_image_view_shrinks_to_fit_narrow_output(cx: &mut TestAppContext) {
+        assert_eq!(
+            laid_out_sizes(&[(800, 400)], 300.0, 1.0, cx),
+            [(300.0, 150.0)]
+        );
+    }
+
+    #[gpui::test]
+    fn test_image_view_does_not_upscale_small_images(cx: &mut TestAppContext) {
+        assert_eq!(
+            laid_out_sizes(&[(100, 50)], 300.0, 1.0, cx),
+            [(100.0, 50.0)]
+        );
+    }
+
+    #[gpui::test]
+    fn test_image_view_keeps_thin_images_visible(cx: &mut TestAppContext) {
+        let scale_factor = 2.0;
+        let sizes = laid_out_sizes(&[(1024, 1)], 200.0, scale_factor, cx);
+        assert_eq!(
+            sizes,
+            [(200.0, 1.0 / scale_factor)],
+            "a thin image must keep one device pixel of height"
+        );
+    }
+
+    #[gpui::test]
+    fn test_image_view_width_ignores_thin_sibling(cx: &mut TestAppContext) {
+        let chart_alone = laid_out_sizes(&[(800, 400)], 300.0, 2.0, cx)[0];
+        let with_thin_image = laid_out_sizes(&[(800, 400), (4096, 1)], 300.0, 2.0, cx);
+        assert_eq!(
+            with_thin_image[0], chart_alone,
+            "a thin image below must not change the chart's size"
+        );
+        assert_eq!(with_thin_image[1].0, chart_alone.0);
+    }
+
+    #[gpui::test]
+    fn test_image_view_follows_output_width_by_single_pixels(cx: &mut TestAppContext) {
+        assert_eq!(laid_out_sizes(&[(1024, 3)], 512.0, 1.0, cx)[0].0, 512.0);
+    }
+
+    #[gpui::test]
+    fn test_image_view_follows_output_width_one_pixel_wider(cx: &mut TestAppContext) {
+        assert_eq!(laid_out_sizes(&[(1024, 3)], 513.0, 1.0, cx)[0].0, 513.0);
     }
 }
