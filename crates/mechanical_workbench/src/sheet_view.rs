@@ -1086,6 +1086,10 @@ impl PartCanvas {
             {
                 in_use.lines.push(line);
             }
+            (_, Some(line)) if !line.is_edge() => self.show_notice(
+                "This line is the outline of a rounded face. Click a line where two faces meet.",
+                cx,
+            ),
             _ => self.show_notice("There is no edge here.", cx),
         }
     }

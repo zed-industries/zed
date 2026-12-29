@@ -1552,10 +1552,32 @@ mod tests {
             self.shows(selector)
         }
 
+        /// Where something is once it no longer moves. The engine's answers come
+        /// one by one, and each can push down what the side panel shows below.
+        fn settled(&mut self, selector: &'static str) -> Bounds<Pixels> {
+            let (mut last, mut times) = (None, 0);
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                let bounds = self.cx.debug_bounds(selector);
+                times = if bounds == last { times + 1 } else { 0 };
+                last = bounds;
+                if let Some(bounds) = bounds.filter(|_| times == 5) {
+                    return bounds;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("{selector} does not show");
+        }
+
+        /// Clicks at a share of the time that the shown motion takes.
+        fn click_on_time(&mut self, share: f32) {
+            let time = self.settled("motion-time");
+            let place = point(time.left() + time.size.width * share, time.center().y);
+            self.cx.simulate_click(place, Modifiers::default());
+        }
+
         fn click_on(&mut self, selector: &'static str) {
-            self.cx.run_until_parked();
-            let bounds = self.cx.debug_bounds(selector);
-            let place = bounds.unwrap_or_else(|| panic!("{selector} does not show"));
+            let place = self.settled(selector);
             if selector.starts_with("choice-") {
                 // Otherwise the preview of the last choice would do.
                 self.canvas
@@ -3318,9 +3340,7 @@ mod tests {
             canvas.motion.names() == ["Motion 1"] && canvas.motion.is_shown()
         });
         // At the end of the four seconds, it has turned by a quarter.
-        let time = part.cx.debug_bounds("motion-time").unwrap();
-        let end = point(time.right() - px(1.), time.center().y);
-        part.cx.simulate_click(end, Modifiers::default());
+        part.click_on_time(0.99);
         part.canvas.read_with(part.cx, |canvas, _| {
             assert_eq!(canvas.motion.step(), Some(80.))
         });
@@ -3405,10 +3425,7 @@ mod tests {
         part.wait_until("the study is shown", |canvas, _| {
             canvas.motion.names() == ["Motion 1"] && canvas.motion.is_shown()
         });
-        let time = part.cx.debug_bounds("motion-time").unwrap();
-        let place = |share: f32| point(time.left() + time.size.width * share, time.center().y);
-        let (start, end) = (place(0.01), place(0.99));
-        part.cx.simulate_click(end, Modifiers::default());
+        part.click_on_time(0.99);
         part.click_on("motion-value-1");
         part.cx.simulate_input("90");
         part.cx.dispatch_action(menu::Confirm);
@@ -3440,13 +3457,13 @@ mod tests {
             assert_eq!(extent.min.map(f32::round), [28., 42., 5.]);
             assert_eq!(extent.max.map(f32::round), [32., 46., 10.]);
         });
-        part.cx.simulate_click(start, Modifiers::default());
+        part.click_on_time(0.01);
         part.canvas.read_with(part.cx, |canvas, _| {
             assert_eq!(names(canvas), Vec::<String>::new());
             assert_eq!(text(canvas), None);
         });
 
-        part.cx.simulate_click(end, Modifiers::default());
+        part.click_on_time(0.99);
         part.click_on("stop-at-contact");
         part.wait_until("the lever stops at the post", |canvas, _| {
             text(canvas).is_some_and(|text| text.contains("stops there"))

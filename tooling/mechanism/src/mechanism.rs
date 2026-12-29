@@ -1742,11 +1742,6 @@ impl Mechanism {
                 );
                 facts
             }
-            Item::Cam(index) => {
-                let track = Track::of(&self.design, &self.design.cams[index]);
-                let fact = |track: Track| format!("Pressure angle up to {:.0}°", track.steepest());
-                track.map(fact).into_iter().collect()
-            }
             Item::Rack(index) => {
                 let rack = &self.design.racks[index];
                 let Some(bar) = mesh::Bar::of(&self.design, rack) else {
