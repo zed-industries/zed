@@ -2831,7 +2831,7 @@ mod tests {
             &mut store,
             r#"{
               "file_types": {
-                "c": ["*.keymap"]
+                "C": ["*.keymap"]
               }
             }
             "#
@@ -2843,7 +2843,7 @@ mod tests {
                 "show": "always"
               },
               "file_types": {
-                "c": ["*.keymap"]
+                "C": ["*.keymap"]
               }
             }
             "#
