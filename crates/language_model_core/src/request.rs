@@ -580,13 +580,16 @@ impl<'a> ToolSnapshot<'a> {
     }
 }
 
-/// Historical tool sets at assistant boundaries, followed by the live set.
+/// The latest run of tool sets compatible with the live search catalog.
 ///
 /// The index is the message before which the set takes effect (`messages.len()`
 /// for the next reply). A retry can leave several captures with no intervening
 /// answer. Only the last one before an answer matters, and a trailing capture
-/// never overrides the live set.
+/// never overrides the live set. Returns an empty list when no update is needed
+/// or the changes cannot be replayed.
 pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
+    let non_eager =
+        |tool: &&LanguageModelRequestTool| tool.loading != LanguageModelToolLoading::Eager;
     let mut snapshots = Vec::new();
     let mut pending = None;
     let mut after_user = false;
@@ -602,7 +605,17 @@ pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
             Role::User => after_user = !message.contents_empty(),
             Role::Assistant => {
                 if let Some(tools) = pending.take() {
-                    snapshots.push((index, tools, after_user));
+                    // Search results refer to deferred definitions by name. A catalog
+                    // change resets the prefix, but later eager changes can still replay.
+                    if tools
+                        .iter()
+                        .filter(non_eager)
+                        .eq(request.tools.iter().filter(non_eager))
+                    {
+                        snapshots.push((index, tools, after_user));
+                    } else {
+                        snapshots.clear();
+                    }
                 }
                 after_user = false;
             }
@@ -613,10 +626,6 @@ pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
     if snapshots.len() < 2 {
         return Vec::new();
     }
-    // Search results refer to deferred definitions by name. Don't replay a
-    // snapshot that would change the meaning of an earlier search.
-    let non_eager =
-        |tool: &&LanguageModelRequestTool| tool.loading != LanguageModelToolLoading::Eager;
     let mut history = Vec::with_capacity(snapshots.len());
     for (before_message, tools, after_user) in snapshots {
         // Neither API accepts an update between partial assistant replies.
@@ -624,13 +633,7 @@ pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
             .iter()
             .map(|tool| (tool.name.as_str(), tool))
             .collect();
-        if !after_user
-            || by_name.len() != tools.len()
-            || tools
-                .iter()
-                .filter(non_eager)
-                .ne(request.tools.iter().filter(non_eager))
-        {
+        if !after_user || by_name.len() != tools.len() {
             return Vec::new();
         }
         history.push(ToolSnapshot {
@@ -713,6 +716,60 @@ impl Speed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_snapshots_restart_after_the_last_search_catalog_change() {
+        use LanguageModelToolLoading::{Deferred, Eager, Search};
+
+        let tool = |name: &str, loading| LanguageModelRequestTool {
+            loading,
+            ..LanguageModelRequestTool::function(
+                name.into(),
+                name.into(),
+                serde_json::json!({"type": "object"}),
+                false,
+            )
+        };
+        let message = |role, content| LanguageModelRequestMessage {
+            role,
+            content: vec![content],
+            cache: false,
+            reasoning_details: None,
+        };
+        let catalog = vec![tool("tool_search", Search), tool("fetch", Deferred)];
+        for changed in [Search, Deferred] {
+            let mut other = catalog.clone();
+            for tool in &mut other {
+                if tool.loading == changed {
+                    tool.description = "Updated".into();
+                }
+            }
+            let mut request = LanguageModelRequest {
+                tools: catalog.clone(),
+                ..Default::default()
+            };
+            // Returning to the original catalog must not join two separate runs.
+            for tools in [catalog.clone(), other, catalog.clone()] {
+                request.messages.extend([
+                    message(Role::User, "Continue".into()),
+                    message(Role::System, MessageContent::ToolSet(tools)),
+                    message(Role::Assistant, "Done".into()),
+                ]);
+            }
+            request.messages.push(message(Role::User, "Read".into()));
+            assert!(tool_snapshots(&request).is_empty());
+
+            request.tools.push(tool("read", Eager));
+            let history = tool_snapshots(&request);
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|snapshot| (snapshot.before_message, snapshot.tools))
+                    .collect::<Vec<_>>(),
+                [(8, catalog.as_slice()), (10, request.tools.as_slice())]
+            );
+        }
+    }
 
     #[test]
     fn legacy_file_tool_intents_deserialize_as_tool_results() -> serde_json::Result<()> {
