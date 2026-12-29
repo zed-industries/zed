@@ -142,6 +142,8 @@ pub struct SettingsLocation<'a> {
 }
 
 pub struct SettingsStore {
+    /// Each open preview records the profile it displaced, in preview order across windows.
+    pub profile_previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -316,6 +318,7 @@ impl SettingsStore {
             extension_settings: None,
             language_semantic_token_rules: HashMap::default(),
 
+            profile_previews: Vec::new(),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -502,6 +505,11 @@ impl SettingsStore {
     /// Get the default settings content as a raw JSON value.
     pub fn raw_default_settings(&self) -> &SettingsContent {
         &self.default_settings
+    }
+
+    /// Previewed settings may update the UI, but must not authorize network requests.
+    pub fn is_previewing_profile(&self) -> bool {
+        !self.profile_previews.is_empty()
     }
 
     /// Get the configured settings profile names.
