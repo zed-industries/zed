@@ -193,6 +193,7 @@ struct SyntaxMapMatchesLayer<'a> {
 #[derive(Clone)]
 struct SyntaxLayerEntry {
     depth: usize,
+    exclude_from_outline: bool,
     range: Range<Anchor>,
     content: SyntaxLayerContent,
 }
@@ -242,6 +243,7 @@ pub struct SyntaxLayer<'a> {
     /// The language for this layer.
     pub language: &'a Arc<Language>,
     pub included_sub_ranges: Option<&'a [Range<Anchor>]>,
+    exclude_from_outline: bool,
     pub(crate) depth: usize,
     tree: &'a tree_sitter::Tree,
     pub(crate) offset: (usize, tree_sitter::Point),
@@ -289,6 +291,7 @@ struct SyntaxLayerPositionBeforeChange {
 
 struct ParseStep {
     depth: usize,
+    exclude_from_outline: bool,
     language: ParseStepLanguage,
     range: Range<Anchor>,
     included_ranges: Vec<tree_sitter::Range>,
@@ -323,6 +326,24 @@ enum ParseMode {
         parent_layer_range: Range<usize>,
         parent_layer_changed_ranges: Vec<Range<usize>>,
     },
+}
+
+struct InjectionGroup {
+    language: Arc<Language>,
+    ranges: Vec<tree_sitter::Range>,
+    // The outline belongs to the entire tree. An explicit exclusion wins,
+    // including when different language names resolve to the same ID.
+    exclude_from_outline: bool,
+}
+
+impl InjectionGroup {
+    fn new(language: Arc<Language>) -> Self {
+        Self {
+            language,
+            ranges: Vec::new(),
+            exclude_from_outline: false,
+        }
+    }
 }
 
 /// Identifies a set of injection matches that should share a single syntax layer.
@@ -657,6 +678,7 @@ impl SyntaxSnapshot {
         let mut injection_groups = HashMap::default();
         queue.push(ParseStep {
             depth: 0,
+            exclude_from_outline: false,
             language: ParseStepLanguage::Loaded {
                 language: root_language,
             },
@@ -990,6 +1012,7 @@ impl SyntaxSnapshot {
             layers.push(
                 SyntaxLayerEntry {
                     depth: step.depth,
+                    exclude_from_outline: step.exclude_from_outline,
                     range: step.range,
                     content,
                 },
@@ -1088,6 +1111,21 @@ impl SyntaxSnapshot {
         )
     }
 
+    pub(crate) fn outline_matches<'a>(
+        &'a self,
+        range: Range<usize>,
+        buffer: &'a BufferSnapshot,
+    ) -> SyntaxMapMatches<'a> {
+        SyntaxMapMatches::new(
+            range.clone(),
+            buffer.as_rope(),
+            self.layers_for_range(range, buffer, true)
+                .filter(|layer| !layer.exclude_from_outline),
+            |grammar| grammar.outline_config.as_ref().map(|config| &config.query),
+            TreeSitterOptions::default(),
+        )
+    }
+
     pub fn matches_with_options<'a>(
         &'a self,
         range: Range<usize>,
@@ -1172,6 +1210,7 @@ impl SyntaxSnapshot {
                             tree,
                             language,
                             included_sub_ranges: included_sub_ranges.as_deref(),
+                            exclude_from_outline: layer.exclude_from_outline,
                             depth: layer.depth,
                             offset: (layer_start_offset, layer_start_point),
                         });
@@ -1669,7 +1708,7 @@ fn get_injections(
     language_registry: &Arc<LanguageRegistry>,
     depth: usize,
     changed_ranges: &[Range<usize>],
-    injection_groups: &mut HashMap<InjectionGroupKey, (Arc<Language>, Vec<tree_sitter::Range>)>,
+    injection_groups: &mut HashMap<InjectionGroupKey, InjectionGroup>,
     queue: &mut BinaryHeap<ParseStep>,
 ) {
     let mut query_cursor = QueryCursorHandle::new();
@@ -1685,10 +1724,10 @@ fn get_injections(
                 .now_or_never()
                 .and_then(|language| language.ok())
         {
-            injection_groups.insert(
-                InjectionGroupKey::Combined(language.id),
-                (language, Vec::new()),
-            );
+            let group = injection_groups
+                .entry(InjectionGroupKey::Combined(language.id))
+                .or_insert_with(|| InjectionGroup::new(language));
+            group.exclude_from_outline |= pattern.exclude_from_outline;
         }
     }
 
@@ -1716,7 +1755,7 @@ fn get_injections(
             }
 
             prev_match = Some((mat.pattern_index, content_range.clone()));
-            let combined = config.patterns[mat.pattern_index].combined;
+            let pattern = &config.patterns[mat.pattern_index];
 
             let host_range = config
                 .host_capture_ix
@@ -1724,27 +1763,26 @@ fn get_injections(
                 .map(|host_node| host_node.byte_range());
 
             let mut step_range = content_range.clone();
-            let language_name =
-                if let Some(name) = config.patterns[mat.pattern_index].language.as_ref() {
-                    Some(Cow::Borrowed(name.as_ref()))
-                } else if let Some(language_node) = config
-                    .language_capture_ix
-                    .and_then(|ix| mat.nodes_for_capture_index(ix).next())
-                {
-                    step_range.start = cmp::min(content_range.start, language_node.start_byte());
-                    step_range.end = cmp::max(content_range.end, language_node.end_byte());
-                    let language_name: String =
-                        text.text_for_range(language_node.byte_range()).collect();
+            let language_name = if let Some(name) = pattern.language.as_ref() {
+                Some(Cow::Borrowed(name.as_ref()))
+            } else if let Some(language_node) = config
+                .language_capture_ix
+                .and_then(|ix| mat.nodes_for_capture_index(ix).next())
+            {
+                step_range.start = cmp::min(content_range.start, language_node.start_byte());
+                step_range.end = cmp::max(content_range.end, language_node.end_byte());
+                let language_name: String =
+                    text.text_for_range(language_node.byte_range()).collect();
 
-                    // Enable paths ending in a language extension to represent a language name: e.g. "foo/bar/baz.rs"
-                    if let Some(last_dot_pos) = language_name.rfind('.') {
-                        Some(Cow::Owned(language_name[last_dot_pos + 1..].to_string()))
-                    } else {
-                        Some(Cow::Owned(language_name))
-                    }
+                // Enable paths ending in a language extension to represent a language name: e.g. "foo/bar/baz.rs"
+                if let Some(last_dot_pos) = language_name.rfind('.') {
+                    Some(Cow::Owned(language_name[last_dot_pos + 1..].to_string()))
                 } else {
-                    None
-                };
+                    Some(Cow::Owned(language_name))
+                }
+            } else {
+                None
+            };
 
             if let Some(language_name) = language_name {
                 let language = language_registry
@@ -1759,22 +1797,23 @@ fn get_injections(
                             language: language.id,
                             host_range,
                         })
-                    } else if combined {
+                    } else if pattern.combined {
                         Some(InjectionGroupKey::Combined(language.id))
                     } else {
                         None
                     };
 
                     if let Some(group_key) = group_key {
-                        injection_groups
+                        let group = injection_groups
                             .entry(group_key)
-                            .or_insert_with(|| (language.clone(), Vec::new()))
-                            .1
-                            .extend(content_ranges);
+                            .or_insert_with(|| InjectionGroup::new(language));
+                        group.exclude_from_outline |= pattern.exclude_from_outline;
+                        group.ranges.extend(content_ranges);
                     } else {
                         queue.push(ParseStep {
                             depth,
                             language: ParseStepLanguage::Loaded { language },
+                            exclude_from_outline: pattern.exclude_from_outline,
                             included_ranges: content_ranges,
                             range,
                             mode: ParseMode::Single,
@@ -1783,6 +1822,7 @@ fn get_injections(
                 } else {
                     queue.push(ParseStep {
                         depth,
+                        exclude_from_outline: pattern.exclude_from_outline,
                         language: ParseStepLanguage::Pending {
                             name: language_name.into(),
                         },
@@ -1795,7 +1835,8 @@ fn get_injections(
         }
     }
 
-    for (group_key, (language, mut included_ranges)) in injection_groups.drain() {
+    for (group_key, group) in injection_groups.drain() {
+        let mut included_ranges = group.ranges;
         included_ranges.sort_unstable_by(|a, b| {
             Ord::cmp(&a.start_byte, &b.start_byte).then_with(|| Ord::cmp(&a.end_byte, &b.end_byte))
         });
@@ -1819,7 +1860,10 @@ fn get_injections(
 
         queue.push(ParseStep {
             depth,
-            language: ParseStepLanguage::Loaded { language },
+            exclude_from_outline: group.exclude_from_outline,
+            language: ParseStepLanguage::Loaded {
+                language: group.language,
+            },
             range,
             included_ranges,
             mode,

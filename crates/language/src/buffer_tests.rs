@@ -3712,6 +3712,99 @@ fn test_language_at_for_markdown_code_block(cx: &mut App) {
     });
 }
 
+#[test]
+fn test_dynamic_combined_injection_requires_consistent_outline_settings() {
+    let language = || {
+        Language::new(
+            LanguageConfig::default(),
+            Some(tree_sitter_md::LANGUAGE.into()),
+        )
+    };
+    let query = r#"((fenced_code_block
+                      (info_string (language) @injection.language)
+                      (code_fence_content) @injection.content)
+                    (#set! injection.combined))
+                   ((html_block) @injection.content
+                    (#set! injection.language "html")
+                    (#set! injection.combined)
+                    (#set! injection.exclude_from_outline))"#;
+    let consistent = query.replace("(#set! injection.exclude_from_outline)", "");
+    language().with_injection_query(consistent).unwrap();
+    let both_excluded = query.replacen(
+        "(#set! injection.combined)",
+        "(#set! injection.combined) (#set! injection.exclude_from_outline)",
+        1,
+    );
+    language().with_injection_query(both_excluded).unwrap();
+    assert!(language().with_injection_query(query).is_err());
+}
+
+#[gpui::test]
+async fn test_shared_injection_outline_exclusion(cx: &mut TestAppContext) {
+    let html = Language::new(
+        LanguageConfig {
+            name: "HTML".into(),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["htm".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Some(tree_sitter_html::LANGUAGE.into()),
+    )
+    .with_outline_query(include_str!(
+        "../../../extensions/html/languages/html/outline.scm"
+    ))
+    .unwrap();
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
+    registry.add(Arc::new(html));
+
+    let exclude = "(#set! injection.exclude_from_outline)";
+    for (pattern, grouping) in [
+        ("(inline (html_tag) @injection.content) @injection.host", ""),
+        (
+            "(html_tag) @injection.content",
+            "(#set! injection.combined)",
+        ),
+    ] {
+        for (first, second, visible) in [("", "", true), (exclude, "", false), ("", exclude, false)]
+        {
+            let query = format!(
+                r#"({pattern} (#match? @injection.content "^</?mark")
+                    (#set! injection.language "html") {grouping} {first})
+                   ({pattern} (#match? @injection.content "^</?abc")
+                    (#set! injection.language "htm") {grouping} {second})
+                   ((inline (html_tag) @injection.content) @injection.host
+                    (#match? @injection.content "^</?aside")
+                    (#set! injection.language "html") (#set! injection.combined) {exclude})"#
+            );
+            let language = Language::new(
+                LanguageConfig::default(),
+                Some(tree_sitter_md::INLINE_LANGUAGE.into()),
+            )
+            .with_injection_query(query)
+            .unwrap();
+            let buffer = cx.new(|cx| {
+                let mut buffer = Buffer::local("Text <mark>test</mark> and <abc>other</abc>", cx);
+                buffer.set_language_registry(registry.clone());
+                buffer.set_language(Some(Arc::new(language)), cx);
+                buffer
+            });
+            cx.run_until_parked();
+            buffer.read_with(cx, |buffer, _| {
+                let outline = buffer.snapshot().outline(None);
+                let names = outline
+                    .items
+                    .iter()
+                    .map(|item| item.text.as_str())
+                    .collect::<Vec<_>>();
+                let expected: &[&str] = if visible { &["mark", "abc"] } else { &[] };
+                assert_eq!(names, expected, "{pattern}: {first} / {second}");
+            });
+        }
+    }
+}
+
 #[gpui::test]
 async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
     let markdown_language = markdown_lang();
@@ -3742,6 +3835,10 @@ async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
             Some(tree_sitter_html::LANGUAGE.into()),
         )
         .with_highlights_query("(comment) @comment (tag_name) @tag")
+        .unwrap()
+        .with_outline_query(include_str!(
+            "../../../extensions/html/languages/html/outline.scm"
+        ))
         .unwrap(),
     );
     let syntax_theme = SyntaxTheme::new([
@@ -3754,12 +3851,15 @@ async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
     let language_registry = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
     language_registry.add(markdown_language.clone());
     language_registry.add(markdown_inline_language);
-    language_registry.add(html_language);
+    language_registry.add(html_language.clone());
 
     let text = "<!--Annotation from the start is OK-->\n\n\
         Annotation in the middle <!--is rendered badly.-->\n\n\
         An inline comment can span <!--multiple\nlines--> within a paragraph.\n\n\
-        Ordinary inline HTML: <em>emphasized</em>.";
+        # Render Bug\n\n\
+        Ordinary inline HTML: <mark>test</mark> and <abc>text</abc>.\n\n\
+        <div>Block HTML</div>\n\n\
+        ```html\n<span>Fenced HTML</span>\n```";
     let buffer = cx.new(|cx| {
         let mut buffer = Buffer::local(text, cx);
         buffer.set_language_registry(language_registry);
@@ -3806,7 +3906,37 @@ async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
                 "<!--multiple\nlines-->",
             ]
         );
-        assert_eq!(highlighted_text("tag"), vec!["em", "em"]);
+        assert_eq!(
+            highlighted_text("tag"),
+            vec!["mark", "mark", "abc", "abc", "div", "div", "span", "span"]
+        );
+        assert_eq!(
+            snapshot
+                .outline(None)
+                .items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["# Render Bug", "div", "span"]
+        );
+        let cursor = text.find("<mark>").unwrap() + 1;
+        let mut ranges = snapshot.outline_ranges_containing(cursor..cursor);
+        let heading = text.find("# Render Bug").unwrap().to_point(&snapshot);
+        assert_eq!(ranges.next().unwrap().start, heading);
+        assert!(ranges.next().is_none());
+    });
+
+    let html = cx.new(|cx| {
+        let mut buffer = Buffer::local("<mark>test</mark>", cx);
+        buffer.set_language(Some(html_language), cx);
+        buffer
+    });
+    cx.run_until_parked();
+    html.read_with(cx, |buffer, _| {
+        assert_eq!(
+            buffer.snapshot().outline(None).items[0].text.as_str(),
+            "mark"
+        );
     });
 }
 
