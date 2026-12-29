@@ -16,7 +16,7 @@ pub struct WorkspaceSettingsContent {
     /// Active pane styling settings.
     pub active_pane_modifiers: Option<ActivePaneModifiers>,
     /// Focus styling for dock panels and the threads sidebar.
-    pub active_panel_modifiers: Option<ActivePaneModifiers>,
+    pub active_panel_modifiers: Option<ActivePanelModifiers>,
     /// The text rendering mode to use.
     ///
     /// Default: platform_default
@@ -349,6 +349,51 @@ pub struct ActivePaneModifiers {
     #[schemars(range(min = 0.0, max = 1.0))]
     pub inactive_opacity: Option<InactiveOpacity>,
 }
+
+#[with_fallible_options]
+#[derive(Copy, Clone, PartialEq, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ActivePanelModifiers {
+    /// Size of the inset border surrounding the focused panel, in pixels. Zero disables the border.
+    ///
+    /// Default: `0.0`
+    pub border_size: Option<PanelBorderSize>,
+    /// Opacity of unfocused panels, clamped to the [0.0, 1.0] range.
+    ///
+    /// Default: `1.0`
+    #[schemars(range(min = 0.0, max = 1.0))]
+    pub inactive_opacity: Option<InactiveOpacity>,
+}
+
+impl From<ActivePanelModifiers> for ActivePaneModifiers {
+    fn from(modifiers: ActivePanelModifiers) -> Self {
+        Self {
+            border_size: modifiers
+                .border_size
+                .map(|size| crate::PixelSetting(size.0)),
+            inactive_opacity: modifiers.inactive_opacity,
+        }
+    }
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    PartialEq,
+    PartialOrd,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    derive_more::From,
+    derive_more::FromStr,
+    derive_more::Display,
+)]
+#[serde(transparent)]
+pub struct PanelBorderSize(
+    #[serde(serialize_with = "crate::serde_helper::serialize_f32_losslessly")] pub f32,
+);
 
 #[derive(
     Copy,

@@ -8953,6 +8953,22 @@ impl Workspace {
         self.modal_layer.read(cx).previewed_pane(self, window, cx)
     }
 
+    /// Keeps the pane containing a newly opened item visible behind the modal that opened it.
+    pub fn show_modal_item_preview(
+        &mut self,
+        modal_id: EntityId,
+        item_id: EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.panes_by_item.get(&item_id)
+            && self.modal_layer.update(cx, |layer, _| {
+                layer.set_previewed_pane(modal_id, pane.clone())
+            })
+        {
+            cx.notify();
+        }
+    }
+
     /// Toggles a modal of type `V`. If a modal of the same type is currently active,
     /// it will be hidden. If a different modal is active, it will be replaced with the new one.
     /// If no modal is active, the new modal will be shown.
@@ -14788,6 +14804,47 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_close_active_item_in_empty_split_keeps_window_with_tabs_open(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"when_closing_with_no_tabs":"close_window"}"#, cx)
+                .expect("valid close setting");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (root, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let window_handle = cx.update(|window, _| window.window_handle());
+        let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+        let item = add_an_item_to_active_pane(cx, &workspace, 1);
+        cx.update(|window, cx| item.focus_handle(cx).focus(window, cx));
+        cx.dispatch_action(pane::TogglePinTab);
+        cx.dispatch_action(pane::SplitAndMoveLeft);
+        cx.run_until_parked();
+        cx.dispatch_action(ActivatePaneRight);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 0);
+            assert_eq!(workspace.items(cx).count(), 1);
+        });
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert!(cx.windows().contains(&window_handle));
+
+        cx.dispatch_action(ActivatePaneLeft);
+        cx.dispatch_action(pane::CloseActiveItem {
+            close_pinned: true,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| workspace.items(cx).next().is_none()));
+        cx.dispatch_action(pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        assert!(!cx.windows().contains(&window_handle));
+    }
+
+    #[gpui::test]
     async fn test_close_window(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -17980,7 +18037,7 @@ mod tests {
                     .workspace
                     .active_panel_modifiers
                     .get_or_insert_default();
-                modifiers.border_size = Some(settings::PixelSetting(3.));
+                modifiers.border_size = Some(settings::PanelBorderSize(3.));
                 modifiers.inactive_opacity = Some(settings::InactiveOpacity(opacity));
             });
         });

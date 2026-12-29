@@ -13,7 +13,7 @@ use gpui::{
 
 use settings::{
     CenteredPaddingSettings, CodeFade, DelayMs, FontSize, FontWeightContent, InactiveOpacity,
-    MinimumContrast, PixelSetting,
+    MinimumContrast, PanelBorderSize, PixelSetting,
 };
 use ui::prelude::*;
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -152,19 +152,86 @@ impl NumberFieldType for InactiveOpacity {
     }
 
     fn saturating_add(self, rhs: Self) -> Self {
-        offset_opacity(self.0, rhs.0)
+        Self(offset_decimal(self.0, rhs.0).clamp(0., 1.) as f32)
     }
 
     fn saturating_sub(self, rhs: Self) -> Self {
-        offset_opacity(self.0, -rhs.0)
+        Self(offset_decimal(self.0, -rhs.0).clamp(0., 1.) as f32)
     }
 }
 
-fn offset_opacity(value: f32, offset: f32) -> InactiveOpacity {
-    // Step from the displayed decimals to keep common changes like 0.96 to
-    // 0.86 from introducing extra digits now that settings preserve precision.
+impl NumberFieldType for PanelBorderSize {
+    fn default_step() -> Self {
+        Self(1.)
+    }
+
+    fn large_step() -> Self {
+        Self(10.)
+    }
+
+    fn small_step() -> Self {
+        Self(0.5)
+    }
+
+    fn min_value() -> Self {
+        Self(0.)
+    }
+
+    fn max_value() -> Self {
+        Self(f32::MAX)
+    }
+
+    fn saturating_add(self, rhs: Self) -> Self {
+        Self((offset_decimal(self.0, rhs.0) as f32).min(Self::max_value().0))
+    }
+
+    fn saturating_sub(self, rhs: Self) -> Self {
+        Self((offset_decimal(self.0, -rhs.0) as f32).max(Self::min_value().0))
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn test_panel_border_setting_can_clear_fractional_value(cx: &mut gpui::TestAppContext) {
+    use settings::RootUserSettings as _;
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        let original = r#"{"active_panel_modifiers":{"border_size":0.001}}"#;
+        assert_eq!(
+            PanelBorderSize::default_format(&PanelBorderSize(0.001)),
+            "0.001"
+        );
+        assert_eq!(
+            PanelBorderSize(0.7).saturating_sub(PanelBorderSize::small_step()),
+            PanelBorderSize(0.2)
+        );
+        let updated = store
+            .new_text_for_update(original.to_owned(), |settings| {
+                settings
+                    .workspace
+                    .active_panel_modifiers
+                    .get_or_insert_default()
+                    .border_size = Some(PanelBorderSize(0.));
+            })
+            .expect("edit fractional panel border");
+        let (settings, _) = settings::SettingsContent::parse_json(&updated);
+        assert_eq!(
+            settings
+                .expect("valid updated settings")
+                .workspace
+                .active_panel_modifiers
+                .and_then(|modifiers| modifiers.border_size),
+            Some(PanelBorderSize(0.))
+        );
+    });
+}
+
+fn offset_decimal(value: f32, offset: f32) -> f64 {
+    // Step from the displayed decimals so precision-preserving settings don't
+    // expose floating-point rounding artifacts after ordinary button presses.
     let decimal = |value: f32| value.to_string().parse::<f64>().unwrap_or(f64::from(value));
-    InactiveOpacity((decimal(value) + decimal(offset)).clamp(0., 1.) as f32)
+    decimal(value) + decimal(offset)
 }
 
 macro_rules! impl_numeric_stepper_int {

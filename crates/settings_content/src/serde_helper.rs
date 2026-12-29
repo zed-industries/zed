@@ -1,5 +1,17 @@
 use serde::Serializer;
 
+pub(crate) fn serialize_f32_losslessly<S: Serializer>(
+    value: &f32,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // Widen the shortest round-trippable decimal to avoid extra digits in JSON.
+    let value = value
+        .to_string()
+        .parse()
+        .map_err(serde::ser::Error::custom)?;
+    serializer.serialize_f64(value)
+}
+
 /// Serializes an f32 value with 2 decimal places of precision.
 ///
 /// This function rounds the value to 2 decimal places and formats it as a string,

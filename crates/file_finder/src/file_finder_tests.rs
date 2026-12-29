@@ -10,6 +10,7 @@ use remote::RemoteClient;
 use remote_server::{HeadlessAppState, HeadlessProject};
 use serde_json::json;
 use settings::{SettingsStore, SplicingVec};
+use theme::ActiveTheme;
 use util::{path, rel_path::rel_path};
 use workspace::{
     AppState, CloseActiveItem, Item, MultiWorkspace, OpenOptions, OpenVisible, ToggleFileFinder,
@@ -5409,12 +5410,27 @@ async fn test_repeat_toggle_action(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 async fn test_open_without_dismiss_keeps_finder_open(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(
+                r##"{
+                "active_pane_modifiers": { "inactive_opacity": 0 },
+                "tab_bar": { "show": false },
+                "experimental.theme_overrides": {
+                    "background": "#00000000", "editor.background": "#11223380"
+                }
+            }"##,
+                cx,
+            )
+            .expect("valid preview settings");
+    });
     app_state
         .fs
         .as_fake()
         .insert_tree(
             path!("/root"),
             json!({
+                "start.txt": "start",
                 "a": {
                     "file1.txt": "content1",
                     "file2.txt": "content2",
@@ -5425,7 +5441,30 @@ async fn test_open_without_dismiss_keeps_finder_open(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    let original = workspace
+        .update_in(cx, |workspace, window, cx| {
+            let worktree = workspace
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("project worktree");
+            let worktree_id = worktree.read(cx).id();
+            workspace.open_path((worktree_id, rel_path("start.txt")), None, true, window, cx)
+        })
+        .await
+        .expect("open the original tab");
+    workspace.update_in(cx, |workspace, window, cx| {
+        use workspace::dock::{DockPosition, test::TestPanel};
+
+        let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+        workspace.add_panel(panel, window, cx);
+        workspace.focus_panel::<TestPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    let picker = open_file_picker(&workspace, cx);
 
     simulate_input(cx, "file");
     picker.update(cx, |picker, _| {
@@ -5447,10 +5486,26 @@ async fn test_open_without_dismiss_keeps_finder_open(cx: &mut TestAppContext) {
         );
     });
 
-    // Exactly one file was opened in the pane.
-    cx.read(|cx| {
-        let items: Vec<_> = workspace.read(cx).active_pane().read(cx).items().collect();
-        assert_eq!(items.len(), 1, "One file should be open in the pane");
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let workspace = workspace.read(cx);
+        let pane = workspace.active_pane().read(cx);
+        assert_eq!(pane.items_len(), 2);
+        assert_ne!(
+            pane.active_item().expect("new active tab").item_id(),
+            original.item_id()
+        );
+        let dimming = cx
+            .theme()
+            .colors()
+            .editor_background_for_overlay(false)
+            .alpha(1.);
+        assert!(
+            !window
+                .painted_quads()
+                .iter()
+                .any(|quad| { quad.background.as_solid() == Some(dimming) })
+        );
     });
 
     // The search query and results are preserved so the user can continue browsing.
@@ -5459,6 +5514,14 @@ async fn test_open_without_dismiss_keeps_finder_open(cx: &mut TestAppContext) {
             picker.delegate.matches.len() >= 3,
             "Search results should remain unchanged after OpenWithoutDismiss"
         );
+    });
+    cx.dispatch_action(Cancel);
+    cx.dispatch_action(workspace::ReopenLastPicker);
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.active_modal::<FileFinder>(cx).is_some());
+        assert!(workspace.modal_previewed_pane(window, cx).is_none());
     });
 }
 

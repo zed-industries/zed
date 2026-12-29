@@ -2016,7 +2016,14 @@ impl FileFinderDelegate {
         cx.spawn_in(window, async move |_, mut cx| {
             let item = open_task
                 .await
-                .notify_workspace_async_err(workspace, &mut cx)?;
+                .notify_workspace_async_err(workspace.clone(), &mut cx)?;
+            if !dismiss_after_open {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_modal_item_preview(finder.entity_id(), item.item_id(), cx);
+                    })
+                    .log_err();
+            }
             if let Some(active_editor) = item.downcast::<Editor>() {
                 active_editor
                     .downgrade()

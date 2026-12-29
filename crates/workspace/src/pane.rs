@@ -1,7 +1,7 @@
 use crate::{
-    CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
-    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
-    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    CloseWindow, MultiWorkspace, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal,
+    OpenOptions, OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols,
+    ToggleZoom, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
@@ -1601,12 +1601,26 @@ impl Pane {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         if self.items.is_empty() {
-            // Close the window when there's no active items to close, if configured
             if WorkspaceSettings::get_global(cx)
                 .when_closing_with_no_tabs
                 .should_close()
             {
-                window.dispatch_action(Box::new(CloseWindow), cx);
+                let workspace = self.workspace.clone();
+                // This action can run while the workspace or a sibling pane is updating.
+                window.defer(cx, move |window, cx| {
+                    let has_tabs = if let Some(root) = window.root::<MultiWorkspace>().flatten() {
+                        root.read(cx)
+                            .workspaces()
+                            .any(|workspace| workspace.read(cx).items(cx).next().is_some())
+                    } else {
+                        workspace
+                            .upgrade()
+                            .is_some_and(|workspace| workspace.read(cx).items(cx).next().is_some())
+                    };
+                    if !has_tabs {
+                        window.dispatch_action(Box::new(CloseWindow), cx);
+                    }
+                });
             }
 
             return Task::ready(Ok(()));

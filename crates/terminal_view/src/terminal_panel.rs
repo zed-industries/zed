@@ -2970,6 +2970,63 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_task_reopens_previously_zoomed_terminal_without_taking_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::dock::test::TestPanel;
+
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let workspace = window_handle
+            .read_with(cx, |root, _| root.workspace().clone())
+            .expect("open workspace");
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_shell(false, None, RevealStrategy::Always, window, cx)
+            })
+            .await
+            .expect("open terminal shell");
+        cx.run_until_parked();
+        terminal_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        let right_panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx);
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            panel
+        });
+        right_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        let status_bar =
+            workspace.read_with(cx, |workspace, cx| workspace.status_bar().focus_handle(cx));
+        cx.update(|window, cx| status_bar.focus(window, cx));
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.zoomed_item(),
+                Some(&right_panel.downgrade().into())
+            );
+            assert!(!workspace.bottom_dock().read(cx).is_open());
+        });
+
+        terminal_panel
+            .update_in(cx, |panel, window, cx| {
+                panel.add_terminal_task(echo_task(), RevealStrategy::NoFocus, window, cx)
+            })
+            .await
+            .expect("spawn task terminal");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.bottom_dock().read(cx).is_open());
+            assert!(workspace.dock_is_visible_through_zoom(DockPosition::Bottom));
+            assert!(status_bar.contains_focused(window, cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_task_terminal_takes_focus_without_modal(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         init_test(cx);

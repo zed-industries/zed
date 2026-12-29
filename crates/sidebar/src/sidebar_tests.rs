@@ -2997,6 +2997,60 @@ async fn test_sidebar_highlight_follows_window_corners(cx: &mut TestAppContext) 
                 });
             }
         }
+        cx.simulate_window_decorations_change(
+            window_handle,
+            Decorations::Client {
+                tiling: Tiling::default(),
+            },
+        );
+        sidebar.update(cx, |sidebar, cx| {
+            workspace::Sidebar::set_width(sidebar, Some(px(200.)), cx)
+        });
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .workspace
+                    .active_panel_modifiers
+                    .get_or_insert_default()
+                    .border_size = Some(settings::PanelBorderSize(110.));
+            });
+        });
+        cx.update(|window, cx| sidebar_focus.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let colors = cx.theme().colors();
+            let background = colors.background.blend(colors.panel_background);
+            let quads = window.painted_quads();
+            let sidebar = quads
+                .iter()
+                .filter(|quad| quad.background.as_solid() == Some(background))
+                .max_by_key(|quad| quad.bounds.size.height)
+                .expect("sidebar background");
+            let frame = theme::CLIENT_SIDE_DECORATION_BORDER.scale(window.scale_factor());
+            let bounds = sidebar.bounds.extend(gpui::Edges {
+                top: -frame,
+                bottom: -frame,
+                left: if position == "left" {
+                    -frame
+                } else {
+                    ScaledPixels(0.)
+                },
+                right: if position == "right" {
+                    -frame
+                } else {
+                    ScaledPixels(0.)
+                },
+            });
+            let focus_border = quads
+                .iter()
+                .find(|quad| quad.border_color == colors.panel_focused_border)
+                .expect("large focus border");
+            let visible = focus_border
+                .bounds
+                .intersect(&focus_border.content_mask.bounds);
+            assert_eq!(visible.intersect(&bounds), visible);
+        });
     }
 }
 

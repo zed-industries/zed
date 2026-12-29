@@ -433,20 +433,26 @@ impl Dock {
                         }
                     }
                 });
-            let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
-                if matches!(e, Event::ZoomChanged) {
-                    let workspace = workspace.read(cx);
-                    dock.zoom_layer_open = workspace.zoomed.is_some();
-                    let obscured_by_zoom = !workspace.dock_is_visible_through_zoom(dock.position());
-                    if dock.obscured_by_zoom != obscured_by_zoom {
-                        dock.obscured_by_zoom = obscured_by_zoom;
-                        // The cached panel needs to redraw its pane highlights after a zoom change.
-                        if let Some(panel) = dock.visible_panel() {
-                            App::notify(cx, panel.panel_id());
+            let zoom_subscription = cx.subscribe_in(
+                &workspace,
+                window,
+                |dock, workspace, e: &Event, window, cx| {
+                    if matches!(e, Event::ZoomChanged) {
+                        let workspace = workspace.read(cx);
+                        dock.zoom_layer_open = workspace.zoomed.is_some();
+                        let obscured_by_zoom =
+                            !workspace.dock_is_visible_through_zoom(dock.position());
+                        if dock.obscured_by_zoom != obscured_by_zoom {
+                            dock.obscured_by_zoom = obscured_by_zoom;
+                            // Refresh cached highlights without notifying the panel observer,
+                            // which also updates workspace zoom.
+                            if dock.visible_panel().is_some() {
+                                window.refresh();
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             Self {
                 position,
                 workspace: workspace.downgrade(),

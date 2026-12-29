@@ -1,6 +1,6 @@
 use gpui::{
-    AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
-    MouseButton, Subscription, WeakFocusHandle,
+    AnyView, App, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Global, ManagedView,
+    MouseButton, Subscription, WeakEntity, WeakFocusHandle,
 };
 use ui::prelude::*;
 
@@ -110,6 +110,7 @@ pub struct ActiveModal {
     previous_focus_handle: Option<FocusHandle>,
     focus_handle: FocusHandle,
     modal_focus_handle: FocusHandle,
+    previewed_pane: Option<WeakEntity<Pane>>,
 }
 
 impl ActiveModal {
@@ -207,6 +208,7 @@ impl ModalLayer {
             previous_focus_handle,
             focus_handle,
             modal_focus_handle: modal_focus_handle.clone(),
+            previewed_pane: None,
         });
         cx.defer_in(window, move |_, window, cx| {
             window.focus(&modal_focus_handle, cx);
@@ -310,10 +312,31 @@ impl ModalLayer {
     ) -> Option<Entity<Pane>> {
         let modal = self.active_modal.as_ref()?;
         if modal.is_focused(window, cx) {
-            modal.modal.previewed_pane(workspace, cx)
+            modal
+                .previewed_pane
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .or_else(|| modal.modal.previewed_pane(workspace, cx))
         } else {
             None
         }
+    }
+
+    pub(crate) fn set_previewed_pane(
+        &mut self,
+        modal_id: EntityId,
+        pane: WeakEntity<Pane>,
+    ) -> bool {
+        let Some(modal) = self.active_modal.as_mut() else {
+            return false;
+        };
+        if modal.modal.view().entity_id() != modal_id
+            || modal.previewed_pane.as_ref() == Some(&pane)
+        {
+            return false;
+        }
+        modal.previewed_pane = Some(pane);
+        true
     }
 
     pub fn has_active_modal(&self) -> bool {

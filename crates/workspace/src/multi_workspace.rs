@@ -2243,18 +2243,23 @@ impl Render for MultiWorkspace {
 
                 let sidebar_width = sidebar_handle.width(cx);
                 let focused_surface = self.workspace().read(cx).focused_surface(window, cx);
-                let sidebar_highlight =
-                    panel_highlight_overlay(focused_surface, FocusedSurface::Sidebar, cx).map(
-                        |overlay| {
-                            sidebar_geometry(
-                                overlay,
-                                sidebar_side,
-                                sidebar_width,
-                                window,
-                                focused_surface != Some(FocusedSurface::Sidebar),
-                            )
-                        },
-                    );
+                let sidebar_highlight = panel_highlight_overlay(
+                    focused_surface,
+                    FocusedSurface::Sidebar,
+                    cx,
+                )
+                .map(|overlay| {
+                    let focused = focused_surface == Some(FocusedSurface::Sidebar);
+                    let overlay =
+                        sidebar_geometry(overlay, sidebar_side, sidebar_width, window, !focused);
+                    if focused {
+                        // A border thicker than half the available size can
+                        // enlarge its element past the window frame.
+                        div().absolute().inset_0().overflow_hidden().child(overlay)
+                    } else {
+                        overlay
+                    }
+                });
                 let resize_handle = deferred(
                     div()
                         .id("sidebar-resize-handle")

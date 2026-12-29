@@ -80,7 +80,7 @@ impl Settings for WorkspaceSettings {
         let workspace = &content.workspace;
         Self {
             active_pane_modifiers: workspace.active_pane_modifiers.unwrap_or_default(),
-            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default(),
+            active_panel_modifiers: workspace.active_panel_modifiers.unwrap_or_default().into(),
             bottom_dock_layout: workspace.bottom_dock_layout.unwrap(),
             pane_split_direction_horizontal: workspace.pane_split_direction_horizontal.unwrap(),
             pane_split_direction_vertical: workspace.pane_split_direction_vertical.unwrap(),
