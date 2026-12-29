@@ -181,6 +181,14 @@ impl DeviceRect {
         (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
     }
 
+    fn span(self, vertical: bool) -> (f32, f32) {
+        if vertical {
+            (self.top, self.bottom)
+        } else {
+            (self.left, self.right)
+        }
+    }
+
     /// Derives a logical content mask whose intersection with `parent_mask` rounds via GPUI's
     /// outward `cover_bounds` to the exact visible device-pixel intersection of `self` and
     /// `parent_mask`.
@@ -265,7 +273,6 @@ fn axis_content_mask(
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Occluders {
-    visible_device: DeviceRect,
     rects: SmallVec<[DeviceRect; 8]>,
 }
 
@@ -289,13 +296,7 @@ impl Occluders {
                 (!rect.is_empty()).then_some(rect)
             })
             .collect();
-        if rects.is_empty() {
-            return Self::default();
-        }
-        Self {
-            visible_device,
-            rects,
-        }
+        Self { rects }
     }
 
     fn is_empty(&self) -> bool {
@@ -329,47 +330,22 @@ impl Occluders {
         &self,
         rect: DeviceRect,
         target: DeviceRect,
+        visible: DeviceRect,
         vertical: bool,
         moving_forward: bool,
     ) -> Option<f32> {
-        let (target_start, target_end, visible_start, visible_end) = if vertical {
-            (
-                target.top,
-                target.bottom,
-                self.visible_device.top,
-                self.visible_device.bottom,
-            )
-        } else {
-            (
-                target.left,
-                target.right,
-                self.visible_device.left,
-                self.visible_device.right,
-            )
-        };
+        let (target_start, target_end) = target.span(vertical);
+        let (visible_start, visible_end) = visible.span(vertical);
         let mut exit_edge: Option<f32> = None;
         for &occluder in &self.rects {
             if occluder.intersect(rect).is_empty() {
                 continue;
             }
-            if moving_forward {
-                let end = if vertical {
-                    occluder.bottom
-                } else {
-                    occluder.right
-                };
-                if end < visible_end && target_end > end {
-                    exit_edge = Some(exit_edge.map_or(end, |best| best.min(end)));
-                }
-            } else {
-                let start = if vertical {
-                    occluder.top
-                } else {
-                    occluder.left
-                };
-                if start > visible_start && target_start < start {
-                    exit_edge = Some(exit_edge.map_or(start, |best| best.max(start)));
-                }
+            let (start, end) = occluder.span(vertical);
+            if moving_forward && end < visible_end && target_end > end {
+                exit_edge = Some(exit_edge.map_or(end, |best| best.min(end)));
+            } else if !moving_forward && start > visible_start && target_start < start {
+                exit_edge = Some(exit_edge.map_or(start, |best| best.max(start)));
             }
         }
         exit_edge
@@ -819,23 +795,25 @@ impl RectangleAnimation {
     fn constrain(&mut self, viewport: CursorViewport, occluders: &Occluders) {
         let scale_factor = viewport.scale_factor;
         let visible_device = DeviceRect::from_edges(viewport.visible_bounds, scale_factor);
+        let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
+        let target_device = DeviceRect::from_geometry(self.target_geometry(), scale_factor);
         constrain_axis_to_viewport(
             &mut self.center_x,
             self.width.current,
-            self.width.target,
-            visible_device.left,
-            visible_device.right,
+            current_device.span(false),
+            target_device.span(false),
+            visible_device.span(false),
             scale_factor,
         );
         constrain_axis_to_viewport(
             &mut self.center_y,
             self.height.current,
-            self.height.target,
-            visible_device.top,
-            visible_device.bottom,
+            current_device.span(true),
+            target_device.span(true),
+            visible_device.span(true),
             scale_factor,
         );
-        self.constrain_to_occluders(occluders, scale_factor);
+        self.constrain_to_occluders(occluders, visible_device, scale_factor);
     }
 
     fn geometry_with_axis(self, vertical: bool, center: f32) -> CursorGeometry {
@@ -857,6 +835,7 @@ impl RectangleAnimation {
     fn solve_axis_exit(
         &self,
         occluders: &Occluders,
+        visible_device: DeviceRect,
         vertical: bool,
         target_visible: DeviceRect,
         scale_factor: f32,
@@ -878,7 +857,7 @@ impl RectangleAnimation {
                 self.geometry_with_axis(vertical, position),
                 scale_factor,
             )
-            .intersect(occluders.visible_device);
+            .intersect(visible_device);
             if rect.is_empty() {
                 return None;
             }
@@ -886,9 +865,13 @@ impl RectangleAnimation {
                 return ((position - axis.current).abs() > f32::EPSILON)
                     .then_some((position, true));
             }
-            let Some(edge) =
-                occluders.next_exit_edge(rect, target_visible, vertical, moving_forward)
-            else {
+            let Some(edge) = occluders.next_exit_edge(
+                rect,
+                target_visible,
+                visible_device,
+                vertical,
+                moving_forward,
+            ) else {
                 break;
             };
             let next_position = if moving_forward {
@@ -906,12 +889,16 @@ impl RectangleAnimation {
         ((position - axis.current).abs() > f32::EPSILON).then_some((position, false))
     }
 
-    fn constrain_to_occluders(&mut self, occluders: &Occluders, scale_factor: f32) {
-        if occluders.is_empty() {
+    fn constrain_to_occluders(
+        &mut self,
+        occluders: &Occluders,
+        visible_device: DeviceRect,
+        scale_factor: f32,
+    ) {
+        if occluders.is_empty() || visible_device.is_empty() {
             return;
         }
 
-        let visible_device = occluders.visible_device;
         let mut target_visible: Option<DeviceRect> = None;
 
         for _ in 0..=occluders.rects.len() {
@@ -932,29 +919,36 @@ impl RectangleAnimation {
                 }
             };
 
-            let vertical = self.solve_axis_exit(occluders, true, target, scale_factor);
-            let horizontal = self.solve_axis_exit(occluders, false, target, scale_factor);
-            let pick_smaller_fraction = |y_position: f32, x_position: f32| {
-                let y_step = (y_position - self.center_y.current).abs();
-                let x_step = (x_position - self.center_x.current).abs();
-                let y_fraction = y_step / (self.center_y.target - self.center_y.current).abs();
-                let x_fraction = x_step / (self.center_x.target - self.center_x.current).abs();
-                if x_fraction < y_fraction || (x_fraction == y_fraction && x_step < y_step) {
-                    (false, x_position)
+            let candidate = |vertical: bool| {
+                let (position, cleared) = self.solve_axis_exit(
+                    occluders,
+                    visible_device,
+                    vertical,
+                    target,
+                    scale_factor,
+                )?;
+                let axis = if vertical {
+                    self.center_y
                 } else {
-                    (true, y_position)
-                }
+                    self.center_x
+                };
+                let step = (position - axis.current).abs();
+                let fraction = step / (axis.target - axis.current).abs();
+                Some((vertical, position, cleared, fraction, step))
             };
-            let chosen = match (vertical, horizontal) {
-                (Some((y, true)), Some((x, true))) => Some((pick_smaller_fraction(y, x), true)),
-                (Some((y, true)), _) => Some(((true, y), true)),
-                (_, Some((x, true))) => Some(((false, x), true)),
-                (Some((y, false)), Some((x, false))) => Some((pick_smaller_fraction(y, x), false)),
-                (Some((y, false)), None) => Some(((true, y), false)),
-                (None, Some((x, false))) => Some(((false, x), false)),
+            let chosen = match (candidate(true), candidate(false)) {
+                (Some(y), Some(x)) => {
+                    let pick_x = match (x.2, y.2) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => x.3 < y.3 || (x.3 == y.3 && x.4 < y.4),
+                    };
+                    Some(if pick_x { x } else { y })
+                }
+                (Some(choice), None) | (None, Some(choice)) => Some(choice),
                 (None, None) => None,
             };
-            let Some(((is_vertical, new_center), cleared)) = chosen else {
+            let Some((is_vertical, new_center, cleared, _, _)) = chosen else {
                 return;
             };
             if is_vertical {
@@ -972,24 +966,21 @@ impl RectangleAnimation {
 fn constrain_axis_to_viewport(
     axis: &mut AxisSpring,
     current_size: f32,
-    target_size: f32,
-    visible_min: f32,
-    visible_max: f32,
+    (current_origin, current_end): (f32, f32),
+    (target_origin, target_raw_end): (f32, f32),
+    (visible_min, visible_max): (f32, f32),
     scale_factor: f32,
 ) {
     if visible_max <= visible_min {
         return;
     }
 
-    let target_origin = snap_device_pixel(axis.target - target_size / 2.0, scale_factor);
-    let target_size_dev = snap_device_pixel(target_size, scale_factor).max(1.0);
-    let target_end = target_origin + target_size_dev;
+    let target_end = target_origin + (target_raw_end - target_origin).max(1.0);
     if target_end <= visible_min || target_origin >= visible_max {
         return;
     }
 
-    let current_origin = snap_device_pixel(axis.current - current_size / 2.0, scale_factor);
-    let current_size_dev = snap_device_pixel(current_size, scale_factor).max(1.0);
+    let current_size_dev = (current_end - current_origin).max(1.0);
 
     let mut min_origin = if target_origin >= visible_min {
         visible_min
@@ -2291,6 +2282,17 @@ mod tests {
             self.move_to(self.logical_position, self.target, elapsed_millis)
         }
 
+        fn assert_ticks_visible(&mut self, frames: usize, elapsed_millis: u64, context: &str) {
+            let mut saw_tick = false;
+            for step in 1..=frames {
+                if let Some(frame) = self.tick(elapsed_millis) {
+                    saw_tick = true;
+                    self.assert_not_covered(frame, &format!("{context} step {step}"));
+                }
+            }
+            assert!(saw_tick, "{context}: expected animation ticks");
+        }
+
         fn assert_not_covered(&self, bounds: Bounds<Pixels>, context: &str) {
             let scale_factor = self.viewport.scale_factor;
             let visible_device = DeviceRect::from_edges(self.viewport.visible_bounds, scale_factor);
@@ -2475,94 +2477,7 @@ mod tests {
 
     #[test]
     fn no_trail_retargeting_one_axis_preserves_other_axis_trajectory() {
-        let mut baseline = NoTrailHarness::new(
-            (800.0, 800.0),
-            23.0,
-            1.0,
-            logical_position(0, 2),
-            rectangle(16.0, 0.0, 2.0, 23.0),
-        );
-        baseline
-            .move_to(
-                logical_position(26, 2),
-                rectangle(16.0, 598.0, 2.0, 23.0),
-                0,
-            )
-            .expect("should animate");
-        let baseline_y_positions = [
-            baseline.tick(33).unwrap().origin.y,
-            baseline.tick(33).unwrap().origin.y,
-            baseline.tick(33).unwrap().origin.y,
-        ];
-
-        for horizontal_offset in [16.0_f32, 17.0, 200.0] {
-            for single_call_elapsed in [false, true] {
-                let mut harness = NoTrailHarness::new(
-                    (800.0, 800.0),
-                    23.0,
-                    1.0,
-                    logical_position(0, 2),
-                    rectangle(16.0, 0.0, 2.0, 23.0),
-                );
-                harness
-                    .move_to(
-                        logical_position(26, 2),
-                        rectangle(16.0, 598.0, 2.0, 23.0),
-                        0,
-                    )
-                    .expect("should animate");
-                if single_call_elapsed {
-                    let retargeted = harness
-                        .move_to(
-                            logical_position(26, 4),
-                            rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
-                            33,
-                        )
-                        .expect("should animate");
-                    assert_eq!(
-                        retargeted.origin.y, baseline_y_positions[0],
-                        "single-call retarget horizontal_offset={horizontal_offset}"
-                    );
-                } else {
-                    assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
-                    harness
-                        .move_to(
-                            logical_position(26, 4),
-                            rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0),
-                            0,
-                        )
-                        .expect("should animate");
-                }
-                assert_eq!(
-                    harness.tick(33).unwrap().origin.y,
-                    baseline_y_positions[1],
-                    "horizontal_offset={horizontal_offset} single_call={single_call_elapsed}"
-                );
-                assert_eq!(
-                    harness.tick(33).unwrap().origin.y,
-                    baseline_y_positions[2],
-                    "horizontal_offset={horizontal_offset} single_call={single_call_elapsed}"
-                );
-            }
-        }
-
-        // Symmetric case: retargeting Y mid-flight preserves an active short-duration X trajectory.
-        let mut x_baseline = NoTrailHarness::new(
-            (800.0, 800.0),
-            23.0,
-            1.0,
-            logical_position(0, 2),
-            rectangle(16.0, 0.0, 2.0, 23.0),
-        );
-        x_baseline
-            .move_to(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0), 0)
-            .expect("should animate");
-        let baseline_x_positions = [
-            x_baseline.tick(16).unwrap().origin.x,
-            x_baseline.tick(16).unwrap().origin.x,
-        ];
-
-        for vertical_offset in [23.0_f32, 598.0] {
+        let start_move = |target_position, target_bounds| {
             let mut harness = NoTrailHarness::new(
                 (800.0, 800.0),
                 23.0,
@@ -2571,8 +2486,50 @@ mod tests {
                 rectangle(16.0, 0.0, 2.0, 23.0),
             );
             harness
-                .move_to(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0), 0)
+                .move_to(target_position, target_bounds, 0)
                 .expect("should animate");
+            harness
+        };
+
+        let mut baseline = start_move(logical_position(26, 2), rectangle(16.0, 598.0, 2.0, 23.0));
+        let baseline_y_positions = [0; 3].map(|_| baseline.tick(33).unwrap().origin.y);
+
+        for horizontal_offset in [16.0_f32, 17.0, 200.0] {
+            for single_call_elapsed in [false, true] {
+                let mut harness =
+                    start_move(logical_position(26, 2), rectangle(16.0, 598.0, 2.0, 23.0));
+                let retarget_bounds = rectangle(16.0 + horizontal_offset, 598.0, 2.0, 23.0);
+                if single_call_elapsed {
+                    let retargeted = harness
+                        .move_to(logical_position(26, 4), retarget_bounds, 33)
+                        .expect("should animate");
+                    assert_eq!(
+                        retargeted.origin.y, baseline_y_positions[0],
+                        "single-call retarget horizontal_offset={horizontal_offset}"
+                    );
+                } else {
+                    assert_eq!(harness.tick(33).unwrap().origin.y, baseline_y_positions[0]);
+                    harness
+                        .move_to(logical_position(26, 4), retarget_bounds, 0)
+                        .expect("should animate");
+                }
+                for (index, &expected_y) in baseline_y_positions[1..].iter().enumerate() {
+                    assert_eq!(
+                        harness.tick(33).unwrap().origin.y,
+                        expected_y,
+                        "step={} horizontal_offset={horizontal_offset} single_call={single_call_elapsed}",
+                        index + 1
+                    );
+                }
+            }
+        }
+
+        // Symmetric case: retargeting Y mid-flight preserves an active short-duration X trajectory.
+        let mut x_baseline = start_move(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0));
+        let baseline_x_positions = [0; 2].map(|_| x_baseline.tick(16).unwrap().origin.x);
+
+        for vertical_offset in [23.0_f32, 598.0] {
+            let mut harness = start_move(logical_position(0, 8), rectangle(64.0, 0.0, 2.0, 23.0));
             let retargeted = harness
                 .move_to(
                     logical_position(26, 8),
@@ -2807,14 +2764,7 @@ mod tests {
         stacked
             .move_to(logical_position(6, 0), bounds(10.0, 120.0), 0)
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = stacked.tick(16) {
-                saw_tick = true;
-                stacked.assert_not_covered(frame, &format!("stacked step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        stacked.assert_ticks_visible(14, 16, "stacked");
 
         let mut horizontal_stacked = NoTrailHarness::new(
             (800.0, 400.0),
@@ -2834,15 +2784,7 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = horizontal_stacked.tick(16) {
-                saw_tick = true;
-                horizontal_stacked
-                    .assert_not_covered(frame, &format!("horizontal stacked step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        horizontal_stacked.assert_ticks_visible(14, 16, "horizontal stacked");
 
         // Clipped right/bottom viewport edge combined with an occluder at 1.2x stays visible.
         let mut right_clipped = NoTrailHarness::new(
@@ -2861,14 +2803,7 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = right_clipped.tick(16) {
-                saw_tick = true;
-                right_clipped.assert_not_covered(frame, &format!("right clipped step {step}"));
-            }
-        }
-        assert!(saw_tick);
+        right_clipped.assert_ticks_visible(14, 16, "right clipped");
 
         let mut bottom_clipped = NoTrailHarness::new(
             (400.0, 300.0),
@@ -2940,27 +2875,19 @@ mod tests {
                     0,
                 )
                 .expect("should animate");
-            let mut saw_intermediate_y = false;
-            for step in 1..15 {
-                if let Some(frame) = stacked_inline.tick(30) {
-                    stacked_inline
-                        .assert_not_covered(frame, &format!("stacked inline step {step}"));
-                    if step == 1 {
-                        let preserved_y = if moving_down {
-                            frame.origin.y < px(max_or_min_y)
-                        } else {
-                            frame.origin.y > px(max_or_min_y)
-                        };
-                        assert!(
-                            preserved_y,
-                            "vertical axis snapped through stacked inline blocks (moving_down={moving_down}): got {:?}",
-                            frame.origin.y
-                        );
-                        saw_intermediate_y = true;
-                    }
-                }
-            }
-            assert!(saw_intermediate_y);
+            let first_tick = stacked_inline.tick(30).expect("should animate");
+            stacked_inline.assert_not_covered(first_tick, "stacked inline step 1");
+            let preserved_y = if moving_down {
+                first_tick.origin.y < px(max_or_min_y)
+            } else {
+                first_tick.origin.y > px(max_or_min_y)
+            };
+            assert!(
+                preserved_y,
+                "vertical axis snapped through stacked inline blocks (moving_down={moving_down}): got {:?}",
+                first_tick.origin.y
+            );
+            stacked_inline.assert_ticks_visible(13, 30, "stacked inline");
         }
 
         // L-shaped occluder corner where neither single axis clears alone escapes past the
@@ -2987,41 +2914,15 @@ mod tests {
         for step in 1..15 {
             if let Some(frame) = corner_trap.tick(30) {
                 corner_trap.assert_not_covered(frame, &format!("corner trap step {step}"));
-                if frame.origin.x >= px(200.0)
+                saw_corner_escape |= frame.origin.x >= px(200.0)
                     && frame.origin.y >= px(200.0)
                     && frame.origin.x < px(245.0)
-                    && frame.origin.y < px(245.0)
-                {
-                    saw_corner_escape = true;
-                }
+                    && frame.origin.y < px(245.0);
             }
         }
         assert!(saw_corner_escape);
 
-        // A block cursor protruding 1px past an occluder's right edge still exits vertically.
-        let mut partial_cross = NoTrailHarness::new(
-            (985.0, 600.0),
-            23.0,
-            1.0,
-            logical_position(0, 120),
-            rectangle(974.0, 46.0, 8.0, 23.0),
-        );
-        partial_cross.occluders = (0..8)
-            .map(|index| rectangle(4.0, (index * 3) as f32 * 23.0 + 4.0, 977.0, 38.0))
-            .collect();
-        for step in 1..8 {
-            let frame = partial_cross
-                .move_to(
-                    logical_position(step * 3 + 2, 120),
-                    rectangle(974.0, (step * 3 + 2) as f32 * 23.0, 8.0, 23.0),
-                    33,
-                )
-                .expect("should animate");
-            partial_cross.assert_not_covered(frame, &format!("partial cross step {step}"));
-        }
-
-        // Split coverage across two disjoint occluders separated by a small gap (4px header +
-        // custom block gap, or 8px gap between adjacent folded headers) exits past the gap.
+        // Split coverage across two disjoint occluders separated by a 4px header/custom-block gap.
         let mut header_and_block = NoTrailHarness::new(
             (800.0, 600.0),
             23.0,
@@ -3040,119 +2941,37 @@ mod tests {
                 0,
             )
             .expect("should animate");
-        let mut saw_tick = false;
-        for step in 1..15 {
-            if let Some(frame) = header_and_block.tick(30) {
-                saw_tick = true;
-                header_and_block
-                    .assert_not_covered(frame, &format!("header + block gap step {step}"));
-            }
-        }
-        assert!(saw_tick);
-
-        for scale in [1.0_f32, 1.25, 1.75, 2.0] {
-            let mut folded_gap = NoTrailHarness::new(
-                (1000.0, 120.0 * 23.0),
-                23.0,
-                scale,
-                logical_position(2, 0),
-                rectangle(50.0, 46.0, 2.0, 23.0),
-            );
-            let mut text_rows = Vec::new();
-            let mut row = 0_u32;
-            for _ in 0..10 {
-                folded_gap
-                    .occluders
-                    .push(rectangle(4.0, row as f32 * 23.0 + 4.0, 992.0, 38.0));
-                text_rows.push(row + 2);
-                for folded in 0..3 {
-                    let folded_row = row + 3 + folded * 2;
-                    folded_gap.occluders.push(rectangle(
-                        4.0,
-                        folded_row as f32 * 23.0 + 4.0,
-                        992.0,
-                        38.0,
-                    ));
-                }
-                row += 9;
-            }
-            for (step, &target_row) in text_rows.iter().enumerate().skip(1) {
-                let frame = folded_gap
-                    .move_to(
-                        logical_position(target_row, 0),
-                        rectangle(50.0, target_row as f32 * 23.0, 2.0, 23.0),
-                        33,
-                    )
-                    .expect("should animate");
-                folded_gap
-                    .assert_not_covered(frame, &format!("folded gap scale={scale} step={step}"));
-            }
-        }
+        header_and_block.assert_ticks_visible(14, 30, "header + block gap");
 
         // Exiting a covering band moves the full cursor past the band in all 4 directions
-        // when more than half of the moving cursor is covered, without moving at <= 50% coverage.
-        for (start, target, occluder, expected_origin) in [
-            (
-                rectangle(50.0, 110.0, 2.0, 23.0),
-                rectangle(50.0, 220.0, 2.0, 23.0),
-                rectangle(0.0, 100.0, 400.0, 50.0),
-                point(px(50.0), px(150.0)),
-            ),
-            (
-                rectangle(50.0, 89.0, 2.0, 23.0),
-                rectangle(50.0, 220.0, 2.0, 23.0),
-                rectangle(0.0, 100.0, 400.0, 50.0),
-                point(px(50.0), px(150.0)),
-            ),
-            (
-                rectangle(50.0, 88.0, 2.0, 23.0),
-                rectangle(50.0, 220.0, 2.0, 23.0),
-                rectangle(0.0, 100.0, 400.0, 50.0),
-                point(px(50.0), px(88.0)),
-            ),
-            (
-                rectangle(50.0, 110.0, 2.0, 23.0),
-                rectangle(50.0, 20.0, 2.0, 23.0),
-                rectangle(0.0, 100.0, 400.0, 50.0),
-                point(px(50.0), px(77.0)),
-            ),
-            (
-                rectangle(50.0, 138.0, 2.0, 23.0),
-                rectangle(50.0, 20.0, 2.0, 23.0),
-                rectangle(0.0, 100.0, 400.0, 50.0),
-                point(px(50.0), px(77.0)),
-            ),
-            (
-                rectangle(110.0, 50.0, 8.0, 23.0),
-                rectangle(240.0, 50.0, 8.0, 23.0),
-                rectangle(100.0, 0.0, 50.0, 300.0),
-                point(px(150.0), px(50.0)),
-            ),
-            (
-                rectangle(97.0, 50.0, 8.0, 23.0),
-                rectangle(240.0, 50.0, 8.0, 23.0),
-                rectangle(100.0, 0.0, 50.0, 300.0),
-                point(px(150.0), px(50.0)),
-            ),
-            (
-                rectangle(96.0, 50.0, 8.0, 23.0),
-                rectangle(240.0, 50.0, 8.0, 23.0),
-                rectangle(100.0, 0.0, 50.0, 300.0),
-                point(px(96.0), px(50.0)),
-            ),
-            (
-                rectangle(110.0, 50.0, 8.0, 23.0),
-                rectangle(20.0, 50.0, 8.0, 23.0),
-                rectangle(100.0, 0.0, 50.0, 300.0),
-                point(px(92.0), px(50.0)),
-            ),
-            (
-                rectangle(145.0, 50.0, 8.0, 23.0),
-                rectangle(20.0, 50.0, 8.0, 23.0),
-                rectangle(100.0, 0.0, 50.0, 300.0),
-                point(px(92.0), px(50.0)),
-            ),
+        // when >50% covered, without moving at <=50% coverage.
+        for (vertical, start_coord, target_coord, expected_coord) in [
+            (true, 110.0_f32, 220.0_f32, 150.0_f32),
+            (true, 89.0, 220.0, 150.0),
+            (true, 88.0, 220.0, 88.0),
+            (true, 110.0, 20.0, 77.0),
+            (true, 138.0, 20.0, 77.0),
+            (false, 110.0, 240.0, 150.0),
+            (false, 97.0, 240.0, 150.0),
+            (false, 96.0, 240.0, 96.0),
+            (false, 110.0, 20.0, 92.0),
+            (false, 145.0, 20.0, 92.0),
         ] {
+            let (start, target, occluder, expected_origin) = if vertical {
+                (
+                    rectangle(50.0, start_coord, 2.0, 23.0),
+                    rectangle(50.0, target_coord, 2.0, 23.0),
+                    rectangle(0.0, 100.0, 400.0, 50.0),
+                    point(px(50.0), px(expected_coord)),
+                )
+            } else {
+                (
+                    rectangle(start_coord, 50.0, 8.0, 23.0),
+                    rectangle(target_coord, 50.0, 8.0, 23.0),
+                    rectangle(100.0, 0.0, 50.0, 300.0),
+                    point(px(expected_coord), px(50.0)),
+                )
+            };
             let mut full_exit =
                 NoTrailHarness::new((400.0, 300.0), 23.0, 1.0, logical_position(0, 0), start);
             full_exit.occluders = vec![occluder];

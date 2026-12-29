@@ -3992,7 +3992,7 @@ impl EditorElement {
                         ));
                     }
                     BlockOcclusion::FullBounds(size) => {
-                        occluders.push(window.pixel_snap_bounds(Bounds { origin, size }));
+                        occluders.push(Bounds { origin, size });
                     }
                 }
             }
@@ -10214,10 +10214,11 @@ impl Element for EditorElement {
                         sticky_scroll_header_height
                     };
 
-                    let horizontal_scrollbar_height = scrollbars_layout
+                    let visible_scrollbars = scrollbars_layout
                         .as_ref()
-                        .filter(|scrollbars_layout| scrollbars_layout.visible)
-                        .and_then(|scrollbars_layout| scrollbars_layout.horizontal.as_ref())
+                        .filter(|scrollbars| scrollbars.visible);
+                    let horizontal_scrollbar_height = visible_scrollbars
+                        .and_then(|scrollbars| scrollbars.horizontal.as_ref())
                         .map(|scrollbar| scrollbar.hitbox.size.height);
 
                     let no_trail_constraints = collect_animation_constraints.then(|| {
@@ -10252,18 +10253,14 @@ impl Element for EditorElement {
                         if let Some(minimap) = minimap.as_ref() {
                             right = right.min(minimap.thumb_layout.hitbox.bounds.left());
                         }
-                        if let Some(vertical) = scrollbars_layout
-                            .as_ref()
-                            .filter(|scrollbars| scrollbars.visible)
-                            .and_then(|scrollbars| scrollbars.vertical.as_ref())
+                        if let Some(vertical) =
+                            visible_scrollbars.and_then(|scrollbars| scrollbars.vertical.as_ref())
                         {
                             right = right.min(vertical.hitbox.bounds.left());
                         }
                         let mut bottom = clipped.bottom();
-                        if let Some(horizontal) = scrollbars_layout
-                            .as_ref()
-                            .filter(|scrollbars| scrollbars.visible)
-                            .and_then(|scrollbars| scrollbars.horizontal.as_ref())
+                        if let Some(horizontal) =
+                            visible_scrollbars.and_then(|scrollbars| scrollbars.horizontal.as_ref())
                         {
                             bottom = bottom.min(horizontal.hitbox.bounds.top());
                         }
