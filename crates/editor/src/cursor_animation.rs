@@ -325,13 +325,12 @@ impl Occluders {
         self.covered_area(rect) >= rect.area()
     }
 
-    fn exit_edge(
+    fn next_exit_edge(
         &self,
         rect: DeviceRect,
         target: DeviceRect,
         vertical: bool,
         moving_forward: bool,
-        require_full_clear: bool,
     ) -> Option<f32> {
         let (target_start, target_end, visible_start, visible_end) = if vertical {
             (
@@ -353,33 +352,22 @@ impl Occluders {
             if occluder.intersect(rect).is_empty() {
                 continue;
             }
-            let (start, end) = if vertical {
-                (occluder.top, occluder.bottom)
-            } else {
-                (occluder.left, occluder.right)
-            };
             if moving_forward {
-                if end >= visible_end {
-                    continue;
-                }
-                let clears = if require_full_clear {
-                    target_start >= end
+                let end = if vertical {
+                    occluder.bottom
                 } else {
-                    target_end > end
+                    occluder.right
                 };
-                if clears {
+                if end < visible_end && target_end > end {
                     exit_edge = Some(exit_edge.map_or(end, |best| best.min(end)));
                 }
             } else {
-                if start <= visible_start {
-                    continue;
-                }
-                let clears = if require_full_clear {
-                    target_end <= start
+                let start = if vertical {
+                    occluder.top
                 } else {
-                    target_start < start
+                    occluder.left
                 };
-                if clears {
+                if start > visible_start && target_start < start {
                     exit_edge = Some(exit_edge.map_or(start, |best| best.max(start)));
                 }
             }
@@ -850,6 +838,74 @@ impl RectangleAnimation {
         self.constrain_to_occluders(occluders, scale_factor);
     }
 
+    fn geometry_with_axis(self, vertical: bool, center: f32) -> CursorGeometry {
+        let (center_x, center_y) = if vertical {
+            (self.center_x.current, center)
+        } else {
+            (center, self.center_y.current)
+        };
+        CursorGeometry {
+            origin: AnimationPoint {
+                x: center_x - self.width.current / 2.0,
+                y: center_y - self.height.current / 2.0,
+            },
+            width: self.width.current,
+            height: self.height.current,
+        }
+    }
+
+    fn solve_axis_exit(
+        &self,
+        occluders: &Occluders,
+        vertical: bool,
+        target_visible: DeviceRect,
+        scale_factor: f32,
+    ) -> Option<(f32, bool)> {
+        let (axis, current_size) = if vertical {
+            (self.center_y, self.height.current)
+        } else {
+            (self.center_x, self.width.current)
+        };
+        if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
+            return None;
+        }
+        let current_size_device = snap_device_pixel(current_size, scale_factor).max(1.0);
+        let moving_forward = axis.target > axis.current;
+        let mut position = axis.current;
+
+        for _ in 0..=occluders.rects.len() {
+            let rect = DeviceRect::from_geometry(
+                self.geometry_with_axis(vertical, position),
+                scale_factor,
+            )
+            .intersect(occluders.visible_device);
+            if rect.is_empty() {
+                return None;
+            }
+            if !occluders.is_more_than_half_covered(rect) {
+                return ((position - axis.current).abs() > f32::EPSILON)
+                    .then_some((position, true));
+            }
+            let Some(edge) =
+                occluders.next_exit_edge(rect, target_visible, vertical, moving_forward)
+            else {
+                break;
+            };
+            let next_position = if moving_forward {
+                (edge / scale_factor + current_size / 2.0).clamp(position, axis.target)
+            } else {
+                ((edge - current_size_device) / scale_factor + current_size / 2.0)
+                    .clamp(axis.target, position)
+            };
+            if (next_position - position).abs() <= f32::EPSILON {
+                break;
+            }
+            position = next_position;
+        }
+
+        ((position - axis.current).abs() > f32::EPSILON).then_some((position, false))
+    }
+
     fn constrain_to_occluders(&mut self, occluders: &Occluders, scale_factor: f32) {
         if occluders.is_empty() {
             return;
@@ -859,8 +915,8 @@ impl RectangleAnimation {
         let mut target_visible: Option<DeviceRect> = None;
 
         for _ in 0..=occluders.rects.len() {
-            let current_device = DeviceRect::from_geometry(self.current_geometry(), scale_factor);
-            let current_visible = current_device.intersect(visible_device);
+            let current_visible = DeviceRect::from_geometry(self.current_geometry(), scale_factor)
+                .intersect(visible_device);
             if current_visible.is_empty() || !occluders.is_more_than_half_covered(current_visible) {
                 return;
             }
@@ -876,56 +932,38 @@ impl RectangleAnimation {
                 }
             };
 
-            let mut moved = false;
-            // Prefer an axis whose destination completely clears the intersecting occluder so
-            // diagonal moves don't prematurely snap an axis whose target still overlaps it.
-            for require_full_clear in [true, false] {
-                for vertical in [true, false] {
-                    let (axis, current_size, current_size_device) = if vertical {
-                        (
-                            &mut self.center_y,
-                            self.height.current,
-                            (current_device.bottom - current_device.top).max(1.0),
-                        )
-                    } else {
-                        (
-                            &mut self.center_x,
-                            self.width.current,
-                            (current_device.right - current_device.left).max(1.0),
-                        )
-                    };
-                    if (axis.target - axis.current).abs() <= GEOMETRY_EPSILON {
-                        continue;
-                    }
-                    let moving_forward = axis.target > axis.current;
-                    let Some(edge) = occluders.exit_edge(
-                        current_visible,
-                        target,
-                        vertical,
-                        moving_forward,
-                        require_full_clear,
-                    ) else {
-                        continue;
-                    };
-                    let new_center = if moving_forward {
-                        (edge / scale_factor + current_size / 2.0).clamp(axis.current, axis.target)
-                    } else {
-                        ((edge - current_size_device) / scale_factor + current_size / 2.0)
-                            .clamp(axis.target, axis.current)
-                    };
-                    if (new_center - axis.current).abs() > f32::EPSILON {
-                        axis.set_current(new_center);
-                        moved = true;
-                        break;
-                    }
+            let vertical = self.solve_axis_exit(occluders, true, target, scale_factor);
+            let horizontal = self.solve_axis_exit(occluders, false, target, scale_factor);
+            let pick_smaller_fraction = |y_position: f32, x_position: f32| {
+                let y_step = (y_position - self.center_y.current).abs();
+                let x_step = (x_position - self.center_x.current).abs();
+                let y_fraction = y_step / (self.center_y.target - self.center_y.current).abs();
+                let x_fraction = x_step / (self.center_x.target - self.center_x.current).abs();
+                if x_fraction < y_fraction || (x_fraction == y_fraction && x_step < y_step) {
+                    (false, x_position)
+                } else {
+                    (true, y_position)
                 }
-                if moved {
-                    break;
-                }
+            };
+            let chosen = match (vertical, horizontal) {
+                (Some((y, true)), Some((x, true))) => Some((pick_smaller_fraction(y, x), true)),
+                (Some((y, true)), _) => Some(((true, y), true)),
+                (_, Some((x, true))) => Some(((false, x), true)),
+                (Some((y, false)), Some((x, false))) => Some((pick_smaller_fraction(y, x), false)),
+                (Some((y, false)), None) => Some(((true, y), false)),
+                (None, Some((x, false))) => Some(((false, x), false)),
+                (None, None) => None,
+            };
+            let Some(((is_vertical, new_center), cleared)) = chosen else {
+                return;
+            };
+            if is_vertical {
+                self.center_y.set_current(new_center);
+            } else {
+                self.center_x.set_current(new_center);
             }
-
-            if !moved {
-                break;
+            if cleared {
+                return;
             }
         }
     }
@@ -2876,27 +2914,89 @@ mod tests {
             );
         }
 
-        // Diagonal move across a 1-row inline Near block escapes horizontally instead of staying
-        // >50% hidden while Y approaches the block's top edge asymptotically.
-        let mut inline_near = NoTrailHarness::new(
-            (800.0, 600.0),
-            23.0,
+        // Diagonal moves across stacked 1-row inline Near blocks escape horizontally without
+        // walking Y through every stacked block to the vertical destination.
+        for (start_row, start_y, target_row, target_y, max_or_min_y, moving_down) in [
+            (0_u32, 0.0_f32, 10_u32, 200.0_f32, 150.0_f32, true),
+            (11, 220.0, 1, 20.0, 70.0, false),
+        ] {
+            let mut stacked_inline = NoTrailHarness::new(
+                (1000.0, 620.0),
+                20.0,
+                1.0,
+                logical_position(start_row, 50),
+                rectangle(380.0, start_y, 2.0, 20.0),
+            );
+            stacked_inline.occluders = (1..=10)
+                .map(|row| {
+                    let left = if row % 2 == 1 { 70.0 } else { 78.0 };
+                    rectangle(left, row as f32 * 20.0, 500.0, 20.0)
+                })
+                .collect();
+            stacked_inline
+                .move_to(
+                    logical_position(target_row, 1),
+                    rectangle(40.0, target_y, 2.0, 20.0),
+                    0,
+                )
+                .expect("should animate");
+            let mut saw_intermediate_y = false;
+            for step in 1..15 {
+                if let Some(frame) = stacked_inline.tick(30) {
+                    stacked_inline
+                        .assert_not_covered(frame, &format!("stacked inline step {step}"));
+                    if step == 1 {
+                        let preserved_y = if moving_down {
+                            frame.origin.y < px(max_or_min_y)
+                        } else {
+                            frame.origin.y > px(max_or_min_y)
+                        };
+                        assert!(
+                            preserved_y,
+                            "vertical axis snapped through stacked inline blocks (moving_down={moving_down}): got {:?}",
+                            frame.origin.y
+                        );
+                        saw_intermediate_y = true;
+                    }
+                }
+            }
+            assert!(saw_intermediate_y);
+        }
+
+        // L-shaped occluder corner where neither single axis clears alone escapes past the
+        // corner on both axes without jumping all the way to the destination.
+        let mut corner_trap = NoTrailHarness::new(
+            (400.0, 400.0),
+            20.0,
             1.0,
-            logical_position(0, 45),
-            rectangle(380.0, 0.0, 2.0, 23.0),
+            logical_position(2, 6),
+            rectangle(50.0, 50.0, 8.0, 20.0),
         );
-        inline_near.occluders = vec![rectangle(100.0, 23.0, 300.0, 23.0)];
-        inline_near
-            .move_to(logical_position(1, 10), rectangle(80.0, 23.0, 2.0, 23.0), 0)
+        corner_trap.occluders = vec![
+            rectangle(100.0, 0.0, 100.0, 300.0),
+            rectangle(0.0, 100.0, 300.0, 100.0),
+        ];
+        corner_trap
+            .move_to(
+                logical_position(12, 30),
+                rectangle(250.0, 250.0, 8.0, 20.0),
+                0,
+            )
             .expect("should animate");
-        let mut saw_tick = false;
+        let mut saw_corner_escape = false;
         for step in 1..15 {
-            if let Some(frame) = inline_near.tick(16) {
-                saw_tick = true;
-                inline_near.assert_not_covered(frame, &format!("inline near step {step}"));
+            if let Some(frame) = corner_trap.tick(30) {
+                corner_trap.assert_not_covered(frame, &format!("corner trap step {step}"));
+                if frame.origin.x >= px(200.0)
+                    && frame.origin.y >= px(200.0)
+                    && frame.origin.x < px(245.0)
+                    && frame.origin.y < px(245.0)
+                {
+                    saw_corner_escape = true;
+                }
             }
         }
-        assert!(saw_tick);
+        assert!(saw_corner_escape);
 
         // A block cursor protruding 1px past an occluder's right edge still exits vertically.
         let mut partial_cross = NoTrailHarness::new(

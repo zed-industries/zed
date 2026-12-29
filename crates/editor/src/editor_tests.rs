@@ -5072,88 +5072,115 @@ async fn test_cursor_animation_no_trail_opaque_custom_block(cx: &mut TestAppCont
         });
     }
 
-    // 1-row inline BlockPlacement::Near diagnostic block: moving diagonally down from a long line
-    // to a short line escapes horizontally without getting trapped behind the inline block.
+    // Stacked 1-row inline BlockPlacement::Near diagnostic blocks: repeated Down/Up movement
+    // from column 50 across 20 short lines escapes horizontally across Bar/Block and scales.
     let inline_block_color = gpui::hsla(0.1, 0.8, 0.5, 1.0);
+    let long_line = "x".repeat(51);
+    let text = format!("{}ˇx\n{}{long_line}", "x".repeat(50), "x\nxx\n".repeat(10));
     let mut editor_cx = EditorTestContext::new(cx).await;
     let (window, editor) = (editor_cx.window, editor_cx.editor.clone());
-    editor_cx.set_state(&format!("{}ˇ\nab\nline 2\n", "x".repeat(35)));
+    editor_cx.set_state(&text);
     editor_cx.update_editor(|editor, _, cx| {
-        editor.set_cursor_shape(CursorShape::Bar, cx);
-        let anchor = editor
-            .buffer()
-            .read(cx)
-            .snapshot(cx)
-            .anchor_before(Point::new(1, 0));
-        editor.insert_blocks(
-            [BlockProperties {
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let blocks = (1..=20).map(|row| {
+            let anchor = snapshot.anchor_before(Point::new(row, 0));
+            BlockProperties {
                 placement: BlockPlacement::Near(anchor),
                 height: Some(1),
                 style: BlockStyle::Flex,
                 render: Arc::new(move |cx| {
                     div()
-                        .w(px(300.0))
+                        .w(px(500.0))
                         .h(cx.line_height)
                         .bg(inline_block_color)
                         .into_any_element()
                 }),
                 priority: 0,
-            }],
-            None,
-            cx,
-        );
+            }
+        });
+        editor.insert_blocks(blocks, None, cx);
     });
     let (line_height, cursor_color) = editor_line_height_and_cursor_color(&mut editor_cx);
-    editor_cx.simulate_window_resize(window, size(px(1000.0), 10.0 * line_height));
+    editor_cx.simulate_window_resize(window, size(px(1000.0), px(620.0)));
 
-    editor_cx.update(|window, cx| {
-        draw_editor_frame(&editor, window, cx, None);
-        let expected_height = f32::from(line_height) * window.scale_factor();
-        let start_cursor = assert_painted_cursor_visible(
-            window,
-            cursor_color,
-            Some(expected_height),
-            None,
-            "inline near start",
-        );
-        let block_bounds = window
-            .painted_quads()
-            .iter()
-            .find(|quad| quad.background.as_solid() == Some(inline_block_color))
-            .expect("expected painted inline Near block")
-            .bounds;
-        assert!(
-            (block_bounds.top().0 - expected_height).abs() <= 1.0
-                && block_bounds.left() < start_cursor.left()
-                && block_bounds.right() > start_cursor.right(),
-            "expected inline Near block {block_bounds:?} on row 1 directly beneath start cursor {start_cursor:?}"
-        );
+    for shape in [CursorShape::Bar, CursorShape::Block] {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            editor_cx.simulate_window_scale_factor_change(window, scale);
+            editor_cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.set_cursor_shape(shape, cx);
+                });
+                let expected_height = f32::from(line_height) * window.scale_factor();
 
-        editor.update(cx, |editor, cx| {
-            editor.move_down(&Default::default(), window, cx);
-        });
-        draw_editor_frame(&editor, window, cx, None);
-        assert!(
-            editor.read(cx).cursor_animations.has_active_animation(),
-            "inline near diagnostic block: expected active animation"
-        );
-        let mut consecutive_sliver_frames = 0;
-        let mut saw_frame = false;
-        for frame in 1..=12 {
-            draw_editor_frame(&editor, window, cx, Some(16));
-            if editor.read(cx).cursor_animations.has_active_animation() {
-                saw_frame = true;
-            }
-            assert_painted_cursor_visible(
-                window,
-                cursor_color,
-                Some(expected_height),
-                Some(&mut consecutive_sliver_frames),
-                &format!("inline near diagnostic block frame {frame}"),
-            );
+                for moving_down in [true, false] {
+                    let start_row = if moving_down { 0 } else { 21 };
+                    let direction = if moving_down { "down" } else { "up" };
+                    editor.update(cx, |editor, cx| {
+                        let start = Point::new(start_row, 50);
+                        editor.change_selections(
+                            SelectionEffects::no_scroll(),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([start..start]);
+                            },
+                        );
+                    });
+                    draw_editor_frame(&editor, window, cx, None);
+                    while editor.read(cx).cursor_animations.has_active_animation() {
+                        draw_editor_frame(&editor, window, cx, Some(33));
+                    }
+
+                    if moving_down && shape == CursorShape::Bar && scale == 1.0 {
+                        let start_cursor = assert_painted_cursor_visible(
+                            window,
+                            cursor_color,
+                            Some(expected_height),
+                            None,
+                            "stacked inline near start",
+                        );
+                        let inline_quads: Vec<_> = window
+                            .painted_quads()
+                            .iter()
+                            .filter(|quad| quad.background.as_solid() == Some(inline_block_color))
+                            .map(|quad| quad.bounds)
+                            .collect();
+                        assert_eq!(
+                            inline_quads.len(),
+                            20,
+                            "expected all 20 inline Near blocks to render on rows 1..=20"
+                        );
+                        assert!(
+                            inline_quads.iter().all(|quad| {
+                                quad.left() < start_cursor.left()
+                                    && quad.right() > start_cursor.right()
+                            }),
+                            "expected all inline Near blocks to overlap column 50 ({start_cursor:?})"
+                        );
+                    }
+
+                    assert_repeated_moves_stay_visible(
+                        &editor,
+                        window,
+                        cx,
+                        cursor_color,
+                        expected_height,
+                        20,
+                        1,
+                        30,
+                        &format!("stacked inline near {direction} shape={shape:?} scale={scale}"),
+                        |_, editor, window, cx| {
+                            if moving_down {
+                                editor.move_down(&Default::default(), window, cx);
+                            } else {
+                                editor.move_up(&Default::default(), window, cx);
+                            }
+                        },
+                    );
+                }
+            });
         }
-        assert!(saw_frame);
-    });
+    }
 }
 
 #[gpui::test]
