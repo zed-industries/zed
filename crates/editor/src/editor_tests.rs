@@ -25888,6 +25888,159 @@ async fn test_completion_requeries_on_trigger_that_is_also_query_character(
     cx.run_until_parked();
     assert_eq!(counter.load(atomic::Ordering::Acquire), 2);
     check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
+
+    // Typing before the server replies to the trigger character sends a new request as well.
+    cx.set_state("repoˇ");
+    cx.simulate_keystroke("s");
+    handle_completion_request(
+        "<repos|>",
+        vec!["repos", "repos.cached"],
+        is_incomplete,
+        counter.clone(),
+        &mut cx,
+    )
+    .await;
+    cx.run_until_parked();
+    check_displayed_completions(vec!["repos", "repos.cached"], &mut cx);
+
+    let (release_response, response_released) = oneshot::channel::<()>();
+    let mut response_released = Some(response_released);
+    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, _, _| {
+        let response_released = response_released.take();
+        async move {
+            if let Some(response_released) = response_released {
+                response_released.await.ok();
+            }
+            Ok(Some(lsp::CompletionResponse::Array(vec![
+                lsp::CompletionItem {
+                    label: "repos.cafe_repo".to_string(),
+                    ..lsp::CompletionItem::default()
+                },
+            ])))
+        }
+    });
+    cx.simulate_keystroke(".");
+    cx.simulate_keystroke("c");
+    release_response.send(()).ok();
+    cx.run_until_parked();
+    cx.assert_editor_state("repos.cˇ");
+    check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
+}
+
+#[gpui::test]
+async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_file(path!("/file.tsx"), Vec::new()).await;
+    let project = Project::test(fs, [path!("/file.tsx").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "TSX".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["tsx".into()],
+                    ..Default::default()
+                })
+                .into(),
+                scope_opt_in_language_servers: vec!["emmet".into()],
+                overrides: [(
+                    "element".into(),
+                    LanguageConfigOverride {
+                        opt_into_language_servers: vec!["emmet".into()],
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        )
+        .with_override_query("(jsx_element) @element")
+        .unwrap(),
+    ));
+
+    let typescript_requests = Arc::new(AtomicUsize::new(0));
+    let _fake_servers = [
+        ("typescript", vec!["."]),
+        ("emmet", vec!["c", "a", "f", "e"]),
+    ]
+    .map(|(name, trigger_characters)| {
+        let typescript_requests = typescript_requests.clone();
+        language_registry.register_fake_lsp(
+            "TSX",
+            FakeLspAdapter {
+                name,
+                capabilities: lsp::ServerCapabilities {
+                    completion_provider: Some(lsp::CompletionOptions {
+                        trigger_characters: Some(
+                            trigger_characters.into_iter().map(String::from).collect(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new(move |fake_server| {
+                    let typescript_requests = typescript_requests.clone();
+                    fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+                        move |_, _| {
+                            if name == "typescript" {
+                                typescript_requests.fetch_add(1, atomic::Ordering::Release);
+                            }
+                            async move {
+                                Ok(Some(lsp::CompletionResponse::Array(vec![
+                                    lsp::CompletionItem {
+                                        label: "cafe".into(),
+                                        ..Default::default()
+                                    },
+                                ])))
+                            }
+                        },
+                    );
+                })),
+                ..Default::default()
+            },
+        )
+    });
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/file.tsx"), cx)
+        })
+        .await
+        .unwrap();
+    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let (editor, cx) = cx
+        .add_window_view(|window, cx| build_editor_with_project(project, multi_buffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx)
+    });
+    cx.run_until_parked();
+
+    for (text, cursor, expected_requests) in [("", 0, 1), ("<p></p>", 3, 4)] {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text(text, window, cx);
+            editor.change_selections(SelectionEffects::default(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(cursor)..MultiBufferOffset(cursor)])
+            });
+        });
+        cx.run_until_parked();
+        typescript_requests.store(0, atomic::Ordering::Release);
+
+        for character in ["c", "a", "f", "e"] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.handle_input(character, window, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            typescript_requests.load(atomic::Ordering::Acquire),
+            expected_requests,
+            "typing in {text:?}"
+        );
+    }
 }
 
 #[gpui::test]

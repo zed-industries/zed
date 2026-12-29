@@ -354,13 +354,25 @@ impl Editor {
             Some(CompletionsMenuSource::SnippetsOnly)
         );
 
+        // Servers disabled at the cursor are not queried, so their triggers do not count.
+        let language_scope = buffer_snapshot.language_scope_at(buffer_position);
         let trigger_character = trigger
             .as_ref()
             .filter(|trigger| {
-                buffer
-                    .read(cx)
-                    .completion_triggers()
-                    .contains(trigger.as_str())
+                self.project().is_some_and(|project| {
+                    project
+                        .read(cx)
+                        .language_server_statuses(cx)
+                        .any(|(server_id, status)| {
+                            buffer
+                                .read(cx)
+                                .completion_triggers_for_server(server_id)
+                                .is_some_and(|triggers| triggers.contains(trigger.as_str()))
+                                && language_scope
+                                    .as_ref()
+                                    .is_none_or(|scope| scope.language_allowed(&status.name))
+                        })
+                })
             })
             .cloned();
 
@@ -375,13 +387,15 @@ impl Editor {
                     cx,
                 );
             }
+            // Trigger characters can also be part of the query (e.g. `.` in Ruby strings), where the
+            // previous completions no longer apply. Re-query until a new menu replaces this one.
+            if trigger_character.is_some() {
+                menu.is_incomplete = true;
+            }
             // When `is_incomplete` is false, no need to re-query completions when the current query
             // is a suffix of the initial query.
-            //
-            // Trigger characters always re-query, as they can also be part of the query
-            // (e.g. `.` in Ruby strings), where the previous completions no longer apply.
             let was_complete = !menu.is_incomplete;
-            if was_complete && !was_snippets_only && trigger_character.is_none() {
+            if was_complete && !was_snippets_only {
                 // If the new query is a suffix of the old query (typing more characters) and
                 // the previous result was complete, the existing completions can be filtered.
                 //
