@@ -2,8 +2,10 @@
 //!
 //! Vortices on the surface give the pressure without friction (Kuethe and
 //! Chow). Thin layers of slow fluid follow from it: laminar by Thwaites, then
-//! turbulent by Head. They give the drag, and the place where the flow leaves
-//! the surface, which takes away lift (Kirchhoff).
+//! turbulent by Head. Small waves in the laminar layer grow until it becomes
+//! turbulent (the e^N method, as in Drela's XFOIL). The layers give the drag,
+//! and the place where the flow leaves the surface, which takes away lift
+//! (Kirchhoff).
 
 use std::f64::consts::{PI, TAU};
 
@@ -22,6 +24,34 @@ const LETS_GO: f64 = 2.4;
 /// What leaves the surface also changes the pressure in front of it, so lift is
 /// lost faster than the layers alone tell. Fits measurements by NACA.
 const LOSS: f64 = 1.75;
+
+/// What the flow brings to a section with a chord of one.
+#[derive(Clone, Copy, Debug)]
+pub struct Stream {
+    pub reynolds: f64,
+    /// How much the speed of the free flow varies, as a share of it.
+    pub turbulence: f64,
+    /// The height of the grains on the surface.
+    pub grains: f64,
+}
+
+impl Stream {
+    /// A quiet flow over a smooth surface.
+    #[cfg(test)]
+    pub fn calm(reynolds: f64) -> Self {
+        Self {
+            reynolds,
+            turbulence: 0.0007,
+            grains: 0.,
+        }
+    }
+
+    /// How often the waves in the layer can grow by a factor of e before it
+    /// becomes turbulent (Mack).
+    fn growth(&self) -> f64 {
+        (-8.43 - 2.4 * self.turbulence.max(1e-5).ln()).clamp(0., 14.)
+    }
+}
 
 /// The flow without friction, for any angle.
 #[derive(Clone, Debug)]
@@ -43,6 +73,8 @@ pub struct Coefficients {
     pub moment: f64,
     /// Where the flow leaves the upper side, as a share of the chord.
     pub separation: f64,
+    /// Where the layers on the upper and the lower side become turbulent.
+    pub transition: [f64; 2],
     /// The lowest pressure coefficient.
     pub suction: f64,
 }
@@ -56,6 +88,7 @@ struct Side {
 struct Layer {
     drag: f64,
     separation: f64,
+    transition: f64,
 }
 
 impl Section {
@@ -182,7 +215,7 @@ impl Section {
         (lift, moment, suction)
     }
 
-    pub fn at(&self, angle: f64, reynolds: f64) -> Coefficients {
+    pub fn at(&self, angle: f64, stream: &Stream) -> Coefficients {
         let speeds = self.speeds(angle);
         let (lift, moment, suction) = self.ideal(&speeds, angle);
         // The upper side goes on from where the flow divides.
@@ -202,14 +235,14 @@ impl Section {
             }
             Side { points }
         };
-        let upper = side(&mut (nose + 1..speeds.len())).layer(reynolds);
-        let lower = side(&mut (0..=nose).rev()).layer(reynolds);
+        let upper = side(&mut (nose + 1..speeds.len())).layer(stream);
+        let lower = side(&mut (0..=nose).rev()).layer(stream);
         let leaving = if lift >= 0. { &upper } else { &lower };
         let stays = (1. - LOSS * (1. - leaving.separation)).max(0.);
         let kept = ((1. + stays.sqrt()) / 2.).powi(2);
         // The layers bend the flow at the end a little, which costs lift even
         // where nothing separates. This share fits measurements.
-        let friction = 1. - 0.5 * reynolds.max(1e4).powf(-0.12);
+        let friction = 1. - 0.5 * stream.reynolds.max(1e4).powf(-0.12);
         // The angle from where there is no lift, as a thin section has it.
         let from_zero = (lift / TAU).atan();
         let wake = (lift * kept * from_zero.tan()).abs() * (1. - stays.sqrt()).powi(2);
@@ -218,6 +251,7 @@ impl Section {
             drag: upper.drag + lower.drag + wake,
             moment: moment * friction * kept - 0.12 * lift * (1. - kept),
             separation: upper.separation,
+            transition: [upper.transition, lower.transition],
             suction,
         }
     }
@@ -252,8 +286,34 @@ fn shape_of(outer: f64) -> f64 {
     }
 }
 
+/// How fast small waves grow along a laminar layer with a thickness (Drela and
+/// Giles). Nothing grows in a layer that is thin enough.
+fn waves(shape: f64, of_thickness: f64, thickness: f64) -> f64 {
+    let shape = shape.max(2.05);
+    let own = 1. / (shape - 1.);
+    let start = (1.415 * own - 0.489) * (20. * own - 12.9).tanh() + 3.295 * own + 0.44;
+    let steep = 2.4 * shape - 3.7 + 2.5 * (1.5 * shape - 4.65).tanh();
+    let by_thickness = 0.01 * (steep * steep + 0.25).sqrt();
+    let length = (6.54 * shape - 14.07) / (shape * shape);
+    let change = 0.058 * (shape - 4.).powi(2) * own - 0.068;
+    let rate = by_thickness * (change + length) / 2.;
+    if of_thickness > 10_f64.powf(start) {
+        (rate / thickness).max(0.)
+    } else {
+        0.
+    }
+}
+
+/// Grains that reach this far into the layer make it turbulent at once
+/// (Braslow).
+const TRIPS: f64 = 600.;
+
 impl Side {
-    fn layer(&self, reynolds: f64) -> Layer {
+    fn layer(&self, stream: &Stream) -> Layer {
+        let Stream {
+            reynolds, grains, ..
+        } = *stream;
+        let most_growth = stream.growth();
         let points = &self.points;
         let mut integral = 0.;
         let mut thickness = 0_f64;
@@ -261,6 +321,8 @@ impl Side {
         let mut outer = 0.;
         let mut is_turbulent = false;
         let mut separation = 1.;
+        let mut transition = 1.;
+        let mut grown = 0.;
         let mut last_speed = 1e-3;
         for index in 0..points.len() {
             let [way, speed, place] = points[index];
@@ -279,10 +341,15 @@ impl Side {
                 let parameter = thickness * thickness * reynolds * slope;
                 shape = laminar(parameter);
                 let of_thickness = reynolds * speed * thickness;
-                let of_way = (reynolds * speed * way).max(1.);
-                // Michel's rule for where the layer becomes turbulent.
-                let is_ready = of_thickness > 1.174 * (1. + 22_400. / of_way) * of_way.powf(0.46);
-                if (is_ready || parameter < -0.09) && index > 1 {
+                grown += waves(shape, of_thickness, thickness) * step;
+                // The speed at the top of the grains, in a layer whose speed
+                // rises evenly from the surface.
+                let shear = (parameter.max(-0.09) + 0.09).powf(0.62);
+                let reached = (shear * grains / thickness.max(1e-12)).min(1.);
+                let is_tripped = reynolds * speed * reached * grains > TRIPS;
+                let is_ready = grown >= most_growth && of_thickness > 40.;
+                if (is_ready || is_tripped || parameter < -0.09) && index > 1 {
+                    transition = place;
                     is_turbulent = true;
                     shape = 1.4;
                     outer = outer_shape(shape);
@@ -291,12 +358,23 @@ impl Side {
                 // Small steps, because the shape changes fast before it lets go.
                 const PARTS: usize = 8;
                 let part = step / PARTS as f64;
+                // A plate whose grains stand out of its layer (Schlichting).
+                let rough = if grains > 0. {
+                    let ratio = (way / grains).max(10.);
+                    (2.87 + 1.58 * ratio.log10()).powf(-2.5)
+                } else {
+                    0.
+                };
                 for index in 0..PARTS {
                     let speed = before[1] + slope * part * (index as f64 + 0.5);
                     let of_thickness = (reynolds * speed * thickness).max(10.);
-                    let shear = 0.246 * 10_f64.powf(-0.678 * shape) * of_thickness.powf(-0.268);
+                    let smooth = 0.246 * 10_f64.powf(-0.678 * shape) * of_thickness.powf(-0.268);
+                    let shear = smooth.max(rough);
                     let growth = shear / 2. - (shape + 2.) * thickness / speed * slope;
-                    let taken = 0.0306 * (outer - 3.).max(0.01).powf(-0.6169);
+                    // More friction also mixes more of the free flow into the
+                    // layer. Otherwise it would let go far too soon.
+                    let mixing = (shear / smooth).powf(0.25);
+                    let taken = 0.0306 * (outer - 3.).max(0.01).powf(-0.6169) * mixing;
                     let change = (taken - outer * (growth + thickness / speed * slope)) / thickness;
                     thickness = (thickness + growth * part).max(1e-9);
                     outer = (outer + change * part).clamp(3.2, 20.);
@@ -317,6 +395,7 @@ impl Side {
         Layer {
             drag: 2. * thickness * last_speed.powf((shape + 5.) / 2.),
             separation,
+            transition,
         }
     }
 }
@@ -331,11 +410,11 @@ const LOWEST: f64 = -20.;
 const HIGHEST: f64 = 30.;
 
 impl Polar {
-    pub fn new(section: &Section, reynolds: f64) -> Self {
+    pub fn new(section: &Section, stream: &Stream) -> Self {
         let count = (HIGHEST - LOWEST) as usize;
         let angles = (0..=count).map(|index| LOWEST + index as f64);
         Self {
-            values: angles.map(|angle| section.at(angle, reynolds)).collect(),
+            values: angles.map(|angle| section.at(angle, stream)).collect(),
         }
     }
 
@@ -351,6 +430,7 @@ impl Polar {
             drag: between(one.drag, other.drag),
             moment: between(one.moment, other.moment),
             separation: between(one.separation, other.separation),
+            transition: [0, 1].map(|side| between(one.transition[side], other.transition[side])),
             suction: between(one.suction, other.suction),
         }
     }

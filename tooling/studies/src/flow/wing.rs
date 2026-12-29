@@ -17,6 +17,7 @@ use super::{
     option,
     section::{Coefficients, Polar, Section},
     sketch_section,
+    study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
     tunnel::{Tunnel, VIEWS},
 };
 use crate::{
@@ -45,7 +46,10 @@ pub struct Wing {
     pub shape: Shape,
     pub test: Test,
     #[serde(skip_serializing_if = "Option::is_none")]
-    plots: Option<Vec<String>>,
+    pub(super) compared: Option<Compared<Wing>>,
+    pub(super) sweep: Sweep,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) plots: Option<Vec<String>>,
     sliders: Vec<Slider>,
 }
 
@@ -65,13 +69,30 @@ pub struct Shape {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Test {
+    pub given: Given,
     /// In m/s.
     pub speed: f64,
+    /// For the mean chord.
+    pub reynolds: f64,
+    pub mach: f64,
     /// In degrees.
     pub angle: f64,
     /// In kg.
     pub weight: Option<f64>,
+    /// The centre of gravity, in metres behind the nose at the root.
+    pub centre: Option<f64>,
+    pub conditions: Conditions,
     view: usize,
+}
+
+/// Which number sets how fast the fluid flows.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Given {
+    #[default]
+    Speed,
+    Reynolds,
+    Mach,
 }
 
 impl Default for Wing {
@@ -82,6 +103,8 @@ impl Default for Wing {
             aerofoil: Aerofoil::default(),
             shape: Shape::default(),
             test: Test::default(),
+            compared: None,
+            sweep: Sweep::default(),
             plots: None,
             sliders: Vec::new(),
         }
@@ -103,9 +126,14 @@ impl Default for Shape {
 impl Default for Test {
     fn default() -> Self {
         Self {
+            given: Given::Speed,
             speed: 15.,
+            reynolds: 250_000.,
+            mach: 0.05,
             angle: 4.,
             weight: None,
+            centre: None,
+            conditions: Conditions::default(),
             view: 0,
         }
     }
@@ -117,6 +145,8 @@ pub struct Flight {
     pub lift: f64,
     pub drag: f64,
     pub induced: f64,
+    /// Around a quarter of the mean chord. Positive lifts the nose.
+    pub moment: f64,
     /// For each piece: its place, its lift, and the angle at which it meets
     /// the flow.
     pub(super) pieces: Vec<[f64; 3]>,
@@ -128,7 +158,10 @@ pub struct Results {
     pub(super) polars: [Polar; 3],
     pub now: Flight,
     pub flights: Vec<(f64, Flight)>,
-    tunnel: Tunnel,
+    outcomes: Vec<f64>,
+    sweep: Option<Chart>,
+    compared: Option<(String, Box<Results>)>,
+    tunnel: Option<Tunnel>,
 }
 
 impl Wing {
@@ -146,8 +179,30 @@ impl Wing {
         2. / 3. * (root + tip - root * tip / (root + tip))
     }
 
+    /// How far a quarter of the mean chord is behind the nose at the root.
+    fn reference(&self) -> f64 {
+        let Shape {
+            span,
+            root,
+            tip,
+            sweep,
+            ..
+        } = self.shape;
+        let along = span / 6. * (root + 2. * tip) / (root + tip);
+        root / 4. + along * sweep.to_radians().tan()
+    }
+
+    /// In m/s.
+    pub fn speed(&self) -> f64 {
+        match self.test.given {
+            Given::Speed => self.test.speed,
+            Given::Reynolds => self.test.reynolds / self.fluid.reynolds(1., self.mean_chord()),
+            Given::Mach => self.test.mach * self.fluid.speed_of_sound().unwrap_or(f64::NAN),
+        }
+    }
+
     fn push(&self) -> f64 {
-        0.5 * self.fluid.density() * self.test.speed.powi(2)
+        0.5 * self.fluid.density() * self.speed().powi(2)
     }
 
     pub fn fly(&self, polars: &[Polar; 3], angle: f64) -> Flight {
@@ -177,6 +232,7 @@ impl Wing {
             Coefficients {
                 lift: (one.lift + (other.lift - one.lift) * part) * across * across,
                 drag: one.drag + (other.drag - one.drag) * part,
+                moment: one.moment + (other.moment - one.moment) * part,
                 ..one
             }
         };
@@ -212,6 +268,7 @@ impl Wing {
             turned[row] = crate::numbers::dot(factors, &vortices);
         }
         let area = self.area();
+        let (mean, reference) = (self.mean_chord(), self.reference());
         let mut flight = Flight::default();
         for (index, place) in middles.iter().enumerate() {
             let width = edges[index + 1] - edges[index];
@@ -219,7 +276,11 @@ impl Wing {
             let lift = 2. * vortices[index] * width / area;
             flight.lift += lift;
             flight.induced += lift * turned[index];
-            flight.drag += section(*place, own).drag * chord(*place) * width / area;
+            let of_section = section(*place, own);
+            flight.drag += of_section.drag * chord(*place) * width / area;
+            let ahead = reference - root / 4. - place.abs() * sweep.to_radians().tan();
+            let own_moment = of_section.moment * across * across * chord(*place);
+            flight.moment += (own_moment * chord(*place) * width / area + lift * ahead) / mean;
             let own_lift = 2. * vortices[index] / chord(*place);
             flight.pieces.push([*place, own_lift, own]);
         }
@@ -297,8 +358,114 @@ const PLOTS: &[(&str, &str)] = &[
     ("polar", "Lift and Drag"),
     ("pressure", "Pressure at the Root"),
     ("span", "Lift Along the Span"),
+    ("moment", "Pitching Moment"),
+    ("transition", "Where the Flow Becomes Turbulent"),
+    ("sweep", "Sweep of a Value"),
 ];
-const LAYOUTS: &[(&str, &[&str])] = &[("Everyday", &["lift", "polar", "pressure", "span"])];
+const LAYOUTS: &[(&str, &[&str])] = &[
+    ("Everyday", &["lift", "polar", "pressure", "span"]),
+    ("Balance", &["lift", "moment"]),
+    ("Surface", &["polar", "pressure", "transition"]),
+    ("Sweep", &["sweep", "polar"]),
+];
+
+impl Measured for Wing {
+    const OUTCOMES: &'static [(&'static str, &'static str)] = &[
+        ("Lift", "N"),
+        ("Drag", "N"),
+        ("Lift for Each Drag", ""),
+        ("Lift Coefficient", ""),
+        ("Drag Coefficient", ""),
+        ("Pitching Moment Coefficient", ""),
+        ("Neutral Point", "m"),
+    ];
+
+    fn outcomes(&self) -> Vec<f64> {
+        let polars = self.polars(&Section::new(&self.aerofoil));
+        let now = self.fly(&polars, self.test.angle);
+        let [low, high] = [-2., 2.].map(|angle| self.fly(&polars, angle));
+        self.measure(&now, [&low, &high])
+    }
+
+    fn compared(&mut self) -> &mut Option<Compared<Self>> {
+        &mut self.compared
+    }
+
+    fn sweep(&mut self) -> &mut Sweep {
+        &mut self.sweep
+    }
+
+    fn import(&mut self, name: &str, text: &str) -> Result<()> {
+        self.aerofoil.import(name, text)
+    }
+}
+
+impl Wing {
+    fn polars(&self, section: &Section) -> [Polar; 3] {
+        let Shape { root, tip, .. } = self.shape;
+        [root, (root + tip) / 2., tip].map(|chord| {
+            let reynolds = self.fluid.reynolds(self.speed(), chord);
+            Polar::new(section, &self.test.conditions.stream(reynolds, chord))
+        })
+    }
+
+    /// Where more lift acts when the angle grows, behind the nose at the root.
+    fn neutral_point(&self, [low, high]: [&Flight; 2]) -> f64 {
+        let slope = (high.moment - low.moment) / (high.lift - low.lift);
+        self.reference() - slope * self.mean_chord()
+    }
+
+    fn measure(&self, now: &Flight, flat: [&Flight; 2]) -> Vec<f64> {
+        let push = self.push() * self.area();
+        vec![
+            now.lift * push,
+            now.drag * push,
+            now.lift / now.drag,
+            now.lift,
+            now.drag,
+            now.moment,
+            self.neutral_point(flat),
+        ]
+    }
+
+    /// The moment around the centre of gravity, or around a quarter of the mean
+    /// chord without one.
+    fn moment(&self, flight: &Flight) -> f64 {
+        let behind = self
+            .test
+            .centre
+            .map_or(0., |centre| centre - self.reference());
+        flight.moment + flight.lift * behind / self.mean_chord()
+    }
+
+    fn analyse(&self, compared: Option<(String, Box<Results>)>) -> Results {
+        let section = Section::new(&self.aerofoil);
+        let polars = self.polars(&section);
+        let flights = (FIRST_ANGLE..=LAST_ANGLE).step_by(2).map(f64::from);
+        let flights: Vec<_> = flights
+            .map(|angle| (angle, self.fly(&polars, angle)))
+            .collect();
+        let now = self.fly(&polars, self.test.angle);
+        let at = |angle: i32| &flights[((angle - FIRST_ANGLE) / 2) as usize].1;
+        let outcomes = self.measure(&now, [at(-2), at(2)]);
+        Results {
+            wing: self.clone(),
+            section,
+            polars,
+            now,
+            flights,
+            outcomes,
+            sweep: None,
+            compared,
+            tunnel: None,
+        }
+    }
+
+    fn shows(&self, plot: &str) -> bool {
+        let plots = self.plots.as_ref();
+        plots.is_some_and(|plots| plots.iter().any(|it| it == plot))
+    }
+}
 
 impl Subject for Wing {
     const EXTENSION: &'static str = "wing";
@@ -312,15 +479,44 @@ impl Subject for Wing {
         if self.test.view >= VIEWS.len() {
             return Err("There is no such view of the flow.".into());
         }
+        self.aerofoil.check()?;
+        study::check_sweep::<Self>(&self.sweep)?;
         // A file can hold anything, and no value may stop the methods.
-        super::check_fields(self.clone().fields())
+        super::check_fields(self.clone().fields())?;
+        let speed = self.speed();
+        if speed.is_nan() {
+            return Err("Type the speed of sound of this fluid first.".into());
+        }
+        if !(1e-3..=1e3).contains(&speed) {
+            return Err(format!(
+                "That needs a speed of {}, which is not possible here.",
+                with_unit(speed, "m/s")
+            ));
+        }
+        self.compared
+            .as_ref()
+            .map_or(Ok(()), |compared| compared.design.alone().check())
     }
 
     fn section_names(&self) -> Vec<&'static str> {
-        vec!["Fluid", "Aerofoil", "Wing", "Wind Tunnel"]
+        vec![
+            "Fluid",
+            "Aerofoil",
+            "Wing",
+            "Wind Tunnel",
+            "Sweep and Comparison",
+        ]
     }
 
     fn fields(&mut self) -> Vec<Field<'_>> {
+        let sweeps = self.shows("sweep").then(|| self.alone());
+        let speed = self.speed();
+        let start = [
+            speed,
+            self.fluid.reynolds(speed, self.mean_chord()),
+            speed / self.fluid.speed_of_sound().unwrap_or(f64::NAN),
+        ]
+        .map(|value| rounded(value).parse().unwrap_or(value));
         let mut fields = self.fluid.fields(FLUID);
         fields.extend(self.aerofoil.fields(AEROFOIL));
         let mut add = |section, row, name, value, unit, allowed| {
@@ -342,7 +538,19 @@ impl Subject for Wing {
         add(WING, 3, "Sweep", &mut shape.sweep, "°", [-40., 40.]);
         add(WING, 4, "Twist at Tip", &mut shape.twist, "°", [-15., 15.]);
         let test = &mut self.test;
-        add(TEST, 0, "Speed", &mut test.speed, "m/s", [0.01, 340.]);
+        let given = test.given;
+        let (speed, reynolds, mach) = (&mut test.speed, &mut test.reynolds, &mut test.mach);
+        // Another kind of number starts at the same speed.
+        let (own, others): (&mut f64, [&mut f64; 2]) = match given {
+            Given::Speed => (speed, [reynolds, mach]),
+            Given::Reynolds => (reynolds, [speed, mach]),
+            Given::Mach => (mach, [speed, reynolds]),
+        };
+        match given {
+            Given::Speed => add(TEST, 0, "Speed", own, "m/s", [0.01, 340.]),
+            Given::Reynolds => add(TEST, 5, "Reynolds Number", own, "", [100., 1e9]),
+            Given::Mach => add(TEST, 6, "Mach Number", own, "", [1e-6, 1.]),
+        }
         add(TEST, 1, "Angle", &mut test.angle, "°", [-10., 25.]);
         fields.push(Field {
             section: TEST,
@@ -355,6 +563,42 @@ impl Subject for Wing {
                 none: "Any",
             },
         });
+        let chosen = &mut test.given;
+        fields.insert(
+            fields.len() - 3,
+            Field {
+                section: TEST,
+                row: 4,
+                name: "Given As",
+                kind: Kind::Choice {
+                    names: vec!["Speed", "Reynolds Number", "Mach Number"],
+                    chosen: given as usize,
+                    choose: Box::new(move |index| {
+                        let all = [Given::Speed, Given::Reynolds, Given::Mach];
+                        *chosen = all[index];
+                        let kept = all.into_iter().filter(|other| *other != given);
+                        for (other, value) in kept.zip(others) {
+                            let start = start[other as usize];
+                            if other == *chosen && start.is_finite() {
+                                *value = start;
+                            }
+                        }
+                    }),
+                },
+            },
+        );
+        fields.push(Field {
+            section: TEST,
+            row: 9,
+            name: "Centre of Gravity",
+            kind: Kind::Optional {
+                value: &mut test.centre,
+                unit: "m",
+                allowed: [-200., 200.],
+                none: "Any",
+            },
+        });
+        fields.extend(test.conditions.fields(TEST));
         let view = &mut test.view;
         fields.push(Field {
             section: TEST,
@@ -366,6 +610,9 @@ impl Subject for Wing {
                 choose: Box::new(|index| *view = index),
             },
         });
+        if let Some(design) = sweeps {
+            fields.extend(study::sweep_fields(&design, &mut self.sweep));
+        }
         fields
     }
 
@@ -385,25 +632,33 @@ impl Subject for Wing {
     }
 
     fn solve(&self, last: Option<Results>) -> Results {
-        let section = Section::new(&self.aerofoil);
-        let Shape { root, tip, .. } = self.shape;
-        let polars = [root, (root + tip) / 2., tip].map(|chord| {
-            let reynolds = self.fluid.reynolds(self.test.speed, chord);
-            Polar::new(&section, reynolds.max(1e4))
+        let (tunnel, compared) = last.map_or((None, None), |last| (last.tunnel, last.compared));
+        let compared = self.compared.as_ref().map(|wanted| {
+            let results = match compared {
+                Some((_, results)) if results.wing == *wanted.design => results,
+                _ => Box::new(wanted.design.analyse(None)),
+            };
+            (wanted.name.clone(), results)
         });
-        let flights = (FIRST_ANGLE..=LAST_ANGLE).step_by(2).map(f64::from);
-        let flights = flights.map(|angle| (angle, self.fly(&polars, angle)));
-        let mut tunnel = last.map_or_else(Tunnel::new, |last| last.tunnel);
-        let reynolds = self.fluid.reynolds(self.test.speed, root);
-        tunnel.place(&self.aerofoil.outline(120, 0.), self.test.angle, reynolds);
-        Results {
-            wing: self.clone(),
-            now: self.fly(&polars, self.test.angle),
-            flights: flights.collect(),
-            section,
-            polars,
-            tunnel,
+        let mut results = self.analyse(compared);
+        if self.shows("sweep") {
+            let compared = self.compared.as_ref();
+            let compared = compared.map(|it| (it.name.as_str(), &*it.design));
+            results.sweep = Some(study::sweep_chart(self, compared));
         }
+        let mut tunnel = tunnel.unwrap_or_else(Tunnel::new);
+        let reynolds = self.fluid.reynolds(self.speed(), self.shape.root);
+        tunnel.place(&self.aerofoil.outline(120, 0.), self.test.angle, reynolds);
+        results.tunnel = Some(tunnel);
+        results
+    }
+
+    fn acts() -> &'static [&'static str] {
+        study::ACTS
+    }
+
+    fn act(&mut self, _: &Results, method: &str, params: Value) -> Result<()> {
+        study::act(self, method, params)
     }
 
     fn charts(results: &Results) -> Vec<Chart> {
@@ -428,7 +683,15 @@ impl Subject for Wing {
         };
         let along = now.pieces.iter().map(|[place, lift, _]| [*place, *lift]);
         let coefficient = ("Lift Coefficient", "");
-        vec![
+        let moments = flights.iter();
+        let moments = moments.map(|(angle, flight)| [*angle, wing.moment(flight)]);
+        let transition = |side: usize| {
+            let angles = (FIRST_ANGLE..=LAST_ANGLE).map(f64::from);
+            angles
+                .map(|angle| [angle, polars[0].at(angle).transition[side] * 100.])
+                .collect()
+        };
+        let mut charts = vec![
             Chart::new(
                 "lift",
                 "Lift",
@@ -466,26 +729,59 @@ impl Subject for Wing {
                 coefficient,
                 vec![Line::new("Wing", Tone::Main, along.collect())],
             ),
-        ]
+            Chart::new(
+                "moment",
+                if wing.test.centre.is_some() {
+                    "Pitching Moment Around the Centre of Gravity"
+                } else {
+                    "Pitching Moment Around a Quarter of the Chord"
+                },
+                ("Angle", "°"),
+                ("Moment Coefficient", ""),
+                vec![Line::new("Wing", Tone::Main, moments.collect())],
+            )
+            .mark("Now", [angle, wing.moment(now)]),
+            Chart::new(
+                "transition",
+                "Where the Flow Becomes Turbulent",
+                ("Angle", "°"),
+                ("Chord", "%"),
+                vec![
+                    Line::new("Upper Side", Tone::Main, transition(0)),
+                    Line::new("Lower Side", Tone::Second, transition(1)),
+                ],
+            ),
+        ];
+        if let Some((name, compared)) = &results.compared {
+            study::compare_charts(&mut charts, Self::charts(compared), name);
+        }
+        charts.extend(results.sweep.clone());
+        charts
     }
 
     fn readings(results: &Results, section: usize) -> Vec<String> {
         let Results { wing, now, .. } = results;
-        let speed = wing.test.speed;
+        let speed = wing.speed();
         let reynolds = wing.fluid.reynolds(speed, wing.mean_chord());
         match section {
             FLUID => wing.fluid.readings(),
             AEROFOIL => {
                 let (angle, most) = results.polars[0].most();
-                vec![
-                    wing.aerofoil.name(),
-                    format!("Most lift: {} at about {angle:.0}°", rounded(most)),
-                ]
+                let mut readings = wing.aerofoil.readings();
+                readings.push(format!("Most lift: {} at about {angle:.0}°", rounded(most)));
+                readings
             }
             WING => vec![
                 format!("Area = {}", with_unit(wing.area(), "m²")),
                 format!("Aspect ratio = {}", rounded(wing.aspect())),
+                format!("Mean chord = {}", with_unit(wing.mean_chord(), "m")),
             ],
+            COMPARED => match &results.compared {
+                Some((name, other)) => {
+                    study::compared_readings::<Self>(&results.outcomes, &other.outcomes, name)
+                }
+                None => Vec::new(),
+            },
             _ => {
                 let push = wing.push() * wing.area();
                 let (lift, drag) = (now.lift * push, now.drag * push);
@@ -499,6 +795,10 @@ impl Subject for Wing {
                     format!("Lift for each drag = {}", rounded(now.lift / now.drag)),
                     format!("Reynolds number = {}", rounded(reynolds)),
                 ];
+                if wing.test.given != Given::Speed {
+                    readings.push(format!("Speed = {}", with_unit(speed, "m/s")));
+                }
+                readings.extend(results.balance());
                 if let Some(weight) = wing.test.weight {
                     readings.extend(results.carrying(weight * GRAVITY));
                 }
@@ -511,7 +811,7 @@ impl Subject for Wing {
         let Results {
             wing, now, polars, ..
         } = results;
-        let speed = wing.test.speed;
+        let speed = wing.speed();
         let smallest = wing.shape.root.min(wing.shape.tip);
         let mut warnings = wing
             .fluid
@@ -539,12 +839,21 @@ impl Subject for Wing {
                 "The pressure falls so low that water boils on the wing (cavitation).".into(),
             );
         }
+        if results.margin().is_some_and(|margin| margin < 0.) {
+            warnings.push(
+                "The centre of gravity is behind the neutral point, so the wing turns over by itself without a tail or a controller."
+                    .into(),
+            );
+        }
         warnings
     }
 
     fn picture(&self, results: &mut Results, elapsed: f64) -> Value {
-        results.tunnel.run(elapsed);
-        results.tunnel.picture(self.test.view, self.test.angle)
+        let Some(tunnel) = &mut results.tunnel else {
+            return Value::Null;
+        };
+        tunnel.run(elapsed);
+        tunnel.picture(self.test.view, self.test.angle)
     }
 
     fn can_run(&self) -> bool {
@@ -560,6 +869,45 @@ impl Subject for Wing {
 }
 
 impl Results {
+    fn neutral_point(&self) -> f64 {
+        self.outcomes.last().copied().unwrap_or(f64::NAN)
+    }
+
+    /// How far the neutral point is behind the centre of gravity, as a share of
+    /// the mean chord.
+    fn margin(&self) -> Option<f64> {
+        let centre = self.wing.test.centre?;
+        Some((self.neutral_point() - centre) / self.wing.mean_chord())
+    }
+
+    fn balance(&self) -> Vec<String> {
+        let Self { wing, now, .. } = self;
+        let around = match wing.test.centre {
+            Some(_) => "the centre of gravity",
+            None => "a quarter of the mean chord",
+        };
+        let moment = wing.moment(now) * wing.push() * wing.area() * wing.mean_chord();
+        let mut readings = vec![
+            format!("Moment around {around} = {}", with_unit(moment, "N·m")),
+            format!(
+                "Neutral point = {} behind the nose at the root",
+                with_unit(self.neutral_point(), "m")
+            ),
+        ];
+        // Without lift, the pressure has no centre.
+        if now.lift.abs() > 0.05 {
+            let centre = wing.reference() - now.moment / now.lift * wing.mean_chord();
+            readings.push(format!(
+                "Centre of pressure = {} behind it",
+                with_unit(centre, "m")
+            ));
+        }
+        if let Some(margin) = self.margin() {
+            readings.push(format!("Static margin = {:.1}%", margin * 100.));
+        }
+        readings
+    }
+
     /// How the wing carries a weight, in newtons.
     fn carrying(&self, weight: f64) -> Vec<String> {
         let wing = &self.wing;

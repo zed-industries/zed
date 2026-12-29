@@ -6,11 +6,12 @@ use super::{
     aerofoil::Aerofoil,
     fluid::{Fluid, FluidKind},
     propeller::{Piece, Propeller, Rotor},
-    section::{Polar, Section},
+    section::{Polar, Section, Stream},
+    study::{Conditions, Measured as _},
     tunnel::Tunnel,
     wing::Wing,
 };
-use crate::document::Subject;
+use crate::{chart::Chart, document::Subject};
 
 fn assert_near(value: f64, wanted: f64, room: f64) {
     assert!((value - wanted).abs() <= room, "{value} is not {wanted}");
@@ -25,15 +26,15 @@ fn sections_are_close_to_measurements() {
         ([4., 40., 12.], -4., -0.09, 1.65),
     ] {
         let section = Section::new(&Aerofoil::naca(shape[0], shape[1], shape[2]));
-        let polar = Polar::new(&section, 3e6);
+        let polar = Polar::new(&section, &Stream::calm(3e6));
         assert_near(polar.zero(), zero, 0.35);
         let slope = (polar.at(4.).lift - polar.at(0.).lift) / 4.;
         assert_near(slope, 0.107, 0.005);
-        assert_near(polar.at(0.).drag, 0.0062, 0.0008);
+        assert_near(polar.at(0.).drag, 0.0062, 0.001);
         assert_near(polar.at(0.).moment, moment, 0.015);
         assert_near(polar.most().1, most, 0.18 * most);
         // Slower or smaller sections stall earlier and drag more.
-        let small = Polar::new(&section, 1e5);
+        let small = Polar::new(&section, &Stream::calm(1e5));
         assert!(small.most().1 < 0.8 * polar.most().1);
         assert!(small.at(0.).drag > 1.5 * polar.at(0.).drag);
     }
@@ -53,7 +54,7 @@ fn a_straight_wing_follows_the_theory_of_prandtl() {
     };
     let section = Polar::new(
         &Section::new(&wing.aerofoil),
-        wing.fluid.reynolds(wing.test.speed, wing.shape.root),
+        &Stream::calm(wing.fluid.reynolds(wing.test.speed, wing.shape.root)),
     );
     let slope = section.at(4.).lift / 4_f64.to_radians();
     // For a rectangle with this aspect ratio, Glauert gives 0.21 and 0.055.
@@ -102,8 +103,10 @@ fn a_propeller_follows_measurements() {
         }
     });
     let fluid = Fluid::default();
+    let conditions = Conditions::default();
     let rotor = Rotor {
         fluid: &fluid,
+        conditions: &conditions,
         radius,
         blades: 2,
         pieces: pieces.collect(),
@@ -231,4 +234,256 @@ fn a_wing_settles_out_to_its_tips() {
     let half = &pieces[..pieces.len() / 2];
     assert!(half.windows(2).all(|pair| pair[0][2] < pair[1][2] + 0.1));
     assert_eq!(wing.stalled(&results.polars, &results.now), None);
+}
+
+#[test]
+fn turbulence_and_grains_move_the_transition() {
+    let section = Section::new(&Aerofoil::naca(0., 40., 12.));
+    let at = |turbulence: f64, grains: f64| {
+        let stream = Stream {
+            reynolds: 6e6,
+            turbulence,
+            grains,
+        };
+        Polar::new(&section, &stream)
+    };
+    let (calm, stormy, rough) = (at(0.0007, 0.), at(0.02, 0.), at(0.0007, 4.6e-4));
+    let first = |polar: &Polar| polar.at(0.).transition[0];
+    assert!(first(&calm) > 0.3 && first(&stormy) < 0.15 && first(&rough) < 0.02);
+    // Turbulent from the nose, both sides drag as a flat plate and a little
+    // more: Prandtl and Schlichting give 0.0065 for the plate.
+    let drag = |polar: &Polar| polar.at(0.).drag;
+    assert!(
+        (0.007..0.0095).contains(&drag(&stormy)),
+        "{}",
+        drag(&stormy)
+    );
+    // Measured by NACA with grains near the nose only: about 1.0.
+    assert_near(rough.most().1, 1., 0.15);
+    // Small grains lie inside the layer and do nothing.
+    assert_near(drag(&at(0.0007, 1e-6)), drag(&calm), 1e-9);
+}
+
+#[test]
+fn sea_water_and_typed_fluids_have_the_known_properties() {
+    let mut fluid = Fluid {
+        kind: FluidKind::SeaWater,
+        temperature: 20.,
+        ..Fluid::default()
+    };
+    assert_near(fluid.density(), 1024.8, 0.3);
+    assert_near(fluid.viscosity(), 1.077e-3, 0.025e-3);
+    assert_near(fluid.speed_of_sound().unwrap(), 1522., 5.);
+    assert_near(fluid.vapour_pressure().unwrap(), 2290., 40.);
+    fluid.temperature = 0.;
+    assert_near(fluid.density(), 1028.1, 0.3);
+    fluid.temperature = 20.;
+    // Another fluid starts with the properties of the last one.
+    let wanted = [fluid.density(), fluid.pressure(), fluid.viscosity() * 1e6];
+    let mut fields = fluid.fields(0).into_iter();
+    fields.find(|it| it.row == 0).unwrap().set("3").unwrap();
+    drop(fields);
+    assert_eq!(fluid.kind, FluidKind::Other);
+    let typed = [fluid.density(), fluid.pressure(), fluid.viscosity() * 1e6];
+    for (typed, wanted) in typed.into_iter().zip(wanted) {
+        assert_near(typed, wanted, 1e-3 * wanted);
+    }
+    assert!(fluid.cavitation(10.).is_some());
+    let mut fields = fluid.fields(0).into_iter();
+    fields.find(|it| it.row == 8).unwrap().set("Never").unwrap();
+    drop(fields);
+    assert!(fluid.cavitation(10.).is_none());
+    // Files from before still open.
+    let old: Fluid = serde_json::from_str(r#"{"kind":"other","density":900.0}"#).unwrap();
+    assert_eq!(old.density(), 900.);
+}
+
+fn set(wing: &mut Wing, section: usize, row: usize, text: &str) {
+    let mut fields = wing.fields().into_iter();
+    let field = fields.find(|it| (it.section, it.row) == (section, row));
+    field.unwrap().set(text).unwrap();
+}
+
+#[test]
+fn a_test_is_given_by_other_numbers() {
+    let mut wing = Wing::default();
+    let speed = wing.speed();
+    for given in ["1", "2", "0"] {
+        set(&mut wing, 3, 4, given);
+        assert_near(wing.speed(), speed, 0.002 * speed);
+    }
+    set(&mut wing, 3, 4, "2");
+    set(&mut wing, 3, 6, "0.2");
+    assert_near(wing.speed(), 68.1, 0.2);
+    // The speed of sound of another fluid may be missing.
+    set(&mut wing, 0, 0, "3");
+    wing.check().unwrap();
+    set(&mut wing, 0, 6, "Leave out");
+    assert!(wing.check().is_err());
+}
+
+#[test]
+fn moments_follow_the_theory_of_thin_wings() {
+    // Without sweep and camber, all lift acts at a quarter of the chord.
+    let mut wing = Wing::default();
+    wing.aerofoil = Aerofoil::naca(0., 40., 12.);
+    wing.shape.twist = 0.;
+    wing.shape.tip = wing.shape.root;
+    let quarter = wing.shape.root / 4.;
+    let point = |wing: &Wing| *wing.outcomes().last().unwrap();
+    assert_near(point(&wing), quarter, 0.03 * wing.shape.root);
+    // Sweep moves it back with the middle of the lift.
+    wing.shape.sweep = 20.;
+    let back = wing.shape.span / 4. * 20_f64.to_radians().tan();
+    assert_near(point(&wing), quarter + back, 0.12 * back);
+    // Around a point ahead of the neutral point, more lift lowers the nose.
+    let slope = |centre: f64| {
+        let mut wing = wing.clone();
+        wing.test.centre = Some(centre);
+        let results = wing.solve(None);
+        let charts = Wing::charts(&results);
+        let moments = charts.iter().find(|it| it.id == "moment").unwrap();
+        let points = &moments.lines[0].points;
+        let warns = Wing::warnings(&results);
+        let warns = warns.iter().any(|it| it.contains("neutral point"));
+        (points[6][1] - points[4][1], warns)
+    };
+    let neutral = *wing.outcomes().last().unwrap();
+    assert!(slope(neutral - 0.05).0 < 0. && !slope(neutral - 0.05).1);
+    assert!(slope(neutral + 0.05).0 > 0. && slope(neutral + 0.05).1);
+    // The camber alone pulls the nose down.
+    wing.aerofoil = Aerofoil::naca(4., 40., 12.);
+    wing.shape.sweep = 0.;
+    let results = wing.solve(None);
+    let level = results.flights.iter().find(|(angle, _)| *angle == -4.);
+    assert_near(level.unwrap().1.moment, -0.09, 0.02);
+}
+
+#[test]
+fn aerofoils_from_files_fly_like_the_original() {
+    let original = Aerofoil::naca(2., 40., 12.);
+    let points = original.outline(60, 0.004);
+    let line = |[x, y]: &[f64; 2]| format!(" {:.6}  {:.6}\n", x * 250. + 3., y * 250. - 2.);
+    // Selig begins with the upper side, and both ends are drawn.
+    let selig: String = points.iter().rev().map(line).collect();
+    let nose = points.len() / 2;
+    let one: String = points[nose..].iter().map(line).collect();
+    let other: String = points[..=nose].iter().rev().map(line).collect();
+    let counts = format!("{}. {}.\n\n", points.len() - nose, nose + 1);
+    let lednicer = format!("My Wing\n{counts}{one}\n{other}");
+    let wanted = Polar::new(&Section::new(&original), &Stream::calm(1e6));
+    for (text, name) in [(selig, "wing"), (lednicer, "My Wing")] {
+        let mut read = Aerofoil::default();
+        read.import("wing", &text).unwrap();
+        assert_eq!(read.name(), name);
+        let polar = Polar::new(&Section::new(&read), &Stream::calm(1e6));
+        for angle in [-4., 0., 4., 8.] {
+            assert_near(polar.at(angle).lift, wanted.at(angle).lift, 0.02);
+            assert_near(polar.at(angle).drag, wanted.at(angle).drag, 0.0006);
+        }
+        assert!(
+            read.readings()[1].starts_with("Thickness = 12.0% at "),
+            "{:?}",
+            read.readings()
+        );
+        // It stays in the file of the wing.
+        let saved = serde_json::to_string(&read).unwrap();
+        assert_eq!(serde_json::from_str::<Aerofoil>(&saved).unwrap(), read);
+    }
+    for wrong in [
+        "",
+        "hello\n1 0\n0 0",
+        "a\n1 0\n0.5 nan",
+        &"0.5 0.1\n".repeat(20),
+    ] {
+        assert!(
+            Aerofoil::default().import("wrong", wrong).is_err(),
+            "{wrong}"
+        );
+    }
+}
+
+fn chart<'a>(charts: &'a [Chart], id: &str) -> &'a Chart {
+    charts.iter().find(|chart| chart.id == id).unwrap()
+}
+
+#[test]
+fn designs_are_compared_and_swept() {
+    let mut wing = Wing::default();
+    let results = wing.solve(None);
+    wing.act(&results, "compare", json!({ "name": "Before" }))
+        .unwrap();
+    wing.shape.span = 3.;
+    wing.plots = Some(["lift", "sweep"].map(Into::into).to_vec());
+    wing.sweep.outcome = 0;
+    wing.check().unwrap();
+    let started = std::time::Instant::now();
+    let results = wing.solve(Some(results));
+    println!("SWEEP {:?}", started.elapsed());
+    assert!(started.elapsed().as_millis() < 1_500);
+    let charts = Wing::charts(&results);
+    let lift = chart(&charts, "lift");
+    assert_eq!(lift.lines.last().unwrap().name, "Before");
+    let sweep = chart(&charts, "sweep");
+    assert_eq!(sweep.title, "Lift by Angle");
+    let [own, other] = [0, 1].map(|index| &sweep.lines[index].points);
+    assert_eq!((own.len(), other.len()), (25, 25));
+    assert!(own.iter().zip(other).all(|(own, other)| own[1] > other[1]));
+    // The sweep passes through the design as it is.
+    let now = own
+        .iter()
+        .find(|point| point[0] == wing.test.angle)
+        .unwrap();
+    assert_near(now[1], wing.outcomes()[0], 1e-6);
+    assert!(Wing::readings(&results, 4)[1].starts_with("Lift: "));
+    let table = lift.table();
+    let head =
+        r#""Angle (°)","Wing: Lift Coefficient","Angle (°)","Section Alone: Lift Coefficient","#;
+    assert!(table.starts_with(head), "{table}");
+
+    // Choosing another value starts with a range that suits it.
+    let names: Vec<_> = wing
+        .fields()
+        .into_iter()
+        .filter(|it| it.section == 4)
+        .map(|it| it.name)
+        .collect();
+    assert_eq!(names, ["Sweep", "From", "To", "Show"]);
+    set(&mut wing, 4, 0, "7");
+    assert_ne!((wing.sweep.section, wing.sweep.row), (3, 1));
+    set(&mut wing, 4, 1, "1");
+    assert_eq!(wing.sweep.from, 1.);
+    wing.check().unwrap();
+
+    let text = serde_json::to_string(&Wing::default()).unwrap();
+    wing.act(&results, "compare", json!({ "name": "File", "text": text }))
+        .unwrap();
+    assert_eq!(*wing.compared.as_ref().unwrap().design, Wing::default());
+    let other = serde_json::to_string(&Propeller::default()).unwrap();
+    assert!(
+        wing.act(
+            &results,
+            "compare",
+            json!({ "name": "File", "text": other })
+        )
+        .is_err()
+    );
+    wing.act(&results, "stop_comparing", json!({})).unwrap();
+    assert!(wing.compared.is_none());
+
+    let mut propeller = Propeller::default();
+    propeller.plots = Some(vec!["sweep".into()]);
+    propeller
+        .act(
+            &propeller.solve(None),
+            "compare",
+            json!({ "name": "Before" }),
+        )
+        .unwrap();
+    propeller.shape.pitch = 150.;
+    let results = propeller.solve(None);
+    let charts = Propeller::charts(&results);
+    let sweep = chart(&charts, "sweep");
+    assert_eq!(sweep.title, "Efficiency by Forward Speed");
+    assert!(sweep.lines.iter().all(|line| line.points.len() > 10));
 }

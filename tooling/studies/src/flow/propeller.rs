@@ -17,6 +17,7 @@ use super::{
     option,
     section::{Polar, Section},
     sketch_section,
+    study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
     tunnel::{Tunnel, VIEWS},
 };
 use crate::{
@@ -44,7 +45,10 @@ pub struct Propeller {
     pub shape: Shape,
     pub test: Test,
     #[serde(skip_serializing_if = "Option::is_none")]
-    plots: Option<Vec<String>>,
+    pub(super) compared: Option<Compared<Propeller>>,
+    pub(super) sweep: Sweep,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) plots: Option<Vec<String>>,
     sliders: Vec<Slider>,
 }
 
@@ -71,6 +75,7 @@ pub struct Test {
     pub turns: f64,
     /// In m/s.
     pub speed: f64,
+    pub conditions: Conditions,
     view: usize,
 }
 
@@ -83,9 +88,16 @@ impl Default for Propeller {
                 camber: 4.,
                 camber_position: 40.,
                 thickness: 10.,
+                ..Aerofoil::default()
             },
             shape: Shape::default(),
             test: Test::default(),
+            compared: None,
+            sweep: Sweep {
+                to: 20.,
+                outcome: 3,
+                ..Sweep::default()
+            },
             plots: None,
             sliders: Vec::new(),
         }
@@ -112,6 +124,7 @@ impl Default for Test {
         Self {
             turns: 6_000.,
             speed: 8.,
+            conditions: Conditions::default(),
             view: 0,
         }
     }
@@ -128,6 +141,7 @@ pub struct Piece {
 
 pub struct Rotor<'a> {
     pub fluid: &'a Fluid,
+    pub conditions: &'a Conditions,
     pub radius: f64,
     pub blades: usize,
     pub pieces: Vec<Piece>,
@@ -151,7 +165,11 @@ pub struct Results {
     /// By how far it moves for each turn, in diameters.
     flights: Vec<(f64, Flight)>,
     shown_angle: f64,
-    tunnel: Tunnel,
+    shown_reynolds: f64,
+    outcomes: Vec<f64>,
+    sweep: Option<Chart>,
+    compared: Option<(String, Box<Results>)>,
+    tunnel: Option<Tunnel>,
 }
 
 impl Rotor<'_> {
@@ -159,7 +177,8 @@ impl Rotor<'_> {
     pub fn polars(&self, section: &Section, turning: f64, speed: f64) -> Vec<Polar> {
         let pieces = self.pieces.iter().map(|piece| {
             let flow = speed.hypot(turning * piece.radius);
-            Polar::new(section, self.fluid.reynolds(flow, piece.chord).max(1e4))
+            let reynolds = self.fluid.reynolds(flow, piece.chord);
+            Polar::new(section, &self.conditions.stream(reynolds, piece.chord))
         });
         pieces.collect()
     }
@@ -266,6 +285,7 @@ impl Propeller {
         });
         Rotor {
             fluid: &self.fluid,
+            conditions: &self.test.conditions,
             radius,
             blades: self.shape.blades,
             pieces: pieces.collect(),
@@ -398,9 +418,42 @@ const PLOTS: &[(&str, &str)] = &[
     ("thrust", "Thrust and Power"),
     ("blades", "Thrust Along the Blades"),
     ("pressure", "Pressure at 75% of the Radius"),
+    ("sweep", "Sweep of a Value"),
 ];
-const LAYOUTS: &[(&str, &[&str])] =
-    &[("Everyday", &["efficiency", "thrust", "blades", "pressure"])];
+const LAYOUTS: &[(&str, &[&str])] = &[
+    ("Everyday", &["efficiency", "thrust", "blades", "pressure"]),
+    ("Sweep", &["sweep", "efficiency"]),
+];
+
+impl Measured for Propeller {
+    const OUTCOMES: &'static [(&'static str, &'static str)] = &[
+        ("Thrust", "N"),
+        ("Torque", "N·m"),
+        ("Power", "W"),
+        ("Efficiency", "%"),
+        ("Thrust Coefficient", ""),
+        ("Power Coefficient", ""),
+    ];
+
+    fn outcomes(&self) -> Vec<f64> {
+        let section = Section::new(&self.aerofoil);
+        let rotor = self.rotor();
+        let polars = rotor.polars(&section, self.turning(), self.test.speed);
+        self.measure(&rotor.fly(&polars, self.turning(), self.test.speed))
+    }
+
+    fn compared(&mut self) -> &mut Option<Compared<Self>> {
+        &mut self.compared
+    }
+
+    fn sweep(&mut self) -> &mut Sweep {
+        &mut self.sweep
+    }
+
+    fn import(&mut self, name: &str, text: &str) -> Result<()> {
+        self.aerofoil.import(name, text)
+    }
+}
 
 impl Subject for Propeller {
     const EXTENSION: &'static str = "propeller";
@@ -417,14 +470,26 @@ impl Subject for Propeller {
         if self.shape.hub > 0.7 * self.shape.diameter {
             return Err("The hub has to be smaller than 70% of the diameter.".into());
         }
-        super::check_fields(self.clone().fields())
+        self.aerofoil.check()?;
+        study::check_sweep::<Self>(&self.sweep)?;
+        super::check_fields(self.clone().fields())?;
+        self.compared
+            .as_ref()
+            .map_or(Ok(()), |compared| compared.design.alone().check())
     }
 
     fn section_names(&self) -> Vec<&'static str> {
-        vec!["Fluid", "Aerofoil", "Propeller", "Wind Tunnel"]
+        vec![
+            "Fluid",
+            "Aerofoil",
+            "Propeller",
+            "Wind Tunnel",
+            "Sweep and Comparison",
+        ]
     }
 
     fn fields(&mut self) -> Vec<Field<'_>> {
+        let sweeps = self.shows("sweep").then(|| self.alone());
         let mut fields = self.fluid.fields(FLUID);
         fields.extend(self.aerofoil.fields(AEROFOIL));
         let mut add = |section, row, name, kind| {
@@ -468,7 +533,12 @@ impl Subject for Propeller {
         add(PROPELLER, 5, "Chord in Middle", number(middle, "mm", size));
         add(PROPELLER, 6, "Chord at Tip", number(tip, "mm", size));
         add(PROPELLER, 7, "Turns", turns);
-        let Test { turns, speed, view } = &mut self.test;
+        let Test {
+            turns,
+            speed,
+            conditions,
+            view,
+        } = &mut self.test;
         add(TEST, 0, "Turning Speed", number(turns, "rpm", [1., 1e5]));
         add(TEST, 1, "Forward Speed", number(speed, "m/s", [0., 300.]));
         let view = Kind::Choice {
@@ -477,6 +547,11 @@ impl Subject for Propeller {
             choose: Box::new(|index| *view = index),
         };
         add(TEST, 2, "Show", view);
+        let place = fields.len() - 1;
+        fields.splice(place..place, conditions.fields(TEST));
+        if let Some(design) = sweeps {
+            fields.extend(study::sweep_fields(&design, &mut self.sweep));
+        }
         fields
     }
 
@@ -496,46 +571,33 @@ impl Subject for Propeller {
     }
 
     fn solve(&self, last: Option<Results>) -> Results {
-        let section = Section::new(&self.aerofoil);
-        let rotor = self.rotor();
-        let (turning, speed) = (self.turning(), self.test.speed);
-        let polars = rotor.polars(&section, turning, speed);
-        let now = rotor.fly(&polars, turning, speed);
-        let diameter = self.shape.diameter / 1e3;
-        let advance = |speed: f64| speed / (self.test.turns / 60. * diameter);
-        // Up to where it no longer pushes.
-        let most = (1.6 * self.shape.pitch / self.shape.diameter).max(0.4);
-        let mut flights = Vec::new();
-        for index in 0..=40 {
-            let ratio = most * f64::from(index) / 40.;
-            let flight = rotor.fly(&polars, turning, ratio * self.test.turns / 60. * diameter);
-            let is_last = flight.thrust < 0.;
-            flights.push((ratio, flight));
-            if is_last && ratio > advance(speed) {
-                break;
-            }
-        }
-        let shown = rotor
-            .pieces
-            .iter()
-            .zip(&now.pieces)
-            .min_by(|(one, _), (other, _)| {
-                let far = |piece: &Piece| (piece.radius / rotor.radius - SHOWN).abs();
-                far(one).total_cmp(&far(other))
-            });
-        let (shown_angle, reynolds) = shown.map_or((0., 1e4), |(piece, flight)| {
-            (flight[2], self.fluid.reynolds(flight[3], piece.chord))
+        let (tunnel, compared) = last.map_or((None, None), |last| (last.tunnel, last.compared));
+        let compared = self.compared.as_ref().map(|wanted| {
+            let results = match compared {
+                Some((_, results)) if results.propeller == *wanted.design => results,
+                _ => Box::new(wanted.design.analyse(None)),
+            };
+            (wanted.name.clone(), results)
         });
-        let mut tunnel = last.map_or_else(Tunnel::new, |last| last.tunnel);
-        tunnel.place(&self.aerofoil.outline(120, 0.), shown_angle, reynolds);
-        Results {
-            propeller: self.clone(),
-            section,
-            now,
-            flights,
-            shown_angle,
-            tunnel,
+        let mut results = self.analyse(compared);
+        if self.shows("sweep") {
+            let compared = self.compared.as_ref();
+            let compared = compared.map(|it| (it.name.as_str(), &*it.design));
+            results.sweep = Some(study::sweep_chart(self, compared));
         }
+        let mut tunnel = tunnel.unwrap_or_else(Tunnel::new);
+        let outline = self.aerofoil.outline(120, 0.);
+        tunnel.place(&outline, results.shown_angle, results.shown_reynolds);
+        results.tunnel = Some(tunnel);
+        results
+    }
+
+    fn acts() -> &'static [&'static str] {
+        study::ACTS
+    }
+
+    fn act(&mut self, _: &Results, method: &str, params: Value) -> Result<()> {
+        study::act(self, method, params)
     }
 
     fn charts(results: &Results) -> Vec<Chart> {
@@ -577,7 +639,7 @@ impl Subject for Propeller {
             ("Efficiency", "%"),
             vec![Line::new("Efficiency", Tone::Main, useful.collect())],
         );
-        vec![
+        let mut charts = vec![
             Chart::new(
                 "thrust",
                 "Thrust and Power",
@@ -612,14 +674,25 @@ impl Subject for Propeller {
                 ],
             )
             .upside_down(),
-        ]
+        ];
+        if let Some((name, compared)) = &results.compared {
+            study::compare_charts(&mut charts, Self::charts(compared), name);
+        }
+        charts.extend(results.sweep.clone());
+        charts
     }
 
     fn readings(results: &Results, section: usize) -> Vec<String> {
         let Results { propeller, now, .. } = results;
         match section {
             FLUID => propeller.fluid.readings(),
-            AEROFOIL => vec![propeller.aerofoil.name()],
+            AEROFOIL => propeller.aerofoil.readings(),
+            COMPARED => match &results.compared {
+                Some((name, other)) => {
+                    study::compared_readings::<Self>(&results.outcomes, &other.outcomes, name)
+                }
+                None => Vec::new(),
+            },
             PROPELLER => vec![format!(
                 "Blade angle at 75% = {}",
                 with_unit(propeller.shape.angle(SHOWN), "°")
@@ -683,8 +756,11 @@ impl Subject for Propeller {
     }
 
     fn picture(&self, results: &mut Results, elapsed: f64) -> Value {
-        results.tunnel.run(elapsed);
-        results.tunnel.picture(self.test.view, results.shown_angle)
+        let Some(tunnel) = &mut results.tunnel else {
+            return Value::Null;
+        };
+        tunnel.run(elapsed);
+        tunnel.picture(self.test.view, results.shown_angle)
     }
 
     fn can_run(&self) -> bool {
@@ -700,6 +776,69 @@ impl Subject for Propeller {
 }
 
 impl Propeller {
+    fn analyse(&self, compared: Option<(String, Box<Results>)>) -> Results {
+        let section = Section::new(&self.aerofoil);
+        let rotor = self.rotor();
+        let (turning, speed) = (self.turning(), self.test.speed);
+        let polars = rotor.polars(&section, turning, speed);
+        let now = rotor.fly(&polars, turning, speed);
+        let diameter = self.shape.diameter / 1e3;
+        let advance = |speed: f64| speed / (self.test.turns / 60. * diameter);
+        // Up to where it no longer pushes.
+        let most = (1.6 * self.shape.pitch / self.shape.diameter).max(0.4);
+        let mut flights = Vec::new();
+        for index in 0..=40 {
+            let ratio = most * f64::from(index) / 40.;
+            let flight = rotor.fly(&polars, turning, ratio * self.test.turns / 60. * diameter);
+            let is_last = flight.thrust < 0.;
+            flights.push((ratio, flight));
+            if is_last && ratio > advance(speed) {
+                break;
+            }
+        }
+        let shown = rotor
+            .pieces
+            .iter()
+            .zip(&now.pieces)
+            .min_by(|(one, _), (other, _)| {
+                let far = |piece: &Piece| (piece.radius / rotor.radius - SHOWN).abs();
+                far(one).total_cmp(&far(other))
+            });
+        let (shown_angle, reynolds) = shown.map_or((0., 1e4), |(piece, flight)| {
+            (flight[2], self.fluid.reynolds(flight[3], piece.chord))
+        });
+        Results {
+            propeller: self.clone(),
+            outcomes: self.measure(&now),
+            section,
+            now,
+            flights,
+            shown_angle,
+            shown_reynolds: reynolds,
+            sweep: None,
+            compared,
+            tunnel: None,
+        }
+    }
+
+    fn measure(&self, flight: &Flight) -> Vec<f64> {
+        let [thrust, power, share] = self.coefficients(flight, self.advance());
+        vec![
+            flight.thrust,
+            flight.torque,
+            flight.torque * self.turning(),
+            // A propeller that brakes or stands still moves nothing forward.
+            if share > 0. { share * 100. } else { f64::NAN },
+            thrust,
+            power,
+        ]
+    }
+
+    fn shows(&self, plot: &str) -> bool {
+        let plots = self.plots.as_ref();
+        plots.is_some_and(|plots| plots.iter().any(|it| it == plot))
+    }
+
     /// How far it moves for each turn, in diameters.
     fn advance(&self) -> f64 {
         self.test.speed / (self.test.turns / 60. * self.shape.diameter / 1e3)

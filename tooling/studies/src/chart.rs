@@ -174,6 +174,66 @@ impl Chart {
         }
     }
 
+    /// Adds the main lines of the same chart of another design.
+    pub fn add_compared(&mut self, other: Self, name: &str) {
+        let lines = other.lines.into_iter();
+        let lines = lines.filter(|line| !matches!(line.tone, Tone::Muted | Tone::Limit));
+        for (index, line) in lines.enumerate() {
+            self.lines.push(Line {
+                name: if index == 0 {
+                    name.into()
+                } else {
+                    String::new()
+                },
+                tone: Tone::Fourth,
+                ..line
+            });
+        }
+        for (own, other) in [(&mut self.across, other.across), (&mut self.up, other.up)] {
+            // An axis can be upside down.
+            let is_turned = own.lowest > own.highest;
+            let all = [own.lowest, own.highest, other.lowest, other.highest];
+            let low = all.into_iter().fold(f64::INFINITY, f64::min);
+            let high = all.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            (own.lowest, own.highest) = if is_turned { (high, low) } else { (low, high) };
+        }
+    }
+
+    /// The lines as a table to open in another program. Lines that share their
+    /// places also share a column.
+    pub fn table(&self) -> String {
+        let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+        let named = |axis: &Axis| match axis.unit.as_str() {
+            "" => axis.name.clone(),
+            unit => format!("{} ({unit})", axis.name),
+        };
+        let mut columns: Vec<(String, Vec<f64>)> = Vec::new();
+        let mut last: Option<Vec<f64>> = None;
+        for line in &self.lines {
+            let places: Vec<_> = line.points.iter().map(|point| point[0]).collect();
+            if last.as_ref() != Some(&places) {
+                columns.push((named(&self.across), places.clone()));
+            }
+            let name = match line.name.as_str() {
+                "" => named(&self.up),
+                name => format!("{name}: {}", named(&self.up)),
+            };
+            columns.push((name, line.points.iter().map(|point| point[1]).collect()));
+            last = Some(places);
+        }
+        let names: Vec<_> = columns.iter().map(|(name, _)| quoted(name)).collect();
+        let mut table = names.join(",") + "\n";
+        let rows = columns.iter().map(|(_, values)| values.len()).max();
+        for row in 0..rows.unwrap_or_default() {
+            let cells = columns.iter().map(|(_, values)| {
+                let value = values.get(row);
+                value.map_or(String::new(), f64::to_string)
+            });
+            table += &(cells.collect::<Vec<_>>().join(",") + "\n");
+        }
+        table
+    }
+
     pub fn logarithmic(mut self) -> Self {
         self.across.is_logarithmic = true;
         self

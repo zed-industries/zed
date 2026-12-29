@@ -36,7 +36,7 @@ pub enum Kind<'a> {
     },
     Switch(&'a mut bool),
     Choice {
-        names: Vec<&'static str>,
+        names: Vec<&'a str>,
         chosen: usize,
         choose: Choose<'a>,
     },
@@ -60,16 +60,9 @@ pub struct ShownField {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ShownKind {
-    Text {
-        text: String,
-    },
-    Switch {
-        is_on: bool,
-    },
-    Choice {
-        choices: Vec<&'static str>,
-        chosen: usize,
-    },
+    Text { text: String },
+    Switch { is_on: bool },
+    Choice { choices: Vec<String>, chosen: usize },
 }
 
 /// Moves a value between two limits.
@@ -158,7 +151,7 @@ impl Field<'_> {
             } => text(value.map_or(none.into(), |value| with_unit(value, unit))),
             Kind::Switch(value) => ShownKind::Switch { is_on: *value },
             Kind::Choice { names, chosen, .. } => ShownKind::Choice {
-                choices: names,
+                choices: names.into_iter().map(Into::into).collect(),
                 chosen,
             },
             Kind::Numbers(values) => {

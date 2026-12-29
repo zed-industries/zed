@@ -2,6 +2,7 @@
 //! A study is a list of values, and charts of what follows from them.
 
 mod export;
+mod files;
 mod frame;
 mod optimise;
 mod study_canvas;
@@ -53,6 +54,8 @@ pub trait Study: 'static {
     const TUNINGS: &'static [(&'static str, &'static str)];
     /// Whether the engine can look for the best values itself.
     const CAN_OPTIMISE: bool = false;
+    /// Whether it has an aerofoil, and can be compared with other designs.
+    const HAS_AEROFOIL: bool = false;
 }
 
 pub struct Control;
@@ -97,6 +100,7 @@ impl Study for Wing {
     };
     const NAME: &'static str = "WingView";
     const PANEL_TITLE: &'static str = "Wing";
+    const HAS_AEROFOIL: bool = true;
     const EXPORT_LABEL: &'static str = "Apply to 3D";
     const EXPORT_NOTE: &'static str = PART_NOTE;
     const EXPORT_BUTTON: &'static str = "Create Part…";
@@ -112,6 +116,7 @@ impl Study for Propeller {
     };
     const NAME: &'static str = "PropellerView";
     const PANEL_TITLE: &'static str = "Propeller";
+    const HAS_AEROFOIL: bool = true;
     const EXPORT_LABEL: &'static str = "Apply to 3D";
     const EXPORT_NOTE: &'static str = PART_NOTE;
     const EXPORT_BUTTON: &'static str = "Create Part…";

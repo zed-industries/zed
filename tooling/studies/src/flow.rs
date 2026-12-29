@@ -5,6 +5,7 @@ mod aerofoil;
 mod fluid;
 mod propeller;
 mod section;
+mod study;
 #[cfg(test)]
 mod tests;
 mod tunnel;

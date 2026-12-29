@@ -430,6 +430,7 @@ impl<S: Subject> Document<S> {
                 section.values.push(field.show());
             }
         }
+        sections.retain(|section| !section.values.is_empty() || !section.readings.is_empty());
         let sliders = design.sliders().clone();
         // The value of a slider can be hidden, for example by another choice.
         let sliders = sliders.iter().map(|slider| {
@@ -539,6 +540,17 @@ impl<S: Subject> Study for Document<S> {
                     *design.shown_plots() = Some(ids.iter().map(|id| (*id).into()).collect());
                     Ok(())
                 })?;
+            }
+            "table" => {
+                #[derive(Deserialize)]
+                struct Named {
+                    id: String,
+                }
+                let Named { id } = read(params)?;
+                let charts = S::charts(self.results()?);
+                let chart = charts.into_iter().find(|chart| chart.id == id);
+                let chart = chart.ok_or("There is no such plot.")?;
+                return Ok(json!({ "text": chart.table() }));
             }
             _ if S::acts().contains(&method) => {
                 let ongoing: Ongoing = read(params.clone())?;

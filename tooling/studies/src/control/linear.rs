@@ -101,14 +101,10 @@ pub fn read_roots(text: &str) -> Result<Vec<Root>> {
         };
         let pair = pair.replace("+-", "±").replace("+/-", "±");
         let bytes = pair.as_bytes();
-        let split = pair
-            .char_indices()
-            .filter(|(index, letter)| {
-                let follows_exponent =
-                    *index > 0 && matches!(bytes.get(index - 1), Some(b'e' | b'E'));
-                *index > 0 && matches!(letter, '+' | '-' | '±') && !follows_exponent
-            })
-            .next_back();
+        let split = pair.char_indices().rfind(|(index, letter)| {
+            let follows_exponent = *index > 0 && matches!(bytes.get(index - 1), Some(b'e' | b'E'));
+            *index > 0 && matches!(letter, '+' | '-' | '±') && !follows_exponent
+        });
         let (re, sign, im) = match split {
             Some((index, sign)) => (
                 number(&pair[..index])?,

@@ -150,6 +150,19 @@ impl<S: Study> StudyCanvas<S> {
         .detach();
     }
 
+    fn choice(
+        label: impl Into<SharedString>,
+        cx: &Context<Self>,
+        choose: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> MenuChoice {
+        let this = cx.weak_entity();
+        MenuChoice::new(label, move |_, cx| {
+            if let Err(error) = this.update(cx, |this, cx| choose(this, cx)) {
+                log::debug!("the study closed before the choice: {error}");
+            }
+        })
+    }
+
     /// A menu whose choices change the design.
     fn menu(
         &self,
@@ -159,13 +172,8 @@ impl<S: Study> StudyCanvas<S> {
         cx: &Context<Self>,
     ) -> Tool {
         let choices = choices.map(|(label, is_on, command, arguments)| {
-            let this = cx.weak_entity();
-            let choice = MenuChoice::new(label, move |_, cx| {
-                let arguments = arguments.clone();
-                let changed = this.update(cx, |this, cx| this.change(command, arguments, cx));
-                if let Err(error) = changed {
-                    log::debug!("the study closed before {command}: {error}");
-                }
+            let choice = Self::choice(label, cx, move |this, cx| {
+                this.change(command, arguments.clone(), cx)
             });
             match is_on {
                 Some(is_on) => choice.on(is_on),
@@ -383,6 +391,42 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
                 (name, Some(plot.is_shown), "show_plot", arguments)
             });
             tools.push(self.menu("plots", "Plots", plots, cx));
+            let tables = frame.plots.iter().filter(|plot| plot.is_shown).map(|plot| {
+                let id = plot.id.clone();
+                Self::choice(format!("{}…", plot.name), cx, move |this, cx| {
+                    this.choose_table(id.clone(), cx)
+                })
+            });
+            tools.push(Tool::Menu {
+                id: "tables",
+                label: "Save Table".into(),
+                choices: tables.collect(),
+            });
+            if S::HAS_AEROFOIL {
+                tools.push(Tool::Separator);
+                tools.push(Tool::Menu {
+                    id: "compare",
+                    label: "Compare".into(),
+                    choices: vec![
+                        Self::choice("With This Design as It Is Now", cx, |this, cx| {
+                            this.change("compare", json!({ "name": "Before" }), cx)
+                        }),
+                        Self::choice("With Another File…", cx, |this, cx| {
+                            this.choose_file("compare", cx)
+                        }),
+                        Self::choice("Stop Comparing", cx, |this, cx| {
+                            this.change("stop_comparing", json!({}), cx)
+                        }),
+                    ],
+                });
+                tools.push(Tool::Menu {
+                    id: "aerofoil",
+                    label: "Aerofoil".into(),
+                    choices: vec![Self::choice("Import from a File…", cx, |this, cx| {
+                        this.choose_file("import_aerofoil", cx)
+                    })],
+                });
+            }
             tools.push(Tool::Separator);
         }
         let label = format!("{}…", S::EXPORT_LABEL);
@@ -905,6 +949,53 @@ mod tests {
             has_text(frame, 0, "Depth", "1 m") && !frame.warnings.is_empty()
         });
         study.act(Undo);
+
+        // A thin plate with a round nose, once around from its end.
+        let sides = [1., -1.].map(|side: f64| {
+            let points = (0..=12).map(move |index| {
+                let x = 1. - f64::from(index) / 12.;
+                (x, side * 0.1 * (x.sqrt() - x))
+            });
+            points.collect::<Vec<_>>()
+        });
+        let [upper, lower] = sides;
+        let around = upper.into_iter().chain(lower.into_iter().rev().skip(1));
+        let lines = around.map(|(x, y)| format!("{x:.5} {y:.5}\n"));
+        let aerofoil = study.root().join("plate.dat");
+        std::fs::write(&aerofoil, lines.collect::<String>()).unwrap();
+        let sent = study.canvas.update(study.cx, |canvas, cx| {
+            canvas.send_file("import_aerofoil", aerofoil, cx)
+        });
+        sent.await.unwrap();
+        study.wait_until("the aerofoil is imported", |frame| {
+            frame.sections[1].readings[0] == "plate"
+        });
+        study.act(Undo);
+        let other = study.file.clone();
+        let sent = study.canvas.update(study.cx, |canvas, cx| {
+            canvas.send_file("compare", other, cx)
+        });
+        sent.await.unwrap();
+        study.wait_until("it is compared with its file", |frame| {
+            frame.charts[0]
+                .lines
+                .iter()
+                .any(|line| line.name == "glider")
+                && frame.sections.len() == 5
+        });
+        let table = study.root().join("lift.csv");
+        let written = study.canvas.update(study.cx, |canvas, cx| {
+            canvas.write_table("lift".into(), table.clone(), cx)
+        });
+        written.await.unwrap();
+        let text = std::fs::read_to_string(table).unwrap();
+        assert!(text.contains("glider: Lift Coefficient"), "{text}");
+        study.change("stop_comparing", json!({}));
+        study.change("show_layout", json!({ "index": 3 }));
+        study.wait_until("the sweep is shown", |frame| {
+            frame.charts.iter().any(|chart| chart.id == "sweep") && has_text(frame, 4, "To", "12°")
+        });
+
         study.save().await;
         let text = std::fs::read_to_string(&study.file).unwrap();
         assert!(text.contains("\"angle\": 9.0"), "{text}");
