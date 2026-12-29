@@ -18,7 +18,7 @@ use super::{
     option,
     section::{Polar, Section},
     sketch_section,
-    space::{self, Grid, Look, Push, PushedBy, SPACE, Setup, Shown, Surface},
+    space::{self, Grid, Look, Part, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
     tunnel::Tunnel,
 };
@@ -551,8 +551,8 @@ impl Measured for Propeller {
         self.aerofoil.import(name, text)
     }
 
-    fn look(&mut self) -> &mut Look {
-        &mut self.test.look
+    fn look(&mut self) -> (&mut Look, &mut usize) {
+        (&mut self.test.look, &mut self.test.view)
     }
 }
 
@@ -1206,6 +1206,13 @@ impl Propeller {
             viscosity: 1. / self.fluid.reynolds(1., 1.),
             turbulence: self.test.conditions.turbulence / 100.,
             length: diameter / 8. / cell,
+            part: Part {
+                name: "Propeller",
+                centre: origin,
+                measure: "Diameter",
+                length: diameter / cell,
+                ends: ["Left, Seen From Behind", "Right, Seen From Behind"],
+            },
             mirrors: 0,
             is_open: true,
             solid,

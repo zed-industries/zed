@@ -77,6 +77,11 @@ pub trait WorkbenchCanvas: Render + Sized {
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool>;
 
+    /// The tools at the right end of the toolbar.
+    fn end_tools(&self, _cx: &Context<Self>) -> Vec<Tool> {
+        Vec::new()
+    }
+
     fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement;
 
     /// Whether a person is typing, so that letters are not commands.
@@ -480,6 +485,8 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                 Tool::Button(check.active(self.check.is_some())),
             ]);
         }
+        let end_tools = self.canvas.update(cx, |canvas, cx| canvas.end_tools(cx));
+        let render = |tool: Tool| tool.render(&self.focus_handle);
         h_flex()
             .flex_none()
             .w_full()
@@ -489,11 +496,15 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             .border_b_1()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().toolbar_background)
-            .children(
-                tools
-                    .into_iter()
-                    .map(|tool| tool.render(&self.focus_handle)),
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap_1()
+                    .children(tools.into_iter().map(render)),
             )
+            .children(end_tools.into_iter().map(render))
     }
 
     /// The messages above the canvas, most urgent first.

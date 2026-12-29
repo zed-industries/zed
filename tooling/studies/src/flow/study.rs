@@ -116,7 +116,8 @@ pub trait Measured: Subject + Send + Sync {
     fn compared(&mut self) -> &mut Option<Compared<Self>>;
     fn sweep(&mut self) -> &mut Sweep;
     fn import(&mut self, name: &str, text: &str) -> Result<()>;
-    fn look(&mut self) -> &mut Look;
+    /// What a person sees of the flow, and which value of it.
+    fn look(&mut self) -> (&mut Look, &mut usize);
 
     /// This design without the ones that it is compared with.
     fn alone(&self) -> Self {
@@ -132,6 +133,7 @@ pub const ACTS: &[&str] = &[
     "import_aerofoil",
     "move_layer",
     "place_probe",
+    "show_space",
 ];
 
 /// The changes that every design knows.
@@ -150,8 +152,9 @@ pub fn act<T: Measured + DeserializeOwned>(
         *design.compared() = None;
         return Ok(());
     }
-    if matches!(method, "move_layer" | "place_probe") {
-        return design.look().act(method, params);
+    if matches!(method, "move_layer" | "place_probe" | "show_space") {
+        let (look, view) = design.look();
+        return look.act(view, method, params);
     }
     let Named { name, text } = read(params)?;
     if method == "import_aerofoil" {

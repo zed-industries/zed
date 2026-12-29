@@ -27,9 +27,15 @@ pub struct Space {
     /// How far the shape has turned around the first axis, in radians.
     pub turned: f32,
     pub origin: Vector,
-    /// The direction in which the layer moves.
-    pub layer_axis: usize,
-    pub layer: Layer,
+    /// The first one and the one that stands on it, if there is one.
+    pub layers: Vec<Layer>,
+    /// What a person calls the shape, and its middle.
+    pub part: SharedString,
+    pub centre: Vector,
+    /// What lies at the two ends of each side of the tunnel.
+    pub ways: [[SharedString; 2]; 3],
+    /// How far a layer can go from the centre at once.
+    pub offsets: Vec<(SharedString, f32)>,
     pub view: View,
     /// What the ends of the colors mean.
     pub ends: [SharedString; 2],
@@ -45,6 +51,8 @@ pub struct Space {
 
 #[derive(Debug, Deserialize)]
 pub struct Layer {
+    /// The direction in which it moves.
+    pub axis: usize,
     pub corner: Vector,
     pub across: Vector,
     pub down: Vector,
@@ -68,21 +76,12 @@ impl Space {
         dots.map(|dot| std::array::from_fn(|side| dot[side] as f32 / 10.))
     }
 
-    /// Where a line meets the layer inside of the tunnel.
-    pub fn layer_at(&self, ray: Ray) -> Option<Vector> {
-        let layer = &self.layer;
-        let plane = Plane {
-            origin: layer.corner,
-            x_dir: layer.across,
-            y_dir: layer.down,
-        };
-        let place = plane.crossed_by(ray)?;
-        let [column, row] = place.map(f32::round);
-        let is_on_layer = (0. ..layer.width as f32).contains(&column)
-            && (0. ..layer.height as f32).contains(&row);
-        let cell = is_on_layer.then_some(row as usize * layer.width + column as usize)?;
-        let value = layer.cells.get(cell).copied()?;
-        (value > 0).then(|| plane.point_at(place))
+    /// The first layer that a line meets inside of the tunnel, and where.
+    pub fn layer_at(&self, ray: Ray) -> Option<(usize, Vector)> {
+        let places = self.layers.iter().enumerate();
+        let places = places.filter_map(|(index, layer)| Some((index, layer.crossed_by(ray)?)));
+        let far = |place: &Vector| dot(subtract(*place, ray.origin), ray.direction);
+        places.min_by(|(_, one), (_, other)| far(one).total_cmp(&far(other)))
     }
 
     /// Where a point is, as shares of the sides of the tunnel.
@@ -90,32 +89,32 @@ impl Space {
         std::array::from_fn(|side| (point[side] / (self.size[side] - 1.).max(1.)).clamp(0., 1.))
     }
 
-    /// Where the layer is along its axis, as a share of the tunnel.
-    pub fn layer_share(&self) -> f32 {
-        let layer = &self.layer;
-        let half = |count: usize| count.saturating_sub(1) as f32 / 2.;
-        let middle = add(
-            layer.corner,
-            add(
-                scaled(layer.across, half(layer.width)),
-                scaled(layer.down, half(layer.height)),
-            ),
-        );
-        let shares = self.shares(middle);
-        shares.get(self.layer_axis).copied().unwrap_or_default()
+    /// Where a layer is along its axis, as a share of the tunnel.
+    pub fn layer_share(&self, index: usize) -> Option<f32> {
+        let layer = self.layers.get(index)?;
+        self.shares(layer.middle()).get(layer.axis).copied()
     }
 
-    /// How far along its axis the layer follows a move of the mouse, as a share
-    /// of the tunnel. There is no answer when the axis points at the person.
-    pub fn layer_moved(&self, camera: &Camera, moved: Point<Pixels>) -> Option<f32> {
-        let axis: Vector = std::array::from_fn(|side| f32::from(u8::from(side == self.layer_axis)));
+    /// Where a layer is when it goes from the centre of the part, as a share of
+    /// the tunnel. There is no answer outside of it.
+    pub fn share_from_centre(&self, index: usize, way: f32) -> Option<f32> {
+        let axis = self.layers.get(index)?.axis;
+        let share = (self.centre.get(axis)? + way) / (self.size.get(axis)? - 1.).max(1.);
+        (0. ..=1.).contains(&share).then_some(share)
+    }
+
+    /// How far along its axis a layer follows a move of the mouse, as a share of
+    /// the tunnel. There is no answer when the axis points at the person.
+    pub fn layer_moved(&self, index: usize, camera: &Camera, moved: Point<Pixels>) -> Option<f32> {
+        let layer = self.layers.get(index)?;
+        let axis: Vector = std::array::from_fn(|side| f32::from(u8::from(side == layer.axis)));
         let slope = [dot(axis, camera.right), -dot(axis, camera.up)];
         let square = slope[0] * slope[0] + slope[1] * slope[1];
         if square < LEAST_SLOPE * LEAST_SLOPE {
             return None;
         }
         let along = moved.x.as_f32() * slope[0] + moved.y.as_f32() * slope[1];
-        let side = self.size.get(self.layer_axis)? - 1.;
+        let side = self.size.get(layer.axis)? - 1.;
         Some(along / square / camera.scale / side.max(1.))
     }
 
@@ -129,6 +128,30 @@ impl Space {
             up: back(camera.up),
             scale: camera.scale,
         }
+    }
+}
+
+impl Layer {
+    fn middle(&self) -> Vector {
+        let half = |count: usize| count.saturating_sub(1) as f32 / 2.;
+        let across = scaled(self.across, half(self.width));
+        let down = scaled(self.down, half(self.height));
+        add(self.corner, add(across, down))
+    }
+
+    fn crossed_by(&self, ray: Ray) -> Option<Vector> {
+        let plane = Plane {
+            origin: self.corner,
+            x_dir: self.across,
+            y_dir: self.down,
+        };
+        let place = plane.crossed_by(ray)?;
+        let [column, row] = place.map(f32::round);
+        let is_on_layer =
+            (0. ..self.width as f32).contains(&column) && (0. ..self.height as f32).contains(&row);
+        let cell = is_on_layer.then_some(row as usize * self.width + column as usize)?;
+        let value = self.cells.get(cell).copied()?;
+        (value > 0).then(|| plane.point_at(place))
     }
 }
 
@@ -192,7 +215,8 @@ pub mod tests {
 
     use super::*;
 
-    /// A tunnel of 11 by 9 by 5 cells, with an upright layer across its middle.
+    /// A tunnel of 11 by 9 by 5 cells, with an upright layer across its middle and
+    /// one along it.
     pub fn space(view: &str) -> Space {
         let mut cells = "ff".repeat(9 * 4);
         cells.push_str(&"00".repeat(9));
@@ -203,11 +227,17 @@ pub mod tests {
             "shape": [[[[2, 3.5, 2], [2, 4.5, 2]], [[2, 3.5, 4], [2, 4.5, 4]]]],
             "turned": 0,
             "origin": [2, 4, 2],
-            "layer_axis": 0,
-            "layer": {
-                "corner": [5, 0, 4], "across": [0, 1, 0], "down": [0, 0, -1],
+            "layers": [{
+                "axis": 0, "corner": [5, 0, 4], "across": [0, 1, 0], "down": [0, 0, -1],
                 "normal": [-1, 0, 0], "width": 9, "height": 5, "cells": cells,
-            },
+            }, {
+                "axis": 1, "corner": [0, 7, 4], "across": [1, 0, 0], "down": [0, 0, -1],
+                "normal": [0, 1, 0], "width": 11, "height": 5, "cells": "01".repeat(11 * 5),
+            }],
+            "part": "Blade",
+            "centre": [2, 4, 2],
+            "ways": [["Upstream", "Downstream"], ["Left", "Right"], ["Down", "Up"]],
+            "offsets": [["1 Chord", 2], ["4 Chord", 8]],
             "view": view,
             "ends": ["0 m/s", "20 m/s"],
             "smoke": [80, 20, 15],
@@ -236,21 +266,38 @@ pub mod tests {
         let canvas = size(px(200.), px(100.));
         let camera = from_the_front(10.);
         let hit = |x, y| space.layer_at(camera.ray(point(px(x), px(y)), canvas));
-        let place = hit(110., 40.).unwrap();
-        assert_eq!(place, [5., 3., 3.]);
+        let (layer, place) = hit(110., 40.).unwrap();
+        assert_eq!((layer, place), (0, [5., 3., 3.]));
         assert_eq!(space.shares(place), [0.5, 0.375, 0.75]);
         // The last row is outside of the tunnel, and so is what is beside it.
         assert_eq!(hit(110., 70.), None);
         assert_eq!(hit(10., 50.), None);
-        assert_eq!(space.layer_share(), 0.5);
+        assert_eq!(space.layer_share(0), Some(0.5));
+        assert_eq!(space.layer_share(1), Some(0.875));
+        assert_eq!(space.layer_share(2), None);
+        assert_eq!(space.share_from_centre(0, 0.), Some(0.2));
+        assert_eq!(space.share_from_centre(0, 8.), Some(1.));
+        assert_eq!(space.share_from_centre(1, 8.), None);
         // The layer cannot move towards the person.
         let moved = point(px(20.), px(0.));
-        assert_eq!(space.layer_moved(&camera, moved), None);
+        assert_eq!(space.layer_moved(0, &camera, moved), None);
         let beside = Camera {
             right: [1., 0., 0.],
             ..camera
         };
-        assert_eq!(space.layer_moved(&beside, moved), Some(0.2));
+        assert_eq!(space.layer_moved(0, &beside, moved), Some(0.2));
+
+        // From the side the layer along the flow comes first where both are.
+        let corner = std::f32::consts::FRAC_1_SQRT_2;
+        let camera = Camera {
+            target: [5., 7., 2.],
+            right: [corner, -corner, 0.],
+            up: [0., 0., 1.],
+            scale: 10.,
+        };
+        let hit = |x| space.layer_at(camera.ray(point(px(x), px(50.)), canvas));
+        let layers = [-20., 20.].map(|far| hit(100. + far).unwrap().0);
+        assert_ne!(layers[0], layers[1]);
     }
 
     #[test]

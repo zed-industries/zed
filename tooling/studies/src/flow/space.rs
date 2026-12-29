@@ -1,4 +1,4 @@
-//! A wind tunnel in three dimensions, with a flat layer to look at and a probe.
+//! A wind tunnel in three dimensions, with flat layers to look at and a probe.
 //!
 //! The flow comes in along the first axis, the second one is the span, and the
 //! third one points up. Lengths are in cells if nothing else is said. As in the
@@ -21,7 +21,7 @@ use crate::{
 };
 use probe::Probe;
 
-/// The section of the panel with the layer and the probe.
+/// The section of the panel with the layers and the probe.
 pub const SPACE: usize = 5;
 
 pub const VIEWS: [&str; 4] = ["Speed", "Pressure", "Swirl", "Turbulence"];
@@ -48,6 +48,8 @@ const SMOKE_GAP: f64 = 5.;
 pub struct Look {
     /// The section alone, or one of the 3D tunnels.
     pub tunnel: usize,
+    /// The 3D tunnel to go back to.
+    pub space: usize,
     pub is_fine: bool,
     /// Which way the layer lies: across the flow, upright along it, or flat.
     pub layer: usize,
@@ -55,6 +57,10 @@ pub struct Look {
     pub place: f64,
     /// In degrees.
     pub tilt: f64,
+    /// Which way the second layer lies: one of the two that `OTHERS` has for the
+    /// first one, or zero if there is none.
+    pub crossing: usize,
+    pub crossing_place: f64,
     /// In percent of the tunnel.
     pub probe: [f64; 3],
 }
@@ -63,16 +69,24 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             tunnel: 0,
+            space: 1,
             is_fine: false,
             layer: 0,
             place: 60.,
             tilt: 0.,
+            crossing: 1,
+            crossing_place: 50.,
             probe: [60., 50., 50.],
         }
     }
 }
 
 const PERCENT: [f64; 2] = [0., 100.];
+
+const WAYS: [&str; 3] = ["Across the Flow", "Upright Along the Flow", "Flat"];
+/// The ways of the second layer for each way of the first one, so that the two
+/// always stand on each other.
+const OTHERS: [[usize; 2]; 3] = [[1, 2], [0, 2], [1, 0]];
 
 impl Look {
     pub fn is_space(&self) -> bool {
@@ -102,10 +116,13 @@ impl Look {
         let of_tunnel = view.clone();
         let Self {
             tunnel,
+            space,
             is_fine,
             layer,
             place,
             tilt,
+            crossing,
+            crossing_place,
             probe: [along, across, up],
         } = self;
         let mut fields = vec![
@@ -118,6 +135,9 @@ impl Look {
                     chosen: *tunnel,
                     choose: Box::new(move |index| {
                         *tunnel = index;
+                        if index > 0 {
+                            *space = index;
+                        }
                         let mut view = of_tunnel.borrow_mut();
                         if index == 0 && **view == TURBULENCE {
                             **view = 0;
@@ -155,8 +175,15 @@ impl Look {
             chosen: usize::from(*is_fine),
             choose: Box::new(|index| *is_fine = index == 1),
         };
+        let [one, other] = OTHERS[(*layer).min(2)].map(|way| WAYS[way]);
+        let has_crossing = *crossing > 0;
+        let other_way = Kind::Choice {
+            names: vec!["None", one, other],
+            chosen: *crossing,
+            choose: Box::new(|index| *crossing = index),
+        };
         let way = Kind::Choice {
-            names: vec!["Across the Flow", "Upright Along the Flow", "Flat"],
+            names: WAYS.to_vec(),
             chosen: *layer,
             choose: Box::new(|index| *layer = index),
         };
@@ -165,6 +192,14 @@ impl Look {
             field(1, "Layer", way),
             field(2, "Layer Position", number(place, "%", PERCENT)),
             field(3, "Layer Tilt", number(tilt, "°", [-90., 90.])),
+            // Sliders in older files know the rows of the probe.
+            field(7, "Second Layer", other_way),
+        ]);
+        if has_crossing {
+            let place = number(crossing_place, "%", PERCENT);
+            fields.push(field(8, "Second Layer Position", place));
+        }
+        fields.extend([
             field(4, "Probe Along", number(along, "%", PERCENT)),
             field(5, "Probe Across", number(across, "%", PERCENT)),
             field(6, "Probe Up", number(up, "%", PERCENT)),
@@ -173,29 +208,65 @@ impl Look {
     }
 
     pub fn check(&self, tunnels: usize, view: usize) -> Result<()> {
-        if self.tunnel >= tunnels || view >= self.views().len() || self.layer > 2 {
+        let is_known = self.tunnel < tunnels && (1..tunnels).contains(&self.space);
+        if !is_known || view >= self.views().len() || self.layer > 2 || self.crossing > 2 {
             return Err("There is no such view of the flow.".into());
         }
         Ok(())
     }
 
-    /// Moves the layer or the probe with the hand.
-    pub fn act(&mut self, method: &str, params: Value) -> Result<()> {
+    /// Moves a layer or the probe with the hand, or goes between the section and
+    /// the 3D tunnel.
+    pub fn act(&mut self, view: &mut usize, method: &str, params: Value) -> Result<()> {
         #[derive(Deserialize)]
         struct Moved {
+            layer: usize,
             place: f64,
+        }
+        #[derive(Deserialize)]
+        struct Switched {
+            is_on: bool,
         }
         #[derive(Deserialize)]
         struct Placed {
             at: [f64; 3],
         }
         let rounded = |share: f64| (share * 1e3).clamp(0., 1e3).round() / 10.;
-        if method == "move_layer" {
-            self.place = rounded(crate::read::<Moved>(params)?.place);
-        } else {
-            self.probe = crate::read::<Placed>(params)?.at.map(rounded);
+        match method {
+            "move_layer" => {
+                let Moved { layer, place } = crate::read(params)?;
+                match layer {
+                    0 => self.place = rounded(place),
+                    1 if self.crossing > 0 => self.crossing_place = rounded(place),
+                    _ => return Err("There is no such layer.".into()),
+                }
+            }
+            "show_space" => {
+                let Switched { is_on } = crate::read(params)?;
+                self.tunnel = if is_on { self.space } else { 0 };
+                if *view >= self.views().len() {
+                    *view = 0;
+                }
+            }
+            _ => self.probe = crate::read::<Placed>(params)?.at.map(rounded),
         }
         Ok(())
+    }
+
+    fn layers(&self, setup: &Setup) -> Vec<Layer> {
+        let first = Layer::new(
+            self.layer,
+            sides_of(self.layer, self.tilt),
+            self.place,
+            setup,
+        );
+        let mut layers = vec![first];
+        let others = OTHERS[self.layer.min(2)];
+        if let Some(way) = self.crossing.checked_sub(1).and_then(|it| others.get(it)) {
+            let sides = sides_across(self.layer, *way, self.tilt);
+            layers.push(Layer::new(*way, sides, self.crossing_place, setup));
+        }
+        layers
     }
 
     fn cells(&self) -> f64 {
@@ -231,6 +302,7 @@ pub struct Setup {
     pub turbulence: f64,
     /// A length of the part that swirls are compared with.
     pub length: f64,
+    pub part: Part,
     /// How many of the two walls along the span are mirrors.
     pub mirrors: i32,
     /// Whether the fluid can come in from the sides.
@@ -242,6 +314,18 @@ pub struct Setup {
     /// Where smoke comes in.
     pub rake: Vec<[f64; 2]>,
     pub note: String,
+}
+
+/// What a person calls the part, and from where they measure.
+#[derive(Clone, PartialEq)]
+pub struct Part {
+    pub name: &'static str,
+    pub centre: [f64; 3],
+    /// The length that places in the flow are given in, such as a chord.
+    pub measure: &'static str,
+    pub length: f64,
+    /// What lies at the two ends of the span.
+    pub ends: [&'static str; 2],
 }
 
 /// Forces on the fluid that are known already.
@@ -364,6 +448,20 @@ impl Setup {
         (self.size[0] as f64 / SPEED) as usize
     }
 
+    /// How far a layer can go from the part at once: a name, and the way in cells.
+    fn offsets(&self) -> Vec<(String, f64)> {
+        let Part {
+            measure, length, ..
+        } = self.part;
+        let shares = [("¼", 0.25), ("½", 0.5), ("1", 1.), ("2", 2.)];
+        let named = shares.into_iter().map(|(name, share)| {
+            let way = share * length;
+            let metres = with_unit(way * self.cell * 1e3, "mm");
+            (format!("{name} {measure} ({metres})"), way)
+        });
+        named.collect()
+    }
+
     fn middle(&self) -> [f64; 3] {
         self.size.map(|side| (side - 1) as f64 / 2.)
     }
@@ -378,8 +476,40 @@ impl Setup {
     }
 }
 
+type Sides = ([f64; 3], [f64; 3]);
+
+const ALONG: [f64; 3] = [1., 0., 0.];
+const SPAN: [f64; 3] = [0., 1., 0.];
+const DOWN: [f64; 3] = [0., 0., -1.];
+
+fn turned(one: [f64; 3], other: [f64; 3], angle: f64) -> [f64; 3] {
+    let (sine, cosine) = angle.to_radians().sin_cos();
+    std::array::from_fn(|side| one[side] * cosine + other[side] * sine)
+}
+
+/// The directions within a layer. Tilting turns it around the span, or an
+/// upright one around the vertical.
+fn sides_of(way: usize, tilt: f64) -> Sides {
+    match way {
+        0 => (SPAN, turned(DOWN, ALONG, tilt)),
+        1 => (turned(ALONG, SPAN, tilt), DOWN),
+        _ => (SPAN, turned(ALONG, DOWN, tilt)),
+    }
+}
+
+/// The directions within a layer that stands on another one, which is tilted.
+fn sides_across(first: usize, way: usize, tilt: f64) -> Sides {
+    match (first, way) {
+        (1, 0) => (turned(SPAN, ALONG, -tilt), DOWN),
+        (0, 2) | (2, 0) => sides_of(way, -tilt),
+        _ => sides_of(way, 0.),
+    }
+}
+
 /// A flat piece of the tunnel.
 struct Layer {
+    /// The direction in which it moves.
+    axis: usize,
     /// The first corner, and one step to the side and one down.
     corner: [f64; 3],
     across: [f64; 3],
@@ -390,24 +520,10 @@ struct Layer {
 }
 
 impl Layer {
-    fn new(look: &Look, setup: &Setup) -> Self {
-        let axis = |index: usize| std::array::from_fn(|side| f64::from(side == index));
-        let mix = |one: [f64; 3], other: [f64; 3], angle: f64| -> [f64; 3] {
-            let (sine, cosine) = angle.to_radians().sin_cos();
-            std::array::from_fn(|side| one[side] * cosine + other[side] * sine)
-        };
-        let [along, span, up] = [0, 1, 2].map(axis);
-        let down = up.map(|side: f64| -side);
-        // Tilting turns a layer around the span, or an upright one around the
-        // vertical.
-        let (across, down) = match look.layer {
-            0 => (span, mix(down, along, look.tilt)),
-            1 => (mix(along, span, look.tilt), down),
-            _ => (span, mix(along, down, look.tilt)),
-        };
+    fn new(axis: usize, (across, down): Sides, place: f64, setup: &Setup) -> Self {
+        let axis = axis.min(2);
         let mut middle = setup.middle();
-        let of_layer = [0, 1, 2][look.layer.min(2)];
-        middle[of_layer] = (setup.size[of_layer] - 1) as f64 * look.place / 100.;
+        middle[axis] = (setup.size[axis] - 1) as f64 * place / 100.;
         let reach = |way: [f64; 3]| {
             let sides = (0..3).map(|side| {
                 let half = (setup.size[side] - 1) as f64 / 2.;
@@ -417,6 +533,7 @@ impl Layer {
         };
         let (wide, high) = (reach(across), reach(down));
         Self {
+            axis,
             corner: std::array::from_fn(|side| {
                 middle[side] - across[side] * wide - down[side] * high
             }),
@@ -482,7 +599,7 @@ pub struct Space {
     smoke_steps: usize,
     /// Counts the setups, so that Zee gets each shape once.
     shape: u64,
-    layer: Value,
+    layers: Vec<Value>,
 }
 
 #[cfg(target_os = "macos")]
@@ -498,9 +615,9 @@ impl Space {
             steps: 0,
             smoke_steps: 0,
             shape: 1,
-            layer: Value::Null,
+            layers: Vec::new(),
         };
-        space.layer = space.show_layer();
+        space.layers = space.show_layers();
         Ok(space)
     }
 
@@ -532,7 +649,7 @@ impl Space {
         }
         space.look = look.clone();
         space.view = view;
-        space.layer = space.show_layer();
+        space.layers = space.show_layers();
         Ok(space)
     }
 
@@ -557,7 +674,7 @@ impl Space {
             return Ok(());
         }
         self.see()?;
-        self.layer = self.show_layer();
+        self.layers = self.show_layers();
         let crossing = self.setup.crossing();
         let before = self.card.steps - self.steps;
         // The mean forgets the start, and later everything that is long ago.
@@ -662,20 +779,25 @@ impl Space {
         Some(value.clamp(0., 1.))
     }
 
-    fn show_layer(&self) -> Value {
-        let layer = Layer::new(&self.look, &self.setup);
+    fn show_layers(&self) -> Vec<Value> {
+        let layers = self.look.layers(&self.setup).into_iter();
+        layers.map(|layer| self.show_layer(&layer)).collect()
+    }
+
+    fn show_layer(&self, layer: &Layer) -> Value {
         let mut cells = String::with_capacity(2 * layer.width * layer.height);
         for row in 0..layer.height {
             for column in 0..layer.width {
                 // Zero is outside of the tunnel.
                 let value = self
-                    .shown(&layer, layer.at(column, row))
+                    .shown(layer, layer.at(column, row))
                     .map_or(0, |value| 1 + (value * 254.) as u8);
                 // Writing to a text cannot fail.
                 write!(cells, "{value:02x}").ok();
             }
         }
         json!({
+            "axis": layer.axis,
             "corner": layer.corner,
             "across": layer.across,
             "down": layer.down,
@@ -728,8 +850,11 @@ impl Space {
             "shape": is_new.then_some(&setup.surfaces),
             "turned": self.card.turned(),
             "origin": setup.origin,
-            "layer_axis": self.look.layer,
-            "layer": self.layer,
+            "layers": self.layers,
+            "part": setup.part.name,
+            "centre": setup.part.centre,
+            "ways": [["Upstream", "Downstream"], setup.part.ends, ["Down", "Up"]],
+            "offsets": setup.offsets(),
             "view": VIEWS[self.view.min(TURBULENCE)],
             "ends": self.ends(),
             "smoke": smoke,

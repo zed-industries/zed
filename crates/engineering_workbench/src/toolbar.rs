@@ -12,6 +12,11 @@ pub enum Tool {
         label: SharedString,
         choices: Vec<MenuChoice>,
     },
+    /// Choices side by side, of which one is on.
+    Switch {
+        id: &'static str,
+        choices: Vec<MenuChoice>,
+    },
     Separator,
 }
 
@@ -113,6 +118,26 @@ impl Tool {
         match self {
             Tool::Button(button) => button.render(focus_handle).into_any_element(),
             Tool::Separator => Divider::vertical().into_any_element(),
+            Tool::Switch { id, choices } => h_flex()
+                .flex_none()
+                .debug_selector(move || id.into())
+                .rounded_sm()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                    let MenuChoice {
+                        label,
+                        choose,
+                        is_on,
+                    } = choice;
+                    Button::new((id, index), label)
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Subtle)
+                        .selected_style(ButtonStyle::Filled)
+                        .toggle_state(is_on == Some(true))
+                        .on_click(move |_, window, cx| choose(window, cx))
+                }))
+                .into_any_element(),
             Tool::Menu { id, label, choices } => PopoverMenu::new(id)
                 .trigger(
                     Button::new((id, 0usize), label)

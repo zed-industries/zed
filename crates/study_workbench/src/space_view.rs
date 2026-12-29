@@ -6,11 +6,12 @@ use engineering_workbench::{LiveCanvas as _, ZoomToFit, camera::Camera, canvas_e
 #[cfg(target_os = "macos")]
 use engineering_workbench::{depth_canvas::color, native_canvas::NativeCanvas};
 use gpui::{
-    Bounds, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, Size, Window, canvas, point,
+    Bounds, DismissEvent, Entity, Focusable as _, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription, Window,
+    anchored, canvas, deferred, point,
 };
 use serde_json::json;
-use ui::prelude::*;
+use ui::{ContextMenu, prelude::*};
 
 #[cfg(target_os = "macos")]
 use crate::space_renderer::{Frame, SpaceRenderer};
@@ -28,7 +29,7 @@ const WHEEL_LINE: Pixels = px(20.);
 const DRAG_THRESHOLD: f32 = 3.;
 /// The charts of the probe come after all others.
 const FIRST_PROBE_CHART: usize = 1000;
-const HINT: &str = "Drag the layer to move it, and click it to place the probe. Drag beside it to turn the tunnel.";
+const HINT: &str = "Drag a layer to move it, click it to place the probe, and right-click it to centre it. Drag beside it to turn the tunnel.";
 
 #[derive(Default)]
 pub struct SpaceView {
@@ -37,6 +38,8 @@ pub struct SpaceView {
     pub camera: Option<Camera>,
     pub bounds: Bounds<Pixels>,
     gesture: Option<Gesture>,
+    /// The menu of a layer, and where it was opened.
+    menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<SpaceRenderer>,
 }
@@ -55,6 +58,7 @@ enum Motion {
     Pan,
     /// Moves the layer from a share of the tunnel.
     Layer {
+        index: usize,
         from: f32,
         is_known: bool,
     },
@@ -68,6 +72,7 @@ impl SpaceView {
     pub fn forget_shape(&mut self) {
         self.mesh = None;
         self.gesture = None;
+        self.menu = None;
     }
 
     fn learn_shape(&mut self, space: &Space) {
@@ -89,6 +94,11 @@ impl<S: Study> StudyCanvas<S> {
             change(camera, self.space.bounds.size);
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_layer_menu(&self) -> bool {
+        self.space.menu.is_some()
     }
 
     pub(crate) fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
@@ -128,13 +138,85 @@ impl<S: Study> StudyCanvas<S> {
         cx.stop_propagation();
     }
 
-    fn layer_at(&self, position: Point<Pixels>) -> Option<[f32; 3]> {
+    /// The layer under the mouse, and the place on it as shares of the tunnel.
+    fn layer_at(&self, position: Point<Pixels>) -> Option<(usize, [f32; 3])> {
         let space = self.live().frame.as_ref()?.space()?;
         let view = &self.space;
         let ray = view
             .camera?
             .ray(position - view.bounds.origin, view.bounds.size);
-        space.layer_at(ray).map(|place| space.shares(place))
+        let (index, place) = space.layer_at(ray)?;
+        Some((index, space.shares(place)))
+    }
+
+    /// Moves a layer to a share of the tunnel, as one step to undo.
+    pub(crate) fn place_layer(&mut self, index: usize, place: f32, cx: &mut Context<Self>) {
+        self.change("move_layer", json!({ "layer": index, "place": place }), cx);
+    }
+
+    fn open_layer_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        let frame = self.live().frame.clone();
+        let space = frame.as_ref().and_then(|frame| frame.space());
+        let (Some(space), Some((index, _))) = (space, self.layer_at(event.position)) else {
+            return;
+        };
+        let Some(ways) = space
+            .layers
+            .get(index)
+            .and_then(|layer| space.ways.get(layer.axis))
+        else {
+            return;
+        };
+        let this = cx.weak_entity();
+        let entry = move |menu: ContextMenu, label: SharedString, place: f32| {
+            let this = this.clone();
+            menu.entry(label, None, move |_, cx| {
+                let placed = this.update(cx, |this, cx| this.place_layer(index, place, cx));
+                if let Err(error) = placed {
+                    log::debug!("the study closed before the choice: {error}");
+                }
+            })
+        };
+        let part = &space.part;
+        let on_part = space.share_from_centre(index, 0.);
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            if let Some(place) = on_part {
+                menu = entry(menu, format!("Centre on the {part}").into(), place);
+            }
+            menu = entry(menu, "Centre in the Tunnel".into(), 0.5);
+            menu = menu.separator().header(format!("Offset From the {part}"));
+            for (way, sign) in ways.iter().zip([-1., 1.]) {
+                let offsets = space.offsets.iter().filter_map(|(name, far)| {
+                    let place = space.share_from_centre(index, sign * far)?;
+                    Some((name.clone(), place))
+                });
+                let offsets: Vec<_> = offsets.collect();
+                // The part can lie too close to the end of the tunnel.
+                if !offsets.is_empty() {
+                    let entry = entry.clone();
+                    menu = menu.submenu(way.clone(), move |menu, _, _| {
+                        let offsets = offsets.iter().cloned();
+                        offsets.fold(menu, |menu, (name, place)| entry(menu, name, place))
+                    });
+                }
+            }
+            menu
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let dismissed = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+            this.space.menu = None;
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        });
+        self.space.gesture = None;
+        self.space.menu = Some((menu, event.position, dismissed));
+        cx.notify();
     }
 
     fn handle_press(
@@ -150,12 +232,14 @@ impl<S: Study> StudyCanvas<S> {
         };
         let motion = if event.button == MouseButton::Middle || event.modifiers.shift {
             Motion::Pan
-        } else if self.layer_at(event.position).is_some()
+        } else if let Some((index, _)) = self.layer_at(event.position)
             && let Some(camera) = &self.space.camera
-            && space.layer_moved(camera, Point::default()).is_some()
+            && space.layer_moved(index, camera, Point::default()).is_some()
+            && let Some(from) = space.layer_share(index)
         {
             Motion::Layer {
-                from: space.layer_share(),
+                index,
+                from,
                 is_known: false,
             }
         } else {
@@ -195,18 +279,23 @@ impl<S: Study> StudyCanvas<S> {
         match &mut gesture.motion {
             Motion::Orbit => self.change_camera(cx, |camera, _| camera.orbit(delta)),
             Motion::Pan => self.change_camera(cx, |camera, _| camera.pan(delta)),
-            Motion::Layer { from, is_known } => {
+            Motion::Layer {
+                index,
+                from,
+                is_known,
+            } => {
                 let frame = self.live.frame.clone();
                 let space = frame.as_ref().and_then(|frame| frame.space());
                 let (Some(space), Some(camera)) = (space, &self.space.camera) else {
                     return;
                 };
-                let Some(along) = space.layer_moved(camera, moved) else {
+                let Some(along) = space.layer_moved(*index, camera, moved) else {
                     return;
                 };
                 let place = (*from + along).clamp(0., 1.);
                 let is_first = !std::mem::replace(is_known, true);
-                self.drag("move_layer", json!({ "place": place }), is_first, cx);
+                let arguments = json!({ "layer": *index, "place": place });
+                self.drag("move_layer", arguments, is_first, cx);
             }
         }
     }
@@ -215,7 +304,7 @@ impl<S: Study> StudyCanvas<S> {
         if let Some(gesture) = self.space.gesture.take()
             && !gesture.has_moved
             && gesture.button == MouseButton::Left
-            && let Some(at) = self.layer_at(position)
+            && let Some((_, at)) = self.layer_at(position)
         {
             self.change("place_probe", json!({ "at": at }), cx);
         }
@@ -305,7 +394,8 @@ impl<S: Study> StudyCanvas<S> {
             .occlude()
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
-            .on_mouse_move(cx.listener(Self::handle_mouse_move));
+            .on_mouse_move(cx.listener(Self::handle_mouse_move))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_layer_menu));
         for button in [MouseButton::Left, MouseButton::Middle] {
             input = input
                 .on_mouse_down(button, cx.listener(Self::handle_press))
@@ -389,6 +479,9 @@ impl<S: Study> StudyCanvas<S> {
                                 .children(space.readings.iter().cloned().map(small)),
                         ),
                 )
+                .children(self.space.menu.as_ref().map(|(menu, position, _)| {
+                    deferred(anchored().position(*position).child(menu.clone())).with_priority(1)
+                }))
                 .into_any_element(),
         )
     }

@@ -73,7 +73,8 @@ pub struct SpaceRenderer {
     canvas: DepthCanvas,
     sheet: Pipeline,
     shape: Option<Shape>,
-    colors: Option<(Arc<StudyFrame>, Texture)>,
+    /// One for each layer.
+    colors: Option<(Arc<StudyFrame>, Vec<Texture>)>,
 }
 
 struct Shape {
@@ -118,8 +119,9 @@ impl CanvasRenderer for SpaceRenderer {
         }
         let is_known = |(shown, _): &(Arc<StudyFrame>, _)| Arc::ptr_eq(shown, &frame.shown);
         if !self.colors.as_ref().is_some_and(is_known) {
-            let colors = colors_of(&canvas.device, &space.layer, space.view)?;
-            self.colors = Some((frame.shown.clone(), colors));
+            let layers = space.layers.iter();
+            let colors = layers.map(|layer| colors_of(&canvas.device, layer, space.view));
+            self.colors = Some((frame.shown.clone(), colors.collect::<Result<_>>()?));
         }
 
         let corners = space.extent().corners();
@@ -141,9 +143,9 @@ impl CanvasRenderer for SpaceRenderer {
             draw_faces(&encoder, indices, all, frame.part);
         }
         view.show(&encoder);
-        if let Some((_, colors)) = &self.colors {
+        let colors = self.colors.iter().flat_map(|(_, colors)| colors);
+        for (layer, colors) in space.layers.iter().zip(colors) {
             let extended = |[x, y, z]: Vector| [x, y, z, 0.];
-            let layer = &space.layer;
             let sheet = Sheet {
                 corner: extended(layer.corner),
                 across: extended(layer.across),
@@ -309,6 +311,14 @@ mod tests {
         let layer = [37, 230, 250, 255];
         assert_eq!(at(&pixels, 80, 45), layer);
         assert_eq!(at(&pixels, 80, 85), [0, 0, 0, 255], "below the layer");
+        let beside = Camera {
+            target: [5., 7., 2.],
+            right: [1., 0., 0.],
+            ..camera
+        };
+        let pixels_beside = picture::<SpaceRenderer>(&frame(shown("Speed", 0.), beside), 100, 100);
+        let second = at(&pixels_beside.unwrap(), 30, 45);
+        assert!(second != layer && second != [0, 0, 0, 255], "{second:?}");
         assert_eq!(at(&pixels, 70, 55), layer, "the smoke is behind it");
         let [blue, green, red, _] = at(&pixels, 50, 36);
         assert!(red > 100 && blue == 0 && green == 0, "the blade is up");

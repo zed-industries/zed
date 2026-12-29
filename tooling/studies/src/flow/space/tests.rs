@@ -25,6 +25,13 @@ fn empty(size: [usize; 3]) -> Setup {
         viscosity: 1e-5,
         turbulence: 0.,
         length: 10.,
+        part: Part {
+            name: "Part",
+            centre: [10.; 3],
+            measure: "Chord",
+            length: 10.,
+            ends: ["Left", "Right"],
+        },
         mirrors: 0,
         is_open: false,
         solid: vec![0; size.iter().product()],
@@ -231,7 +238,8 @@ fn a_layer_shows_what_is_in_the_tunnel() {
             };
             let mut setup = empty([80, 32, 40]);
             setup.scale = Setup::scale_for(1.);
-            let shown = Layer::new(&look, &setup);
+            let layers = look.layers(&setup);
+            let shown = &layers[0];
             let middle = shown.at(shown.width / 2, shown.height / 2);
             assert!((middle[layer] - 0.2 * (setup.size[layer] - 1) as f64).abs() < 1.);
             let normal = shown.normal.iter().map(|side| side * side).sum::<f64>();
@@ -242,6 +250,28 @@ fn a_layer_shows_what_is_in_the_tunnel() {
                 (0..3).all(|side| at[side] >= 0. && at[side] <= (setup.size[side] - 1) as f64)
             });
             assert!(inside.count() > 32 * 32);
+
+            // The second one stands on it, whichever way it is chosen to lie.
+            for crossing in [1, 2] {
+                let look = Look {
+                    crossing,
+                    crossing_place: 70.,
+                    ..look.clone()
+                };
+                let layers = look.layers(&setup);
+                let second = &layers[1];
+                let turn = shown.normal.iter().zip(second.normal);
+                assert!(turn.map(|(one, other)| one * other).sum::<f64>().abs() < 1e-9);
+                assert_ne!(second.axis, layer);
+                let middle = second.at(second.width / 2, second.height / 2);
+                let place = 0.7 * (setup.size[second.axis] - 1) as f64;
+                assert!((middle[second.axis] - place).abs() < 1.);
+            }
+            let alone = Look {
+                crossing: 0,
+                ..look
+            };
+            assert_eq!(alone.layers(&setup).len(), 1);
         }
     }
 
@@ -260,19 +290,41 @@ fn a_layer_shows_what_is_in_the_tunnel() {
     assert!(picture["shape"].is_null() && picture["state"].is_string());
     let mut moved = first.clone();
     moved
-        .act(&results, "move_layer", json!({ "place": 0.25 }))
+        .act(&results, "move_layer", json!({ "layer": 0, "place": 0.25 }))
         .unwrap();
+    moved
+        .act(&results, "move_layer", json!({ "layer": 1, "place": 0.3 }))
+        .unwrap();
+    let wrong = json!({ "layer": 2, "place": 0.3 });
+    assert!(moved.act(&results, "move_layer", wrong).is_err());
+    assert_eq!(
+        (moved.test.look.place, moved.test.look.crossing_place),
+        (25., 30.)
+    );
     moved.test.view = 3;
     let mut results = moved.solve(Some(results));
     let picture = run(&mut results, &moved);
     assert_eq!(picture["shape_id"], 1);
     assert_eq!(picture["view"], "Turbulence");
+    assert_eq!(picture["layers"].as_array().unwrap().len(), 2);
     moved.test.angle = 9.;
     let mut results = moved.solve(Some(results));
     let picture = run(&mut results, &moved);
     assert_eq!(picture["shape_id"], 2);
     assert!(picture["shape"].is_array());
-    moved.test.look.tunnel = 0;
+
+    // The switch comes back to the same tunnel, and only it knows turbulence.
+    moved.test.look.tunnel = 2;
+    moved.test.look.space = 2;
+    let switch = |moved: &mut Wing, results: &_, is_on: bool| {
+        let params = json!({ "is_on": is_on });
+        moved.act(results, "show_space", params).unwrap();
+        moved.check().unwrap();
+    };
+    switch(&mut moved, &results, false);
+    assert_eq!((moved.test.look.tunnel, moved.test.view), (0, 0));
     let mut results = moved.solve(Some(results));
     assert!(run(&mut results, &moved).is_null());
+    switch(&mut moved, &results, true);
+    assert_eq!(moved.test.look.tunnel, 2);
 }

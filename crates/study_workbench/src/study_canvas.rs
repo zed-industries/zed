@@ -463,6 +463,23 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
         tools
     }
 
+    fn end_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        let Some(frame) = self.live.frame.as_ref().filter(|_| S::HAS_AEROFOIL) else {
+            return Vec::new();
+        };
+        let is_space = frame.space().is_some() || frame.space_problem().is_some();
+        let choice = |label, is_on: bool| {
+            let choice = Self::choice(label, cx, move |this, cx| {
+                this.change("show_space", json!({ "is_on": is_on }), cx)
+            });
+            choice.on(is_space == is_on)
+        };
+        vec![Tool::Switch {
+            id: "tunnel-switch",
+            choices: vec![choice("2D", false), choice("3D", true)],
+        }]
+    }
+
     fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(frame) = self.live.frame.clone() else {
             return div().into_any_element();
@@ -1047,7 +1064,10 @@ mod tests {
         let Some(mut study) = open_study::<Wing>(&WINGS, "glider.wing", cx).await else {
             return;
         };
-        study.set(3, "Tunnel", "1");
+        study.cx.run_until_parked();
+        let switch = study.cx.debug_bounds("tunnel-switch").unwrap();
+        let end = switch.right_center() - gpui::point(px(12.), px(0.));
+        study.cx.simulate_click(end, Modifiers::default());
         study.wait_until("the tunnel is there", |frame| {
             frame.space().is_some_and(|space| space.state.is_none())
         });
@@ -1055,25 +1075,27 @@ mod tests {
         study.wait_until("the shape came once", |frame| {
             frame.space().is_some_and(|space| space.shape.is_none())
         });
-        let layer = |frame: &StudyFrame| frame.space().map(|space| space.layer_share());
+        let layer = |frame: &StudyFrame| frame.space().and_then(|space| space.layer_share(0));
         let before = study.canvas.read_with(study.cx, |canvas, _| {
             assert!(canvas.space.known_shape().is_some());
             layer(canvas.live.frame.as_ref().unwrap()).unwrap()
         });
 
-        // The middle of the layer is where a person takes it.
-        let start = study.canvas.read_with(study.cx, |canvas, _| {
-            let view = &canvas.space;
-            let space = canvas.live.frame.as_ref().unwrap().space().unwrap();
-            let camera = view.camera.unwrap();
-            let side = space.size.map(|side| (side - 1.) / 2.);
-            let place = [before * (space.size[0] - 1.), side[1], side[2]];
-            let offset = engineering_workbench::camera::subtract(place, camera.target);
-            let across = engineering_workbench::camera::dot(offset, camera.right);
-            let up = engineering_workbench::camera::dot(offset, camera.up);
-            let middle = view.bounds.center();
-            middle + gpui::point(px(across * camera.scale), px(-up * camera.scale))
-        });
+        // A person takes the first layer near its upper corner, beside the second.
+        let on_screen = |study: &mut TestStudy<Wing>, shares: [f32; 3]| {
+            study.canvas.read_with(study.cx, |canvas, _| {
+                let view = &canvas.space;
+                let space = canvas.live.frame.as_ref().unwrap().space().unwrap();
+                let camera = view.camera.unwrap();
+                let place = std::array::from_fn(|side| shares[side] * (space.size[side] - 1.));
+                let offset = engineering_workbench::camera::subtract(place, camera.target);
+                let across = engineering_workbench::camera::dot(offset, camera.right);
+                let up = engineering_workbench::camera::dot(offset, camera.up);
+                let middle = view.bounds.center();
+                middle + gpui::point(px(across * camera.scale), px(-up * camera.scale))
+            })
+        };
+        let start = on_screen(&mut study, [before, 0.9, 0.8]);
         let none = Modifiers::default();
         study.cx.simulate_mouse_down(start, MouseButton::Left, none);
         for step in 1..=4 {
@@ -1104,6 +1126,44 @@ mod tests {
                     (space.probe[0] / (space.size[0] - 1.) - before).abs() < 0.01
                 })
         });
+        // The menu of the second layer puts it where the wing is, and beside it.
+        let second = |frame: &StudyFrame| frame.space().and_then(|space| space.layer_share(1));
+        let [centre, half] = study.canvas.read_with(study.cx, |canvas, _| {
+            let space = canvas.live.frame.as_ref().unwrap().space().unwrap();
+            assert_eq!(space.layers[1].axis, 1, "it shows a section of the wing");
+            [0., space.offsets[1].1].map(|far| space.share_from_centre(1, far).unwrap())
+        });
+        let was = study.canvas.read_with(study.cx, |canvas, _| {
+            second(canvas.live.frame.as_ref().unwrap()).unwrap()
+        });
+        let place = on_screen(&mut study, [0.2, was, 0.8]);
+        let open = |study: &mut TestStudy<Wing>, place| {
+            study
+                .cx
+                .simulate_mouse_down(place, MouseButton::Right, none);
+            study.cx.simulate_mouse_up(place, MouseButton::Right, none);
+            study.cx.run_until_parked();
+            study
+                .canvas
+                .read_with(study.cx, |canvas, _| assert!(canvas.has_layer_menu()));
+        };
+        open(&mut study, place);
+        study.cx.dispatch_action(menu::SelectFirst);
+        study.cx.dispatch_action(menu::Confirm);
+        study.wait_until("the second layer is on the wing", |frame| {
+            second(frame).is_some_and(|share| (share - centre).abs() < 2e-3)
+        });
+        study.cx.run_until_parked();
+        study
+            .canvas
+            .read_with(study.cx, |canvas, _| assert!(!canvas.has_layer_menu()));
+        study.canvas.update(study.cx, |canvas, cx| {
+            canvas.place_layer(1, half, cx);
+        });
+        study.wait_until("it is beside its middle", |frame| {
+            second(frame).is_some_and(|share| (share - half).abs() < 2e-3)
+                && layer(frame).is_some_and(|share| (share - before).abs() < 1e-3)
+        });
         study.set(3, "Show", "3");
         study.wait_until("it shows turbulence and what the probe finds", |frame| {
             frame.space().is_some_and(|space| {
@@ -1123,7 +1183,8 @@ mod tests {
             >(&frame, 900, 750);
             std::fs::write(file, pixels.unwrap().concat()).unwrap();
         }
-        study.set(3, "Tunnel", "0");
+        let start = switch.left_center() + gpui::point(px(12.), px(0.));
+        study.cx.simulate_click(start, none);
         study.wait_until("the section is back", |frame| frame.flow().is_some());
         study.save().await;
     }

@@ -17,7 +17,7 @@ use super::{
     option,
     section::{Coefficients, Polar, Section},
     sketch_section,
-    space::{self, Grid, Look, Push, PushedBy, SPACE, Setup, Shown, Surface},
+    space::{self, Grid, Look, Part, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
     tunnel::Tunnel,
 };
@@ -405,8 +405,8 @@ impl Measured for Wing {
         self.aerofoil.import(name, text)
     }
 
-    fn look(&mut self) -> &mut Look {
-        &mut self.test.look
+    fn look(&mut self) -> (&mut Look, &mut usize) {
+        (&mut self.test.look, &mut self.test.view)
     }
 }
 
@@ -610,6 +610,20 @@ impl Wing {
             viscosity: 1. / self.fluid.reynolds(1., 1.),
             turbulence: self.test.conditions.turbulence / 100.,
             length: widest / cell,
+            part: Part {
+                name: "Wing",
+                centre: {
+                    let place = (start + half) / 2.;
+                    [
+                        origin[0] + (place * slope + 0.25 * chord(place)) / cell,
+                        origin[1] + place / cell,
+                        origin[2],
+                    ]
+                },
+                measure: "Chord",
+                length: widest / cell,
+                ends: ["Towards the Root", "Towards the Tip"],
+            },
             mirrors: 1,
             is_open: false,
             solid,
