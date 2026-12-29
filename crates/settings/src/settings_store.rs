@@ -272,7 +272,7 @@ pub trait AnySettingValue: 'static + Send + Sync {
     fn all_local_values(&self) -> Vec<(WorktreeId, Arc<RelPath>, &dyn Any)>;
     fn set_global_value(&mut self, value: Box<dyn Any>);
     fn set_local_value(&mut self, root_id: WorktreeId, path: Arc<RelPath>, value: Box<dyn Any>);
-    fn clear_local_values(&mut self, root_id: WorktreeId);
+    fn clear_local_values(&mut self, root_id: WorktreeId, path: Option<&RelPath>);
     fn has_local_values(&self, root_id: WorktreeId) -> bool;
 }
 
@@ -1216,6 +1216,12 @@ impl SettingsStore {
                     .local_settings
                     .remove(&(root_id, directory_path.clone()))
                     .is_some();
+                if zed_settings_changed {
+                    // Recomputing only visits settings files that still exist.
+                    for setting_value in self.setting_values.values_mut() {
+                        setting_value.clear_local_values(root_id, Some(&directory_path));
+                    }
+                }
                 self.file_errors
                     .remove(&SettingsFile::Project((root_id, directory_path)));
             }
@@ -1300,7 +1306,6 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Add or remove a set of local settings via a JSON string.
     pub fn clear_local_settings(&mut self, root_id: WorktreeId, cx: &mut App) -> Result<()> {
         self.local_settings
             .retain(|(worktree_id, _), _| worktree_id != &root_id);
@@ -1309,7 +1314,7 @@ impl SettingsStore {
             .update(cx, |store, _cx| store.remove_for_worktree(root_id));
 
         for setting_value in self.setting_values.values_mut() {
-            setting_value.clear_local_values(root_id);
+            setting_value.clear_local_values(root_id, None);
         }
         self.recompute_values(Some((root_id, RelPath::empty())), cx);
         Ok(())
@@ -1504,80 +1509,55 @@ impl SettingsStore {
         let mut project_settings_stack = Vec::<SettingsContent>::new();
         let mut paths_stack = Vec::<Option<(WorktreeId, &RelPath)>>::new();
 
-        if changed_local_path.is_none() {
-            let mut merged = self.default_settings.as_ref().clone();
-            merged.merge_from_option(self.extension_settings.as_deref());
-            merged.merge_from_option(self.global_settings.as_deref());
-            if let Some(user_settings) = self.user_settings.as_ref() {
-                let active_profile = user_settings.for_profile(cx);
-                let should_merge_user_settings =
-                    active_profile.is_none_or(|profile| profile.base == ProfileBase::User);
+        let user = self.user_settings.as_ref();
+        let profile = user.and_then(|settings| settings.for_profile(cx));
+        let user = user.filter(|_| profile.is_none_or(|p| p.base == ProfileBase::User));
+        let sources = [
+            self.extension_settings.as_deref(),
+            self.global_settings.as_deref(),
+            user.map(|settings| settings.content.as_ref()),
+            user.and_then(|settings| settings.for_release_channel()),
+            user.and_then(|settings| settings.for_os()),
+            profile.map(|profile| profile.settings.as_ref()),
+            self.server_settings.as_deref(),
+        ];
 
-                if should_merge_user_settings {
-                    merged.merge_from(&user_settings.content);
-                    merged.merge_from_option(user_settings.for_release_channel());
-                    merged.merge_from_option(user_settings.for_os());
-                }
-
-                if let Some(profile) = active_profile {
-                    merged.merge_from(&profile.settings);
-                }
-            }
-            merged.merge_from_option(self.server_settings.as_deref());
-
-            // Merge `disable_ai` from all project/local settings into the global value.
-            // Since `SaturatingBool` uses OR logic, if any project has `disable_ai: true`,
-            // the global value will be true. This allows project-level `disable_ai` to
-            // affect the global setting used by UI elements without file context.
-            for local_settings in self.local_settings.values() {
-                merged
-                    .project
-                    .disable_ai
-                    .merge_from(&local_settings.project.disable_ai);
-            }
-
-            self.merged_settings = Rc::new(merged);
-
-            for setting_value in self.setting_values.values_mut() {
-                let value = setting_value.from_settings(&self.merged_settings);
-                setting_value.set_global_value(value);
-            }
-        } else {
+        let mut merged = if changed_local_path.is_some() {
             // When only a local path changed, we still need to recompute the global
             // `disable_ai` value since it depends on all local settings.
-            let mut merged = (*self.merged_settings).clone();
-            // Reset disable_ai to compute fresh from base settings
+            let mut merged = self.merged_settings.as_ref().clone();
             merged.project.disable_ai = self.default_settings.project.disable_ai;
-            if let Some(global) = &self.global_settings {
+            for source in sources.into_iter().flatten() {
                 merged
                     .project
                     .disable_ai
-                    .merge_from(&global.project.disable_ai);
+                    .merge_from(&source.project.disable_ai);
             }
-            if let Some(user) = &self.user_settings {
-                merged
-                    .project
-                    .disable_ai
-                    .merge_from(&user.content.project.disable_ai);
+            merged
+        } else {
+            let mut merged = self.default_settings.as_ref().clone();
+            for source in sources.into_iter().flatten() {
+                merged.merge_from(source);
             }
-            if let Some(server) = &self.server_settings {
-                merged
-                    .project
-                    .disable_ai
-                    .merge_from(&server.project.disable_ai);
-            }
-            for local_settings in self.local_settings.values() {
-                merged
-                    .project
-                    .disable_ai
-                    .merge_from(&local_settings.project.disable_ai);
-            }
-            self.merged_settings = Rc::new(merged);
+            merged
+        };
 
-            for setting_value in self.setting_values.values_mut() {
-                let value = setting_value.from_settings(&self.merged_settings);
-                setting_value.set_global_value(value);
-            }
+        // Merge `disable_ai` from all project/local settings into the global value.
+        // Since `SaturatingBool` uses OR logic, if any project has `disable_ai: true`,
+        // the global value will be true. This allows project-level `disable_ai` to
+        // affect the global setting used by UI elements without file context.
+        for local_settings in self.local_settings.values() {
+            merged
+                .project
+                .disable_ai
+                .merge_from(&local_settings.project.disable_ai);
+        }
+        let disable_ai_changed =
+            merged.project.disable_ai != self.merged_settings.project.disable_ai;
+        self.merged_settings = Rc::new(merged);
+        for setting_value in self.setting_values.values_mut() {
+            let value = setting_value.from_settings(&self.merged_settings);
+            setting_value.set_global_value(value);
         }
 
         for ((root_id, directory_path), local_settings) in &self.local_settings {
@@ -1603,11 +1583,12 @@ impl SettingsStore {
 
             project_settings_stack.push(merged_local_settings);
 
-            // If a local settings file changed, then avoid recomputing local
-            // settings for any path outside of that directory.
-            if changed_local_path.is_some_and(|(changed_root_id, changed_local_path)| {
-                *root_id != changed_root_id || !directory_path.starts_with(changed_local_path)
-            }) {
+            // Every path inherits the aggregate disable_ai value, even outside the edited directory.
+            if !disable_ai_changed
+                && changed_local_path.is_some_and(|(changed_root_id, changed_local_path)| {
+                    *root_id != changed_root_id || !directory_path.starts_with(changed_local_path)
+                })
+            {
                 continue;
             }
 
@@ -1808,9 +1789,10 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
         }
     }
 
-    fn clear_local_values(&mut self, root_id: WorktreeId) {
-        self.local_values
-            .retain(|(worktree_id, _, _)| *worktree_id != root_id);
+    fn clear_local_values(&mut self, root_id: WorktreeId, path: Option<&RelPath>) {
+        self.local_values.retain(|(worktree_id, directory, _)| {
+            *worktree_id != root_id || path.is_some_and(|path| path != directory.as_ref())
+        });
     }
 
     fn has_local_values(&self, root_id: WorktreeId) -> bool {
