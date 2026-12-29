@@ -40,6 +40,20 @@ The first command includes tests that run the real engines. Without `ZEE_KELVIN`
 
 `engineering_workbench` has everything around a canvas and names no engine. A new tool needs an `EngineAdapter` in `engineering_engine`, a crate with a `WorkbenchCanvas`, and a `WorkbenchKind` in `workspace`. `mechanical_workbench` is the smallest example. Canvases with three dimensions share the camera in `camera.rs` and the Metal code in `depth_canvas.rs`; their native view lies beneath the interface, so it cannot be inside something that scrolls. A tool that is only values, charts, and exports needs no new crate: see the studies program below.
 
+## Project files
+
+A `.zee` file at the root of a folder is a project. It is TOML, and Zee reads it in `crates/project_panel/src/designs.rs`:
+
+```toml
+name = "Boat"
+
+[[design]]
+name = "Drive"
+files = ["drive.circuit", "electronics/drive.kicad_pcb"]
+```
+
+Paths start at the folder of the project file. A listed file goes to its design. Zee groups the others by name: the files of one KiCad project, files with the same name in nearby folders, and exports beside their source. Zee changes the file only when a person moves a file to a design or renames one.
+
 ## Kelvin
 
 Electrical CAD runs [Kelvin](https://github.com/hridaya423/kelvin) as a separate process. `tooling/kelvin/build` checks out a pinned release in `~/Library/Caches/zee-tooling`, applies the patches in `tooling/kelvin/patches`, and builds it there. It does nothing when the result is current. To use another build, set `ZEE_KELVIN` to its path.

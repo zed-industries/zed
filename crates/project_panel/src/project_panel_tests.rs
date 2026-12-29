@@ -14283,6 +14283,84 @@ async fn test_open_with_lists_the_other_workbenches(cx: &mut gpui::TestAppContex
     });
 }
 
+#[gpui::test]
+async fn test_a_project_file_lists_designs(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        workspace::register_workbench(
+            WorkbenchKind::MechanicalCad,
+            workspace::Workbench {
+                open: |_, _, _, cx| Box::new(cx.new(workspace::item::test::TestItem::new)),
+                new_document: None,
+                combine: None,
+            },
+            cx,
+        )
+    });
+    let tree = json!({ "arm.sc": "", "arm.stl": "", "hull.sc": "", "notes.txt": "" });
+    let window_size = size(px(800.), px(600.));
+    let (panel, mut cx) = open_panel_with_tree(tree, window_size, cx).await;
+    let cx = &mut cx;
+    let designs = |cx: &mut VisualTestContext| -> Vec<String> {
+        panel.read_with(cx, |panel, cx| {
+            let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+            let project = panel.zee_project(worktree.read(cx).id());
+            let designs = project.into_iter().flat_map(|project| project.designs());
+            let designs = designs.map(|design| {
+                let files = design.files.iter().map(|file| file.as_unix_str());
+                format!("{}: {}", design.name, files.collect::<Vec<_>>().join(" "))
+            });
+            designs.collect()
+        })
+    };
+    assert!(designs(cx).is_empty());
+    assert!(cx.debug_bounds("designs").is_none());
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.create_zee_project(&NewZeeProject, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc arm.stl", "hull: hull.sc"]);
+
+    // The first line is "Open With", and the second one "Move to Design".
+    let row = cx.debug_bounds("design-file-hull.sc").unwrap();
+    cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+    cx.run_until_parked();
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(menu::SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc hull.sc arm.stl"]);
+
+    // The project file follows a new name.
+    let renamed = panel.update(cx, |panel, cx| {
+        panel.project.update(cx, |project, cx| {
+            let worktree = project.visible_worktrees(cx).next().unwrap();
+            let (id, entry) = {
+                let worktree = worktree.read(cx);
+                let entry = worktree.entry_for_path(rel_path("hull.sc")).unwrap();
+                (worktree.id(), entry.id)
+            };
+            project.rename_entry(entry, (id, rel_path("boat.sc")).into(), cx)
+        })
+    });
+    renamed.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(designs(cx), ["arm: arm.sc boat.sc arm.stl"]);
+
+    let row = cx.debug_bounds("design-file-boat.sc").unwrap();
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::MechanicalCad);
+        assert!(workspace.active_item(cx).is_some());
+    });
+}
+
 async fn open_panel_with_tree(
     tree: serde_json::Value,
     window_size: Size<Pixels>,

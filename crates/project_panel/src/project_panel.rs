@@ -1,3 +1,4 @@
+mod designs;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -87,6 +88,7 @@ use zed_actions::{
 };
 
 use crate::{
+    designs::ZeeProject,
     project_panel_settings::ProjectPanelScrollbarProxy,
     undo::{Change, UndoManager, already_exists_error, project_path_display},
 };
@@ -171,6 +173,7 @@ pub struct ProjectPanel {
     last_reported_update: Instant,
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
+    zee_projects: HashMap<WorktreeId, ZeeProject>,
     state: State,
 }
 
@@ -397,6 +400,8 @@ actions!(
         NewDirectory,
         /// Creates a new file.
         NewFile,
+        /// Creates a project file, which lists the designs of a folder above its files.
+        NewZeeProject,
         /// Copies the selected file or directory.
         Copy,
         /// Duplicates the selected file or directory.
@@ -814,14 +819,21 @@ impl ProjectPanel {
                     project::Event::WorktreeRemoved(id) => {
                         this.state.expanded_dir_ids.remove(id);
                         this.update_visible_entries(None, false, false, window, cx);
+                        this.update_designs(cx);
                         cx.notify();
                     }
                     project::Event::WorktreeUpdatedEntries(_, _)
                     | project::Event::WorktreeAdded(_)
                     | project::Event::WorktreeOrderChanged => {
                         this.update_visible_entries(None, false, false, window, cx);
+                        this.update_designs(cx);
                         cx.notify();
                     }
+                    project::Event::EntryRenamed {
+                        new_project_path,
+                        old_abs_path,
+                        ..
+                    } => this.follow_rename(old_abs_path, new_project_path, cx),
                     project::Event::ExpandedAllForEntry(worktree_id, entry_id) => {
                         this.synchronously_expand_all_directories(
                             *worktree_id,
@@ -935,6 +947,7 @@ impl ProjectPanel {
                 previous_drag_position: None,
                 sticky_items_count: 0,
                 last_reported_update: Instant::now(),
+                zee_projects: Default::default(),
                 state: State {
                     max_width_item_index: None,
                     edit_state: None,
@@ -955,6 +968,7 @@ impl ProjectPanel {
                 ),
             };
             this.update_visible_entries(None, false, false, window, cx);
+            this.update_designs(cx);
 
             this
         });
@@ -1289,6 +1303,11 @@ impl ProjectPanel {
                 self.combinations(&project_path, cx)
             };
             let project = self.project.clone();
+            let design_path = project_path.clone();
+            let this = cx.weak_entity();
+            let has_designs = !is_dir && !is_read_only && self.can_move_to_design(&design_path);
+            let can_be_project =
+                worktree.root_dir().is_some() && self.zee_project(worktree_id).is_none();
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 let menu = menu.context(self.focus_handle.clone());
                 let has_own_entries = !open_with.is_empty() || !combinations.is_empty();
@@ -1301,7 +1320,12 @@ impl ProjectPanel {
                     })
                 };
                 let menu = combinations.add_to(menu, project_path, project, workspace);
-                let menu = if has_own_entries {
+                let menu = if has_designs {
+                    self.add_design_menu(menu, &design_path, this)
+                } else {
+                    menu
+                };
+                let menu = if has_own_entries || has_designs {
                     menu.separator()
                 } else {
                     menu
@@ -1320,6 +1344,9 @@ impl ProjectPanel {
                     } else {
                         menu.action("New File", Box::new(NewFile))
                             .action("New Folder", Box::new(NewDirectory))
+                            .when(can_be_project && is_local, |menu| {
+                                menu.action("New Zee Project", Box::new(NewZeeProject))
+                            })
                             .separator()
                             .when(is_local, |menu| {
                                 menu.action(
@@ -7912,6 +7939,9 @@ impl Render for ProjectPanel {
         }
 
         let has_worktree = !self.state.visible_entries.is_empty();
+        let designs = self
+            .render_designs(cx)
+            .map(|designs| designs.into_any_element());
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -8080,6 +8110,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::open_context_menu))
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(Self::new_file))
+                        .on_action(cx.listener(Self::create_zee_project))
                         .on_action(cx.listener(Self::new_directory))
                         .on_action(cx.listener(Self::rename))
                         .on_action(cx.listener(Self::delete))
@@ -8111,6 +8142,7 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .children(designs)
                         .child(
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {

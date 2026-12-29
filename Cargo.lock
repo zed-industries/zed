@@ -14940,6 +14940,7 @@ dependencies = [
  "tempfile",
  "theme",
  "theme_settings",
+ "toml_edit 0.22.27",
  "ui",
  "util",
  "workspace",
