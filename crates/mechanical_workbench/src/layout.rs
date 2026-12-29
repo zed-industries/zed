@@ -86,6 +86,11 @@ pub enum Input {
     Axis,
     Direction,
     File(&'static [&'static str]),
+    /// A size, and a length, of the chosen family of standard parts.
+    PartSize,
+    PartLength,
+    /// A standard profile for the members of a frame.
+    Profile,
 }
 
 /// What a click on the canvas picks.
@@ -116,6 +121,14 @@ pub enum Target {
     SketchEntity,
     /// An area that the curves of a sketch enclose.
     Region,
+    /// A hole or a flat face that holds a standard part.
+    Seat,
+    /// A face with the name of its body.
+    FaceOfBody,
+    /// The same, with its number on the body.
+    NumberedFace,
+    /// A curve and its sketch, for a command that takes one curve only.
+    CurveOfSketch,
 }
 
 /// Lists of names to choose from.
@@ -130,6 +143,9 @@ pub enum Source {
     Links,
     /// Exploded views.
     Views,
+    Materials,
+    /// Families of standard parts, such as hexagon nuts.
+    StandardParts,
 }
 
 pub struct Menu {
@@ -201,6 +217,17 @@ impl Operation {
     const fn without_icon(mut self) -> Self {
         self.icon = None;
         self
+    }
+
+    fn fields(&self) -> &'static [Field] {
+        match self.kind {
+            Kind::Form(fields) | Kind::Check(fields) => fields,
+            _ => &[],
+        }
+    }
+
+    pub fn takes(&self, wanted: Input) -> bool {
+        self.fields().iter().any(|field| field.input == wanted)
     }
 
     /// Whether the command belongs to the open sketch.
@@ -443,6 +470,20 @@ const CREATE: Menu = Menu {
                 OPERATION,
             ],
         ),
+        form(
+            "solid.wedge",
+            "Wedge",
+            &[
+                value("length", "Length", "20"),
+                value("width", "Width", "20"),
+                value("height", "Height", "10"),
+                value("top_x_min", "Top Starts at X", "0"),
+                value("top_x_max", "Top Ends at X", "10"),
+                value("top_z_min", "Top Starts at Z", "0"),
+                value("top_z_max", "Top Ends at Z", "20"),
+                OPERATION,
+            ],
+        ),
         form("solid.bounding_solid", "Bounding Solid", &[BODIES]),
     ],
 };
@@ -520,6 +561,17 @@ const MODIFY: Menu = Menu {
             "Scale",
             &[BODIES, value("factor", "Factor", "1.5")],
         ),
+        form(
+            "solid.align",
+            "Align Bodies",
+            &[
+                BODIES,
+                pick("from_face", "Face to Move", Target::Face),
+                pick("to_face", "Onto Face", Target::Face),
+                option("flip", "Flip"),
+                option("angle", "Angle"),
+            ],
+        ),
         form("solid.split_body", "Split Body", &[BODY, PLANE]),
         form("solid.split_face", "Split Face", &[FACES, PLANE]),
         form(
@@ -552,17 +604,32 @@ const MODIFY: Menu = Menu {
                 value("distance", "Distance", "2"),
             ],
         ),
+        form(
+            "solid.dogbone",
+            "Dogbone Corners",
+            &[
+                pick_many("edges", "Inside Corners", Target::Edge),
+                value("diameter", "Tool Diameter", "3"),
+                option("style", "Style"),
+            ],
+        ),
+        form(
+            "solid.finger_joint",
+            "Finger Joint",
+            &[
+                field("bodies", "Two Bodies", Input::PickSome(Target::Body, 2)),
+                option("count", "Fingers"),
+                option("clearance", "Clearance"),
+            ],
+        ),
         form("solid.remove", "Remove Body", &[BODIES]),
         form(
             "body.rename",
             "Rename Body",
             &[BODY, field("name", "New Name", Input::Value)],
         ),
-        form(
-            "material.assign",
-            "Material",
-            &[BODIES, value("material", "Material", "Steel")],
-        ),
+        ASSIGN_MATERIAL,
+        NEW_MATERIAL,
         form(
             "appearance.assign",
             "Appearance",
@@ -589,8 +656,27 @@ const MODIFY: Menu = Menu {
             "Delete Steps",
             &[field("features", "Steps", Input::Names(Source::Steps))],
         ),
+        instant("timeline.compute_all", "Calculate All Steps Again", &[]),
     ],
 };
+
+pub const MATERIAL: &str = "material.assign";
+const ASSIGN_MATERIAL: Operation = form(
+    MATERIAL,
+    "Material",
+    &[
+        BODIES,
+        field("material", "Material", Input::Name(Source::Materials)).first("Steel"),
+    ],
+);
+const NEW_MATERIAL: Operation = form(
+    "material.create",
+    "New Material",
+    &[
+        field("name", "Name", Input::Value),
+        value("density_g_cm3", "Density in g/cm³", "1"),
+    ],
+);
 
 const PATTERN: Menu = Menu {
     title: "Pattern",
@@ -819,10 +905,32 @@ const SURFACE_MODIFY: Menu = Menu {
             "Extend",
             &[BODY, EDGES, value("distance", "Distance", "5")],
         ),
+        form(
+            "surface.fillet",
+            "Fillet Between Surfaces",
+            &[FIRST_FACE, SECOND_FACE, value("radius", "Radius", "2")],
+        ),
+        form(
+            "surface.chamfer",
+            "Chamfer Between Surfaces",
+            &[FIRST_FACE, SECOND_FACE, value("distance", "Distance", "2")],
+        ),
+        form(
+            "surface.untrim",
+            "Untrim",
+            &[
+                pick("face", "Face", Target::FaceOfBody),
+                field("outer", "Outer Edge Too", Input::Value).optional(),
+            ],
+        ),
         form("surface.reverse_normal", "Reverse Normal", &[BODY]),
         form("surface.fair", "Smooth", &[BODY]),
     ],
 };
+
+const FIRST_FACE: Field = pick("a", "First Face", Target::FaceOfBody);
+const SECOND_FACE: Field = pick("b", "Second Face", Target::FaceOfBody);
+const FOLD_LINE: Field = pick("curve", "Sketched Line", Target::CurveOfSketch);
 
 const SHEET: Menu = Menu {
     title: "Sheet Metal",
@@ -832,6 +940,54 @@ const SHEET: Menu = Menu {
         form("sheet.hem", "Hem", &[EDGES, value("length", "Length", "5")]),
         form("sheet.convert", "Convert to Sheet Metal", &[BODY]),
         form("sheet.recognize", "Recognize Sheet Metal", &[BODY]),
+        form(
+            "sheet.fold",
+            "Fold Along Line",
+            &[
+                FOLD_LINE,
+                value("angle", "Angle", "90"),
+                option("flip", "Flip"),
+            ],
+        ),
+        form(
+            "sheet.jog",
+            "Jog",
+            &[
+                FOLD_LINE,
+                value("offset", "Offset", "15"),
+                option("flip", "Flip"),
+            ],
+        ),
+        form(
+            "sheet.path_flange",
+            "Flange Along Path",
+            &[pick("edge", "Edge", Target::Edge), CURVES],
+        ),
+        form(
+            "sheet.perforate",
+            "Perforate",
+            &[
+                BODY,
+                value("diameter", "Hole Diameter", "3"),
+                value("pitch", "Distance Between Holes", "6"),
+                field("cut", "Holes", Input::Choice(&["model", "annotate"])).first("model"),
+            ],
+        ),
+        form(
+            "sheet.hardware",
+            "Press-In Hardware",
+            &[
+                POSITION,
+                field(
+                    "kind",
+                    "Kind",
+                    Input::Choice(&["nut", "flush_nut", "stud", "standoff"]),
+                )
+                .first("nut"),
+                value("thread", "Thread", "M4"),
+                option("length", "Length"),
+            ],
+        ),
         instant("sheet.unfold", "Unfold", &[]),
         instant("sheet.refold", "Refold", &[]),
         instant("sheet.flat_pattern", "Flat Pattern", &[]),
@@ -869,9 +1025,69 @@ const PLASTIC: Menu = Menu {
             ],
         ),
         form(
+            "plastic.snap_fit",
+            "Snap Fit",
+            &[
+                POSITION,
+                field("hook", "Hook Points To", Input::Direction).first("X"),
+                value("length", "Length", "12"),
+                value("width", "Width", "6"),
+                value("thickness", "Thickness", "2"),
+                value("catch_depth", "Hook Depth", "1.5"),
+                value("catch_length", "Hook Length", "3"),
+            ],
+        ),
+        form(
             "solid.parting_draft",
             "Parting Draft",
             &[BODY, PLANE.first("XY"), value("angle", "Angle", "3")],
+        ),
+    ],
+};
+
+const FRAME_FACES: Field = pick_many("faces", "Ends of Members", Target::NumberedFace);
+
+const FRAME: Menu = Menu {
+    title: "Frame",
+    operations: &[
+        form(
+            "frame.member",
+            "Member Along Sketch",
+            &[
+                field("sketch", "Sketch", Input::Name(Source::Sketches)),
+                field("profile", "Profile", Input::Profile).first("SHS 40x40x3.2"),
+                option("corner", "Corners"),
+                option("angle", "Turn"),
+            ],
+        ),
+        form(
+            "frame.end_cap",
+            "End Cap",
+            &[FRAME_FACES, value("thickness", "Thickness", "3")],
+        ),
+        form(
+            "frame.gusset",
+            "Gusset",
+            &[
+                field(
+                    "supports",
+                    "Two Faces That Meet",
+                    Input::PickSome(Target::NumberedFace, 2),
+                ),
+                value("leg1", "First Leg", "50"),
+                value("leg2", "Second Leg", "50"),
+                value("thickness", "Thickness", "5"),
+            ],
+        ),
+        form(
+            "frame.plate",
+            "Mounting Plate",
+            &[
+                FACE,
+                value("width", "Width", "80"),
+                value("height", "Height", "80"),
+                value("thickness", "Thickness", "5"),
+            ],
         ),
     ],
 };
@@ -882,6 +1098,7 @@ const COMPONENTS: Menu = Menu {
         INSERT_DESIGN,
         INSERT_BOARD,
         INSERT_CAD_FILE,
+        STANDARD_PART,
         form(
             "component.create",
             "New Component",
@@ -905,6 +1122,7 @@ const COMPONENTS: Menu = Menu {
                 field("name", "New Name", Input::Value),
             ],
         ),
+        PART_DETAILS,
         instant("component.update_links", "Update Links", &[]),
         form(
             "component.break_link",
@@ -913,6 +1131,18 @@ const COMPONENTS: Menu = Menu {
         ),
     ],
 };
+
+const PART_DETAILS: Operation = form(
+    "component.metadata.set",
+    "Part Details",
+    &[
+        field("component", "Component", Input::Name(Source::Components)),
+        option("part_number", "Part Number"),
+        option("description", "Description"),
+        option("finish", "Finish"),
+        option("revision", "Revision"),
+    ],
+);
 
 /// These run without a preview, because a board can take long to build.
 const INSERT_DESIGN: Operation = instant(
@@ -1096,15 +1326,7 @@ const INSERT: Menu = Menu {
             "Mesh",
             &[field("path", "File", Input::File(&["stl", "obj", "3mf"]))],
         ),
-        form(
-            "parts.fastener",
-            "Fastener",
-            &[
-                field("family", "Kind", Input::Choice(FASTENERS)).first("socket_head_cap_screw"),
-                value("size", "Size", "M4"),
-                option("length", "Length"),
-            ],
-        ),
+        STANDARD_PART.without_icon(),
         form(
             "gear.insert",
             "Gear",
@@ -1113,26 +1335,41 @@ const INSERT: Menu = Menu {
                 value("teeth", "Teeth", "20"),
                 value("face_width", "Width", "5"),
                 value("bore_diameter", "Bore", "5"),
+                option("internal", "Teeth Inside"),
+            ],
+        ),
+        form(
+            "shaft_spline.insert",
+            "Splined Shaft",
+            &[
+                pick("shaft_face", "Round Shaft", Target::Face),
+                field("type", "Teeth", Input::Choice(&["involute"])).first("involute"),
+                value("teeth", "Number of Teeth", "18"),
+                value("module", "Module", "1"),
+                value("length", "Length", "15"),
+                value("side_clearance", "Clearance at Sides", "0.05"),
+                value("tip_clearance", "Clearance at Tips", "0.1"),
             ],
         ),
     ],
 };
 
-/// The families of `parts.library` with metric threads.
-const FASTENERS: &[&str] = &[
-    "socket_head_cap_screw",
-    "button_head_cap_screw",
-    "countersunk_socket_screw",
-    "pan_head_screw",
-    "hex_bolt",
-    "hex_nut",
-    "hex_nut_thin",
-    "washer",
-    "washer_narrow",
-    "spring_washer",
-    "set_screw",
-    "tee_nut",
-];
+pub const BILL: &str = "assembly.bom";
+pub const STANDARD_PARTS: &str = "parts.fastener";
+/// Screws, nuts, bearings, and what else is made to a standard.
+const STANDARD_PART: Operation = form(
+    STANDARD_PARTS,
+    "Standard Part",
+    &[
+        field("family", "Kind", Input::Name(Source::StandardParts)).first("socket_head_cap_screw"),
+        field("size", "Size", Input::PartSize).optional(),
+        field("length", "Length", Input::PartLength).optional(),
+        pick_many("at", "Holes or Flat Faces", Target::Seat).optional(),
+        field("material", "Material", Input::Name(Source::Materials)).optional(),
+        option("flip", "Flip"),
+    ],
+)
+.icon(IconName::Screw);
 const JOINTS: &[&str] = &[
     "rigid",
     "revolute",
@@ -1149,7 +1386,12 @@ const INSPECT: Menu = Menu {
         report("measure", "Size and Volume"),
         report("inspect.center_of_mass", "Center of Mass"),
         report("inspect.interference", "Interference"),
-        report("assembly.bom", "Bill of Materials"),
+        report(BILL, "Bill of Materials").icon(IconName::ListTree),
+        check(
+            "inspect.minimum_radius",
+            "Tightest Radius",
+            &[FACES.optional(), EDGES.optional()],
+        ),
         check(
             "inspect.thickness",
             "Wall Thickness for 3D Printing",
@@ -1178,8 +1420,8 @@ pub const GROUPS: &[Group] = &[
         menus: &[SURFACE_CREATE, SURFACE_MODIFY, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
-        title: "Sheet & Plastic",
-        menus: &[SHEET, PLASTIC, CONSTRUCT, INSPECT, INSERT],
+        title: "Sheet, Plastic & Frame",
+        menus: &[SHEET, PLASTIC, FRAME, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
         title: "Assemble",
@@ -1720,6 +1962,20 @@ pub const SKETCH: Group = Group {
                     "sketch.project",
                     "Project from Part",
                     &[pick_many("refs", "Faces and Edges", Target::Geometry)],
+                ),
+                form(
+                    "sketch.include_3d",
+                    "Include Edges in 3D",
+                    &[pick_many("refs", "Edges", Target::Geometry)],
+                ),
+                form(
+                    "sketch.helix",
+                    "Helix Around Shaft",
+                    &[
+                        pick("face", "Round Face", Target::Face),
+                        value("turns", "Turns", "5"),
+                        option("pitch", "Pitch"),
+                    ],
                 ),
                 form(
                     "sketch.intersect",

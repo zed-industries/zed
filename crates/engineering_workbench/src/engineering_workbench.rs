@@ -3,6 +3,7 @@
 //! same for every engine. Nothing here names an engine or a discipline.
 
 mod apply;
+mod bill_of_materials;
 pub mod camera;
 mod chart;
 #[cfg(target_os = "macos")]
@@ -38,6 +39,7 @@ use workspace::{
 };
 
 pub use apply::{Applied, applied_line};
+pub use bill_of_materials::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
 pub use chart::{
     Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,
     Tone, render_chart,

@@ -637,6 +637,7 @@ impl DesignCanvas {
         if self.selection.is_empty() {
             panel = panel.children(self.net_rules.clone());
         }
+        panel = panel.children(self.render_bill(cx));
         panel = panel.children(self.render_manufacturing(cx));
         panel.when(!layers.is_empty(), |panel| {
             panel
@@ -784,9 +785,9 @@ impl WorkbenchCanvas for DesignCanvas {
         let mut tools = self.authoring_tools(cx);
         if self.is_board(cx) {
             tools.extend(self.routing_tools(cx));
-            tools.push(self.manufacturing_menu(cx));
-            tools.push(Tool::Separator);
         }
+        tools.push(self.manufacturing_menu(cx));
+        tools.push(Tool::Separator);
         tools.extend(self.edit_tools(cx));
         tools
     }
@@ -1356,7 +1357,7 @@ mod tests {
         };
         open(cx);
         design.read_with(cx, |design, _| {
-            assert!(design.notice_text().unwrap().starts_with("Save the board"));
+            assert!(design.notice_text().unwrap().starts_with("Save the design"));
         });
         let save = view.update_in(cx, |view, window, cx| {
             view.save(SaveOptions::default(), project.clone(), window, cx)
@@ -1632,6 +1633,24 @@ mod tests {
         let saved = std::fs::read_to_string(root.join("a.kicad_pcb")).unwrap();
         assert_eq!(saved.matches("(footprint \"zee_test:R_Small\"").count(), 2);
         assert!(saved.matches("\"/SENSE\"").count() >= 2, "{saved}");
+
+        // The board lists the parts of its schematic.
+        board_canvas.update(cx, |canvas, cx| canvas.list_parts(cx));
+        wait_until(&board_canvas, cx, |canvas, _| canvas.bill().is_some());
+        board_canvas.read_with(cx, |canvas, _| {
+            let bill = canvas.bill().unwrap();
+            let count: usize = bill.lines.iter().map(|line| line.count).sum();
+            assert_eq!(count, 2, "{bill:?}");
+            let has_footprint =
+                |line: &engineering_workbench::BillLine| line.details.contains(&"R_Small".into());
+            assert!(bill.lines.iter().all(has_footprint), "{bill:?}");
+        });
+        board_canvas.update(cx, |canvas, cx| canvas.export_bill(cx));
+        let list = std::fs::read_to_string(root.join("bom/a-electrical-bom.csv")).unwrap();
+        assert!(
+            list.contains("\"R1, R2\"") || list.contains(",R1,"),
+            "{list}"
+        );
     }
 
     const ROUTED_BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "zee")

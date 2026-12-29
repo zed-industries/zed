@@ -15,6 +15,11 @@ const PROJECT_HEADER: &str = "\
 const EXPORT_EXTENSIONS: [&str; 14] = [
     "stl", "3mf", "obj", "iges", "igs", "pdf", "dxf", "svg", "png", "gif", "csv", "zip", "c", "py",
 ];
+/// Ends the name of a list of parts, with what it can be a list of.
+const BILL_SUFFIXES: [(&str, &[&str]); 2] = [
+    ("-electrical-bom", &["kicad_sch", "kicad_pcb"]),
+    ("-mechanical-bom", &["sc"]),
+];
 /// Ends the name of the solid model that Zee makes of a circuit board.
 const BOARD_MODEL_SUFFIX: &str = "-3d";
 
@@ -232,6 +237,10 @@ fn group(
             continue;
         }
         let stem = file.file_stem().unwrap_or_default();
+        // A list of parts is named after its design.
+        let bill = BILL_SUFFIXES
+            .iter()
+            .find_map(|(suffix, sources)| Some((stem.strip_suffix(suffix)?, *sources)));
         // The files for a board house are named after the board and the house.
         let is_fabrication = stem.ends_with("-gerbers");
         let made_from = designs.iter().position(|design| {
@@ -243,6 +252,10 @@ fn group(
                             .strip_prefix(source_name)
                             .is_some_and(|rest| rest.starts_with('-'))
                         && folder(file).starts_with(folder(source))
+                } else if let Some((name, sources)) = bill {
+                    name == source_name
+                        && has_extension(source, sources)
+                        && folder(file).parent() == Some(folder(source))
                 } else {
                     stem == source_name && folder(file) == folder(source)
                 };
@@ -736,7 +749,9 @@ mod tests {
             "driver/driver.kicad_pcb",
             "driver/driver-3d.sc",
             "driver/fab/jlcpcb/driver-jlcpcb-gerbers.zip",
-            "driver/fab/jlcpcb/driver-jlcpcb-top.png",
+            "driver/bom/jlcpcb/driver-jlcpcb-top.png",
+            "driver/bom/driver-electrical-bom.csv",
+            "bom/ship-mechanical-bom.csv",
             "ship.propeller",
             "ship.sc",
             "ship.stl",
@@ -756,10 +771,19 @@ mod tests {
                         "driver/driver.kicad_pcb",
                         "driver/driver.kicad_sch",
                         "driver/power.kicad_sch",
+                        "driver/bom/driver-electrical-bom.csv",
                         "driver/fab/jlcpcb/driver-jlcpcb-gerbers.zip",
                     ]
                 ),
-                design("ship", &["ship.propeller", "ship.sc", "ship.stl"]),
+                design(
+                    "ship",
+                    &[
+                        "ship.propeller",
+                        "ship.sc",
+                        "ship.stl",
+                        "bom/ship-mechanical-bom.csv",
+                    ]
+                ),
                 design("arm", &["other/a/arm.sc"]),
                 design("arm", &["other/b/arm.sc"]),
             ]

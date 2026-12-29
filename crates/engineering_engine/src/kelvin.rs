@@ -130,6 +130,55 @@ impl BoardHouse {
     }
 }
 
+const PART_FIELDS: &str =
+    "Reference,Value,Footprint,Description,Manufacturer,MPN,LCSC,${QUANTITY},${DNP}";
+
+/// Parts of a schematic that are the same.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListedPart {
+    pub count: usize,
+    pub references: String,
+    pub value: String,
+    pub footprint: String,
+    pub description: String,
+    pub manufacturer: String,
+    pub part_number: String,
+    /// The number at the supplier LCSC.
+    pub supplier_number: String,
+    pub is_left_out: bool,
+}
+
+impl ListedPart {
+    fn read(line: &str) -> Result<Self> {
+        let fields: Vec<_> = line.split('\t').map(|field| field.trim()).collect();
+        let [
+            references,
+            value,
+            footprint,
+            description,
+            manufacturer,
+            part_number,
+            supplier_number,
+            count,
+            left_out,
+        ] = fields[..]
+        else {
+            anyhow::bail!("Kelvin listed a part in an unknown form: {line}");
+        };
+        Ok(Self {
+            count: count.parse().context("a part has no count")?,
+            references: references.into(),
+            value: value.into(),
+            footprint: footprint.into(),
+            description: description.into(),
+            manufacturer: manufacturer.into(),
+            part_number: part_number.into(),
+            supplier_number: supplier_number.into(),
+            is_left_out: !left_out.is_empty(),
+        })
+    }
+}
+
 /// What the checks of a board house found while its files were written.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct FabricationReport {
@@ -304,6 +353,33 @@ impl Kelvin {
             )
             .await?;
         Ok(serde_json::from_value::<NewProject>(created)?.project)
+    }
+
+    /// The parts of a saved schematic, with the same parts on one line.
+    pub async fn list_parts(&self, schematic: &Path) -> Result<Vec<ListedPart>> {
+        ensure!(
+            schematic.is_file(),
+            "There is no schematic at {}, so its parts can't be listed.",
+            schematic.display()
+        );
+        let folder = tempfile::tempdir()?;
+        let list = folder.path().join("parts.tsv");
+        let mut command = self.command()?;
+        command.args(["sch", "export", "bom"]).arg(schematic);
+        // Kelvin takes tabs out of the fields, so they can stand between them.
+        command.args(["--field-delimiter", "\t", "--string-delimiter", ""]);
+        command.args(["--ref-delimiter", ", ", "--ref-range-delimiter", ""]);
+        command.args(["--fields", PART_FIELDS, "--labels", PART_FIELDS]);
+        command.args(["--group-by", "Value,Footprint,MPN,LCSC,${DNP}"]);
+        command.arg("--output").arg(&list);
+        let output = command.output().await?;
+        ensure!(
+            output.status.success(),
+            "The parts were not listed. {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let list = std::fs::read_to_string(&list).context("could not read the list of parts")?;
+        list.lines().skip(1).map(ListedPart::read).collect()
     }
 
     /// Writes what a board house needs to make a saved board: Gerber and drill

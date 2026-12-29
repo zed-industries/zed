@@ -2,11 +2,12 @@
 //! the engine's own description adds the kinds of the values and all further
 //! options.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, bail, ensure};
 use engineering_workbench::{FieldEditor, choose_file, editable_value};
 use gpui::{EventEmitter, SharedString, Window};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
 
@@ -35,6 +36,29 @@ pub struct Names {
     pub views: Vec<SharedString>,
     pub planes: Vec<SharedString>,
     pub axes: Vec<SharedString>,
+    pub catalog: Catalog,
+}
+
+/// What the engine keeps for all designs.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub materials: Vec<SharedString>,
+    pub standard_parts: Arc<[StandardPart]>,
+    pub profiles: Vec<SharedString>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StandardPart {
+    pub family: SharedString,
+    pub name: SharedString,
+    pub standard: SharedString,
+    pub sizes: Vec<PartSize>,
+    pub lengths: Option<Vec<f64>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PartSize {
+    pub size: SharedString,
 }
 
 impl Names {
@@ -47,6 +71,9 @@ impl Names {
             Source::Components => &self.components,
             Source::Links => &self.links,
             Source::Views => &self.views,
+            Source::Materials => &self.catalog.materials,
+            // They have titles of their own.
+            Source::StandardParts => &[],
         }
     }
 }
@@ -210,6 +237,8 @@ impl Row {
                     (Input::Names(_), names) => {
                         json!(names.iter().map(|name| name.as_ref()).collect::<Vec<_>>())
                     }
+                    (Input::PartLength, [length, ..]) => number(length),
+                    (Input::Profile, [size, ..]) => json!({ "size": size.as_ref() }),
                     (_, [name, ..]) => json!(name.as_ref()),
                     (_, []) => return Ok(()),
                 };
@@ -263,23 +292,46 @@ impl Row {
             parameters.insert(format!("{prefix}{kind}"), json!(point));
             return Ok(());
         }
+        if let (Input::Pick(Target::CurveOfSketch), Some(PickedItem::Curve { sketch, .. })) =
+            (self.input, picks.first().map(|pick| &pick.item))
+        {
+            parameters.insert("sketch".into(), json!(sketch));
+        }
+        let target = match self.input {
+            Input::Pick(target) | Input::PickMany(target) | Input::PickSome(target, _) => {
+                Some(target)
+            }
+            _ => None,
+        };
         let mut values = Vec::new();
         for pick in picks {
             values.push(match (&pick.item, self.input) {
                 (PickedItem::Edge { direction, .. }, Input::Direction) => json!(direction),
-                (PickedItem::Face { point, .. }, Input::Pick(target) | Input::PickMany(target))
-                    if target == Target::Face =>
+                (PickedItem::Face { point, .. }, _)
+                    if matches!(target, Some(Target::Face | Target::Seat)) =>
                 {
                     json!(point)
                 }
-                (PickedItem::Edge { point, .. }, Input::Pick(target) | Input::PickMany(target))
-                    if target == Target::Edge =>
+                (PickedItem::Face { point, body, .. }, _) if target == Some(Target::FaceOfBody) => {
+                    json!({ "body": body.as_ref(), "point": point })
+                }
+                (
+                    PickedItem::Face {
+                        point,
+                        body,
+                        number,
+                        ..
+                    },
+                    _,
+                ) if target == Some(Target::NumberedFace) => {
+                    json!({ "body": body.as_ref(), "face": point, "index": number })
+                }
+                (PickedItem::Edge { point, .. }, _)
+                    if matches!(target, Some(Target::Edge | Target::Seat)) =>
                 {
                     json!(point)
                 }
-                (PickedItem::Corner(point), Input::Pick(target) | Input::PickMany(target))
-                    if target == Target::Vertex =>
-                {
+                (PickedItem::Corner(point), _) if target == Some(Target::Vertex) => {
                     json!(point)
                 }
                 (PickedItem::Face { point, .. }, _) => json!({ "face": point }),
@@ -336,6 +388,7 @@ impl OperationForm {
         let is_covered = |name: &str| {
             fields.iter().any(|field| match field.input {
                 Input::Chain(sketch, curves) => name == sketch || name == curves,
+                Input::Pick(Target::CurveOfSketch) => name == field.name || name == "sketch",
                 input => name == field.name || input.place_name() == Some(name),
             })
         };
@@ -369,7 +422,7 @@ impl OperationForm {
             offers_component: false,
         };
         form.take_selection(selection);
-        form.picking = form.next_to_pick(0);
+        form.picking = form.next_to_pick(0).or_else(|| form.seat());
         form
     }
 
@@ -401,6 +454,13 @@ impl OperationForm {
         }
     }
 
+    /// Where a standard part goes. It can also stay loose, but a click on the
+    /// canvas can mean nothing else.
+    fn seat(&self) -> Option<usize> {
+        let mut rows = self.rows.iter();
+        rows.position(|row| row.input == Input::PickMany(Target::Seat))
+    }
+
     fn next_to_pick(&self, from: usize) -> Option<usize> {
         let mut rows = self.rows.iter().enumerate().skip(from);
         let next = rows.find(|(_, row)| {
@@ -425,6 +485,13 @@ impl OperationForm {
         if let Some(row) = self.rows.iter_mut().find(|row| row.name == name) {
             row.value = RowValue::Names(vec![choice.into()]);
         }
+    }
+
+    #[cfg(test)]
+    pub fn offers(&self, name: &str, choice: &str) -> bool {
+        let row = self.rows.iter().find(|row| row.name == name);
+        let offered = row.map(|row| self.offered(row)).unwrap_or_default();
+        offered.iter().any(|(name, _)| name == choice)
     }
 
     pub fn chosen(&self, name: &str) -> Option<&str> {
@@ -539,6 +606,12 @@ impl OperationForm {
                 .map(|editing| editing.text(cx));
             row.write(text, &mut parameters)?;
         }
+        ensure!(
+            self.seat().is_none()
+                || parameters.contains_key("size")
+                || parameters.contains_key("at"),
+            "Choose a size, or click a hole that the part has to fit."
+        );
         Ok(Value::Object(parameters))
     }
 
@@ -618,6 +691,14 @@ impl OperationForm {
     fn set_value(&mut self, index: usize, value: RowValue, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get_mut(index) {
             row.value = value;
+            if row.input == Input::Name(Source::StandardParts) {
+                // Another family comes in other sizes.
+                for row in &mut self.rows {
+                    if matches!(row.input, Input::PartSize | Input::PartLength) {
+                        row.value = RowValue::Nothing;
+                    }
+                }
+            }
             self.refusal = None;
             cx.notify();
         }
@@ -668,6 +749,28 @@ impl OperationForm {
         };
         match row.input {
             Input::Choice(choices) => words(choices),
+            Input::Name(Source::StandardParts) => {
+                let parts = self.names.catalog.standard_parts.iter();
+                parts
+                    .map(|part| {
+                        let title = format!("{} ({})", part.name, part.standard);
+                        (part.family.clone(), title.into())
+                    })
+                    .collect()
+            }
+            Input::PartSize => {
+                let sizes = self.standard_part().map(|part| &part.sizes);
+                let sizes = sizes.into_iter().flatten();
+                sizes.map(|size| same(&size.size)).collect()
+            }
+            Input::PartLength => {
+                let lengths = self.standard_part().and_then(|part| part.lengths.as_ref());
+                let lengths = lengths.into_iter().flatten();
+                lengths
+                    .map(|length| (length.to_string().into(), format!("{length} mm").into()))
+                    .collect()
+            }
+            Input::Profile => self.names.catalog.profiles.iter().map(same).collect(),
             Input::Name(source) | Input::Names(source) => {
                 self.names.of(source).iter().map(same).collect()
             }
@@ -701,6 +804,12 @@ impl OperationForm {
             },
             _ => Vec::new(),
         }
+    }
+
+    fn standard_part(&self) -> Option<&StandardPart> {
+        let family = self.chosen("family")?;
+        let mut parts = self.names.catalog.standard_parts.iter();
+        parts.find(|part| part.family == family)
     }
 
     fn summary(&self, row: &Row) -> SharedString {

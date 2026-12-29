@@ -38,15 +38,17 @@ impl Input {
         match self {
             Input::Pick(target) | Input::PickMany(target) | Input::PickSome(target, _) => {
                 match target {
-                    Target::Face => &[Face],
+                    Target::Face | Target::FaceOfBody | Target::NumberedFace => &[Face],
                     Target::Edge => &[Edge],
                     Target::Vertex => &[Corner],
                     Target::Body => &[Body],
                     Target::Geometry => &[Corner, Edge, Face],
                     Target::Place | Target::PlaceOf("") => &[Edge, Face],
                     Target::PlaceOf(_) => &[Face],
-                    Target::Crossing => &[Edge, Face],
-                    Target::Curve | Target::CurveAt | Target::CurveNear => &[Curve],
+                    Target::Crossing | Target::Seat => &[Edge, Face],
+                    Target::Curve | Target::CurveAt | Target::CurveNear | Target::CurveOfSketch => {
+                        &[Curve]
+                    }
                     Target::Spot => &[Spot],
                     Target::SketchPoint => &[SketchPoint],
                     Target::SketchEntity => &[SketchPoint, Curve],
@@ -108,6 +110,9 @@ pub enum PickedItem {
         index: usize,
         point: Vector,
         is_flat: bool,
+        body: SharedString,
+        /// Its number among the faces of the body.
+        number: usize,
     },
     Edge {
         point: Vector,
@@ -309,8 +314,12 @@ impl Part {
 
     fn pick_face(&self, ray: Ray) -> Option<Pick> {
         let (index, point) = self.face_at(ray)?;
+        let body = self.faces.get(index)?.body;
+        let before = self.faces.iter().take(index);
         Some(Pick {
             item: PickedItem::Face {
+                body: self.bodies.get(body)?.name.clone(),
+                number: before.filter(|face| face.body == body).count(),
                 index,
                 point,
                 is_flat: self.is_flat(index),

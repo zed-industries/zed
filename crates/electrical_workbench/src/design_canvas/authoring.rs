@@ -852,14 +852,14 @@ impl DesignCanvas {
         .detach();
     }
 
-    /// Whether the board can be built from its file. A person is told to save it
-    /// first.
-    pub(super) fn is_board_saved(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Whether other files can be made from the file of the design. A person is
+    /// told to save it first.
+    pub(super) fn is_saved(&mut self, cx: &mut Context<Self>) -> bool {
         let is_dirty = self.design.read(cx).is_dirty(cx);
         if is_dirty {
             self.design.update(cx, |design, cx| {
                 design.show_notice(
-                    "Save the board first. Files are made from the saved board.",
+                    "Save the design first. Files are made from what is saved.",
                     cx,
                 )
             });
@@ -869,7 +869,7 @@ impl DesignCanvas {
 
     /// Asks for a STEP file to write the solid model of the board to.
     pub(super) fn export_step(&mut self, _: &ExportBoard, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_board(cx) || self.is_building_model || !self.is_board_saved(cx) {
+        if !self.is_board(cx) || self.is_building_model || !self.is_saved(cx) {
             return;
         }
         let board = self.design.read(cx).abs_path().clone();
@@ -922,7 +922,7 @@ impl DesignCanvas {
         if !self.is_board(cx) || self.is_building_model {
             return;
         }
-        if !self.is_board_saved(cx) {
+        if !self.is_saved(cx) {
             return;
         }
         let board = self.design.read(cx).abs_path().clone();

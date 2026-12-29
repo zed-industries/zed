@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
-use engineering_engine::kelvin::{BoardHouse, CheckLevel, FabricationReport};
+use engineering_engine::kelvin::{BoardHouse, CheckLevel, FabricationReport, ListedPart};
+use engineering_workbench::{BILL_FOLDER, BillLine, BillOfMaterials, render_bill};
 use gpui::{ImageSource, img};
 
 use super::*;
 
-/// Beside the board, so that the files stay with the project.
-const OUTPUT_FOLDER: &str = "fab";
 const PICTURE_HEIGHT: Pixels = px(150.);
 
 /// The files that were made for a manufacturer, and what the checks found.
@@ -14,6 +13,78 @@ const PICTURE_HEIGHT: Pixels = px(150.);
 pub(super) struct Manufacturing {
     is_running: bool,
     result: Option<Files>,
+    bill: Option<BillOfMaterials>,
+}
+
+const BILL_COLUMNS: [&str; 9] = [
+    "Quantity",
+    "References",
+    "Value",
+    "Footprint",
+    "Description",
+    "Manufacturer",
+    "Part Number",
+    "LCSC",
+    "Not Fitted",
+];
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn bill_of(parts: Vec<ListedPart>) -> BillOfMaterials {
+    let fitted = parts.iter().filter(|part| !part.is_left_out);
+    let count = fitted.clone().map(|part| part.count).sum();
+    let without_footprint: usize = fitted
+        .filter(|part| part.footprint.is_empty())
+        .map(|part| part.count)
+        .sum();
+    let mut notes = Vec::new();
+    if without_footprint > 0 {
+        let parts = plural(without_footprint, "part has", "parts have");
+        notes.push(format!("{parts} no footprint yet.").into());
+    }
+    let summary = format!(
+        "{} of {}",
+        plural(count, "part", "parts"),
+        plural(parts.len(), "kind", "kinds")
+    );
+    let lines = parts.into_iter().map(|part| {
+        // The name of the library says little about the part.
+        let footprint = part.footprint.rsplit(':').next().unwrap_or_default();
+        let number = [part.manufacturer.as_str(), &part.part_number];
+        let number = number.join(" ").trim().to_owned();
+        let left_out = if part.is_left_out { "Not fitted" } else { "" };
+        let details = [&part.references, footprint, &number, left_out];
+        let details = details.into_iter().filter(|detail| !detail.is_empty());
+        BillLine {
+            count: part.count,
+            name: if part.value.is_empty() {
+                part.references.clone().into()
+            } else {
+                part.value.clone().into()
+            },
+            details: details.map(|detail| detail.to_owned().into()).collect(),
+            values: vec![
+                part.count.to_string(),
+                part.references,
+                part.value,
+                part.footprint,
+                part.description,
+                part.manufacturer,
+                part.part_number,
+                part.supplier_number,
+                if part.is_left_out { "Yes" } else { "" }.into(),
+            ],
+        }
+    });
+    BillOfMaterials {
+        kind: "electrical",
+        columns: BILL_COLUMNS.to_vec(),
+        lines: lines.collect(),
+        summary: summary.into(),
+        notes,
+    }
 }
 
 struct Files {
@@ -52,19 +123,81 @@ impl DesignCanvas {
             Self::choice(label, cx, move |this, _, cx| this.manufacture(house, cx))
                 .unavailable(busy)
         });
+        let bill = Self::choice("Bill of Materials", cx, |this, _, cx| this.list_parts(cx))
+            .unavailable(busy);
         Tool::Menu {
             id: "manufacture",
             label: "Manufacture".into(),
-            choices: houses.collect(),
+            choices: std::iter::once(bill)
+                .chain(houses.filter(|_| self.is_board(cx)))
+                .collect(),
         }
     }
 
+    /// Lists the parts of the saved schematic, also for its board.
+    pub(super) fn list_parts(&mut self, cx: &mut Context<Self>) {
+        if self.manufacturing.is_running || !self.is_saved(cx) {
+            return;
+        }
+        let project = match Kelvin::project_file(self.design.read(cx).abs_path()) {
+            Ok(project) => project,
+            Err(error) => {
+                self.design
+                    .update(cx, |design, cx| design.show_error(&error, cx));
+                return;
+            }
+        };
+        let schematic = project.with_extension("kicad_sch");
+        self.manufacturing.is_running = true;
+        cx.notify();
+        let listed =
+            cx.background_spawn(async move { Kelvin::locate().list_parts(&schematic).await });
+        cx.spawn(async move |this, cx| {
+            let listed = listed.await;
+            let shown = this.update(cx, |this, cx| {
+                this.manufacturing.is_running = false;
+                match listed {
+                    Ok(parts) => this.manufacturing.bill = Some(bill_of(parts)),
+                    Err(error) => this
+                        .design
+                        .update(cx, |design, cx| design.show_error(&error, cx)),
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its parts were listed: {error}");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn export_bill(&mut self, cx: &mut Context<Self>) {
+        let Some(bill) = &self.manufacturing.bill else {
+            return;
+        };
+        let written = bill.write_beside(self.design.read(cx).abs_path());
+        self.design.update(cx, |design, cx| match written {
+            Ok(path) => design.show_notice(format!("The list is in {}.", path.display()), cx),
+            Err(error) => design.show_error(&error, cx),
+        });
+    }
+
+    pub(super) fn render_bill(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let bill = self.manufacturing.bill.as_ref()?;
+        let export = cx.listener(|this, _, _, cx| this.export_bill(cx));
+        let close = cx.listener(|this, _, _, cx| {
+            this.manufacturing.bill = None;
+            cx.notify();
+        });
+        Some(render_bill(bill, export, close, cx))
+    }
+
     pub(super) fn manufacture(&mut self, house: BoardHouse, cx: &mut Context<Self>) {
-        if self.manufacturing.is_running || !self.is_board_saved(cx) {
+        if self.manufacturing.is_running || !self.is_saved(cx) {
             return;
         }
         let board = self.design.read(cx).abs_path().clone();
-        let folder = board.with_file_name(OUTPUT_FOLDER).join(house.id());
+        let folder = board.with_file_name(BILL_FOLDER).join(house.id());
         self.manufacturing.is_running = true;
         self.manufacturing.result = None;
         cx.notify();
@@ -179,6 +312,12 @@ impl DesignCanvas {
     /// Forgets the files that show an earlier state of the board.
     pub(super) fn outdate_manufacturing(&mut self) {
         self.manufacturing.result = None;
+        self.manufacturing.bill = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn bill(&self) -> Option<&BillOfMaterials> {
+        self.manufacturing.bill.as_ref()
     }
 
     #[cfg(test)]

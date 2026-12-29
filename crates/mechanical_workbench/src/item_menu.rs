@@ -341,6 +341,7 @@ impl PartCanvas {
                 index,
                 point,
                 is_flat: true,
+                ..
             } => part.plane_of(*index, *point),
             PickedItem::Plane(name) => {
                 let named = part.planes.iter().find(|plane| plane.name == *name)?;

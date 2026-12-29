@@ -1429,6 +1429,24 @@ mod tests {
             self.wait_until(command, |canvas, _| canvas.scene_version > before);
         }
 
+        fn choose(&mut self, name: &'static str, choice: &'static str) {
+            self.canvas.update(self.cx, |canvas, cx| {
+                let form = canvas.form().unwrap().clone();
+                form.update(cx, |form, cx| {
+                    assert!(form.offers(name, choice), "{choice} is not offered");
+                    form.choose(name, choice);
+                    cx.notify();
+                });
+            });
+            self.cx.run_until_parked();
+        }
+
+        fn click_button(&mut self, selector: &'static str) {
+            let button = self.cx.debug_bounds(selector).unwrap().center();
+            self.cx.simulate_click(button, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
         /// Looks at the part from above, so that places are easy to click.
         fn look_down(&mut self) {
             self.canvas.update(self.cx, |canvas, cx| {
@@ -3443,6 +3461,104 @@ mod tests {
         part.confirm();
         part.wait_until("the origin can be used by joints", |canvas, _| {
             canvas.joints.origins() == ["Joint Origin1"]
+        });
+    }
+
+    #[gpui::test]
+    async fn test_lists_materials_and_standard_parts(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 40, "width": 30, "height": 10, "corner": [0, 0, 0] }),
+        );
+        part.change(
+            "solid.hole",
+            json!({ "position": [20, 15, 10], "diameter": 6.6, "depth": 10 }),
+        );
+        part.look_down();
+
+        part.run("material.assign");
+        part.wait_for_form();
+        part.click([5., 5.]);
+        part.choose("material", "Aluminum");
+        part.confirm();
+        part.wait_until("the material is set", |canvas, _| canvas.form().is_none());
+
+        // The size comes from the hole that is clicked.
+        part.run("parts.fastener");
+        part.wait_for_form();
+        part.choose("family", "hex_bolt");
+        part.click([23.3, 15.]);
+        part.confirm();
+        part.wait_until("the bolt is there", |canvas, _| {
+            canvas.form().is_none() && canvas.part.as_ref().unwrap().bodies.len() == 2
+        });
+
+        part.run(layout::BILL);
+        part.wait_until("the parts are listed", |canvas, _| canvas.bill().is_some());
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let bill = canvas.bill().unwrap();
+            let [bolt] = &bill.lines[..] else {
+                panic!("{bill:?}");
+            };
+            assert!(bolt.name.starts_with("Hex Bolt M6"), "{bolt:?}");
+            assert!(bolt.details[0].starts_with("ISO 4017 M6"), "{bolt:?}");
+            assert!(bill.notes[0].contains("Not listed"), "{bill:?}");
+        });
+        part.click_button("list-loose-bodies");
+        part.wait_until("the plate is listed too", |canvas, _| {
+            canvas
+                .bill()
+                .is_some_and(|bill| bill.lines.len() == 2 && bill.notes.is_empty())
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let bill = canvas.bill().unwrap();
+            assert!(bill.notes.is_empty(), "{bill:?}");
+            let plate = bill
+                .lines
+                .iter()
+                .find(|line| line.values[4] == "Aluminum")
+                .unwrap();
+            let expected = (40. * 30. - std::f64::consts::PI * 3.3 * 3.3) * 10. * 2.7e-3;
+            let mass: f64 = plate.values[7].parse().unwrap();
+            assert!((mass - expected).abs() < 0.01, "{mass} is not {expected}");
+        });
+        part.click_button("export-bill");
+        let file = part.canvas.read_with(part.cx, |canvas, cx| {
+            let design = canvas.design.read(cx).abs_path().clone();
+            let name = design.file_stem().unwrap().to_string_lossy().into_owned();
+            design.with_file_name(format!("bom/{name}-mechanical-bom.csv"))
+        });
+        let list = std::fs::read_to_string(file).unwrap();
+        assert!(list.contains(",Aluminum,"), "{list}");
+        assert!(list.contains(",ISO 4017 M6"), "{list}");
+    }
+
+    #[gpui::test]
+    async fn test_tools_find_the_face_that_was_clicked(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change("sketch.create", json!({ "plane": "XZ" }));
+        part.change("sketch.line", json!({ "points": [[0, 0], [0, 40]] }));
+        part.change("sketch.finish", json!({}));
+        part.run("frame.member");
+        part.wait_for_form();
+        part.choose("sketch", "Sketch1");
+        part.confirm();
+        part.wait_until("the member is there", |canvas, _| {
+            canvas.form().is_none() && canvas.part.as_ref().unwrap().bodies.len() == 1
+        });
+        // The tube stands upright, so its upper end is a thin square ring.
+        part.look_down();
+        part.run("frame.end_cap");
+        part.wait_for_form();
+        part.click([18.5, 0.]);
+        part.confirm();
+        part.wait_until("the tube is closed", |canvas, _| {
+            canvas.part.as_ref().unwrap().bodies.len() == 2
         });
     }
 

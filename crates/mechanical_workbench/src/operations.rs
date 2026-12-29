@@ -4,15 +4,16 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use engineering_engine::solidcraft::GATHER_BODIES;
+use engineering_engine::{EngineSession, solidcraft::GATHER_BODIES};
 use engineering_workbench::{
-    FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool, ToolButton,
+    BillLine, BillOfMaterials, FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool,
+    ToolButton,
     camera::{Camera, Segment, Vector, add, scaled, subtract},
-    editable_value, search_picker,
+    editable_value, render_bill, search_picker,
 };
 use gpui::{
-    Action, DismissEvent, Entity, Focusable as _, Pixels, Point, SharedString, Subscription, Task,
-    Window,
+    Action, AsyncWindowContext, DismissEvent, Entity, Focusable as _, Pixels, Point, SharedString,
+    Subscription, Task, Window,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,8 +24,8 @@ use crate::{
     PartCanvas,
     components::notice_for,
     drawing::{Drawing, Position},
-    layout::{self, Group, Kind, Operation},
-    operation_form::{FormEvent, Names, OperationForm},
+    layout::{self, Group, Input, Kind, Operation, Source},
+    operation_form::{Catalog, FormEvent, Names, OperationForm, StandardPart},
     overlap::Fault,
     part::{Part, Sketch, segments_along},
     part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
@@ -95,6 +96,7 @@ struct OpenForm {
 
 struct Report {
     title: &'static str,
+    bill: Option<BillOfMaterials>,
     /// The answer in one line.
     verdict: Option<Verdict>,
     rows: Vec<(String, String)>,
@@ -176,6 +178,142 @@ fn for_sketch(command: &str) -> &str {
     }
 }
 
+/// The lists of the engine that a command chooses from.
+async fn read_catalog(
+    operation: &Operation,
+    session: &Entity<EngineSession>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Catalog> {
+    #[derive(Deserialize)]
+    struct Named {
+        name: SharedString,
+    }
+    #[derive(Deserialize)]
+    struct Materials {
+        materials: Vec<Named>,
+    }
+    #[derive(Deserialize)]
+    struct Library {
+        families: Vec<StandardPart>,
+    }
+    #[derive(Deserialize)]
+    struct Profiles {
+        sizes: Vec<Series>,
+    }
+    #[derive(Deserialize)]
+    struct Series {
+        names: Vec<SharedString>,
+    }
+
+    let mut catalog = Catalog::default();
+    if operation.takes(Input::Name(Source::Materials)) {
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Materials>("material.list", json!({}), cx)
+        });
+        let materials = list.await?.materials.into_iter();
+        catalog.materials = materials.map(|material| material.name).collect();
+    }
+    if operation.takes(Input::Name(Source::StandardParts)) {
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Library>("parts.library", json!({}), cx)
+        });
+        catalog.standard_parts = list.await?.families.into();
+    }
+    if operation.takes(Input::Profile) {
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Profiles>("frame.profile.list", json!({}), cx)
+        });
+        let series = list.await?.sizes.into_iter();
+        catalog.profiles = series.flat_map(|series| series.names).collect();
+    }
+    Ok(catalog)
+}
+
+const BILL_COLUMNS: [&str; 8] = [
+    "Quantity",
+    "Name",
+    "Part Number",
+    "Description",
+    "Material",
+    "Finish",
+    "Mass Each (g)",
+    "Mass (g)",
+];
+/// What the engine calls the material of a body that has none.
+const NO_MATERIAL: &str = "Default";
+
+fn mass(grams: f64) -> String {
+    if grams >= 1000. {
+        format!("{:.2} kg", grams / 1000.)
+    } else {
+        format!("{grams:.1} g")
+    }
+}
+
+fn bill_of(reply: &Value) -> BillOfMaterials {
+    let mut lines = Vec::new();
+    let mut notes: Vec<SharedString> = Vec::new();
+    let mut without_material = Vec::new();
+    let mut total = 0.;
+    let mut parts = 0;
+    for row in listed(&reply["rows"]) {
+        let text = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
+        let count = row["count"].as_u64().unwrap_or_default() as usize;
+        let each = row["mass_g"].as_f64().unwrap_or_default();
+        let name = text("definition");
+        let material = Some(text("material")).filter(|material| material != NO_MATERIAL);
+        if material.is_none() {
+            without_material.push(name.clone());
+        }
+        let material = material.unwrap_or_default();
+        parts += count;
+        total += each * count as f64;
+        let details = [text("part_number"), text("description"), text("finish")];
+        let mut details: Vec<SharedString> = details
+            .into_iter()
+            .filter(|detail| !detail.is_empty() && *detail != name)
+            .map(SharedString::from)
+            .collect();
+        let weight = mass(each * count as f64);
+        details.push(if material.is_empty() {
+            weight.into()
+        } else {
+            format!("{material}, {weight}").into()
+        });
+        lines.push(BillLine {
+            count,
+            values: vec![
+                count.to_string(),
+                name.clone(),
+                text("part_number"),
+                text("description"),
+                material,
+                text("finish"),
+                format!("{each:.2}"),
+                format!("{:.2}", each * count as f64),
+            ],
+            name: name.into(),
+            details,
+        });
+    }
+    if !without_material.is_empty() {
+        let names = without_material.join(", ");
+        notes.push(format!("The mass is a guess without a material: {names}.").into());
+    }
+    let parts = if parts == 1 {
+        "1 part".into()
+    } else {
+        format!("{parts} parts")
+    };
+    BillOfMaterials {
+        kind: "mechanical",
+        columns: BILL_COLUMNS.to_vec(),
+        lines,
+        summary: format!("{parts}, {}", mass(total)).into(),
+        notes,
+    }
+}
+
 fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     let number = |value: &Value| {
@@ -223,13 +361,14 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
                 rows.push(("Not Checked".into(), format!("{unchecked} pairs")));
             }
         }
-        "assembly.bom" => {
-            for part in list(&reply["rows"]) {
-                rows.push((text(&part["definition"]), number(&part["count"])));
-            }
-            if rows.is_empty() {
-                rows.push(("Components".into(), "None".into()));
-            }
+        "inspect.minimum_radius" => {
+            let tightest = &reply["min_radius"];
+            let value = if tightest.is_number() {
+                format!("{} mm", number(tightest))
+            } else {
+                "Nothing is round".into()
+            };
+            rows.push(("Tightest".into(), value));
         }
         "inspect.thickness" => {
             for body in list(&reply["bodies"]) {
@@ -543,6 +682,7 @@ impl PartCanvas {
         };
         match operation.command {
             "measure" => arguments["summary"] = json!(true),
+            layout::BILL => arguments = json!({ "mass": true, "levels": "flat" }),
             "inspect.thickness" => arguments["places"] = json!(MOST_PLACES),
             _ => {}
         }
@@ -557,8 +697,10 @@ impl PartCanvas {
                         let seen = this.seen_part();
                         let places = report_places(operation.command, &reply);
                         let faces = seen.as_ref().map(|seen| faulty_faces(&places, seen));
+                        let bill = (operation.command == layout::BILL).then(|| bill_of(&reply));
                         this.tools.report = Some(Report {
                             title: operation.title,
+                            bill,
                             verdict: report_verdict(operation.command, &reply),
                             rows: report_rows(operation.command, &reply),
                             places,
@@ -577,6 +719,91 @@ impl PartCanvas {
                 log::debug!("the design closed before its report: {error}");
             }
         }));
+    }
+
+    /// Bodies that are in no component, although the design has some.
+    fn loose_bodies(&self) -> Vec<SharedString> {
+        let Some(part) = &self.part else {
+            return Vec::new();
+        };
+        let bodies = part.bodies.iter();
+        let loose = bodies.clone().filter(|body| body.within.is_empty());
+        if loose.clone().count() == bodies.count() {
+            return Vec::new();
+        }
+        loose.map(|body| body.name.clone()).collect()
+    }
+
+    /// The list with a note about what it leaves out. The note follows the part
+    /// on the screen, which can be a moment behind the engine.
+    pub(crate) fn bill(&self) -> Option<BillOfMaterials> {
+        let mut bill = self.tools.report.as_ref()?.bill.clone()?;
+        let loose = self.loose_bodies();
+        if !loose.is_empty() {
+            let names = loose.iter().map(|name| name.as_ref()).collect::<Vec<_>>();
+            let names = names.join(", ");
+            let note = format!("Not listed, as it is in no component: {names}.");
+            bill.notes.insert(0, note.into());
+        }
+        Some(bill)
+    }
+
+    fn render_bill(&self, bill: &BillOfMaterials, cx: &Context<Self>) -> AnyElement {
+        let export = cx.listener(|this, _, _, cx| this.export_bill(cx));
+        let close = cx.listener(|this, _, _, cx| {
+            this.tools.report = None;
+            cx.notify();
+        });
+        let list = render_bill(bill, export, close, cx);
+        let has_loose_bodies = !self.loose_bodies().is_empty();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(list)
+            .when(has_loose_bodies, |list| {
+                list.child(
+                    div().debug_selector(|| "list-loose-bodies".into()).child(
+                        Button::new("list-loose-bodies", "Make One Component of Loose Bodies")
+                            .label_size(LabelSize::Small)
+                            .on_click(cx.listener(|this, _, _, cx| this.list_loose_bodies(cx))),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn export_bill(&mut self, cx: &mut Context<Self>) {
+        let report = self.tools.report.as_ref();
+        let Some(bill) = report.and_then(|report| report.bill.as_ref()) else {
+            return;
+        };
+        let written = bill.write_beside(self.design.read(cx).abs_path());
+        self.design.update(cx, |design, cx| match written {
+            Ok(path) => design.show_notice(format!("The list is in {}.", path.display()), cx),
+            Err(error) => design.show_error(&error, cx),
+        });
+    }
+
+    /// Makes a component of the bodies that the list leaves out, and lists the
+    /// parts again.
+    fn list_loose_bodies(&mut self, cx: &mut Context<Self>) {
+        let gathered = self
+            .design
+            .update(cx, |design, cx| design.change(GATHER_BODIES, json!({}), cx));
+        cx.spawn(async move |this, cx| {
+            if gathered.await.is_none() {
+                return;
+            }
+            let listed = this.update(cx, |this, cx| {
+                if let Some(operation) = layout::operation(layout::BILL) {
+                    this.run_report(operation, json!({}), cx);
+                }
+            });
+            if let Err(error) = listed {
+                log::debug!("the design closed before its bodies were gathered: {error}");
+            }
+        })
+        .detach();
     }
 
     fn names(&self, cx: &App) -> Names {
@@ -655,14 +882,17 @@ impl PartCanvas {
                     let id = json!({ "id": operation.command });
                     session.query_as::<CommandDetails>("describe_command", id, cx)
                 });
-                details.await
+                let details = details.await?;
+                let catalog = read_catalog(operation, &session, cx).await?;
+                anyhow::Ok((details, catalog))
             }
             .await;
             let opened = this.update_in(cx, |this, window, cx| match details {
-                Ok(details) => {
+                Ok((details, catalog)) => {
                     let selection = std::mem::take(&mut this.tools.selection);
-                    let mut form =
-                        OperationForm::new(operation, &details, this.names(cx), &selection);
+                    let mut names = this.names(cx);
+                    names.catalog = catalog;
+                    let mut form = OperationForm::new(operation, &details, names, &selection);
                     if let Some(sketch) = sketch {
                         form.choose("sketch", sketch);
                     }
@@ -1613,6 +1843,9 @@ impl PartCanvas {
             );
         }
         let report = self.tools.report.as_ref()?;
+        if let Some(bill) = &self.bill() {
+            return Some(self.render_bill(bill, cx));
+        }
         let close = IconButton::new("close-report", IconName::Close)
             .icon_size(IconSize::Small)
             .tooltip(Tooltip::text("Close"))
