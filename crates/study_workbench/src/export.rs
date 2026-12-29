@@ -89,6 +89,7 @@ fn write_files(files: &[MadeFile], folder: &std::path::Path) -> Result<Vec<PathB
 
 impl<S: Study> StudyCanvas<S> {
     pub(crate) fn toggle_export(&mut self, _: &Export, _: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
         if self.preview.take().is_none() {
             let frame = self.live().frame.as_ref();
             let format = frame.and_then(|frame| {

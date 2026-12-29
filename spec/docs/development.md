@@ -90,9 +90,10 @@ What the two simulators share on the side of Zee is in `engineering_workbench`: 
 
 Control Design, Wing Design, and Propeller Design run `zee-studies`, a program in `tooling/studies` without other engines behind it. `tooling/studies/build` tests it and builds it, and `ZEE_STUDIES` names another build. It opens `.control`, `.wing`, and `.propeller` files, which are JSON and only need `{"version": 1}`; the extension chooses the kind.
 
-A study is a `Subject` in `document.rs`: a list of fields, and what follows from them. The frame carries the sections, sliders, charts, and warnings ready to show, so a new value or chart needs no change in Zee. On the side of Zee, `study_workbench` draws all three with one canvas, and `engineering_workbench/src/chart.rs` draws the charts.
+A study is a `Subject` in `document.rs`: a list of fields, and what follows from them. The frame carries the sections, sliders, charts, and warnings ready to show, so a new value or chart needs no change in Zee. `plots()` names the charts and the layouts, and the file keeps which are shown. A chart can have handles: Zee sends `drag` with the chart, the handle, and the place, and `is_first` starts a new step to undo. On the side of Zee, `study_workbench` draws all three with one canvas, and `engineering_workbench/src/chart.rs` draws the charts.
 
 - `control`: the plants, both controllers, the simulation, and the exports. Its tests compile the exported C and run the exported Python, so they need `cc` and `python3`.
+  `formula.rs` reads transfer functions, `linear.rs` has poles, zeros, and blocks, `plots.rs` draws the charts of the loop, and `optimise.rs` searches. Everything works on factored poles and zeros (`Zpk`), because the coefficients of long polynomials lose their digits.
 - `flow`: `section.rs` for aerofoils, `wing.rs`, `propeller.rs`, and `tunnel.rs` for the picture. The numbers never come from the picture. The constants for stall and friction were fitted to measurements by NACA, so changing them needs a new comparison.
 
 Exports reply with files, or with commands for SolidCraft. Zee writes files only when none of the names is taken, and copies a part to its place when it is complete.

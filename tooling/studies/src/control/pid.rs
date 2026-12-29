@@ -1,6 +1,7 @@
 //! A PID controller in steps of time. The exported code does the same steps.
 
 use super::{Controller, Limits, Method};
+use super::{formula::times, linear::Zpk};
 use crate::numbers::{Complex, complex};
 
 /// The factors of the steps.
@@ -65,6 +66,65 @@ impl Steps {
         };
         integral + self.proportional.into() + change * (z - one) / (z - stays)
     }
+}
+
+fn sum(parts: [Vec<f64>; 3]) -> Vec<f64> {
+    let count = parts.iter().map(Vec::len).max().unwrap_or_default();
+    let mut sum = vec![0.; count];
+    for part in &parts {
+        for (value, added) in sum.iter_mut().rev().zip(part.iter().rev()) {
+            *value += added;
+        }
+    }
+    sum
+}
+
+/// The poles and zeros of a PID controller, in s or for steps of a time.
+pub fn shape(controller: &Controller, sample: Option<f64>) -> Zpk {
+    let has_integral = controller.integral != 0.;
+    let has_derivative = controller.derivative != 0.;
+    let one = vec![1.];
+    let (proportional, integral, derivative, integrator, filter) = match sample {
+        None => (
+            controller.proportional,
+            vec![controller.integral],
+            vec![controller.derivative, 0.],
+            vec![1., 0.],
+            vec![controller.filter, 1.],
+        ),
+        Some(sample) => {
+            let steps = Steps::of(controller, Limits::default(), sample);
+            let [stays, change] = steps.derivative;
+            (
+                steps.proportional,
+                steps.integral.to_vec(),
+                vec![change, -change],
+                vec![1., -1.],
+                vec![1., -stays],
+            )
+        }
+    };
+    let integrator = if has_integral {
+        integrator
+    } else {
+        one.clone()
+    };
+    let filter = if has_derivative { filter } else { one };
+    let below = times(&integrator, &filter);
+    let above = sum([
+        times(&below, &[proportional]),
+        if has_integral {
+            times(&integral, &filter)
+        } else {
+            vec![0.]
+        },
+        if has_derivative {
+            times(&derivative, &integrator)
+        } else {
+            vec![0.]
+        },
+    ]);
+    Zpk::of(&above, &below)
 }
 
 /// A controller that never stops to calculate.

@@ -53,6 +53,16 @@ pub trait Subject: Clone + PartialEq + Serialize + DeserializeOwned {
         Err(format!("There is no command named {method}."))
     }
 
+    /// The plots that a person can choose from.
+    fn plots() -> Plots;
+    /// The chosen plots. Nothing stands for the first layout.
+    fn shown_plots(&mut self) -> &mut Option<Vec<String>>;
+
+    /// Brings values into order that follow from others, after a change.
+    fn settle(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Changes the study in a way that is more than one value.
     fn act(&mut self, _results: &Self::Results, method: &str, _params: Value) -> Result<()> {
         Err(format!("There is no command named {method}."))
@@ -60,6 +70,25 @@ pub trait Subject: Clone + PartialEq + Serialize + DeserializeOwned {
 
     fn acts() -> &'static [&'static str] {
         &[]
+    }
+}
+
+/// All plots of a kind of study, and good choices of them, by their names.
+pub struct Plots {
+    pub all: &'static [(&'static str, &'static str)],
+    pub layouts: &'static [(&'static str, &'static [&'static str])],
+}
+
+impl Plots {
+    fn shown(&self, chosen: &Option<Vec<String>>) -> Vec<&'static str> {
+        let ids = self.all.iter().map(|(id, _)| *id);
+        match chosen {
+            Some(chosen) => ids.filter(|id| chosen.iter().any(|it| it == id)).collect(),
+            None => self
+                .layouts
+                .first()
+                .map_or(Vec::new(), |(_, ids)| ids.to_vec()),
+        }
     }
 }
 
@@ -117,12 +146,34 @@ struct SliderFrame {
 }
 
 #[derive(Serialize)]
+struct ShownPlot {
+    id: &'static str,
+    name: &'static str,
+    is_shown: bool,
+}
+
+#[derive(Deserialize)]
+struct ShowPlot {
+    id: String,
+    is_on: bool,
+}
+
+/// Whether a change goes on from the last one, as in a drag.
+#[derive(Default, Deserialize)]
+struct Ongoing {
+    #[serde(default)]
+    is_first: Option<bool>,
+}
+
+#[derive(Serialize)]
 struct Frame {
     revision: u64,
     is_running: bool,
     can_run: bool,
     sections: Vec<Section>,
     charts: Vec<Chart>,
+    plots: Vec<ShownPlot>,
+    layouts: Vec<&'static str>,
     warnings: Vec<String>,
     sliders: Vec<SliderFrame>,
     picture: Value,
@@ -295,6 +346,7 @@ impl<S: Subject> Document<S> {
         self.guard()?;
         let mut design = self.design.clone();
         change(&mut design, self.results()?)?;
+        design.settle()?;
         design.check()?;
         if design == self.design {
             return Ok(());
@@ -392,6 +444,16 @@ impl<S: Subject> Document<S> {
             }
         });
         let sliders = sliders.collect();
+        let all = S::plots();
+        let shown = all.shown(design.shown_plots());
+        let mut charts = S::charts(results);
+        charts.retain(|chart| shown.contains(&chart.id));
+        let plots = all.all.iter().map(|(id, name)| ShownPlot {
+            id,
+            name,
+            is_shown: shown.contains(id),
+        });
+        let plots = plots.collect();
         let elapsed = if is_running {
             request.elapsed / 1e3
         } else {
@@ -402,7 +464,9 @@ impl<S: Subject> Document<S> {
             is_running,
             can_run: self.design.can_run(),
             sections,
-            charts: S::charts(results),
+            charts,
+            plots,
+            layouts: all.layouts.iter().map(|(name, _)| *name).collect(),
             warnings: S::warnings(results),
             sliders,
             picture: self.design.picture(results, elapsed),
@@ -452,8 +516,36 @@ impl<S: Subject> Study for Document<S> {
                 })?;
             }
             "slide" => self.slide(&read(params)?)?,
+            "show_plot" => {
+                let ShowPlot { id, is_on } = read(params)?;
+                self.change(false, |design, _| {
+                    let all = S::plots();
+                    let mut shown = all.shown(design.shown_plots());
+                    let known = all.all.iter().find(|(known, _)| *known == id);
+                    let (id, _) = known.ok_or("There is no such plot.")?;
+                    shown.retain(|shown| shown != id);
+                    if is_on {
+                        shown.push(id);
+                    }
+                    *design.shown_plots() = Some(shown.into_iter().map(Into::into).collect());
+                    Ok(())
+                })?;
+            }
+            "show_layout" => {
+                let Numbered { index } = read(params)?;
+                let layouts = S::plots().layouts;
+                let (_, ids) = layouts.get(index).ok_or("There is no such layout.")?;
+                self.change(false, |design, _| {
+                    *design.shown_plots() = Some(ids.iter().map(|id| (*id).into()).collect());
+                    Ok(())
+                })?;
+            }
             _ if S::acts().contains(&method) => {
-                self.change(false, |design, results| design.act(results, method, params))?;
+                let ongoing: Ongoing = read(params.clone())?;
+                let continues = ongoing.is_first == Some(false);
+                self.change(continues, |design, results| {
+                    design.act(results, method, params)
+                })?;
             }
             _ => return self.design.ask(self.results()?, method, params),
         }

@@ -4,13 +4,14 @@ use std::f64::consts::{PI, TAU};
 
 use super::{
     Design, Kind, Limits,
+    linear::Stepper,
     mpc::{Model, Mpc},
     pid::{self, Pid, Steps},
     plant::{Sampled, Transfer},
 };
 use crate::{
     Result,
-    numbers::{Complex, dot},
+    numbers::{Complex, complex, dot},
 };
 
 /// Steps in the shown time of a controller that never stops to calculate.
@@ -22,6 +23,7 @@ const WAVES: usize = 1_200;
 pub enum Runner {
     Pid(Pid),
     Mpc(Mpc),
+    Compensator(Stepper),
 }
 
 impl Runner {
@@ -29,6 +31,7 @@ impl Runner {
         match self {
             Self::Pid(pid) => pid.step(reference, measured),
             Self::Mpc(mpc) => mpc.step(reference, measured),
+            Self::Compensator(stepper) => stepper.step(reference, measured),
         }
     }
 }
@@ -64,7 +67,12 @@ impl Pace {
         }
         let sample = design.controller.sample_time;
         let duration = duration.max(20. * sample).min(MOST_STEPS * sample);
-        let steps_per_sample = (sample / (duration / LEAST_STEPS)).ceil().max(1.);
+        let steps_per_sample = if design.plant.is_sampled() {
+            // A plant in z does not tell what happens between its steps.
+            1.
+        } else {
+            (sample / (duration / LEAST_STEPS)).ceil().max(1.)
+        };
         Self {
             duration,
             step: sample / steps_per_sample,
@@ -93,12 +101,22 @@ pub fn runner(design: &Design, limits: Limits, sample: f64) -> Result<Runner> {
     Ok(match design.controller.kind {
         Kind::Pid => Runner::Pid(Pid::new(Steps::of(&design.controller, limits, sample))),
         Kind::Mpc => Runner::Mpc(Mpc::new(Model::new(
-            &design.plant.transfer(),
+            &design.transfer(),
             &design.controller,
             limits,
             design.assumed_noise(),
         )?)),
+        Kind::Compensator => {
+            Runner::Compensator(Stepper::new(design.compensator()?, limits, sample))
+        }
     })
+}
+
+/// What the loop is told and what pushes it, over time.
+pub struct Events<'a> {
+    pub wanted: &'a dyn Fn(f64) -> f64,
+    pub push: &'a dyn Fn(f64) -> f64,
+    pub noise: f64,
 }
 
 /// Follows the wanted value from the start, with the disturbance from the
@@ -111,6 +129,23 @@ pub fn simulate(
     disturbance: f64,
     noise: f64,
 ) -> Trace {
+    let half = (pace.duration / pace.step).round() * pace.step / 2.;
+    let events = Events {
+        wanted: &|_| design.test.reference,
+        // The times are sums of steps, which are not exact.
+        push: &|time| {
+            if time >= half * (1. - 1e-9) {
+                disturbance
+            } else {
+                0.
+            }
+        },
+        noise,
+    };
+    follow(sampled, runner, pace, &events)
+}
+
+pub fn follow(sampled: &Sampled, runner: &mut Runner, pace: Pace, events: &Events) -> Trace {
     let count = (pace.duration / pace.step).round() as usize;
     let delay = (sampled.delay / pace.step).round() as usize;
     let mut state = vec![0.; sampled.b.len()];
@@ -120,13 +155,13 @@ pub fn simulate(
     for step in 0..=count {
         let output = dot(&sampled.c, &state);
         if step % pace.steps_per_sample == 0 {
-            let error = if noise > 0. {
-                noise * random.next()
+            let error = if events.noise > 0. {
+                events.noise * random.next()
             } else {
                 0.
             };
             let measured = output + error;
-            input = runner.step(design.test.reference, measured);
+            input = runner.step((events.wanted)(step as f64 * pace.step), measured);
             trace.samples.push([measured, input]);
         }
         trace.times.push(step as f64 * pace.step);
@@ -138,7 +173,7 @@ pub fn simulate(
         let arriving = step
             .checked_sub(delay)
             .map_or(0., |then| trace.inputs[then]);
-        let pushed = if step * 2 >= count { disturbance } else { 0. };
+        let pushed = (events.push)(step as f64 * pace.step);
         sampled.step(&mut state, arriving + pushed);
     }
     trace
@@ -150,7 +185,7 @@ pub fn is_stable(design: &Design, duration: f64) -> Result<bool> {
     // the loop does not have.
     let mut pace = Pace::of(design, duration);
     pace.duration *= 3.;
-    let sampled = design.plant.transfer().sampled(pace.step);
+    let sampled = design.transfer().sampled(pace.step);
     let sample = pace.step * pace.steps_per_sample as f64;
     let mut runner = runner(design, Limits::default(), sample)?;
     let mut nudged = design.clone();
@@ -181,6 +216,9 @@ pub fn is_stable(design: &Design, duration: f64) -> Result<bool> {
 pub struct Waves {
     /// In rad/s.
     pub frequencies: Vec<f64>,
+    /// What each wave becomes on its way around the loop, and in the plant.
+    pub values: Vec<Complex>,
+    pub plant: Vec<Complex>,
     pub sizes: Vec<f64>,
     /// In degrees, without jumps.
     pub phases: Vec<f64>,
@@ -191,6 +229,9 @@ pub struct Waves {
     pub gain_margin: Option<[f64; 2]>,
     /// How much a disturbance grows at the worst frequency.
     pub sensitivity: f64,
+    /// How much of the noise of the sensor reaches the output of the
+    /// controller at the worst frequency.
+    pub noise_gain: f64,
 }
 
 /// The phase without jumps. A start above 90 degrees belongs to a whole turn
@@ -213,7 +254,7 @@ pub fn waves(design: &Design, plant: &Transfer) -> Waves {
         .then_some(design.controller.sample_time);
     let slowest = plant.slowest();
     let fastest = plant
-        .poles()
+        .speeds()
         .iter()
         .fold(slowest, |most, pole| most.max(pole.abs()));
     let (low, mut high) = (slowest * 1e-2, fastest * 1e3);
@@ -221,23 +262,41 @@ pub fn waves(design: &Design, plant: &Transfer) -> Waves {
         high = PI / sample * 0.999;
     }
     let low = low.min(high * 1e-3);
-    let sampled = sample.map(|sample| {
-        let steps = Steps::of(&design.controller, Limits::default(), sample);
-        (plant.sampled(sample), steps)
+    let sampled = sample.map(|sample| (plant.sampled(sample), sample));
+    let steps = sample.map(|sample| Steps::of(&design.controller, Limits::default(), sample));
+    let compensator = design.compensator().ok().map(|compensator| match sample {
+        Some(sample) => compensator.stepped(sample),
+        None => compensator.shape(),
     });
-    let at = |frequency: f64| -> Complex {
-        match &sampled {
-            Some((plant, steps)) => {
-                let z = Complex::turn(frequency * plant.time);
-                plant.at(frequency).unwrap_or_default() * steps.at(z)
-            }
-            None => plant.at(frequency) * pid::continuous(&design.controller, frequency),
+    let plant_at = |frequency: f64| match &sampled {
+        Some((plant, _)) => plant.at(frequency).unwrap_or_default(),
+        None => plant.at(frequency),
+    };
+    let controller_at = |frequency: f64| {
+        let point = match sample {
+            Some(sample) => Complex::turn(frequency * sample),
+            None => complex(0., frequency),
+        };
+        match (&compensator, &steps) {
+            (Some(shape), _) => shape.at(point),
+            (None, Some(steps)) => steps.at(point),
+            (None, None) => pid::continuous(&design.controller, frequency),
         }
     };
     let frequencies: Vec<_> = (0..WAVES)
         .map(|index| low * (high / low).powf(index as f64 / (WAVES - 1) as f64))
         .collect();
-    let values: Vec<_> = frequencies.iter().map(|frequency| at(*frequency)).collect();
+    let plant: Vec<_> = frequencies.iter().map(|at| plant_at(*at)).collect();
+    let controller: Vec<_> = frequencies.iter().map(|at| controller_at(*at)).collect();
+    let pairs = plant.iter().zip(&controller);
+    let values: Vec<_> = pairs
+        .map(|(plant, controller)| *plant * *controller)
+        .collect();
+    let noise_gain = controller
+        .iter()
+        .zip(&values)
+        .map(|(controller, value)| (*controller / (Complex::from(1.) + *value)).abs())
+        .fold(0., f64::max);
     let sizes: Vec<_> = values.iter().map(|value| value.abs()).collect();
     let phases = unwrapped(values.iter().map(|value| value.angle().to_degrees()));
     let sensitivity = values
@@ -274,6 +333,9 @@ pub fn waves(design: &Design, plant: &Transfer) -> Waves {
     }
     Waves {
         frequencies,
+        values,
+        plant,
+        noise_gain,
         sizes,
         phases,
         crossover,

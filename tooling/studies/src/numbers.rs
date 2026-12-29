@@ -24,6 +24,11 @@ impl Complex {
     pub fn angle(self) -> f64 {
         self.im.atan2(self.re)
     }
+
+    /// The logarithm, with an angle between -π and π.
+    pub fn ln(self) -> Self {
+        complex(self.abs().ln(), self.angle())
+    }
 }
 
 impl From<f64> for Complex {
@@ -77,16 +82,31 @@ pub fn polynomial(coefficients: &[f64], at: Complex) -> Complex {
 /// The roots of a polynomial, found together (Durand and Kerner).
 pub fn roots(coefficients: &[f64]) -> Vec<Complex> {
     let first = coefficients.iter().position(|value| *value != 0.);
-    let Some(coefficients) = first.map(|first| &coefficients[first..]) else {
+    let last = coefficients.iter().rposition(|value| *value != 0.);
+    let (Some(first), Some(last)) = (first, last) else {
         return Vec::new();
     };
+    // Zeros at the end are roots at zero, which can be told exactly.
+    let mut found = vec![Complex::default(); coefficients.len() - 1 - last];
+    let coefficients = &coefficients[first..=last];
     let count = coefficients.len() - 1;
-    let monic: Vec<_> = coefficients.iter().map(|it| it / coefficients[0]).collect();
-    let size = 1. + monic[1..].iter().fold(0_f64, |most, it| most.max(it.abs()));
+    if count == 0 {
+        return found;
+    }
+    // The roots are looked for in a unit of their usual size.
+    let size = (coefficients[count] / coefficients[0])
+        .abs()
+        .powf(1. / count as f64);
+    let monic: Vec<_> = coefficients
+        .iter()
+        .enumerate()
+        .map(|(power, value)| value / coefficients[0] / size.powi(power as i32))
+        .collect();
+    let bound = 1. + monic[1..].iter().fold(0_f64, |most, it| most.max(it.abs()));
     let mut roots: Vec<_> = (0..count)
         .map(|index| {
             let start = Complex::turn(0.4 + index as f64 * std::f64::consts::TAU / count as f64);
-            start * (size.min(1e6) / 2.).into()
+            start * (bound.min(1e6) / 2.).into()
         })
         .collect();
     for _ in 0..500 {
@@ -102,11 +122,12 @@ pub fn roots(coefficients: &[f64]) -> Vec<Complex> {
                 moved = moved.max(step.abs());
             }
         }
-        if moved < 1e-13 * size {
+        if moved < 1e-14 {
             break;
         }
     }
-    roots
+    found.extend(roots.into_iter().map(|root| root * size.into()));
+    found
 }
 
 /// A matrix, row by row.

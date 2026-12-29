@@ -3,17 +3,28 @@ use std::{marker::PhantomData, rc::Rc, sync::Arc};
 use anyhow::Result;
 use engineering_engine::DesignDocument;
 use engineering_workbench::{
-    Applied as _, Chart, ChartCursor, Design, DesignEvent, Discipline, Live, LiveCanvas,
-    LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, render_chart,
+    Applied as _, Chart, ChartCursor, ChartEvent, ChartHold, Design, DesignEvent, Discipline, Live,
+    LiveCanvas, LiveFrame as _, MenuChoice, Tool, ToolButton, WorkbenchCanvas, render_chart,
 };
 use gpui::{Entity, FocusHandle, MouseButton, RenderImage, Subscription, Window, canvas, deferred};
 use serde_json::{Map, Value, json};
 use ui::prelude::*;
 
-use crate::{Export, Study, ToggleRunning, export::Preview, frame::StudyFrame};
+use crate::{
+    Export, OptimiseController, Study, ToggleRunning, export::Preview, frame::StudyFrame,
+    optimise::Search,
+};
 
 /// Charts smaller than this cannot be read, so the rest scrolls.
 const SMALLEST_CHART: Pixels = px(170.);
+
+#[derive(Clone, Debug)]
+struct Drag {
+    chart: SharedString,
+    handle: SharedString,
+    to: [f64; 2],
+    is_first: bool,
+}
 
 pub struct StudyCanvas<S> {
     focus_handle: FocusHandle,
@@ -24,6 +35,15 @@ pub struct StudyCanvas<S> {
     /// The picture of the flow, and the frame that it shows.
     flow: Option<(Arc<StudyFrame>, Arc<RenderImage>)>,
     pub(crate) preview: Option<Preview>,
+    pub(crate) search: Option<Search>,
+    /// The handle of a chart that a person drags.
+    hold: Option<ChartHold>,
+    /// The newest place of the handle. It waits until the engine is done with
+    /// the last one.
+    next_drag: Option<Drag>,
+    is_dragging: bool,
+    /// Whether a move of this drag was sent, so that all are one step to undo.
+    is_drag_known: bool,
     _design_events: Subscription,
     study: PhantomData<S>,
 }
@@ -54,6 +74,10 @@ impl<S: Study> StudyCanvas<S> {
             // A new process knows nothing of what was sent to the last one.
             self.live.forget_requests();
             self.preview = None;
+            self.search = None;
+            self.hold = None;
+            self.next_drag = None;
+            self.is_dragging = false;
             self.charts = (0, Vec::new());
         }
     }
@@ -67,6 +91,91 @@ impl<S: Study> StudyCanvas<S> {
     fn cancel(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_some() {
             self.close_preview(cx);
+        }
+        self.close_search(cx);
+    }
+
+    fn handle_chart_event(&mut self, event: ChartEvent, cx: &mut Context<Self>) {
+        match event {
+            ChartEvent::Point(cursor) if self.cursor == cursor => return,
+            ChartEvent::Point(cursor) => self.cursor = cursor,
+            ChartEvent::Hold(hold) => self.hold = Some(hold),
+            ChartEvent::Release => {
+                self.hold = None;
+                self.is_drag_known = false;
+            }
+            ChartEvent::Drag(to) => {
+                let Some(hold) = &self.hold else {
+                    return;
+                };
+                self.next_drag = Some(Drag {
+                    chart: hold.chart.clone(),
+                    handle: hold.handle.clone(),
+                    to,
+                    is_first: !self.is_drag_known,
+                });
+                self.is_drag_known = true;
+                self.send_drag(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn send_drag(&mut self, cx: &mut Context<Self>) {
+        if self.is_dragging {
+            return;
+        }
+        let Some(drag) = self.next_drag.take() else {
+            return;
+        };
+        self.is_dragging = true;
+        let arguments = json!({
+            "chart": drag.chart,
+            "handle": drag.handle,
+            "to": drag.to,
+            "is_first": drag.is_first,
+        });
+        let design = self.live.design.clone();
+        let dragged = design.update(cx, |design, cx| design.change("drag", arguments, cx));
+        cx.spawn(async move |this, cx| {
+            dragged.await;
+            let next = this.update(cx, |this, cx| {
+                this.is_dragging = false;
+                this.send_drag(cx);
+            });
+            if let Err(error) = next {
+                log::debug!("the study closed while a handle moved: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// A menu whose choices change the design.
+    fn menu(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        choices: impl Iterator<Item = (SharedString, Option<bool>, &'static str, Value)>,
+        cx: &Context<Self>,
+    ) -> Tool {
+        let choices = choices.map(|(label, is_on, command, arguments)| {
+            let this = cx.weak_entity();
+            let choice = MenuChoice::new(label, move |_, cx| {
+                let arguments = arguments.clone();
+                let changed = this.update(cx, |this, cx| this.change(command, arguments, cx));
+                if let Err(error) = changed {
+                    log::debug!("the study closed before {command}: {error}");
+                }
+            });
+            match is_on {
+                Some(is_on) => choice.on(is_on),
+                None => choice,
+            }
+        });
+        Tool::Menu {
+            id,
+            label: label.into(),
+            choices: choices.collect(),
         }
     }
 
@@ -127,18 +236,20 @@ impl<S: Study> StudyCanvas<S> {
         let border = cx.theme().colors().border;
         let charts = self.charts.1.iter().enumerate().map(|(index, chart)| {
             let this = cx.weak_entity();
-            let on_point = move |cursor: Option<ChartCursor>, cx: &mut App| {
-                let pointed = this.update(cx, |this, cx| {
-                    if this.cursor != cursor {
-                        this.cursor = cursor;
-                        cx.notify();
-                    }
-                });
-                if let Err(error) = pointed {
+            let on_event = move |event: ChartEvent, cx: &mut App| {
+                let told = this.update(cx, |this, cx| this.handle_chart_event(event, cx));
+                if let Err(error) = told {
                     log::debug!("the study closed under the mouse: {error}");
                 }
             };
-            let chart = render_chart(index, chart.clone(), self.cursor, on_point, cx);
+            let chart = render_chart(
+                index,
+                chart.clone(),
+                self.cursor,
+                self.hold.as_ref(),
+                on_event,
+                cx,
+            );
             div()
                 .flex_1()
                 .min_w_0()
@@ -151,6 +262,10 @@ impl<S: Study> StudyCanvas<S> {
         });
         let mut charts = charts.collect::<Vec<_>>().into_iter();
         let mut rows = v_flex().w_full().flex_1();
+        if charts.len() == 0 && self.live.frame.is_some() {
+            let hint = "Choose what to see under Layout or Plots in the toolbar.";
+            rows = rows.p_4().child(Label::new(hint).color(Color::Muted));
+        }
         while let Some(first) = charts.next() {
             rows = rows.child(
                 h_flex()
@@ -182,6 +297,11 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
             cursor: None,
             flow: None,
             preview: None,
+            search: None,
+            hold: None,
+            next_drag: None,
+            is_dragging: false,
+            is_drag_known: false,
             _design_events: design_events,
             study: PhantomData,
         }
@@ -198,12 +318,14 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
     fn show_scene(&mut self, _: Arc<()>, cx: &mut Context<Self>) {
         self.refresh_frame(cx);
         self.refresh_export(cx);
+        self.refresh_search(cx);
         cx.notify();
     }
 
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
         view.on_action(window.listener_for(canvas, Self::toggle_running))
             .on_action(window.listener_for(canvas, Self::toggle_export))
+            .on_action(window.listener_for(canvas, Self::toggle_search))
             .on_action(window.listener_for(canvas, Self::cancel))
     }
 
@@ -225,24 +347,42 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
         }
         if !S::TUNINGS.is_empty() {
             let choices = S::TUNINGS.iter().map(|(label, style)| {
-                let this = cx.weak_entity();
-                MenuChoice {
-                    label: (*label).into(),
-                    choose: Rc::new(move |_, cx| {
-                        let tuned = this.update(cx, |this, cx| {
-                            this.change("tune", json!({ "style": style }), cx)
-                        });
-                        if let Err(error) = tuned {
-                            log::debug!("the controller closed before it was tuned: {error}");
-                        }
-                    }),
-                }
+                let arguments = json!({ "style": style });
+                (SharedString::from(*label), None, "tune", arguments)
             });
-            tools.push(Tool::Menu {
-                id: "tune",
-                label: "Tune".into(),
-                choices: choices.collect(),
+            tools.push(self.menu("tune", "Tune", choices, cx));
+        }
+        if let Some(frame) = &self.live.frame {
+            if !frame.blocks().is_empty() {
+                let choices = frame.blocks().iter().map(|(id, name)| {
+                    let arguments = json!({ "id": id });
+                    (name.clone(), None, "add_block", arguments)
+                });
+                tools.push(self.menu("add-block", "Add Block", choices, cx));
+            }
+            if S::CAN_OPTIMISE {
+                tools.push(Tool::Button(
+                    ToolButton::new(
+                        "optimise",
+                        IconName::Sparkle,
+                        "Optimise Controller…",
+                        OptimiseController,
+                    )
+                    .active(self.search.is_some()),
+                ));
+                tools.push(Tool::Separator);
+            }
+            let layouts = frame.layouts.iter().enumerate().map(|(index, name)| {
+                let arguments = json!({ "index": index });
+                (name.clone(), None, "show_layout", arguments)
             });
+            tools.push(self.menu("layout", "Layout", layouts, cx));
+            let plots = frame.plots.iter().map(|plot| {
+                let arguments = json!({ "id": plot.id, "is_on": !plot.is_shown });
+                let name = plot.name.clone();
+                (name, Some(plot.is_shown), "show_plot", arguments)
+            });
+            tools.push(self.menu("plots", "Plots", plots, cx));
             tools.push(Tool::Separator);
         }
         let label = format!("{}…", S::EXPORT_LABEL);
@@ -299,9 +439,9 @@ impl<S: Study> Render for StudyCanvas<S> {
             |_, _, _| {},
             move |bounds, _, _, cx| this.update(cx, |this, cx| this.prepare_paint(bounds, cx)),
         );
-        let export = self.render_export(cx).map(|export| {
-            deferred(div().absolute().top_2().right_2().child(export)).with_priority(1)
-        });
+        let card = self.render_export(cx).or_else(|| self.render_search(cx));
+        let card = card
+            .map(|card| deferred(div().absolute().top_2().right_2().child(card)).with_priority(1));
         div()
             .relative()
             .size_full()
@@ -319,7 +459,7 @@ impl<S: Study> Render for StudyCanvas<S> {
                     .children(self.render_flow(cx))
                     .child(self.render_charts(cx)),
             )
-            .children(export)
+            .children(card)
     }
 }
 
@@ -613,6 +753,117 @@ mod tests {
             opens(&MECHANISMS, "ZEE_MECHANISM", &files[0], &app).await;
         }
         study.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_designs_a_controller_from_poles_and_zeros(cx: &mut TestAppContext) {
+        let Some(mut study) = open_study::<Control>(&CONTROLLERS, "arm.control", cx).await else {
+            return;
+        };
+        let shown = |frame: &StudyFrame| {
+            let ids = frame.charts.iter().map(|chart| chart.id.to_string());
+            ids.collect::<Vec<_>>()
+        };
+        study.set(0, "Plant", "5");
+        study.wait_until("the plant is a formula", |frame| {
+            has_text(frame, 0, "Formula", "10/(s*(s+2))")
+        });
+        study.set(0, "Formula", "8/(s*(s+3))");
+        study.wait_until("the formula is typed", |frame| {
+            has_text(frame, 0, "Formula", "8/(s*(s+3))")
+        });
+        study.change("show_layout", json!({ "index": 2 }));
+        study.wait_until("the root locus is shown", |frame| {
+            shown(frame).contains(&"locus".to_owned())
+        });
+        study.change("show_plot", json!({ "id": "nyquist", "is_on": true }));
+        study.wait_until("the Nyquist plot is shown", |frame| {
+            let plots = &mut frame.plots.iter();
+            plots.any(|plot| plot.id == "nyquist" && plot.is_shown)
+                && shown(frame).contains(&"nyquist".to_owned())
+        });
+
+        study.set(1, "Controller", "2");
+        study.wait_until("it is made of poles and zeros", |frame| {
+            !frame.blocks().is_empty()
+        });
+        study.change("add_block", json!({ "id": "lead" }));
+        let handles = |frame: &StudyFrame| {
+            let mut charts = frame.charts.iter();
+            let locus = charts.find(|chart| chart.id == "locus");
+            locus.map_or(Vec::new(), |chart| chart.handles.clone())
+        };
+        study.wait_until("the lead is there", |frame| {
+            let handles = handles(frame);
+            handles
+                .iter()
+                .filter(|it| it.id.starts_with("pole"))
+                .count()
+                > 1
+        });
+
+        // A drag with the mouse is one step to undo.
+        study.cx.run_until_parked();
+        let before = study.canvas.read_with(study.cx, |canvas, _| {
+            handles(canvas.live.frame.as_ref().unwrap())
+        });
+        let held = before.iter().find(|it| it.id.starts_with("zero")).unwrap();
+        let bounds = study.cx.debug_bounds("chart-locus").unwrap();
+        let start = study.canvas.read_with(study.cx, |canvas, _| {
+            let mut charts = canvas.charts.1.iter();
+            let chart = charts.find(|chart| chart.id == "locus").unwrap();
+            chart.place(bounds, held.at)
+        });
+        study
+            .cx
+            .simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        for step in 1..=4 {
+            let to = start + gpui::point(px(-8. * step as f32), px(0.));
+            study
+                .cx
+                .simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        }
+        let end = start + gpui::point(px(-32.), px(0.));
+        study
+            .cx
+            .simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        study.wait_for("the zero moved to the left", |canvas| {
+            let frame = canvas.live.frame.as_ref().unwrap();
+            let after = handles(frame);
+            let after = after.iter().find(|it| it.id == held.id);
+            let is_sent = !canvas.is_dragging && canvas.next_drag.is_none();
+            canvas.hold.is_none() && is_sent && after.is_some_and(|it| it.at[0] < held.at[0] - 0.01)
+        });
+        study.cx.run_until_parked();
+        study.act(Undo);
+        study.wait_until("the zero is back", |frame| {
+            let after = handles(frame);
+            let after = after.iter().find(|it| it.id == held.id);
+            after.is_some_and(|it| it.at == held.at)
+        });
+
+        study.act(OptimiseController);
+        study.wait_for("a better controller is found", |canvas| {
+            let search = canvas.search.as_ref();
+            search.is_some_and(|search| matches!(search.found, Some(Ok(_))))
+        });
+        study.cx.run_until_parked();
+        assert!(study.cx.debug_bounds("optimise-card").is_some());
+        let zeros = |frame: &StudyFrame| {
+            let handles = handles(frame).into_iter();
+            handles.map(|handle| handle.at).collect::<Vec<_>>()
+        };
+        study
+            .canvas
+            .update(study.cx, |canvas, cx| canvas.use_found(cx));
+        let last: Vec<_> = before.iter().map(|handle| handle.at).collect();
+        study.wait_until("it is used", |frame| zeros(frame) != last);
+        study.save().await;
+        let text = std::fs::read_to_string(&study.file).unwrap();
+        assert!(
+            text.contains("nyquist") && text.contains("8/(s*(s+3))"),
+            "{text}"
+        );
     }
 
     async fn is_one_solid(file: &Path, cx: &TestAppContext) {

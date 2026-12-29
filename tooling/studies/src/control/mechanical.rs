@@ -12,7 +12,9 @@ pub fn problem(design: &Design) -> Option<String> {
     let controller = &design.controller;
     let reason = if controller.kind == Kind::Mpc {
         "Prediction needs a computer. Springs and dampers only act on what is there now."
-    } else if controller.is_discrete {
+    } else if controller.kind == Kind::Compensator {
+        "Free poles and zeros have no simple match in springs and dampers. Choose a PID without an integral."
+    } else if design.is_discrete() {
         "Springs and dampers act all the time, not in steps. Choose continuous time."
     } else if design.plant.kind != PlantKind::Mass {
         "Springs and dampers push with a force, so the plant has to be a mass with a spring and a damper."

@@ -15,6 +15,8 @@ pub struct Field<'a> {
 
 type Choose<'a> = Box<dyn FnOnce(usize) + 'a>;
 
+type Setter<'a> = Box<dyn FnOnce(&str) -> Result<()> + 'a>;
+
 pub enum Kind<'a> {
     Number {
         value: &'a mut f64,
@@ -39,6 +41,11 @@ pub enum Kind<'a> {
         choose: Choose<'a>,
     },
     Numbers(&'a mut Vec<f64>),
+    /// Something with a notation of its own.
+    Typed {
+        text: String,
+        set: Setter<'a>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -158,6 +165,7 @@ impl Field<'_> {
                 let numbers: Vec<_> = values.iter().map(|value| rounded(*value)).collect();
                 text(numbers.join("  "))
             }
+            Kind::Typed { text: typed, .. } => text(typed),
         };
         ShownField {
             row: self.row,
@@ -225,6 +233,7 @@ impl Field<'_> {
                     words.filter(|word| !word.is_empty()).map(parse).collect();
                 *values = read?;
             }
+            Kind::Typed { set, .. } => set(text)?,
         }
         Ok(())
     }

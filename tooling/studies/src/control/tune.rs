@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use super::{
     Design, Kind, Limits,
+    plant::Transfer,
     response::{Pace, is_stable, runner, simulate, unwrapped, waves},
 };
 use crate::Result;
@@ -44,6 +45,12 @@ pub fn tune(design: &mut Design, style: Style) -> Result<()> {
     let found = match design.controller.kind {
         Kind::Pid => pid(design, style)?,
         Kind::Mpc => mpc(design, style)?,
+        Kind::Compensator => {
+            return Err(
+                "Tune finds the values of a PID or of a prediction. For poles and zeros, use Optimise Controller."
+                    .into(),
+            );
+        }
     };
     design.controller = found.controller;
     // A time that was typed for the old values rarely fits the new ones.
@@ -54,7 +61,7 @@ pub fn tune(design: &mut Design, style: Style) -> Result<()> {
 /// The error over time. Errors that last count more, and so does overshoot.
 fn error_of(design: &Design, duration: f64) -> Option<f64> {
     let pace = Pace::of(design, duration);
-    let sampled = design.plant.transfer().sampled(pace.step);
+    let sampled = design.transfer().sampled(pace.step);
     let sample = pace.step * pace.steps_per_sample as f64;
     let mut runner = runner(design, design.limits, sample).ok()?;
     let mut tested = design.clone();
@@ -82,15 +89,20 @@ fn error_of(design: &Design, duration: f64) -> Option<f64> {
     weighted.is_finite().then_some(weighted)
 }
 
+/// The time in which candidates are compared.
+pub fn compared(plant: &Transfer) -> f64 {
+    COMPARED / plant.slowest()
+}
+
 fn pid(design: &Design, style: Style) -> Result<Design> {
-    let plant = design.plant.transfer();
+    let plant = design.transfer();
     let slowest = plant.slowest();
     let (most_sensitive, mut most_speed) = style.allowed();
     if plant.falls_over() {
         // The loop has to be faster than the fall.
         most_speed *= 3.;
     }
-    let duration = COMPARED / slowest;
+    let duration = compared(&plant);
     let speeds: Vec<_> = (0..CANDIDATES)
         .map(|index| {
             let share = index as f64 / (CANDIDATES - 1) as f64;
@@ -152,13 +164,15 @@ fn pid(design: &Design, style: Style) -> Result<Design> {
 }
 
 fn mpc(design: &Design, style: Style) -> Result<Design> {
-    let plant = design.plant.transfer();
+    let plant = design.transfer();
     let slowest = plant.slowest();
     let (_, most_speed) = style.allowed();
     let mut start = design.clone();
     let controller = &mut start.controller;
-    let duration = COMPARED / slowest;
-    controller.sample_time = crate::fields::parse(&crate::fields::rounded(0.15 / slowest))?;
+    let duration = compared(&plant);
+    if !design.plant.is_sampled() {
+        controller.sample_time = crate::fields::parse(&crate::fields::rounded(0.15 / slowest))?;
+    }
     let delay = (plant.delay / controller.sample_time).round() as usize;
     controller.moves = 5;
     controller.horizon = (delay + 25).min(120);
@@ -187,12 +201,12 @@ impl Design {
         if let Some(duration) = self.test.duration {
             return duration;
         }
-        let plant = self.plant.transfer();
+        let plant = self.transfer();
         let slowest = plant.slowest();
         let of_plant = 16. / slowest;
         let delay = plant.delay * 12.;
         match self.controller.kind {
-            Kind::Pid => {
+            Kind::Pid | Kind::Compensator => {
                 let crossover = waves(self, &plant).crossover;
                 let shown = crossover.map_or(of_plant, |crossover| 40. / crossover);
                 shown.min(of_plant * 4.) + delay

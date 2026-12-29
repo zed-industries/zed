@@ -1,5 +1,3 @@
-use std::rc::Rc;
-
 use super::*;
 
 /// The grid of symbols and wires, in millimetres: 50 mils.
@@ -245,18 +243,15 @@ impl DesignCanvas {
             let this = cx.weak_entity();
             let choices = BOARD_GRIDS.into_iter().map(|grid| {
                 let this = this.clone();
-                MenuChoice {
-                    label: format!("{grid} mm").into(),
-                    choose: Rc::new(move |_, cx| {
-                        let set = this.update(cx, |this, cx| {
-                            this.board_grid = grid;
-                            cx.notify();
-                        });
-                        if let Err(error) = set {
-                            log::debug!("the design closed: {error}");
-                        }
-                    }),
-                }
+                MenuChoice::new(format!("{grid} mm"), move |_, cx| {
+                    let set = this.update(cx, |this, cx| {
+                        this.board_grid = grid;
+                        cx.notify();
+                    });
+                    if let Err(error) = set {
+                        log::debug!("the design closed: {error}");
+                    }
+                })
             });
             tools.extend([
                 Tool::Separator,

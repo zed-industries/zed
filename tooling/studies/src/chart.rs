@@ -16,6 +16,8 @@ pub struct Axis {
 pub enum Tone {
     Main,
     Second,
+    Third,
+    Fourth,
     /// Something to compare with, such as the wanted value.
     Muted,
     Limit,
@@ -32,21 +34,66 @@ pub struct Line {
 pub struct Mark {
     pub name: String,
     pub at: [f64; 2],
+    pub shape: Shape,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    #[default]
+    Dot,
+    Cross,
+    Circle,
+    Square,
+}
+
+/// Something in a chart that a person can drag.
+#[derive(Clone, Debug, Serialize)]
+pub struct Handle {
+    pub id: String,
+    pub shape: Shape,
+    pub at: [f64; 2],
+}
+
+impl Handle {
+    pub fn new(id: impl Into<String>, shape: Shape, at: [f64; 2]) -> Self {
+        Self {
+            id: id.into(),
+            shape,
+            at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Chart {
+    pub id: &'static str,
     pub title: String,
     pub across: Axis,
     pub up: Axis,
     pub lines: Vec<Line>,
     pub marks: Vec<Mark>,
+    pub handles: Vec<Handle>,
+    /// Whether both axes are places, so that a point has no single value.
+    pub is_map: bool,
+    /// Whether both axes have the same scale, so that circles are round.
+    pub is_even: bool,
 }
 
 /// More points than this cannot be told apart on a screen.
 const MOST_POINTS: usize = 400;
 
 impl Line {
+    /// A line that can turn back, whose points keep their order.
+    pub fn curve(name: &str, tone: Tone, mut points: Vec<[f64; 2]>) -> Self {
+        points.retain(|point| point.iter().all(|value| value.is_finite()));
+        Self {
+            name: name.into(),
+            tone,
+            points,
+        }
+    }
+
     /// Keeps the extremes, so that a short peak is not lost.
     pub fn new(name: &str, tone: Tone, points: Vec<[f64; 2]>) -> Self {
         let share = points.len().div_ceil(MOST_POINTS / 2).max(1);
@@ -78,7 +125,13 @@ impl Line {
 }
 
 impl Chart {
-    pub fn new(title: &str, across: (&str, &str), up: (&str, &str), lines: Vec<Line>) -> Self {
+    pub fn new(
+        id: &'static str,
+        title: &str,
+        across: (&str, &str),
+        up: (&str, &str),
+        lines: Vec<Line>,
+    ) -> Self {
         let axis = |(name, unit): (&str, &str), place: usize| {
             let values = lines.iter().flat_map(|line| line.points.iter());
             let values = values
@@ -109,11 +162,15 @@ impl Chart {
         };
         let (across, up) = (axis(across, 0), axis(up, 1));
         Self {
+            id,
             title: title.into(),
             across,
             up,
             lines,
             marks: Vec::new(),
+            handles: Vec::new(),
+            is_map: false,
+            is_even: false,
         }
     }
 
@@ -137,11 +194,21 @@ impl Chart {
         self
     }
 
-    pub fn mark(mut self, name: impl Into<String>, at: [f64; 2]) -> Self {
+    pub fn mark(self, name: impl Into<String>, at: [f64; 2]) -> Self {
+        self.shape(name, Shape::Dot, at)
+    }
+
+    pub fn shape(mut self, name: impl Into<String>, shape: Shape, at: [f64; 2]) -> Self {
         self.marks.push(Mark {
             name: name.into(),
             at,
+            shape,
         });
+        self
+    }
+
+    pub fn handle(mut self, handle: Handle) -> Self {
+        self.handles.push(handle);
         self
     }
 }

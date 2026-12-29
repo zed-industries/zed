@@ -32,7 +32,10 @@ use workspace::{
 };
 
 pub use apply::{Applied, applied_line};
-pub use chart::{Axis, Chart, ChartCursor, ChartLine, ChartMark, Tone, render_chart};
+pub use chart::{
+    Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,
+    Tone, render_chart,
+};
 pub use design::{Design, DesignEvent, Discipline};
 pub use field_editor::{FieldEditor, editable_value};
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};

@@ -28,8 +28,29 @@ pub struct ToolButton {
 
 #[derive(Clone)]
 pub struct MenuChoice {
-    pub label: SharedString,
-    pub choose: Rc<dyn Fn(&mut Window, &mut App)>,
+    label: SharedString,
+    choose: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Shows a check mark if this is on, for choices that do not exclude each
+    /// other.
+    is_on: Option<bool>,
+}
+
+impl MenuChoice {
+    pub fn new(
+        label: impl Into<SharedString>,
+        choose: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            choose: Rc::new(choose),
+            is_on: None,
+        }
+    }
+
+    pub fn on(mut self, is_on: bool) -> Self {
+        self.is_on = Some(is_on);
+        self
+    }
 }
 
 impl ToolButton {
@@ -102,9 +123,21 @@ impl Tool {
                     let choices = choices.clone();
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
                         choices.into_iter().fold(menu, |menu, choice| {
-                            menu.entry(choice.label, None, move |window, cx| {
-                                (choice.choose)(window, cx)
-                            })
+                            let MenuChoice {
+                                label,
+                                choose,
+                                is_on,
+                            } = choice;
+                            let choose = move |window: &mut Window, cx: &mut App| {
+                                choose(window, cx);
+                            };
+                            match is_on {
+                                Some(is_on) => {
+                                    let place = IconPosition::Start;
+                                    menu.toggleable_entry(label, is_on, place, None, choose)
+                                }
+                                None => menu.entry(label, None, choose),
+                            }
                         })
                     }))
                 })

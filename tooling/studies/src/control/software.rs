@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use super::{
     Design, ExportOption, ExportRequest, Exported, ExportedFile, Kind,
+    linear::{Section, roots_text},
     mpc::{Model, ROUNDS},
     pid::Steps,
     response::waves,
@@ -60,7 +61,7 @@ fn prepare(design: &Design, request: &ExportRequest) -> Result<Prepared> {
     let mut notes = Vec::new();
     let mut options = Vec::new();
     if !design.is_discrete() {
-        let plant = design.plant.transfer();
+        let plant = design.transfer();
         let speed = waves(&design, &plant)
             .crossover
             .unwrap_or(plant.slowest() * 2.);
@@ -113,6 +114,7 @@ pub fn c(design: &Design, request: &ExportRequest) -> Result<Exported> {
     let (fields, start, body) = match design.controller.kind {
         Kind::Pid => c_pid(&design),
         Kind::Mpc => c_mpc(&design)?,
+        Kind::Compensator => c_sections(&design)?,
     };
     let header = format!(
         "/* {about}\n * Made by Zee. */\n\n#ifndef {guard}_H\n#define {guard}_H\n\n\
@@ -151,7 +153,7 @@ pub fn c(design: &Design, request: &ExportRequest) -> Result<Exported> {
 
 fn about(design: &Design) -> String {
     let sample = rounded(design.controller.sample_time);
-    let plant = design.plant.transfer().text();
+    let plant = design.transfer().text();
     let kind = match design.controller.kind {
         Kind::Pid => format!(
             "A PID controller with Kp = {}, Ki = {}, Kd = {}",
@@ -160,6 +162,16 @@ fn about(design: &Design) -> String {
             rounded(design.controller.derivative)
         ),
         Kind::Mpc => "A predictive controller (MPC)".into(),
+        Kind::Compensator => match design.compensator() {
+            Ok(compensator) => format!(
+                "A controller with a gain of {}, zeros at {}, and poles at {} in {}",
+                compensator.gain,
+                roots_text(&compensator.zeros).replace('±', "+-"),
+                roots_text(&compensator.poles).replace('±', "+-"),
+                if compensator.is_sampled { "z" } else { "s" }
+            ),
+            Err(_) => "A controller".into(),
+        },
     };
     format!("{kind}, for a step every {sample} s.\n * Plant: {plant}")
 }
@@ -207,7 +219,7 @@ fn c_pid(design: &Design) -> (String, String, String) {
 
 fn model(design: &Design) -> Result<Model> {
     Model::new(
-        &design.plant.transfer(),
+        &design.transfer(),
         &design.controller,
         design.limits,
         design.assumed_noise(),
@@ -314,6 +326,7 @@ pub fn python(design: &Design, request: &ExportRequest) -> Result<Exported> {
     let class = match design.controller.kind {
         Kind::Pid => python_pid(&design),
         Kind::Mpc => python_mpc(&design)?,
+        Kind::Compensator => python_sections(&design)?,
     };
     let text = format!(
         "\"\"\"{about}\nMade by Zee.\n\"\"\"\n\nimport math\n\n# The time between two steps, in seconds.\n\
@@ -328,6 +341,80 @@ pub fn python(design: &Design, request: &ExportRequest) -> Result<Exported> {
         notes,
         options,
     })
+}
+
+/// Each part as b0, b1, b2, a1, a2.
+fn section_rows(design: &Design) -> Result<(Vec<Vec<f64>>, f64)> {
+    let compensator = design.compensator()?;
+    let sections = compensator.sections(design.controller.sample_time);
+    let rows = sections.iter().map(|Section { b, a }| [&b[..], a].concat());
+    Ok((rows.collect(), compensator.gain.signum()))
+}
+
+fn c_sections(design: &Design) -> Result<(String, String, String)> {
+    let (rows, sign) = section_rows(design)?;
+    let count = rows.len();
+    let table: Vec<_> = rows
+        .iter()
+        .map(|row| format!("    {}", list(row, ['{', '}'])))
+        .collect();
+    let fields = format!("    double memory[{count}][2];\n");
+    let start = format!(
+        "    for (int i = 0; i < {count}; i++) state->memory[i][0] = state->memory[i][1] = 0.0;\n"
+    );
+    let body = format!(
+        "enum {{ PARTS = {count} }};\n\n\
+         /* Each part has at most two poles: b0, b1, b2, a1, a2. */\n\
+         static const double PART[PARTS][5] = {{\n{},\n}};\n\n\
+         void NAME_start(NAME_state *state) {{\nSTART}}\n\n\
+         double NAME_step(NAME_state *state, double wanted, double measured) {{\n    \
+         const double error = wanted - measured;\n    \
+         double next[PARTS][2];\n    double value = error;\n    \
+         for (int i = 0; i < PARTS; i++) {{\n        \
+         const double *part = PART[i];\n        \
+         const double result = part[0] * value + state->memory[i][0];\n        \
+         next[i][0] = part[1] * value - part[3] * result + state->memory[i][1];\n        \
+         next[i][1] = part[2] * value - part[4] * result;\n        \
+         value = result;\n    }}\n    \
+         const double output = limited(value);\n    \
+         const double push = {} * error;\n    \
+         /* The memory waits while the output is at a limit. */\n    \
+         if (!((value > output && push > 0.0) || (value < output && push < 0.0))) {{\n        \
+         for (int i = 0; i < PARTS; i++) {{\n            \
+         state->memory[i][0] = next[i][0];\n            \
+         state->memory[i][1] = next[i][1];\n        }}\n    }}\n    \
+         return output;\n}}\n",
+        table.join(",\n"),
+        exact(sign),
+    );
+    Ok((fields, start, body))
+}
+
+fn python_sections(design: &Design) -> Result<String> {
+    let (rows, sign) = section_rows(design)?;
+    let table: Vec<_> = rows
+        .iter()
+        .map(|row| format!("    {}", list(row, ['[', ']'])))
+        .collect();
+    Ok(format!(
+        "# Each part has at most two poles: b0, b1, b2, a1, a2.\nPARTS = [\n{},\n]\n\n\n\
+         class Controller:\n    def __init__(self):\n        \
+         self.memory = [(0.0, 0.0)] * len(PARTS)\n\n    \
+         def step(self, wanted, measured):\n        \
+         \"\"\"Call this once in each sample time. Returns the output for the plant.\"\"\"\n        \
+         error = wanted - measured\n        value = error\n        following = []\n        \
+         for (b0, b1, b2, a1, a2), (first, second) in zip(PARTS, self.memory):\n            \
+         result = b0 * value + first\n            \
+         following.append((b1 * value - a1 * result + second, b2 * value - a2 * result))\n            \
+         value = result\n        \
+         output = limited(value)\n        push = {} * error\n        \
+         # The memory waits while the output is at a limit.\n        \
+         if not ((value > output and push > 0) or (value < output and push < 0)):\n            \
+         self.memory = following\n        \
+         return output\n",
+        table.join(",\n"),
+        exact(sign),
+    ))
 }
 
 fn python_pid(design: &Design) -> String {

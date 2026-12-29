@@ -3,6 +3,7 @@
 
 mod export;
 mod frame;
+mod optimise;
 mod study_canvas;
 mod tunnel;
 
@@ -32,6 +33,8 @@ actions!(
         ToggleRunning,
         /// Shows what the study can become.
         Export,
+        /// Looks for the controller that reaches the goals best.
+        OptimiseController,
     ]
 );
 
@@ -48,6 +51,8 @@ pub trait Study: 'static {
     /// Ways to find values without trying: the names that a person and the
     /// engine use.
     const TUNINGS: &'static [(&'static str, &'static str)];
+    /// Whether the engine can look for the best values itself.
+    const CAN_OPTIMISE: bool = false;
 }
 
 pub struct Control;
@@ -79,6 +84,7 @@ impl Study for Control {
         ("Balanced", "balanced"),
         ("Fast", "fast"),
     ];
+    const CAN_OPTIMISE: bool = true;
 }
 
 const PART_NOTE: &str = "This creates a new part file. The design stays as it is.";

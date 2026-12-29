@@ -24,7 +24,9 @@ pub fn problem(design: &Design) -> Option<String> {
     ];
     let reason = if controller.kind == Kind::Mpc {
         "Prediction solves equations in each step, which needs software."
-    } else if controller.is_discrete {
+    } else if controller.kind == Kind::Compensator {
+        "Zee can only build a PID as a circuit so far, not free poles and zeros."
+    } else if design.is_discrete() {
         "A discrete controller calculates in steps, which needs software. Choose continuous time for a circuit."
     } else if gains.iter().all(|gain| *gain == 0.) {
         "All three gains are zero, so there is nothing to build."

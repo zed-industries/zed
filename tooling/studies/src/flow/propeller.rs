@@ -22,7 +22,7 @@ use super::{
 use crate::{
     Result,
     chart::{Chart, Line, Tone},
-    document::Subject,
+    document::{Plots, Subject},
     fields::{Field, Kind, Slider, with_unit},
 };
 
@@ -43,6 +43,8 @@ pub struct Propeller {
     pub aerofoil: Aerofoil,
     pub shape: Shape,
     pub test: Test,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plots: Option<Vec<String>>,
     sliders: Vec<Slider>,
 }
 
@@ -84,6 +86,7 @@ impl Default for Propeller {
             },
             shape: Shape::default(),
             test: Test::default(),
+            plots: None,
             sliders: Vec::new(),
         }
     }
@@ -390,6 +393,15 @@ impl Propeller {
     }
 }
 
+const PLOTS: &[(&str, &str)] = &[
+    ("efficiency", "Efficiency"),
+    ("thrust", "Thrust and Power"),
+    ("blades", "Thrust Along the Blades"),
+    ("pressure", "Pressure at 75% of the Radius"),
+];
+const LAYOUTS: &[(&str, &[&str])] =
+    &[("Everyday", &["efficiency", "thrust", "blades", "pressure"])];
+
 impl Subject for Propeller {
     const EXTENSION: &'static str = "propeller";
 
@@ -466,6 +478,17 @@ impl Subject for Propeller {
         };
         add(TEST, 2, "Show", view);
         fields
+    }
+
+    fn plots() -> Plots {
+        Plots {
+            all: PLOTS,
+            layouts: LAYOUTS,
+        }
+    }
+
+    fn shown_plots(&mut self) -> &mut Option<Vec<String>> {
+        &mut self.plots
     }
 
     fn sliders(&mut self) -> &mut Vec<Slider> {
@@ -548,6 +571,7 @@ impl Subject for Propeller {
         };
         let across = ("Advance Ratio", "");
         let efficiency = Chart::new(
+            "efficiency",
             "Efficiency",
             across,
             ("Efficiency", "%"),
@@ -555,6 +579,7 @@ impl Subject for Propeller {
         );
         vec![
             Chart::new(
+                "thrust",
                 "Thrust and Power",
                 across,
                 ("Coefficient", ""),
@@ -570,12 +595,14 @@ impl Subject for Propeller {
                 efficiency
             },
             Chart::new(
+                "blades",
                 "Thrust Along the Blades",
                 ("Radius", "mm"),
                 ("Thrust", "N/m"),
                 vec![Line::new("All Blades", Tone::Main, along.collect())],
             ),
             Chart::new(
+                "pressure",
                 "Pressure at 75% of the Radius",
                 ("Chord", "%"),
                 ("Pressure Coefficient", ""),

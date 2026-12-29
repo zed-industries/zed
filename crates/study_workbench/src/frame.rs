@@ -15,6 +15,10 @@ pub struct StudyFrame {
     pub can_run: bool,
     pub sections: Vec<Part>,
     pub charts: Vec<Chart>,
+    /// All charts that the study has, whether they are shown or not.
+    pub plots: Vec<Plot>,
+    /// Names of sets of charts that belong together.
+    pub layouts: Vec<SharedString>,
     pub warnings: Vec<SharedString>,
     sliders: Vec<ValueSlider>,
     pub picture: Picture,
@@ -24,8 +28,20 @@ pub struct StudyFrame {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum Picture {
-    Exports { exports: Vec<Format> },
+    Exports {
+        exports: Vec<Format>,
+        /// What a controller can be extended with: the names that the engine
+        /// and a person use.
+        blocks: Vec<(SharedString, SharedString)>,
+    },
     Flow(Flow),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Plot {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub is_shown: bool,
 }
 
 /// Something that a controller can be built from.
@@ -40,7 +56,14 @@ pub struct Format {
 impl StudyFrame {
     pub fn formats(&self) -> &[Format] {
         match &self.picture {
-            Picture::Exports { exports } => exports,
+            Picture::Exports { exports, .. } => exports,
+            Picture::Flow(_) => &[],
+        }
+    }
+
+    pub fn blocks(&self) -> &[(SharedString, SharedString)] {
+        match &self.picture {
+            Picture::Exports { blocks, .. } => blocks,
             Picture::Flow(_) => &[],
         }
     }

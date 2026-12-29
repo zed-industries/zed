@@ -22,7 +22,7 @@ use super::{
 use crate::{
     Result,
     chart::{Chart, Line, Tone},
-    document::Subject,
+    document::{Plots, Subject},
     fields::{Field, Kind, Slider, rounded, with_unit},
 };
 
@@ -44,6 +44,8 @@ pub struct Wing {
     pub aerofoil: Aerofoil,
     pub shape: Shape,
     pub test: Test,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plots: Option<Vec<String>>,
     sliders: Vec<Slider>,
 }
 
@@ -80,6 +82,7 @@ impl Default for Wing {
             aerofoil: Aerofoil::default(),
             shape: Shape::default(),
             test: Test::default(),
+            plots: None,
             sliders: Vec::new(),
         }
     }
@@ -289,6 +292,14 @@ impl Wing {
     }
 }
 
+const PLOTS: &[(&str, &str)] = &[
+    ("lift", "Lift"),
+    ("polar", "Lift and Drag"),
+    ("pressure", "Pressure at the Root"),
+    ("span", "Lift Along the Span"),
+];
+const LAYOUTS: &[(&str, &[&str])] = &[("Everyday", &["lift", "polar", "pressure", "span"])];
+
 impl Subject for Wing {
     const EXTENSION: &'static str = "wing";
 
@@ -358,6 +369,17 @@ impl Subject for Wing {
         fields
     }
 
+    fn plots() -> Plots {
+        Plots {
+            all: PLOTS,
+            layouts: LAYOUTS,
+        }
+    }
+
+    fn shown_plots(&mut self) -> &mut Option<Vec<String>> {
+        &mut self.plots
+    }
+
     fn sliders(&mut self) -> &mut Vec<Slider> {
         &mut self.sliders
     }
@@ -408,6 +430,7 @@ impl Subject for Wing {
         let coefficient = ("Lift Coefficient", "");
         vec![
             Chart::new(
+                "lift",
                 "Lift",
                 ("Angle", "°"),
                 coefficient,
@@ -418,6 +441,7 @@ impl Subject for Wing {
             )
             .mark("Now", [angle, now.lift]),
             Chart::new(
+                "polar",
                 "Lift and Drag",
                 ("Drag Coefficient", ""),
                 coefficient,
@@ -425,6 +449,7 @@ impl Subject for Wing {
             )
             .mark("Now", [now.drag, now.lift]),
             Chart::new(
+                "pressure",
                 "Pressure at the Root",
                 ("Chord", "%"),
                 ("Pressure Coefficient", ""),
@@ -435,6 +460,7 @@ impl Subject for Wing {
             )
             .upside_down(),
             Chart::new(
+                "span",
                 "Lift Along the Span",
                 ("Place", "m"),
                 coefficient,
