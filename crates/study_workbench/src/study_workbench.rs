@@ -38,10 +38,19 @@ actions!(
         ToggleRunning,
         /// Shows what the study can become.
         Export,
+        /// Starts a propeller from this wing, or a wing from this propeller.
+        TransferDesign,
         /// Looks for the controller that reaches the goals best.
         OptimiseController,
     ]
 );
+
+/// Another kind of study that can begin with what this one has.
+pub struct Transfer {
+    pub label: &'static str,
+    pub note: &'static str,
+    pub kind: WorkbenchKind,
+}
 
 /// One kind of study.
 pub trait Study: 'static {
@@ -60,6 +69,7 @@ pub trait Study: 'static {
     const CAN_OPTIMISE: bool = false;
     /// Whether it has an aerofoil, and can be compared with other designs.
     const HAS_AEROFOIL: bool = false;
+    const TRANSFER: Option<Transfer> = None;
 }
 
 pub struct Control;
@@ -94,6 +104,7 @@ impl Study for Control {
     const CAN_OPTIMISE: bool = true;
 }
 
+const TRANSFER_NOTE: &str = "This creates a new file. The design stays as it is, and later changes do not reach the other one.";
 const PART_NOTE: &str = "This creates a new part file. The design stays as it is.";
 
 impl Study for Wing {
@@ -103,6 +114,11 @@ impl Study for Wing {
         reads_extension: |extension| extension == "wing",
     };
     const NAME: &'static str = "WingView";
+    const TRANSFER: Option<Transfer> = Some(Transfer {
+        label: "Make a Propeller",
+        note: TRANSFER_NOTE,
+        kind: WorkbenchKind::PropellerDesign,
+    });
     const PANEL_TITLE: &'static str = "Wing";
     const HAS_AEROFOIL: bool = true;
     const EXPORT_LABEL: &'static str = "Apply to 3D";
@@ -119,6 +135,11 @@ impl Study for Propeller {
         reads_extension: |extension| extension == "propeller",
     };
     const NAME: &'static str = "PropellerView";
+    const TRANSFER: Option<Transfer> = Some(Transfer {
+        label: "Make a Wing",
+        note: TRANSFER_NOTE,
+        kind: WorkbenchKind::WingDesign,
+    });
     const PANEL_TITLE: &'static str = "Propeller";
     const HAS_AEROFOIL: bool = true;
     const EXPORT_LABEL: &'static str = "Apply to 3D";

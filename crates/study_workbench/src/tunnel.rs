@@ -80,6 +80,10 @@ fn between(stops: &[Rgb; 5], share: f32) -> Rgb {
     })
 }
 
+/// Not from the theme, because it has to stand out from the colors of the flow.
+const OUTLINE_COLOR: u32 = 0xff3b30;
+const OUTLINE_WIDTH: Pixels = px(1.25);
+
 impl View {
     pub fn color(self, value: u8) -> Rgb {
         let share = f32::from(value) / 255.;
@@ -145,6 +149,12 @@ impl Flow {
         match path.build() {
             Ok(path) => window.paint_path(path, cx.theme().colors().editor_background),
             Err(error) => log::debug!("the section cannot be drawn: {error}"),
+        }
+        let mut path = PathBuilder::stroke(OUTLINE_WIDTH);
+        path.add_polygon(&outline, true);
+        match path.build() {
+            Ok(path) => window.paint_path(path, gpui::rgb(OUTLINE_COLOR)),
+            Err(error) => log::debug!("the outline cannot be drawn: {error}"),
         }
     }
 

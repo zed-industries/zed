@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use ui::prelude::*;
 
 use crate::{
-    Export, OptimiseController, Study, ToggleRunning,
+    Export, OptimiseController, Study, ToggleRunning, TransferDesign,
     export::Preview,
     frame::StudyFrame,
     optimise::Search,
@@ -352,6 +352,7 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
     fn register_actions(canvas: &Entity<Self>, view: Div, window: &Window) -> Div {
         view.on_action(window.listener_for(canvas, Self::toggle_running))
             .on_action(window.listener_for(canvas, Self::toggle_export))
+            .on_action(window.listener_for(canvas, Self::toggle_transfer))
             .on_action(window.listener_for(canvas, Self::toggle_search))
             .on_action(window.listener_for(canvas, Self::cancel))
             .on_action(window.listener_for(canvas, |this, _: &ZoomIn, _, cx| {
@@ -458,8 +459,15 @@ impl<S: Study> WorkbenchCanvas for StudyCanvas<S> {
         let label = format!("{}…", S::EXPORT_LABEL);
         tools.push(Tool::Button(
             ToolButton::new("export", IconName::ForwardArrow, label, Export)
-                .active(self.preview.is_some()),
+                .active(self.preview.as_ref().is_some_and(|it| !it.is_transfer)),
         ));
+        if let Some(transfer) = S::TRANSFER {
+            let label = format!("{}…", transfer.label);
+            tools.push(Tool::Button(
+                ToolButton::new("transfer", IconName::ArrowRightLeft, label, TransferDesign)
+                    .active(self.preview.as_ref().is_some_and(|it| it.is_transfer)),
+            ));
+        }
         tools
     }
 
@@ -1048,6 +1056,19 @@ mod tests {
         study.save().await;
         let text = std::fs::read_to_string(&study.file).unwrap();
         assert!(text.contains("\"angle\": 9.0"), "{text}");
+
+        study.act(TransferDesign);
+        study.wait_for_export();
+        study.canvas.read_with(study.cx, |canvas, _| {
+            assert_eq!(canvas.kind(), WorkbenchKind::PropellerDesign);
+        });
+        study.type_into("export-option-blades".into(), "3");
+        study.wait_for_export();
+        let files = study.create("glider_blades").await;
+        assert_eq!(files, [study.root().join("glider_blades.propeller")]);
+        opens(&PROPELLERS, "ZEE_STUDIES", &files[0], &app).await;
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(text.contains("\"blades\": 3"), "{text}");
 
         if has("ZEE_SOLIDCRAFT") {
             study.act(Export);

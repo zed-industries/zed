@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use ui::prelude::*;
 use workspace::WorkbenchKind;
 
-use crate::{Export, Study, StudyCanvas};
+use crate::{Export, Study, StudyCanvas, TransferDesign};
 
 /// What the engine made of the study.
 #[derive(Debug, Deserialize)]
@@ -45,6 +45,8 @@ struct MadeOption {
 pub struct Preview {
     /// What a controller is built from. Wings and propellers have no choice.
     pub format: Option<SharedString>,
+    /// Whether it becomes the other kind of study.
+    pub is_transfer: bool,
     /// Only what a person typed.
     typed: BTreeMap<String, String>,
     /// Nothing while the engine works on it.
@@ -58,6 +60,14 @@ pub struct Preview {
 impl Preview {
     pub fn is_typing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    fn command<S: Study>(&self) -> &'static str {
+        if self.is_transfer {
+            "transfer"
+        } else {
+            S::EXPORT_COMMAND
+        }
     }
 
     fn options(&self) -> Vec<MadeOption> {
@@ -90,7 +100,8 @@ fn write_files(files: &[MadeFile], folder: &std::path::Path) -> Result<Vec<PathB
 impl<S: Study> StudyCanvas<S> {
     pub(crate) fn toggle_export(&mut self, _: &Export, _: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
-        if self.preview.take().is_none() {
+        let last = self.preview.take();
+        if last.is_none_or(|preview| preview.is_transfer) {
             let frame = self.live().frame.as_ref();
             let format = frame.and_then(|frame| {
                 let mut formats = frame.formats().iter();
@@ -98,6 +109,26 @@ impl<S: Study> StudyCanvas<S> {
             });
             self.preview = Some(Preview {
                 format: format.map(|format| format.id.clone()),
+                ..Preview::default()
+            });
+            self.refresh_export(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_transfer(
+        &mut self,
+        _: &TransferDesign,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if S::TRANSFER.is_none() {
+            return;
+        }
+        let last = self.preview.take();
+        if last.is_none_or(|preview| !preview.is_transfer) {
+            self.preview = Some(Preview {
+                is_transfer: true,
                 ..Preview::default()
             });
             self.refresh_export(cx);
@@ -129,8 +160,9 @@ impl<S: Study> StudyCanvas<S> {
         };
         preview.request += 1;
         let (request, arguments) = (preview.request, preview.arguments(&name));
+        let command = preview.command::<S>();
         let made = session.update(cx, |session, cx| {
-            session.query_as::<Made>(S::EXPORT_COMMAND, arguments, cx)
+            session.query_as::<Made>(command, arguments, cx)
         });
         cx.spawn(async move |this, cx| {
             let made = made.await;
@@ -293,7 +325,19 @@ impl<S: Study> Applied for StudyCanvas<S> {
     const NOTE: &'static str = S::EXPORT_NOTE;
     const CREATE: &'static str = S::EXPORT_BUTTON;
 
+    fn wording(&self) -> [&'static str; 3] {
+        let is_transfer = self.preview.as_ref().is_some_and(|it| it.is_transfer);
+        match S::TRANSFER.filter(|_| is_transfer) {
+            Some(transfer) => [transfer.label, transfer.note, "Create File…"],
+            None => [Self::TITLE, Self::NOTE, Self::CREATE],
+        }
+    }
+
     fn kind(&self) -> WorkbenchKind {
+        let is_transfer = self.preview.as_ref().is_some_and(|it| it.is_transfer);
+        if let Some(transfer) = S::TRANSFER.filter(|_| is_transfer) {
+            return transfer.kind;
+        }
         let format = self.preview.as_ref().and_then(|it| it.format.as_deref());
         match format {
             Some("circuit") => WorkbenchKind::ElectronicsSimulation,
@@ -318,8 +362,9 @@ impl<S: Study> Applied for StudyCanvas<S> {
         // The names inside the files follow the name that was chosen last.
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let arguments = preview.arguments(&name);
+        let command = preview.command::<S>();
         let made = session.update(cx, |session, cx| {
-            session.query_as::<Made>(S::EXPORT_COMMAND, arguments, cx)
+            session.query_as::<Made>(command, arguments, cx)
         });
         let executor = cx.background_executor().clone();
         let created = cx.background_spawn(async move {

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Solid, SolidOption,
+    Solid, SolidOption, Transferred,
     aerofoil::Aerofoil,
     command,
     fluid::Fluid,
@@ -20,7 +20,9 @@ use super::{
     sketch_section,
     space::{self, Grid, Look, Part, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
+    tidy,
     tunnel::Tunnel,
+    wing::Wing,
 };
 use crate::{
     Result,
@@ -41,7 +43,7 @@ const SHOWN: f64 = 0.75;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Propeller {
-    version: u32,
+    pub(super) version: u32,
     pub fluid: Fluid,
     pub aerofoil: Aerofoil,
     pub shape: Shape,
@@ -51,7 +53,7 @@ pub struct Propeller {
     pub(super) sweep: Sweep,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plots: Option<Vec<String>>,
-    sliders: Vec<Slider>,
+    pub(super) sliders: Vec<Slider>,
 }
 
 /// In millimetres.
@@ -908,9 +910,10 @@ impl Subject for Propeller {
         true
     }
 
-    fn ask(&self, _: &Results, method: &str, params: Value) -> Result<Value> {
+    fn ask(&self, results: &Results, method: &str, params: Value) -> Result<Value> {
         match method {
             "solid" => crate::write(self.solid(&params)?),
+            "transfer" => crate::write(self.wing(&results.now, &params)?),
             _ => Err(format!("There is no command named {method}.")),
         }
     }
@@ -1116,6 +1119,66 @@ impl Propeller {
     fn space(&self, last: Option<Shown>, is_same: bool, now: &Flight) -> Option<Shown> {
         let Test { look, view, .. } = &self.test;
         space::update(last, is_same, || self.setup(now), look, *view)
+    }
+
+    /// A wing whose halves are blades of this propeller, laid flat. It meets the
+    /// fluid as a blade does at 75% of the radius.
+    fn wing(&self, now: &Flight, params: &Value) -> Result<Transferred> {
+        const STEPS: usize = 40;
+        let shape = &self.shape;
+        let start = shape.hub / shape.diameter;
+        // The straight line that is closest to the chords.
+        let chords = (0..=STEPS).map(|step| {
+            let share = start + (1. - start) * step as f64 / STEPS as f64;
+            (share, shape.chord(share) / 1e3)
+        });
+        let count = (STEPS + 1) as f64;
+        let middle = (1. + start) / 2.;
+        let mean = chords.clone().map(|(_, chord)| chord).sum::<f64>() / count;
+        let (mut along, mut square) = (0., 0.);
+        for (share, chord) in chords {
+            along += (share - middle) * (chord - mean);
+            square += (share - middle).powi(2);
+        }
+        let slope = along / square;
+        let least = 0.1 * mean;
+        let chord = |share: f64| tidy((mean + slope * (share - middle)).max(least));
+        let wanted = 0.75 * shape.radius() / 1e3;
+        let far = |piece: &[f64; 6]| (piece[0] - wanted).abs();
+        let pieces = now.pieces.iter();
+        let piece = pieces
+            .min_by(|one, other| far(one).total_cmp(&far(other)))
+            .ok_or("The propeller has no blades.")?;
+        let (angle, flow) = (piece[2], piece[3]);
+        let mut wing = Wing {
+            fluid: self.fluid.clone(),
+            aerofoil: self.aerofoil.clone(),
+            ..Wing::default()
+        };
+        wing.shape = super::wing::Shape {
+            span: tidy(shape.diameter / 1e3),
+            root: chord(0.),
+            tip: chord(1.),
+            sweep: 0.,
+            twist: 0.,
+        };
+        wing.test.speed = tidy(flow);
+        wing.test.angle = tidy(angle.clamp(-10., 25.));
+        wing.test.conditions = self.test.conditions.clone();
+        let mut notes = vec![
+            "Each half of the wing is one blade, with its aerofoil and its fluid.".to_owned(),
+            format!(
+                "The wing meets the fluid at {} and {}, as the blade does at 75% of the radius.",
+                with_unit(flow, "m/s"),
+                with_unit(angle, "°"),
+            ),
+            "The chords become the closest straight line from the root to the tip.".into(),
+            "A wing flies straight, so the twist of the blades is left out.".into(),
+        ];
+        if shape.skew != 0. || shape.rake != 0. {
+            notes.push("Skew and rake are left out.".into());
+        }
+        Transferred::new(&wing, "wing", params, notes, Vec::new())
     }
 
     /// The whole propeller. Its blades are too thin for the cells, so they are

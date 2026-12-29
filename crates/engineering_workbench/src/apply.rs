@@ -18,6 +18,12 @@ pub trait Applied: Render + Sized {
     /// What the button that creates it says.
     const CREATE: &'static str;
 
+    /// The title, the note, and the button, for a design that can become several
+    /// things.
+    fn wording(&self) -> [&'static str; 3] {
+        [Self::TITLE, Self::NOTE, Self::CREATE]
+    }
+
     /// The workbench that opens what is created.
     fn kind(&self) -> WorkbenchKind;
 
@@ -78,23 +84,16 @@ pub trait Applied: Render + Sized {
         can_create: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = if is_creating {
-            "Creating…"
-        } else {
-            Self::CREATE
-        };
+        let [title, note, create] = self.wording();
+        let label = if is_creating { "Creating…" } else { create };
         v_flex()
             .w(px(420.))
             .p_3()
             .gap_2()
             .occlude()
             .elevation_3(cx)
-            .child(Headline::new(Self::TITLE).size(HeadlineSize::Small))
-            .child(
-                Label::new(Self::NOTE)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
+            .child(Headline::new(title).size(HeadlineSize::Small))
+            .child(Label::new(note).size(LabelSize::Small).color(Color::Muted))
             .child(
                 v_flex()
                     .id("apply-preview")

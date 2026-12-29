@@ -10,15 +10,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    Solid, SolidOption,
+    Solid, SolidOption, Transferred,
     aerofoil::{Aerofoil, Sides},
     command,
     fluid::Fluid,
     option,
+    propeller::Propeller,
     section::{Coefficients, Polar, Section},
     sketch_section,
     space::{self, Grid, Look, Part, Push, PushedBy, SPACE, Setup, Shown, Surface},
     study::{self, COMPARED, Compared, Conditions, Measured, Sweep},
+    tidy,
     tunnel::Tunnel,
 };
 use crate::{
@@ -41,7 +43,7 @@ const LAST_ANGLE: i32 = 22;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Wing {
-    version: u32,
+    pub(super) version: u32,
     pub fluid: Fluid,
     pub aerofoil: Aerofoil,
     pub shape: Shape,
@@ -51,7 +53,7 @@ pub struct Wing {
     pub(super) sweep: Sweep,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plots: Option<Vec<String>>,
-    sliders: Vec<Slider>,
+    pub(super) sliders: Vec<Slider>,
 }
 
 /// In metres and degrees.
@@ -302,6 +304,57 @@ impl Wing {
         first
             .map(|piece| piece[0].abs() / self.shape.span * 2.)
             .min_by(f64::total_cmp)
+    }
+
+    /// A propeller whose blades are halves of this wing. At 75% of the radius they
+    /// meet the fluid as fast and at the same angle as the wing does.
+    fn propeller(&self, params: &Value) -> Result<Transferred> {
+        const HUB: f64 = 0.1;
+        /// How steeply the blade screws forward, in degrees.
+        const ADVANCE: f64 = 15.;
+        let Shape {
+            span, root, tip, ..
+        } = self.shape;
+        let flow = self.speed();
+        let blades = option(params, "blades", 2., [1., 12.])?.round();
+        let suggested = tidy(flow * ADVANCE.to_radians().sin());
+        let forward = option(params, "speed", suggested, [0., flow * 0.95])?;
+        let around = (flow * flow - forward * forward).sqrt();
+        let radius = 0.75 * span / 2.;
+        let angle = forward.atan2(around) + self.test.angle.to_radians();
+        let chord = |share: f64| tidy((root + (tip - root) * share) * 1e3);
+        let mut propeller = Propeller {
+            fluid: self.fluid.clone(),
+            aerofoil: self.aerofoil.clone(),
+            ..Propeller::default()
+        };
+        propeller.shape = super::propeller::Shape {
+            diameter: tidy(span * 1e3),
+            pitch: tidy((2. * PI * radius * angle.tan()).max(0.) * 1e3),
+            blades: blades as usize,
+            hub: tidy(span * 1e3 * HUB),
+            root: chord(HUB),
+            middle: chord((1. + HUB) / 2.),
+            tip: chord(1.),
+            ..propeller.shape
+        };
+        propeller.test.turns = tidy(around / radius * 30. / PI);
+        propeller.test.speed = forward;
+        propeller.test.conditions = self.test.conditions.clone();
+        let notes = vec![
+            "Each blade is one half of the wing, with its aerofoil, its chords, and its fluid.".into(),
+            format!(
+                "At 75% of the radius the blade meets the fluid at {} and {}, as the wing does. It then pulls the fluid along, which makes the angle smaller.",
+                with_unit(flow, "m/s"),
+                with_unit(self.test.angle, "°"),
+            ),
+            "The pitch sets the twist of the blades, so the twist and the sweep of the wing are left out.".into(),
+        ];
+        let options = vec![
+            SolidOption::new("blades", "Blades", blades),
+            SolidOption::new("speed", "Forward Speed (m/s)", forward),
+        ];
+        Transferred::new(&propeller, "propeller", params, notes, options)
     }
 
     fn solid(&self, params: &Value) -> Result<Solid> {
@@ -1047,6 +1100,7 @@ impl Subject for Wing {
     fn ask(&self, _: &Results, method: &str, params: Value) -> Result<Value> {
         match method {
             "solid" => crate::write(self.solid(&params)?),
+            "transfer" => crate::write(self.propeller(&params)?),
             _ => Err(format!("There is no command named {method}.")),
         }
     }

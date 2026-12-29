@@ -1,6 +1,6 @@
 use std::f64::consts::{PI, TAU};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     aerofoil::Aerofoil,
@@ -652,4 +652,49 @@ fn skew_and_rake_lean_the_blades() {
     }
     let same = propeller.solve(None);
     assert_eq!(same.now.thrust, results.now.thrust);
+}
+
+#[test]
+fn a_wing_becomes_a_propeller_and_comes_back() {
+    let made = |design: &dyn Fn(Value) -> Value, options: Value| -> Value {
+        design(json!({ "name": "blade", "options": options }))
+    };
+    let mut wing = Wing::default();
+    wing.aerofoil = Aerofoil::naca(3., 40., 11.);
+    let results = wing.solve(None);
+    let of_wing = |params: Value| wing.ask(&results, "transfer", params).unwrap();
+    let file = made(&of_wing, json!({}));
+    assert_eq!(file["files"][0]["name"], "blade.propeller");
+    let text = file["files"][0]["text"].as_str().unwrap();
+    let propeller: Propeller = serde_json::from_str(text).unwrap();
+    propeller.check().unwrap();
+    assert_eq!(propeller.shape.diameter, 1500.);
+    assert_eq!(propeller.aerofoil, wing.aerofoil);
+    assert_eq!(propeller.fluid, wing.fluid);
+
+    let results = propeller.solve(None);
+    assert!(results.now.thrust > 0.);
+    let of_propeller = |params: Value| propeller.ask(&results, "transfer", params).unwrap();
+    let file = made(&of_propeller, json!({}));
+    let back: Wing = serde_json::from_str(file["files"][0]["text"].as_str().unwrap()).unwrap();
+    back.check().unwrap();
+    assert_eq!(back.shape.span, wing.shape.span);
+    let is_close = |one: f64, other: f64, share: f64| (one / other - 1.).abs() < share;
+    assert!(is_close(back.shape.root, wing.shape.root, 0.02));
+    assert!(is_close(back.shape.tip, wing.shape.tip, 0.02));
+    assert!(is_close(back.test.speed, wing.test.speed, 0.03));
+    // The propeller pulls the fluid along, so its blades meet it more flatly.
+    assert!(
+        (0. ..wing.test.angle).contains(&back.test.angle),
+        "{}",
+        back.test.angle
+    );
+
+    let file = made(&of_wing, json!({ "blades": "5", "speed": "2" }));
+    let text = file["files"][0]["text"].as_str().unwrap();
+    let propeller: Propeller = serde_json::from_str(text).unwrap();
+    assert_eq!((propeller.shape.blades, propeller.test.speed), (5, 2.));
+    let results = wing.solve(None);
+    let fast = json!({ "name": "blade", "options": { "speed": "15" } });
+    assert!(wing.ask(&results, "transfer", fast).is_err());
 }

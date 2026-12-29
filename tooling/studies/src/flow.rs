@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Result,
+    document::Subject,
     fields::{Field, rounded},
 };
 
@@ -95,6 +96,38 @@ fn option(params: &Value, id: &str, suggested: f64, allowed: [f64; 2]) -> Result
     Err(format!(
         "The value has to be between {lowest} and {highest}."
     ))
+}
+
+/// A new design that begins with what this one has.
+#[derive(Serialize)]
+struct Transferred {
+    files: [Value; 1],
+    notes: Vec<String>,
+    options: Vec<SolidOption>,
+}
+
+impl Transferred {
+    fn new<S: Subject>(
+        design: &S,
+        extension: &str,
+        params: &Value,
+        notes: Vec<String>,
+        options: Vec<SolidOption>,
+    ) -> Result<Self> {
+        design.check()?;
+        let name = params["name"].as_str().unwrap_or("design");
+        let text = serde_json::to_string_pretty(design).map_err(|error| error.to_string())?;
+        Ok(Self {
+            files: [json!({ "name": format!("{name}.{extension}"), "text": text + "\n" })],
+            notes,
+            options,
+        })
+    }
+}
+
+/// The value as a person would type it.
+fn tidy(value: f64) -> f64 {
+    rounded(value).parse().unwrap_or(value)
 }
 
 /// Refuses values from a file that a person could not type.
