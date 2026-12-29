@@ -948,6 +948,12 @@ impl<T: Item> ItemHandle for Entity<T> {
                         }
 
                         ItemEvent::Edit => {
+                            if let Some((last_edit, _)) =
+                                workspace.dirty_items.get_mut(&item.item_id())
+                            {
+                                workspace.edit_generation += 1;
+                                *last_edit = workspace.edit_generation;
+                            }
                             let autosave = item.workspace_settings(cx).autosave;
 
                             if let AutosaveSetting::AfterDelay { milliseconds } = autosave {

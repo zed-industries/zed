@@ -168,7 +168,7 @@ pub trait PickerDelegate: Sized + 'static {
     /// typename of the delegate but then a rename would break persistence.
     fn name() -> &'static str;
     fn match_count(&self) -> usize;
-    /// A stable identity for pickers where filtering can replace a row during a click.
+    /// A stable identity for pickers where filtering can replace a row before confirmation.
     fn match_id(&self, _ix: usize) -> Option<usize> {
         None
     }
@@ -809,6 +809,19 @@ impl<D: PickerDelegate> Picker<D> {
         self.focus_handle(cx).focus(window, cx);
     }
 
+    fn update_selection<T>(&mut self, update: impl FnOnce(&mut D) -> T) -> T {
+        if self.confirm_on_update.is_none() {
+            return update(&mut self.delegate);
+        }
+
+        let previous = self.delegate.match_id(self.delegate.selected_index());
+        let result = update(&mut self.delegate);
+        if previous != self.delegate.match_id(self.delegate.selected_index()) {
+            self.cancel_pending_confirmation();
+        }
+        result
+    }
+
     pub fn set_hovered_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let match_count = self.delegate.match_count();
         if match_count == 0 {
@@ -820,7 +833,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
 
         let previous_index = self.delegate.selected_index();
-        self.delegate.set_hovered_index(ix, window, cx);
+        self.update_selection(|delegate| delegate.set_hovered_index(ix, window, cx));
         let current_index = self.delegate.selected_index();
 
         if previous_index != current_index {
@@ -885,7 +898,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
 
         let previous_index = self.delegate.selected_index();
-        self.delegate.set_selected_index(ix, window, cx);
+        self.update_selection(|delegate| delegate.set_selected_index(ix, window, cx));
         let current_index = self.delegate.selected_index();
 
         if previous_index != current_index {
@@ -1239,7 +1252,8 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delegate_pending_update_matches = self.delegate.update_matches(query, window, cx);
+        let delegate_pending_update_matches =
+            self.update_selection(|delegate| delegate.update_matches(query, window, cx));
 
         self.matches_updated(scroll_behavior, window, cx);
         // This struct ensures that we can synchronously drop the task returned by the

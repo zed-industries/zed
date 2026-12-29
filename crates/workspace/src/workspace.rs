@@ -1732,7 +1732,8 @@ pub struct Workspace {
     /// the window, used to skip title recomputation when unrelated settings
     /// change.
     last_window_title_settings: Option<(String, String)>,
-    dirty_items: HashMap<EntityId, Subscription>,
+    dirty_items: HashMap<EntityId, (usize, Subscription)>,
+    edit_generation: usize,
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
     database_id: Option<WorkspaceId>,
@@ -1813,7 +1814,7 @@ struct FollowerView {
     location: Option<proto::PanelId>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OpenMode {
     /// Open the workspace in a new window.
     NewWindow,
@@ -1822,6 +1823,19 @@ pub enum OpenMode {
     /// Add to the window's multi workspace and activate it.
     #[default]
     Activate,
+    /// Activate after preparing this workspace and its current edits for closure.
+    Replace {
+        workspace: EntityId,
+        edit_generation: usize,
+        buffers: Arc<HashMap<EntityId, (WeakEntity<Buffer>, clock::Global)>>,
+    },
+}
+
+impl OpenMode {
+    fn can_replace(&self, active: &Entity<Workspace>, cx: &App) -> bool {
+        matches!(self, Self::Replace { workspace, edit_generation, buffers }
+            if *workspace == active.entity_id() && !active.read(cx).edited_since(*edit_generation, buffers, cx))
+    }
 }
 
 impl Workspace {
@@ -2253,6 +2267,7 @@ impl Workspace {
             last_window_title: None,
             last_window_title_settings: None,
             dirty_items: Default::default(),
+            edit_generation: 0,
             active_call,
             database_id: workspace_id,
             app_state,
@@ -2356,10 +2371,12 @@ impl Workspace {
                 }
             }
 
-            let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
-                serialized_workspace.id
+            let (workspace_id, allocated) = if let Some(workspace) = &serialized_workspace {
+                (workspace.id, false)
             } else {
-                db.next_id().await.unwrap_or_else(|_| Default::default())
+                let id = db.next_id().await;
+                let allocated = id.is_ok();
+                (id.unwrap_or_default(), allocated)
             };
 
             let toolchains = db.toolchains(workspace_id).await?;
@@ -2404,6 +2421,25 @@ impl Workspace {
                 _ => requesting_window,
             };
 
+            // Retention and the active project can change while the project loads.
+            if matches!(open_mode, OpenMode::Activate | OpenMode::Replace { .. })
+                && let Some(window) = window_to_replace
+                && let Some((replacement, prepare)) = window.update(cx, |mw, window, cx| {
+                    let active = mw.workspace();
+                    (!mw.retain_workspaces && !open_mode.can_replace(active, cx)).then(|| {
+                        active.update(cx, |workspace, cx| workspace.prepare_to_replace(window, cx))
+                    })
+                })?
+                && (!prepare.await?
+                    || !window
+                        .read_with(cx, |mw, cx| replacement.can_replace(mw.workspace(), cx))?)
+            {
+                if allocated {
+                    db.delete_workspace_by_id(workspace_id).await?;
+                }
+                anyhow::bail!("Opening the project was cancelled");
+            }
+
             let is_empty_workspace = project_paths.is_empty();
             let serialized_workspace_has_paths = serialized_workspace
                 .as_ref()
@@ -2444,8 +2480,14 @@ impl Workspace {
                             )
                         });
                         match open_mode {
-                            OpenMode::Activate => {
-                                multi_workspace.activate(workspace.clone(), None, window, cx);
+                            OpenMode::Activate | OpenMode::Replace { .. } => {
+                                multi_workspace.activate_internal(
+                                    workspace.clone(),
+                                    None,
+                                    true,
+                                    window,
+                                    cx,
+                                );
                             }
                             OpenMode::Add => {
                                 multi_workspace.add(workspace.clone(), &*window, cx);
@@ -2567,7 +2609,7 @@ impl Workspace {
                 })
                 .log_err();
 
-            if open_mode == OpenMode::NewWindow || open_mode == OpenMode::Activate {
+            if open_mode != OpenMode::Add {
                 window
                     .update(cx, |_, window, _cx| {
                         window.activate_window();
@@ -3875,6 +3917,17 @@ impl Workspace {
         }
     }
 
+    fn prepare_to_replace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (OpenMode, Task<Result<bool>>) {
+        (
+            self.replacement_mode(cx),
+            self.prepare_to_close(CloseIntent::ReplaceWindow, window, cx),
+        )
+    }
+
     pub fn prepare_to_close(
         &mut self,
         close_intent: CloseIntent,
@@ -3967,51 +4020,45 @@ impl Workspace {
                 }
             }
 
-            // Hot-exit silently writes dirty buffers to the DB; only allow it
-            // if the workspace will be reachable again, either via session
-            // restore or by reopening its folder paths. Otherwise prompt, so
-            // we don't orphan the buffers.
-            let allow_hot_exit_serialization = close_intent == CloseIntent::Quit
-                || save_last_workspace
-                || this
-                    .read_with(cx, |workspace, cx| {
-                        workspace
-                            .project
-                            .read(cx)
-                            .visible_worktrees(cx)
-                            .next()
-                            .is_some()
-                    })
-                    .unwrap_or(false);
-            let save_result = this
-                .update_in(cx, |this, window, cx| {
-                    this.save_all_internal(
-                        SaveIntent::Close,
-                        allow_hot_exit_serialization,
-                        window,
-                        cx,
-                    )
-                })?
-                .await;
+            this.update_in(cx, |this, window, cx| {
+                if close_intent == CloseIntent::Quit || save_last_workspace {
+                    this.save_all_internal(SaveIntent::Close, None, window, cx)
+                } else {
+                    this.save_before_close(close_intent, window, cx)
+                }
+            })?
+            .await
+        })
+    }
 
-            // If we're not quitting, but closing, we remove the workspace from
-            // the current session.
-            if close_intent != CloseIntent::Quit
-                && !save_last_workspace
-                && save_result.as_ref().is_ok_and(|&res| res)
-            {
-                this.update_in(cx, |this, window, cx| this.remove_from_session(window, cx))?
-                    .await;
+    fn save_before_close(
+        &mut self,
+        intent: CloseIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        let save = self.save_all_internal(SaveIntent::Close, Some(intent), window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            if !save.await? {
+                return Ok(false);
             }
-
-            save_result
+            this.update_in(cx, |this, window, cx| {
+                // A replacement can still be cancelled. detach_workspace clears
+                // the session binding once the workspace actually leaves the window.
+                if intent == CloseIntent::CloseWindow {
+                    this.session_id.take();
+                }
+                this.serialize_workspace_internal(window, cx)
+            })?
+            .await;
+            Ok(true)
         })
     }
 
     fn save_all(&mut self, action: &SaveAll, window: &mut Window, cx: &mut Context<Self>) {
         self.save_all_internal(
             action.save_intent.unwrap_or(SaveIntent::SaveAll),
-            true,
+            None,
             window,
             cx,
         )
@@ -4103,14 +4150,21 @@ impl Workspace {
     fn save_all_internal(
         &mut self,
         mut save_intent: SaveIntent,
-        allow_hot_exit_serialization: bool,
+        leaving_session: Option<CloseIntent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
         if self.project.read(cx).is_disconnected(cx) {
             return Task::ready(Ok(true));
         }
-        let dirty_items = self
+        // Hot-exit silently writes dirty buffers to the DB; only allow it
+        // if the workspace will be reachable again, either via session
+        // restore or by reopening its folder paths. Otherwise prompt, so
+        // we don't orphan the buffers.
+        let allow_hot_exit_serialization = leaving_session.is_none()
+            || self.project.read(cx).visible_worktrees(cx).next().is_some();
+        let replacing = leaving_session == Some(CloseIntent::ReplaceWindow);
+        let mut dirty_items = self
             .panes
             .iter()
             .flat_map(|pane| {
@@ -4125,7 +4179,28 @@ impl Workspace {
             })
             .collect::<Vec<_>>();
 
+        // Diff and search tabs can restore their view without restoring its edits.
+        // Keep overlapping editors in the same save decision.
+        let mut shared_files = HashSet::default();
+        if replacing {
+            dirty_items.retain(|(_, item)| {
+                if item.buffer_kind(cx) == ItemBufferKind::Singleton || !item.can_save(cx) {
+                    return true;
+                }
+                if Pane::skip_save_on_close(item.as_ref(), self, cx) {
+                    return false;
+                }
+                item.for_each_project_item(cx, &mut |id, file| {
+                    if file.is_dirty() {
+                        shared_files.insert(id);
+                    }
+                });
+                true
+            });
+        }
+
         let project = self.project.clone();
+        let edit_generation = self.edit_generation;
         cx.spawn_in(window, async move |workspace, cx| {
             let dirty_items = if save_intent == SaveIntent::Close && !dirty_items.is_empty() {
                 let mut serialize_tasks = Vec::new();
@@ -4133,7 +4208,14 @@ impl Workspace {
                 if allow_hot_exit_serialization {
                     workspace.update(cx, |workspace, cx| {
                         for (pane, item) in dirty_items {
-                            if let Some(task) = item
+                            if !shared_files.is_empty()
+                                && item
+                                    .project_item_model_ids(cx)
+                                    .iter()
+                                    .any(|id| shared_files.contains(id))
+                            {
+                                remaining_dirty_items.push((pane, item));
+                            } else if let Some(task) = item
                                 .to_serializable_item_handle(cx)
                                 .and_then(|handle| handle.serialize(workspace, true, cx))
                             {
@@ -4186,13 +4268,26 @@ impl Workspace {
             };
 
             for (pane, item) in dirty_items {
-                let (singleton, project_entry_ids) = cx.update(|_, cx| {
-                    (
-                        item.buffer_kind(cx) == ItemBufferKind::Singleton,
-                        item.project_entry_ids(cx),
-                    )
+                let (singleton, should_save) = cx.update(|_, cx| {
+                    let singleton = item.buffer_kind(cx) == ItemBufferKind::Singleton;
+                    let should_save = singleton
+                        || (replacing && item.can_save(cx))
+                        || !item.project_entry_ids(cx).is_empty();
+                    (singleton, should_save)
                 })?;
-                if (singleton || !project_entry_ids.is_empty())
+                if replacing
+                    && save_intent == SaveIntent::Skip
+                    && singleton
+                    && workspace.read_with(cx, |workspace, _| {
+                        workspace
+                            .dirty_items
+                            .get(&item.item_id())
+                            .is_some_and(|(last_edit, _)| *last_edit > edit_generation)
+                    })?
+                {
+                    return Ok(false);
+                }
+                if should_save
                     && !Pane::save_item(project.clone(), pane, &*item, save_intent, cx).await?
                 {
                     return Ok(false);
@@ -4230,7 +4325,7 @@ impl Workspace {
                         app_state,
                         OpenOptions {
                             requesting_window,
-                            open_mode,
+                            open_mode: open_mode.clone(),
                             workspace_matching: if open_mode == OpenMode::NewWindow {
                                 WorkspaceMatching::None
                             } else {
@@ -6117,18 +6212,17 @@ impl Workspace {
         let try_dock =
             |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
 
-        let sidebar_target = self
-            .sidebar_focus_handle
-            .as_ref()
-            .map(|h| Target::Sidebar(h.clone()));
-
-        let sidebar_on_right = self
+        let sidebar = self
             .multi_workspace
             .as_ref()
             .and_then(|mw| mw.upgrade())
-            .map_or(false, |mw| {
-                mw.read(cx).sidebar_side(cx) == SidebarSide::Right
-            });
+            .map(|mw| mw.read(cx).sidebar_render_state(cx));
+        let sidebar_target = self
+            .sidebar_focus_handle
+            .as_ref()
+            .filter(|_| sidebar.as_ref().is_none_or(|sidebar| sidebar.open))
+            .map(|h| Target::Sidebar(h.clone()));
+        let sidebar_on_right = sidebar.is_some_and(|sidebar| sidebar.side == SidebarSide::Right);
 
         let away_from_sidebar = if sidebar_on_right {
             SplitDirection::Left
@@ -7149,6 +7243,69 @@ impl Workspace {
         self.last_window_title = Some(title);
     }
 
+    fn has_unsaved_items(&self, cx: &App) -> bool {
+        !self.project.read(cx).is_disconnected(cx) && self.items(cx).any(|item| item.is_dirty(cx))
+    }
+
+    fn replacement_mode(&self, cx: &Context<Self>) -> OpenMode {
+        let mut buffers = HashMap::default();
+        if self
+            .items(cx)
+            .any(|item| item.buffer_kind(cx) != ItemBufferKind::Singleton && item.is_dirty(cx))
+        {
+            for buffer in self.project.read(cx).buffer_store().read(cx).buffers() {
+                if buffer.read(cx).is_dirty() {
+                    buffers.insert(
+                        buffer.entity_id(),
+                        (buffer.downgrade(), buffer.read(cx).version()),
+                    );
+                }
+            }
+        }
+        OpenMode::Replace {
+            workspace: cx.entity_id(),
+            edit_generation: self.edit_generation,
+            buffers: Arc::new(buffers),
+        }
+    }
+
+    fn edited_since(
+        &self,
+        generation: usize,
+        buffers: &HashMap<EntityId, (WeakEntity<Buffer>, clock::Global)>,
+        cx: &App,
+    ) -> bool {
+        if self.project.read(cx).is_disconnected(cx) {
+            return false;
+        }
+        self.items(cx).any(|item| {
+            if !item.is_dirty(cx) || !(item.can_save(cx) || item.can_save_as(cx)) {
+                return false;
+            }
+            // A shared view may report a reload as an edit, or emit no tab event at all.
+            if item.buffer_kind(cx) != ItemBufferKind::Singleton {
+                let mut dirty = false;
+                let mut changed = false;
+                item.for_each_project_item(cx, &mut |id, model| {
+                    if model.is_dirty() {
+                        dirty = true;
+                        changed |= buffers.get(&id).is_none_or(|(buffer, version)| {
+                            buffer
+                                .upgrade()
+                                .is_none_or(|buffer| buffer.read(cx).version() != *version)
+                        });
+                    }
+                });
+                if dirty {
+                    return changed;
+                }
+            }
+            self.dirty_items
+                .get(&item.item_id())
+                .is_none_or(|(last_edit, _)| *last_edit > generation)
+        })
+    }
+
     fn is_window_edited(&self, cx: &App) -> bool {
         !self.project.read(cx).is_disconnected(cx) && !self.dirty_items.is_empty()
     }
@@ -7305,7 +7462,8 @@ impl Workspace {
         });
 
         let s = item.on_release(cx, on_release_callback);
-        self.dirty_items.insert(item_id, s);
+        self.edit_generation += 1;
+        self.dirty_items.insert(item_id, (self.edit_generation, s));
         self.update_window_edited(window, cx);
     }
 
@@ -8053,11 +8211,6 @@ impl Workspace {
                 self.force_remove_pane(&pane, &None, window, cx);
             }
         }
-    }
-
-    fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
-        self.session_id.take();
-        self.serialize_workspace_internal(window, cx)
     }
 
     fn force_remove_pane(

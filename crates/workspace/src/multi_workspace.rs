@@ -9,8 +9,8 @@ use gpui::{
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
 use remote::RemoteConnectionOptions;
-use settings::Settings;
 pub use settings::SidebarSide;
+use settings::{Settings, SettingsStore};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -343,6 +343,8 @@ struct HeldWorkspace {
 pub struct MultiWorkspace {
     window_id: WindowId,
     held: Vec<HeldWorkspace>,
+    pub(super) retain_workspaces: bool,
+    collapse_pending: bool,
     project_groups: Vec<ProjectGroupState>,
     /// Source of truth for which workspace is presented in this window, shared
     /// with each member `Workspace` so they can tell whether they own the
@@ -386,18 +388,20 @@ impl MultiWorkspace {
                 task.detach();
             }
         });
-        let settings_subscription = cx.observe_global_in::<settings::SettingsStore>(window, {
-            let mut previous_multi_workspace_enabled = !DisableAiSettings::get_global(cx)
-                .disable_ai
-                && AgentSettings::get_global(cx).enabled;
-            move |this, window, cx| {
-                let multi_workspace_enabled = this.multi_workspace_enabled(cx);
-                if previous_multi_workspace_enabled && !multi_workspace_enabled {
+        let settings_subscription =
+            cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
+                let enabled = this.multi_workspace_enabled(cx);
+                if this.retain_workspaces && !enabled {
+                    if cx.global::<SettingsStore>().is_previewing_profile() {
+                        if this.sidebar_has_focus(window, cx) {
+                            this.focus_active_workspace(window, cx);
+                        }
+                        return;
+                    }
                     this.collapse_to_single_workspace(window, cx);
                 }
-                previous_multi_workspace_enabled = multi_workspace_enabled;
-            }
-        });
+                this.retain_workspaces = enabled;
+            });
         Self::subscribe_to_workspace(&workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = Rc::new(Cell::new(workspace.entity_id()));
@@ -411,6 +415,9 @@ impl MultiWorkspace {
                 pinned: false,
                 activated_at: Some(0),
             }],
+            retain_workspaces: !DisableAiSettings::get_global(cx).disable_ai
+                && AgentSettings::get_global(cx).enabled,
+            collapse_pending: false,
             project_groups: Vec::new(),
             active_workspace_id,
             sidebar: None,
@@ -510,18 +517,19 @@ impl MultiWorkspace {
         }
     }
 
+    fn sidebar_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.focus_handle(cx).contains_focused(window, cx))
+    }
+
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multi_workspace_enabled(cx) {
             return;
         }
 
         if self.sidebar_open() {
-            let sidebar_is_focused = self
-                .sidebar
-                .as_ref()
-                .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
-
-            if sidebar_is_focused {
+            if self.sidebar_has_focus(window, cx) {
                 self.restore_previous_focus(false, window, cx);
             } else {
                 self.previous_focus_handle = window.focused(cx);
@@ -580,11 +588,7 @@ impl MultiWorkspace {
                 workspace.set_sidebar_focus_handle(None);
             });
         }
-        let sidebar_has_focus = self
-            .sidebar
-            .as_ref()
-            .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
-        if sidebar_has_focus {
+        if self.sidebar_has_focus(window, cx) {
             self.restore_previous_focus(true, window, cx);
         } else {
             self.previous_focus_handle.take();
@@ -1331,18 +1335,7 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        let local_workspace_for_paths = |multi_workspace: &Self, path_list: &PathList, cx: &App| {
-            multi_workspace
-                .workspaces()
-                .find(|workspace| {
-                    let workspace = workspace.read(cx);
-                    workspace.project().read(cx).is_local()
-                        && PathList::new(&workspace.root_paths(cx)) == *path_list
-                })
-                .cloned()
-        };
-
-        if let Some(workspace) = local_workspace_for_paths(self, &path_list, cx) {
+        if let Some(workspace) = self.local_workspace_for_paths(&path_list, cx) {
             self.activate(workspace.clone(), source_workspace, window, cx);
             return Task::ready(Ok(workspace));
         }
@@ -1379,7 +1372,8 @@ impl MultiWorkspace {
             if let Some(requesting_window) = requesting_window
                 && let Some(workspace) = requesting_window
                     .update(cx, |multi_workspace, window, cx| {
-                        local_workspace_for_paths(multi_workspace, &effective_path_list, cx)
+                        multi_workspace
+                            .local_workspace_for_paths(&effective_path_list, cx)
                             .inspect(|workspace| {
                                 multi_workspace.activate(
                                     workspace.clone(),
@@ -1410,6 +1404,20 @@ impl MultiWorkspace {
                 .await?;
             Ok(result.workspace)
         })
+    }
+
+    fn local_workspace_for_paths(
+        &self,
+        path_list: &PathList,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        self.workspaces()
+            .find(|workspace| {
+                let workspace = workspace.read(cx);
+                workspace.project().read(cx).is_local()
+                    && PathList::new(&workspace.root_paths(cx)) == *path_list
+            })
+            .cloned()
     }
 
     pub fn workspace(&self) -> &Entity<Workspace> {
@@ -1446,6 +1454,17 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.activate_internal(workspace, source_workspace, false, window, cx);
+    }
+
+    pub(super) fn activate_internal(
+        &mut self,
+        workspace: Entity<Workspace>,
+        source_workspace: Option<WeakEntity<Workspace>>,
+        prepared_to_close: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.workspace() == &workspace {
             self.focus_active_workspace(window, cx);
             return;
@@ -1453,16 +1472,19 @@ impl MultiWorkspace {
 
         let old_active_workspace = self.workspace().clone();
         let old_active_was_retained = self.active_workspace_is_retained();
-        let should_retain_workspaces = self.multi_workspace_enabled(cx);
+        let keep_previous = self.retain_workspaces
+            || (!prepared_to_close
+                && (old_active_was_retained
+                    || old_active_workspace.read(cx).has_unsaved_items(cx)));
 
-        if should_retain_workspaces && !old_active_was_retained {
+        if keep_previous && !old_active_was_retained {
             let key = old_active_workspace.read(cx).project_group_key(cx);
             let index = self.hold(old_active_workspace.clone(), window, cx);
             self.pin(index, key, cx);
         }
 
         let displayed = self.hold(workspace.clone(), window, cx);
-        if should_retain_workspaces {
+        if self.retain_workspaces {
             let key = workspace.read(cx).project_group_key(cx);
             self.pin(displayed, key, cx);
         }
@@ -1479,7 +1501,7 @@ impl MultiWorkspace {
             .map_or(0, |max| max + 1);
         self.held[displayed].activated_at = Some(stamp);
 
-        if !should_retain_workspaces && !old_active_was_retained {
+        if !keep_previous {
             self.detach_workspace(&old_active_workspace, cx);
         }
 
@@ -1518,7 +1540,48 @@ impl MultiWorkspace {
             self.close_sidebar(window, cx);
         }
 
+        if self.collapse_pending {
+            return;
+        }
+
         let displayed_workspace = self.workspace().clone();
+        let dirty = self
+            .workspaces()
+            .find(|workspace| {
+                **workspace != displayed_workspace && workspace.read(cx).has_unsaved_items(cx)
+            })
+            .cloned();
+        if let Some(dirty) = dirty {
+            self.retain_active_workspace(cx);
+            self.collapse_pending = true;
+            let (mode, save) = dirty.update(cx, |workspace, cx| {
+                (
+                    workspace.replacement_mode(cx),
+                    workspace.save_before_close(CloseIntent::ReplaceWindow, window, cx),
+                )
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let proceed = save.await.log_err().unwrap_or(false);
+                this.update_in(cx, |this, window, cx| {
+                    this.collapse_pending = false;
+                    // Restore focus only if the save prompt still owns the selection.
+                    if this.workspace() == &dirty && this.held_index(&displayed_workspace).is_some()
+                    {
+                        this.activate(displayed_workspace, None, window, cx);
+                    }
+                    if proceed && !this.retain_workspaces && mode.can_replace(&dirty, cx) {
+                        if this.workspace() != &dirty && this.held_index(&dirty).is_some() {
+                            this.detach_workspace(&dirty, cx);
+                        }
+                        this.collapse_to_single_workspace(window, cx);
+                    }
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
+
         for workspace in self.workspaces().cloned().collect::<Vec<_>>() {
             if workspace != displayed_workspace {
                 self.detach_workspace(&workspace, cx);
@@ -2071,7 +2134,16 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if self.multi_workspace_enabled(cx) {
+        if !self.retain_workspaces
+            && self.held.len() > 1
+            && open_mode != OpenMode::NewWindow
+            && let Some(workspace) = self.local_workspace_for_paths(&PathList::new(&paths), cx)
+        {
+            self.activate(workspace.clone(), None, window, cx);
+            return Task::ready(Ok(workspace));
+        }
+
+        if self.retain_workspaces {
             let empty_workspace = if self
                 .workspace()
                 .read(cx)
@@ -2087,23 +2159,25 @@ impl MultiWorkspace {
             };
 
             cx.spawn_in(window, async move |this, cx| {
-                if let Some(empty_workspace) = empty_workspace.as_ref() {
-                    let should_continue = empty_workspace
+                let mode = if let Some(empty_workspace) = empty_workspace.as_ref() {
+                    let (mode, prepare) = empty_workspace
                         .update_in(cx, |workspace, window, cx| {
-                            workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
-                        })?
-                        .await?;
-                    if !should_continue {
+                            workspace.prepare_to_replace(window, cx)
+                        })?;
+                    if !prepare.await? {
                         return Ok(empty_workspace.clone());
                     }
-                }
+                    mode
+                } else {
+                    OpenMode::Activate
+                };
 
                 let create_task = this.update_in(cx, |this, window, cx| {
                     this.find_or_create_local_workspace(
                         PathList::new(&paths),
                         None,
                         None,
-                        OpenMode::Activate,
+                        mode.clone(),
                         None,
                         window,
                         cx,
@@ -2115,7 +2189,10 @@ impl MultiWorkspace {
                     && empty_workspace != new_workspace
                 {
                     this.update(cx, |this, cx| {
-                        if this.is_workspace_retained(&empty_workspace) {
+                        if this.workspace() != &empty_workspace
+                            && this.is_workspace_retained(&empty_workspace)
+                            && mode.can_replace(&empty_workspace, cx)
+                        {
                             this.detach_workspace(&empty_workspace, cx);
                         }
                     })?;
@@ -2154,12 +2231,14 @@ impl MultiWorkspace {
                     });
                     return Ok(workspace);
                 }
-                let should_continue = workspace
-                    .update_in(cx, |workspace, window, cx| {
-                        workspace.prepare_to_close(crate::CloseIntent::ReplaceWindow, window, cx)
-                    })?
-                    .await?;
-                if should_continue {
+                let (replacement, prepare) = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.prepare_to_replace(window, cx)
+                })?;
+                if prepare.await? {
+                    let open_mode = match open_mode {
+                        OpenMode::Activate => replacement,
+                        mode => mode,
+                    };
                     workspace
                         .update_in(cx, |workspace, window, cx| {
                             Workspace::new_local(

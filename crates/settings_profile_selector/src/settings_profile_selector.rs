@@ -816,7 +816,16 @@ mod tests {
         let (workspace, second) = add_test_window(&mut other_app).await;
         second.update(|window, _| window.activate_window());
         second.run_until_parked();
+        second.update(|_, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", Confirm, None),
+                gpui::KeyBinding::new("backspace", editor::actions::Backspace, None),
+            ]);
+        });
         second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(workspace::SendKeystrokes("w x enter backspace".into()));
+        assert_profile(first, Some("Work"), true);
+
         let picker = active_settings_profile_picker(&workspace, second);
         picker.update_in(second, |picker, window, cx| {
             picker.update_matches("Work".into(), window, cx);
@@ -900,6 +909,94 @@ mod tests {
                     (SettingsProfile::Named("Work".into()), false, px(20.0)),
                 ]
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preview_preserves_workspaces_until_confirmed(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (workspace, cx) = init_test(
+            json!({"profiles": {
+                "W": {"settings": {"disable_ai": true}},
+                "Work": {"settings": {}}
+            }}),
+            cx,
+        )
+        .await;
+        let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.as_fake());
+        fs.insert_tree("/", json!({"test": {}, "other": {}, "new": {}}))
+            .await;
+        let multi_workspace =
+            cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
+        let open_project = |path: &str, cx: &mut VisualTestContext| {
+            multi_workspace.update_in(cx, |mw, window, cx| {
+                mw.open_project(vec![path.into()], workspace::OpenMode::Activate, window, cx)
+            })
+        };
+        let second_workspace = open_project("/other", cx).await.unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
+        assert_profile(cx, Some("Work"), true);
+        cx.dispatch_action(Cancel);
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
+
+        let (_, other) = add_test_window(&mut other_app).await;
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        other.dispatch_action(settings_profile_selector::Toggle);
+        other.dispatch_action(picker::TogglePreview);
+        other.dispatch_action(workspace::SendKeystrokes("w".into()));
+        assert_profile(other, Some("W"), true);
+        let reopened = open_project("/test", cx).await.unwrap();
+        other.dispatch_action(Cancel);
+        assert_eq!(reopened, workspace);
+        multi_workspace.read_with(cx, |mw, cx| {
+            assert_eq!(mw.workspaces().count(), 2);
+            assert!(second_workspace.read(cx).session_id().is_some());
+        });
+
+        other.dispatch_action(settings_profile_selector::Toggle);
+        other.dispatch_action(picker::TogglePreview);
+        other.dispatch_action(workspace::SendKeystrokes("w".into()));
+        assert_profile(other, Some("W"), true);
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
+        let dirty = cx.new(|cx| workspace::item::test::TestItem::new(cx).with_dirty(true));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(dirty), None, true, window, cx);
+        });
+        let pending = open_project("/new", cx);
+        other.dispatch_action(Confirm);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        assert!(pending.await.is_err());
+        multi_workspace.read_with(cx, |mw, _| {
+            assert_eq!(mw.workspaces().count(), 1);
+            assert_eq!(mw.workspace(), &workspace);
+        });
+
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        other.dispatch_action(settings_profile_selector::Toggle);
+        other.dispatch_action(menu::SelectLast);
+        other.dispatch_action(picker::TogglePreview);
+        assert_profile(other, Some("Work"), true);
+        multi_workspace.update_in(cx, |mw, window, cx| mw.toggle_sidebar(window, cx));
+        open_project("/other", cx).await.unwrap();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
+
+        other.dispatch_action(Cancel);
+        assert_profile(cx, Some("W"), false);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| {
+            assert_eq!(mw.workspaces().count(), 1);
+            assert!(!mw.sidebar_open());
+            assert!(mw.project_group_keys().is_empty());
         });
     }
 
