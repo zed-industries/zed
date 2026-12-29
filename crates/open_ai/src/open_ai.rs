@@ -128,6 +128,17 @@ const fn default_supports_images() -> bool {
     true
 }
 
+pub fn supports_additional_tools(model_id: &str) -> bool {
+    let Some(version) = model_id
+        .strip_prefix("gpt-")
+        .and_then(|id| id.split('-').next())
+    else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!((major, minor.parse::<u32>()), ("5", Ok(4..)) | ("6", Ok(_)))
+}
+
 impl Model {
     pub fn default_fast() -> Self {
         Self::FivePointSixLuna
@@ -743,6 +754,8 @@ pub enum ToolChoice {
     Auto,
     Required,
     None,
+    #[serde(untagged)]
+    Allowed(responses::AllowedTools),
     #[serde(untagged)]
     Other(ToolDefinition),
 }
