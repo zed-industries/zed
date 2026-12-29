@@ -58,6 +58,8 @@ Some of Kelvin's own `replay`, `mcp`, and `sim_worker` tests fail in this checko
 
 Mechanical CAD runs the official release of [SolidCraft](https://github.com/tangency-labs/solidcraft) without a patch. `tooling/solidcraft/fetch` downloads the pinned version and checks its hash. To use another one, set `ZEE_SOLIDCRAFT` to its path. Without its own window SolidCraft keeps no recovery copies, so unsaved work is lost when its process ends unexpectedly.
 
+`layout.rs` in `mechanical_workbench` says which commands have a tool, in which menu, and what a person picks or types first. The engine's own description adds the further options. After a change to the layout or to the pinned version, run `ZEE_UPDATE_COVERAGE=1 script/zee test -p mechanical_workbench test_the_tools_fit_the_engine`: it fails if a command or a parameter no longer exists, and writes [what is still missing](solidcraft-coverage.md).
+
 ## Circuit simulator
 
 Electronics Simulation runs `zee-circuit`, a small program in `tooling/circuitjs` around a pinned revision of [circuitjs-rs](https://github.com/xVanTuring/circuitjs-rs), the Rust port of Falstad's simulator. `tooling/circuitjs/build` tests it and builds it in `~/Library/Caches/zee-tooling`, and does nothing when the result is current. To use another build, set `ZEE_CIRCUITJS` to its path.

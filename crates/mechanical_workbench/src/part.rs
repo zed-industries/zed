@@ -7,13 +7,14 @@ use engineering_workbench::camera::{
 use gpui::SharedString;
 use serde::Deserialize;
 
+use crate::drawing::{self, Position};
+
 const GLB_MAGIC: &[u8] = b"glTF";
 const GLB_HEADER: usize = 12;
 const CHUNK_HEADER: usize = 8;
 const UNSIGNED_SHORT: u32 = 5123;
 const UNSIGNED_INT: u32 = 5125;
 const FLOAT: u32 = 5126;
-const CIRCLE_STEPS: usize = 64;
 
 /// What the engine sends to be drawn, in millimetres.
 #[derive(Debug, Default)]
@@ -27,6 +28,14 @@ pub struct Part {
     pub sketches: Vec<Sketch>,
     /// The sketch that is being drawn.
     pub active_sketch: Option<Sketch>,
+    /// The planes that a person constructed.
+    pub planes: Vec<NamedPlane>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NamedPlane {
+    pub name: SharedString,
+    pub plane: Plane,
 }
 
 #[derive(Debug)]
@@ -40,6 +49,8 @@ pub struct Body {
 pub struct Face {
     pub body: usize,
     pub indices: Range<usize>,
+    /// Its outline among the edges of the part.
+    pub edges: Range<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,12 +58,38 @@ pub struct Sketch {
     pub id: u64,
     pub name: SharedString,
     pub plane: Plane,
-    pub segments: Vec<Segment>,
+    pub curves: Vec<SketchCurve>,
+    pub points: Vec<SketchPoint>,
+    pub dimensions: Vec<SketchDimension>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchCurve {
+    pub id: SharedString,
+    pub is_construction: bool,
+    /// Points along the curve, as straight pieces.
+    pub points: Vec<Position>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SketchPoint {
+    pub id: SharedString,
+    pub at: Position,
+}
+
+/// A size in a sketch that a person set and can change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SketchDimension {
+    pub title: String,
+    pub parameter: SharedString,
+    pub expression: SharedString,
 }
 
 #[derive(Deserialize)]
 struct Design {
     active_sketch: Option<u64>,
+    #[serde(default)]
+    planes: Vec<NamedPlane>,
     #[serde(default)]
     sketches: Vec<DesignSketch>,
 }
@@ -65,16 +102,42 @@ struct DesignSketch {
     world_plane: Option<Plane>,
     #[serde(default)]
     curves: Vec<Curve>,
+    #[serde(default)]
+    points: Vec<SketchPoint>,
+    #[serde(default)]
+    constraints: Vec<Constraint>,
+}
+
+/// Dimensions are constraints with a parameter.
+#[derive(Deserialize)]
+struct Constraint {
+    #[serde(default)]
+    name: String,
+    param: Option<SharedString>,
+    expression: Option<SharedString>,
 }
 
 #[derive(Deserialize)]
 struct Curve {
+    #[serde(default)]
+    id: SharedString,
     #[serde(rename = "type")]
     kind: String,
-    start_at: Option<[f32; 2]>,
-    end_at: Option<[f32; 2]>,
-    center_at: Option<[f32; 2]>,
-    radius: Option<f32>,
+    #[serde(default)]
+    construction: bool,
+    start_at: Option<Position>,
+    end_at: Option<Position>,
+    center_at: Option<Position>,
+    radius: Option<f64>,
+    major_at: Option<Position>,
+    minor_radius: Option<f64>,
+    points_at: Option<Vec<Position>>,
+    /// Whether the points of a spline only pull it.
+    #[serde(default)]
+    control: bool,
+    degree: Option<usize>,
+    apex_at: Option<Position>,
+    rho: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -348,24 +411,34 @@ impl Part {
     }
 
     fn read_sketches(&mut self, design: Design) {
+        self.planes = design.planes;
         for sketch in design.sketches {
             let is_active = design.active_sketch == Some(sketch.id);
             let Some(plane) = sketch.world_plane.filter(|_| sketch.visible || is_active) else {
                 continue;
             };
-            let mut segments = Vec::new();
-            for curve in &sketch.curves {
-                let points = curve.points();
-                segments.extend(points.windows(2).map(|ends| Segment {
-                    start: plane.point_at(ends[0]),
-                    end: plane.point_at(ends[1]),
-                }));
-            }
+            let dimensions = sketch.constraints.into_iter().filter_map(|constraint| {
+                Some(SketchDimension {
+                    title: constraint.name.replace("Dimension", ""),
+                    parameter: constraint.param?,
+                    expression: constraint.expression?,
+                })
+            });
             let sketch = Sketch {
                 id: sketch.id,
                 name: sketch.name,
                 plane,
-                segments,
+                dimensions: dimensions.collect(),
+                curves: sketch
+                    .curves
+                    .into_iter()
+                    .map(|curve| SketchCurve {
+                        points: curve.points(),
+                        is_construction: curve.construction,
+                        id: curve.id,
+                    })
+                    .collect(),
+                points: sketch.points,
             };
             if is_active {
                 self.active_sketch = Some(sketch);
@@ -431,6 +504,7 @@ impl Part {
         let start = self.indices.len();
         for face in faces_of(triangles, count as usize) {
             let face_start = self.indices.len();
+            let edge_start = self.edges.len();
             let mut sides: HashMap<(u32, u32), usize> = HashMap::new();
             for triangle in &face {
                 for (one, other) in sides_of(triangle) {
@@ -460,6 +534,7 @@ impl Part {
             self.faces.push(Face {
                 body,
                 indices: face_start..self.indices.len(),
+                edges: edge_start..self.edges.len(),
             });
         }
         let material = primitive
@@ -479,7 +554,7 @@ impl Part {
 
     pub fn extent(&self) -> Option<Extent> {
         let sketches = self.sketches.iter().chain(&self.active_sketch);
-        let segments = sketches.flat_map(|sketch| &sketch.segments);
+        let segments = sketches.flat_map(|sketch| sketch.segments());
         let ends = segments.flat_map(|segment| [segment.start, segment.end]);
         let corners = self.vertices.iter().map(|vertex| vertex.position);
         Extent::around(corners.chain(ends))
@@ -507,36 +582,70 @@ impl Part {
     }
 }
 
+impl Sketch {
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
+        let curves = self.curves.iter();
+        curves.flat_map(|curve| segments_along(self.plane, &curve.points))
+    }
+}
+
+pub fn point_on(plane: Plane, position: Position) -> Vector {
+    plane.point_at(position.map(|side| side as f32))
+}
+
+pub fn segments_along(plane: Plane, points: &[Position]) -> Vec<Segment> {
+    points
+        .windows(2)
+        .map(|ends| Segment {
+            start: point_on(plane, ends[0]),
+            end: point_on(plane, ends[1]),
+        })
+        .collect()
+}
+
 impl Curve {
     /// Points along the curve, as straight pieces. Kinds that Zee does not
     /// know yet are left out.
-    fn points(&self) -> Vec<[f32; 2]> {
-        match (self.kind.as_str(), self.start_at, self.end_at) {
-            ("line", Some(start), Some(end)) => vec![start, end],
-            ("circle", _, _) => self.arc(0., std::f32::consts::TAU),
-            ("arc", Some(start), Some(end)) => {
-                let Some(center) = self.center_at else {
-                    return Vec::new();
-                };
-                let angle = |[x, y]: [f32; 2]| (y - center[1]).atan2(x - center[0]);
-                let start = angle(start);
-                let sweep = (angle(end) - start).rem_euclid(std::f32::consts::TAU);
-                self.arc(start, sweep)
+    fn points(&self) -> Vec<Position> {
+        let known = match self.kind.as_str() {
+            "line" => self
+                .start_at
+                .zip(self.end_at)
+                .map(|(start, end)| vec![start, end]),
+            "circle" => self
+                .center_at
+                .zip(self.radius)
+                .map(|(center, radius)| drawing::arc(center, radius, 0., std::f64::consts::TAU)),
+            "arc" => self
+                .center_at
+                .zip(self.radius)
+                .zip(self.start_at.zip(self.end_at))
+                .map(|((center, radius), (start, end))| {
+                    drawing::arc_between(center, radius, [start, end])
+                }),
+            "ellipse" => self
+                .center_at
+                .zip(self.major_at)
+                .zip(self.minor_radius)
+                .map(|((center, major), minor)| drawing::ellipse(center, major, minor)),
+            "spline" => self.points_at.as_ref().map(|points| {
+                if self.control {
+                    drawing::control_spline(points, self.degree.unwrap_or(3))
+                } else {
+                    drawing::fitted_spline(points)
+                }
+            }),
+            "conic" => {
+                self.start_at
+                    .zip(self.apex_at)
+                    .zip(self.end_at)
+                    .map(|((start, apex), end)| {
+                        drawing::conic([start, apex, end], self.rho.unwrap_or(0.5))
+                    })
             }
-            _ => Vec::new(),
-        }
-    }
-
-    fn arc(&self, start: f32, sweep: f32) -> Vec<[f32; 2]> {
-        let (Some([x, y]), Some(radius)) = (self.center_at, self.radius) else {
-            return Vec::new();
+            _ => None,
         };
-        (0..=CIRCLE_STEPS)
-            .map(|step| {
-                let angle = start + sweep * step as f32 / CIRCLE_STEPS as f32;
-                [x + radius * angle.cos(), y + radius * angle.sin()]
-            })
-            .collect()
+        known.unwrap_or_default()
     }
 }
 
@@ -717,14 +826,14 @@ pub mod tests {
         let part = Part::read(&scene(design)).unwrap();
         assert_eq!(part.sketches.len(), 1);
         assert_eq!(
-            part.sketches[0].segments,
+            part.sketches[0].segments().collect::<Vec<_>>(),
             [Segment {
                 start: [1., 2., 5.],
                 end: [3., 4., 5.],
             }]
         );
-        let half = part.active_sketch.unwrap().segments;
-        let top = half[CIRCLE_STEPS / 2].start;
+        let half: Vec<_> = part.active_sketch.unwrap().segments().collect();
+        let top = half[half.len() / 2].start;
         assert!((top[1] - 2.).abs() < 1e-3, "{top:?}");
     }
 

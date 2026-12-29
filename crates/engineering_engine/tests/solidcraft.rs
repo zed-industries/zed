@@ -210,3 +210,56 @@ async fn test_playback_and_previews_leave_the_design_as_it_is(cx: &mut TestAppCo
         assert_eq!(session.state().history.as_ref().unwrap().position, 1)
     });
 }
+
+#[gpui::test]
+async fn test_planes_are_found_without_changing_the_design(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    part.draw_box(cx).await;
+    let offset = json!({ "base": "XY", "offset": 30 });
+    part.run("construct.plane.offset", offset, cx).await;
+    part.run("timeline.edit", length(35), cx).await;
+    part.run("undo", json!({}), cx).await;
+    let design = |scene: &[u8]| {
+        let (length, rest) = scene.split_at(4);
+        let length = u32::from_le_bytes(length.try_into()?) as usize;
+        Ok(serde_json::from_slice::<Value>(&rest[..length])?)
+    };
+    for _ in 0..2 {
+        let scene = part
+            .session
+            .update(cx, |session, cx| session.scene(Value::Null, design, cx));
+        let scene = scene.await.unwrap();
+        assert_eq!(scene["planes"][0]["name"], "Plane1");
+        assert_eq!(scene["planes"][0]["plane"]["origin"][2], 30.);
+        assert_eq!(scene["sketches"].as_array().unwrap().len(), 1);
+    }
+    // The step that was undone can still be done again.
+    part.run("redo", json!({}), cx).await;
+    assert_eq!(part.volume(cx).await, 84_000.);
+}
+
+#[gpui::test]
+async fn test_exchanges_files_with_other_folders(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    part.draw_box(cx).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("box.step");
+    let path = json!({ "path": file });
+    let exported = part.session.update(cx, |session, cx| {
+        session.query("file.export", path.clone(), cx)
+    });
+    exported.await.unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() > 1000);
+
+    part.run("file.insert_step", path, cx).await;
+    assert_eq!(part.volume(cx).await, 96_000.);
+    let missing = json!({ "path": elsewhere.path().join("none.step") });
+    let refused = part.session.update(cx, |session, cx| {
+        session.run("file.insert_step", missing, cx)
+    });
+    assert!(refused.await.is_err());
+}

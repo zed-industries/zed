@@ -89,6 +89,12 @@ pub trait WorkbenchCanvas: Render + Sized {
         false
     }
 
+    /// Whether a tool is in use that asks for something in the panel, which
+    /// then shows even if a person closed it.
+    fn needs_panel(&self) -> bool {
+        false
+    }
+
     /// Shows a step of the history for editing.
     fn select_step(&mut self, _step: &HistoryStep, _cx: &mut Context<Self>) {}
 
@@ -500,7 +506,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .flex_wrap()
                     .gap_1()
                     .children(tools.into_iter().map(render)),
             )
@@ -1013,7 +1019,8 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         if !self.has_scene {
             return self.render_loading("Drawing the design…", cx);
         }
-        let panel = self.is_panel_open.then(|| {
+        let shows_panel = self.is_panel_open || self.canvas.read(cx).needs_panel();
+        let panel = shows_panel.then(|| {
             let content = self
                 .canvas
                 .update(cx, |canvas, cx| canvas.render_panel(window, cx));

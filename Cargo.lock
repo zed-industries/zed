@@ -11122,6 +11122,7 @@ dependencies = [
  "objc2 0.6.3",
  "objc2-metal 0.3.2",
  "project",
+ "schemars 1.0.4",
  "serde",
  "serde_json",
  "settings",

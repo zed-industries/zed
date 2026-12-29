@@ -124,10 +124,17 @@ struct Drive {
 
 #[derive(Default)]
 pub struct Joints {
+    names: Vec<SharedString>,
     values: Vec<JointValue>,
     is_driving: bool,
     next: Option<Drive>,
     _load: Option<Task<()>>,
+}
+
+impl Joints {
+    pub fn names(&self) -> Vec<SharedString> {
+        self.names.clone()
+    }
 }
 
 impl PartCanvas {
@@ -143,8 +150,13 @@ impl PartCanvas {
         self.joints._load = Some(cx.spawn(async move |this, cx| {
             let list: Result<JointList> = list.await;
             let shown = this.update(cx, |this, cx| {
+                this.joints.names.clear();
                 this.joints.values = match list {
-                    Ok(list) => list.values(),
+                    Ok(list) => {
+                        let names = list.joints.iter().map(|joint| joint.name.clone());
+                        this.joints.names = names.collect();
+                        list.values()
+                    }
                     Err(error) => {
                         log::warn!("could not read the joints: {error:#}");
                         Vec::new()

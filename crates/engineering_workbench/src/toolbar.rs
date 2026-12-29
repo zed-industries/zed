@@ -1,7 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{Action, App, FocusHandle, Window};
-use ui::{ContextMenu, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{
+    ContextMenu, ContextMenuEntry, Divider, DocumentationSide, PopoverMenu, Tooltip, prelude::*,
+};
 
 /// A control of a toolbar.
 pub enum Tool {
@@ -38,6 +40,8 @@ pub struct MenuChoice {
     /// Shows a check mark if this is on, for choices that do not exclude each
     /// other.
     is_on: Option<bool>,
+    /// Why it cannot be chosen now.
+    unavailable: Option<SharedString>,
 }
 
 impl MenuChoice {
@@ -49,7 +53,13 @@ impl MenuChoice {
             label: label.into(),
             choose: Rc::new(choose),
             is_on: None,
+            unavailable: None,
         }
+    }
+
+    pub fn unavailable(mut self, reason: Option<impl Into<SharedString>>) -> Self {
+        self.unavailable = reason.map(Into::into);
+        self
     }
 
     pub fn on(mut self, is_on: bool) -> Self {
@@ -129,6 +139,7 @@ impl Tool {
                         label,
                         choose,
                         is_on,
+                        ..
                     } = choice;
                     Button::new((id, index), label)
                         .label_size(LabelSize::Small)
@@ -152,10 +163,20 @@ impl Tool {
                                 label,
                                 choose,
                                 is_on,
+                                unavailable,
                             } = choice;
                             let choose = move |window: &mut Window, cx: &mut App| {
                                 choose(window, cx);
                             };
+                            if let Some(reason) = unavailable {
+                                return menu.item(
+                                    ContextMenuEntry::new(label)
+                                        .disabled(true)
+                                        .documentation_aside(DocumentationSide::Right, move |_| {
+                                            Label::new(reason.clone()).into_any_element()
+                                        }),
+                                );
+                            }
                             match is_on {
                                 Some(is_on) => {
                                     let place = IconPosition::Start;

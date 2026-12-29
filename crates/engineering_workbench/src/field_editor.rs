@@ -27,11 +27,14 @@ impl FieldEditor {
             editor
         });
         window.focus(&editor.focus_handle(cx), cx);
-        let events = cx.subscribe(&editor, move |this, _, event: &EditorEvent, cx| {
-            if matches!(event, EditorEvent::Blurred) {
-                commit(this, cx);
-            }
-        });
+        let events = cx.subscribe(
+            &editor,
+            move |this, _, event: &EditorEvent, cx| match event {
+                EditorEvent::Blurred => commit(this, cx),
+                EditorEvent::BufferEdited => cx.notify(),
+                _ => {}
+            },
+        );
         Self {
             index,
             editor,

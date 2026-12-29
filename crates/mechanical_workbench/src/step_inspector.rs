@@ -148,7 +148,7 @@ impl StepInspector {
     }
 }
 
-fn row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
+pub fn row(label: impl Into<SharedString>, value: impl IntoElement, cx: &App) -> Div {
     h_flex()
         .w_full()
         .gap_2()

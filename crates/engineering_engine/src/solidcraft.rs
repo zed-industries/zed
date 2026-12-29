@@ -28,6 +28,14 @@ const TOOLS: [&str; 6] = [
     "list_commands",
     "measure",
 ];
+/// Commands that read or write a file, which can be anywhere.
+const INSERTS: [&str; 4] = [
+    "file.insert_step",
+    "file.insert_mesh",
+    "sketch.insert_svg",
+    "sketch.insert_dxf",
+];
+const EXPORT: &str = "file.export";
 /// Marks the design that a preview or playback goes back to.
 const CHECKPOINT: &str = "zee";
 
@@ -197,9 +205,12 @@ impl SolidCraft {
     /// Reads what a canvas shows: the length of a JSON text in four bytes, that
     /// text, which has the sketches, and a GLB file if there are visible bodies.
     /// The caller has the turn.
-    async fn visible_scene(&self, connection: &Connection) -> Result<Vec<u8>> {
+    async fn visible_scene(&self, connection: &Connection, planes: Value) -> Result<Vec<u8>> {
         let arguments = json!({ "measure": false, "timeline": false });
         let design = self.tool(connection, "inspect_design", arguments).await?;
+        let mut with_planes: Value = serde_json::from_str(&design)?;
+        with_planes["planes"] = planes;
+        let design = with_planes.to_string();
         let mut scene = u32::try_from(design.len())?.to_le_bytes().to_vec();
         scene.extend_from_slice(design.as_bytes());
         if !Self::has_visible_body(&design)? {
@@ -211,6 +222,81 @@ impl SolidCraft {
         let bodies = std::fs::read(&file).context("could not read the exported shapes")?;
         scene.extend(bodies);
         Ok(scene)
+    }
+
+    /// The engine may only read and write in the folder of the design, so files
+    /// from elsewhere go through the exchange folder. Returns where the engine
+    /// writes and where that file belongs.
+    fn exchange_file(
+        &self,
+        command: &str,
+        parameters: &mut Value,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
+        let is_insert = INSERTS.contains(&command);
+        if !is_insert && command != EXPORT {
+            return Ok(None);
+        }
+        let file = parameters["path"].as_str().context("Choose a file.")?;
+        let file = PathBuf::from(file);
+        let name = file.file_name().context("The file has no name.")?;
+        // A folder of its own, so that the file can keep its name.
+        let folder = tempfile::tempdir_in(self.exchange()?)?.keep();
+        let copy = folder.join(name);
+        parameters["path"] = json!(copy);
+        if is_insert {
+            std::fs::copy(&file, &copy)
+                .with_context(|| format!("could not read {}", file.display()))?;
+            return Ok(None);
+        }
+        parameters["overwrite"] = json!(true);
+        Ok(Some((copy, file)))
+    }
+
+    /// Finds where the constructed planes are, which the engine tells only for
+    /// sketches on them. The caller has the turn.
+    async fn planes(&self, connection: &Connection, design: &Value) -> Result<Value> {
+        let steps = design["timeline"].as_array().into_iter().flatten();
+        let names: Vec<_> = steps
+            .filter(|step| step["type"] == "ConstructionPlane" && step["error"].is_null())
+            .filter(|step| step["suppressed"] != true)
+            .filter_map(|step| step["name"].as_str())
+            .collect();
+        if names.is_empty() || !design["active_sketch"].is_null() {
+            return Ok(json!([]));
+        }
+        let planes = self
+            .visit(connection, async {
+                let mut planes = Vec::new();
+                for name in names {
+                    let on_plane = json!({ "plane": name });
+                    // A plane after the marker of the history does not exist yet.
+                    if let Err(error) = self.execute(connection, "sketch.create", on_plane).await {
+                        log::debug!("{name} cannot be shown: {error:#}");
+                        continue;
+                    }
+                    let arguments = json!({ "measure": false, "timeline": false, "bodies": false });
+                    let reply = self.tool(connection, "inspect_design", arguments).await?;
+                    let reply: Value = serde_json::from_str(&reply)?;
+                    let sketches = reply["sketches"].as_array();
+                    let sketch = sketches.into_iter().flatten().find(|sketch| {
+                        !reply["active_sketch"].is_null() && sketch["id"] == reply["active_sketch"]
+                    });
+                    if let Some(sketch) = sketch.filter(|sketch| !sketch["world_plane"].is_null()) {
+                        planes.push(json!({ "name": name, "plane": sketch["world_plane"] }));
+                    }
+                    self.execute(connection, "sketch.finish", json!({})).await?;
+                }
+                Ok(planes)
+            })
+            .await?;
+        // Going back counts as a revision, but a person who drags a joint did
+        // nothing else.
+        let last = *self.last_drive.lock();
+        if last.is_some() && last == design["revision"].as_u64() {
+            let revision = self.design(connection).await?.revision;
+            *self.last_drive.lock() = Some(revision);
+        }
+        Ok(json!(planes))
     }
 
     fn execute(
@@ -441,7 +527,17 @@ impl EngineAdapter for SolidCraft {
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         async move {
             let _turn = self.turn.lock().await;
-            self.visible_scene(connection).await
+            let design = self
+                .tool(
+                    connection,
+                    "inspect_design",
+                    json!({ "measure": false, "bodies": false }),
+                )
+                .await?;
+            let planes = self
+                .planes(connection, &serde_json::from_str(&design)?)
+                .await?;
+            self.visible_scene(connection, planes).await
         }
         .boxed()
     }
@@ -450,13 +546,14 @@ impl EngineAdapter for SolidCraft {
         &'a self,
         connection: &'a Connection,
         command: &'a str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> BoxFuture<'a, Result<Vec<u8>>> {
         async move {
             let _turn = self.turn.lock().await;
+            self.exchange_file(command, &mut arguments)?;
             self.visit(connection, async {
                 self.execute(connection, command, arguments).await?;
-                self.visible_scene(connection).await
+                self.visible_scene(connection, json!([])).await
             })
             .await
         }
@@ -475,7 +572,7 @@ impl EngineAdapter for SolidCraft {
                 for position in 0..=steps {
                     let to = json!({ "position": position });
                     self.execute(connection, "timeline.rollback", to).await?;
-                    scenes.push(self.visible_scene(connection).await?);
+                    scenes.push(self.visible_scene(connection, json!([])).await?);
                 }
                 Ok(scenes)
             })
@@ -503,13 +600,15 @@ impl EngineAdapter for SolidCraft {
         &self,
         connection: &Connection,
         command: &str,
-        arguments: Value,
+        mut arguments: Value,
     ) -> BoxFuture<'static, Result<String>> {
+        let exchanged = self.exchange_file(command, &mut arguments);
         let turn = self.turn.clone();
         let requests = connection.requests().clone();
         let command = command.to_owned();
         let last_drive = self.last_drive.clone();
         async move {
+            let export = exchanged?;
             // A request is under way as soon as it is made, so not before.
             let _turn = turn.lock().await;
             if command == "joint.drive" {
@@ -522,6 +621,10 @@ impl EngineAdapter for SolidCraft {
                 execute(&requests, &command, arguments)
             };
             let reply = reply.await?.into_result();
+            if let (Ok(_), Some((written, file))) = (&reply, export) {
+                std::fs::copy(&written, &file)
+                    .with_context(|| format!("could not write {}", file.display()))?;
+            }
             if !is_batch {
                 return reply;
             }

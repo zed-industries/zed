@@ -1,16 +1,23 @@
 //! The Mechanical CAD workbench: parts, built up in steps by an engine.
 
+mod drawing;
 mod joints;
+mod layout;
+mod operation_form;
+mod operations;
 mod part;
 mod part_canvas;
 #[cfg(target_os = "macos")]
 mod part_renderer;
+mod picking;
+mod signature;
 mod step_inspector;
 
 use engineering_engine::solidcraft::SolidCraft;
 use futures::FutureExt as _;
 use gpui::{App, actions};
 
+pub use operations::RunTool;
 pub use part_canvas::PartCanvas;
 
 actions!(

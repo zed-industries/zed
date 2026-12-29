@@ -1,0 +1,1278 @@
+//! Runs the commands of the engine from the toolbar: with a form and a preview
+//! of the result, by drawing in a sketch, or as a report.
+
+use std::{sync::Arc, time::Duration};
+
+use anyhow::Result;
+use engineering_workbench::{
+    FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool, ToolButton,
+    camera::{Segment, Vector, add},
+    editable_value, search_picker,
+};
+use gpui::{
+    Action, DismissEvent, Entity, Focusable as _, Pixels, Point, SharedString, Subscription, Task,
+    Window,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ui::{ListItem, prelude::*};
+
+use crate::{
+    PartCanvas,
+    drawing::{Drawing, Position},
+    layout::{self, Group, Kind, Operation},
+    operation_form::{FormEvent, Names, OperationForm},
+    part::{Part, Sketch, segments_along},
+    part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
+    picking::{Pick, Pickable, PickedItem},
+    signature::CommandDetails,
+    step_inspector::row,
+};
+
+/// How near a click has to be to an edge or a point, in pixels.
+const REACH: f32 = 6.;
+const PREVIEW_DELAY: Duration = Duration::from_millis(150);
+const EXPORTS: [(&str, &str); 5] = [
+    ("STEP", "step"),
+    ("IGES", "iges"),
+    ("STL", "stl"),
+    ("3MF", "3mf"),
+    ("OBJ", "obj"),
+];
+
+/// Starts a tool of the part, by the name of its command.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = mechanical_workbench)]
+#[serde(deny_unknown_fields)]
+pub struct RunTool {
+    pub command: SharedString,
+}
+
+/// What a person is doing with the tools.
+#[derive(Default)]
+pub struct Tools {
+    group: usize,
+    form: Option<OpenForm>,
+    pub drawing: Option<Drawing>,
+    /// Drawn already, but not yet part of what the engine sent.
+    pub pending: Vec<Vec<Position>>,
+    /// Where the press began that placed the last point.
+    pressed: Option<Point<Pixels>>,
+    pub pointer: Point<Pixels>,
+    /// The part as it would be with the values in the form.
+    pub preview: Option<Arc<Part>>,
+    pub selection: Vec<Pick>,
+    report: Option<Report>,
+    pub search: Option<(Entity<SearchPicker>, Subscription)>,
+    components: Vec<Component>,
+    active_component: u64,
+    dimension: Option<FieldEditor>,
+    _load_components: Option<Task<()>>,
+    _start: Option<Task<()>>,
+}
+
+struct OpenForm {
+    form: Entity<OperationForm>,
+    /// The values that were last previewed, if they were complete.
+    tried: Option<Value>,
+    version: u64,
+    is_running: bool,
+    preview: Option<Task<()>>,
+    _events: [Subscription; 2],
+}
+
+struct Report {
+    title: &'static str,
+    rows: Vec<(String, String)>,
+}
+
+/// The reply to SolidCraft's `component.list` command.
+#[derive(Deserialize)]
+struct ComponentList {
+    active: u64,
+    components: Vec<Component>,
+}
+
+#[derive(Deserialize)]
+struct Component {
+    id: u64,
+    name: SharedString,
+    #[serde(default)]
+    bodies: Vec<SharedString>,
+    #[serde(default)]
+    occurrences: Vec<Occurrence>,
+}
+
+#[derive(Deserialize)]
+struct Occurrence {
+    name: SharedString,
+}
+
+/// The reply to SolidCraft's `view.pick` command.
+#[derive(Deserialize)]
+struct PickReply {
+    hits: Vec<Option<PickHit>>,
+}
+
+#[derive(Deserialize)]
+struct PickHit {
+    occurrence_name: Option<SharedString>,
+}
+
+fn first_line(error: &anyhow::Error) -> SharedString {
+    let text = format!("{error:#}");
+    SharedString::new(text.lines().next().unwrap_or_default())
+}
+
+/// Tools that have the same name in a sketch and on a part share a key.
+fn for_sketch(command: &str) -> &str {
+    match command {
+        "solid.fillet" => "sketch.fillet",
+        "solid.chamfer" => "sketch.chamfer.equal_distance",
+        "solid.mirror" => "sketch.mirror",
+        "solid.move" => "sketch.move",
+        command => command,
+    }
+}
+
+fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let number = |value: &Value| {
+        let number = value.as_f64().unwrap_or_default();
+        format!("{}", (number * 100.).round() / 100.)
+    };
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let point = |value: &Value| {
+        let sides: Vec<_> = list(value).iter().map(number).collect();
+        sides.join(", ")
+    };
+    let mut rows = Vec::new();
+    match command {
+        "measure" => {
+            for body in list(&reply["bodies"]) {
+                let (min, max) = (list(&body["bbox"]["min"]), list(&body["bbox"]["max"]));
+                let sides = min.iter().zip(&max).map(|(min, max)| {
+                    let side = max.as_f64().unwrap_or_default() - min.as_f64().unwrap_or_default();
+                    number(&json!(side))
+                });
+                let sides = sides.collect::<Vec<_>>().join(" × ");
+                rows.push((text(&body["name"]), format!("{sides} mm")));
+                let volume = number(&body["volume_mm3"]);
+                rows.push(("Volume".into(), format!("{volume} mm³")));
+            }
+            let total = number(&reply["total"]["volume_mm3"]);
+            rows.push(("Total Volume".into(), format!("{total} mm³")));
+        }
+        "inspect.center_of_mass" => {
+            rows.push(("All".into(), point(&reply["center"])));
+            for body in list(&reply["bodies"]) {
+                rows.push((text(&body["body"]), point(&body["center"])));
+            }
+        }
+        "inspect.interference" => {
+            for overlap in list(&reply["interferences"]) {
+                let pair = format!("{} and {}", text(&overlap["a"]), text(&overlap["b"]));
+                rows.push((pair, format!("{} mm³", number(&overlap["volume_mm3"]))));
+            }
+            if rows.is_empty() {
+                rows.push(("Overlaps".into(), "None".into()));
+            }
+            let unchecked = list(&reply["unchecked"]).len();
+            if unchecked > 0 {
+                rows.push(("Not Checked".into(), format!("{unchecked} pairs")));
+            }
+        }
+        "assembly.bom" => {
+            for part in list(&reply["rows"]) {
+                rows.push((text(&part["definition"]), number(&part["count"])));
+            }
+            if rows.is_empty() {
+                rows.push(("Components".into(), "None".into()));
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
+fn matching(text: &str) -> Vec<SearchChoice> {
+    let text = text.to_lowercase();
+    let words: Vec<_> = text.split_whitespace().collect();
+    let groups = layout::GROUPS.iter().chain([&layout::SKETCH]);
+    let mut found: Vec<SearchChoice> = Vec::new();
+    for group in groups {
+        for menu in group.menus {
+            for operation in menu.operations {
+                let choice = SearchChoice {
+                    id: operation.command.into(),
+                    label: operation.title.into(),
+                    detail: format!("{} › {}", group.title, menu.title).into(),
+                };
+                let place = format!("{} {}", choice.label, choice.detail).to_lowercase();
+                let is_known = found.iter().any(|other| other.id == choice.id);
+                if !is_known && words.iter().all(|word| place.contains(word)) {
+                    found.push(choice);
+                }
+            }
+        }
+    }
+    found.sort_by_key(|choice| !choice.label.to_lowercase().starts_with(text.trim()));
+    found
+}
+
+impl Tools {
+    pub fn needs_panel(&self) -> bool {
+        self.form.is_some()
+            || self.report.is_some()
+            || self.drawing.as_ref().is_some_and(Drawing::has_sides)
+    }
+}
+
+impl PartCanvas {
+    pub(crate) fn active_sketch(&self) -> Option<&Sketch> {
+        self.part.as_ref()?.active_sketch.as_ref()
+    }
+
+    fn unavailable(&self, operation: &Operation, cx: &App) -> Option<SharedString> {
+        if operation.is_for_sketch() && self.active_plane().is_none() {
+            return Some("Start a sketch first".into());
+        }
+        self.refusal(operation.command, cx)
+    }
+
+    pub(crate) fn run_tool_action(
+        &mut self,
+        action: &RunTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_tool(&action.command, window, cx);
+    }
+
+    pub(crate) fn run_tool(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let command = if self.active_plane().is_some() {
+            for_sketch(command)
+        } else {
+            command
+        };
+        let Some(operation) = layout::operation(command) else {
+            let notice = format!("Zee has no tool named {command}.");
+            self.design
+                .update(cx, |design, cx| design.show_notice(notice, cx));
+            return;
+        };
+        if let Some(reason) = self.unavailable(operation, cx) {
+            let notice = format!("{} is not available: {reason}", operation.title);
+            self.design
+                .update(cx, |design, cx| design.show_notice(notice, cx));
+            return;
+        }
+        self.close_form(window, cx);
+        self.tools.report = None;
+        let was_drawing = self.tools.drawing.take();
+        match operation.kind {
+            Kind::Draw(..) => {
+                let is_same =
+                    was_drawing.is_some_and(|drawing| drawing.operation.command == command);
+                if !is_same {
+                    self.tools.selection.clear();
+                    self.tools.drawing = Drawing::new(operation);
+                }
+            }
+            Kind::Report => self.run_report(operation, cx),
+            Kind::Form(_) => self.start_form(operation, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn run_report(&mut self, operation: &'static Operation, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let arguments = match operation.command {
+            "measure" => json!({ "summary": true }),
+            _ => json!({}),
+        };
+        let reply = session.update(cx, |session, cx| {
+            session.query(operation.command, arguments, cx)
+        });
+        self.tools._start = Some(cx.spawn(async move |this, cx| {
+            let reply = reply.await;
+            let shown = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(reply) => {
+                        this.tools.report = Some(Report {
+                            title: operation.title,
+                            rows: report_rows(operation.command, &reply),
+                        });
+                    }
+                    Err(error) => this
+                        .design
+                        .update(cx, |design, cx| design.show_error(&error, cx)),
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its report: {error}");
+            }
+        }));
+    }
+
+    fn names(&self, cx: &App) -> Names {
+        let mut names = Names {
+            occurrences: self
+                .tools
+                .components
+                .iter()
+                .flat_map(|component| &component.occurrences)
+                .map(|occurrence| occurrence.name.clone())
+                .collect(),
+            joints: self.joints.names(),
+            ..Names::default()
+        };
+        if let Some(session) = self.session(cx)
+            && let Some(history) = &session.read(cx).state().history
+        {
+            for step in &history.steps {
+                names.steps.push(step.name.clone());
+                match step.kind.as_ref() {
+                    "Sketch" => names.sketches.push(step.name.clone()),
+                    "ConstructionPlane" => names.planes.push(step.name.clone()),
+                    "ConstructionAxis" => names.axes.push(step.name.clone()),
+                    _ => {}
+                }
+            }
+        }
+        names
+    }
+
+    /// The sketch that a person means without choosing one.
+    fn meant_sketch(&self, cx: &App) -> Option<SharedString> {
+        if let Some(sketch) = self.active_sketch() {
+            return Some(sketch.name.clone());
+        }
+        let session = self.session(cx)?;
+        let history = session.read(cx).state().history.as_ref()?;
+        let mut steps = history.steps.iter();
+        let step = steps.find(|step| Some(&step.id) == self.selected_step.as_ref())?;
+        (step.kind == "Sketch").then(|| step.name.clone())
+    }
+
+    fn start_form(
+        &mut self,
+        operation: &'static Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let sketch = self.meant_sketch(cx);
+        let active = self.active_sketch().map(|sketch| sketch.id);
+        let joins = self.sketch_on_body.is_some()
+            && active.is_none_or(|sketch| Some(sketch) == self.sketch_on_body);
+        // The result shows from the side, so the sketch ends first.
+        let finished = (active.is_some() && !operation.is_for_sketch()).then(|| {
+            self.design.update(cx, |design, cx| {
+                design.change("sketch.finish", json!({}), cx)
+            })
+        });
+        self.tools._start = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(finished) = finished
+                && finished.await.is_none()
+            {
+                return;
+            }
+            let details = async {
+                let details = session.update(cx, |session, cx| {
+                    let id = json!({ "id": operation.command });
+                    session.query_as::<CommandDetails>("describe_command", id, cx)
+                });
+                details.await
+            }
+            .await;
+            let opened = this.update_in(cx, |this, window, cx| match details {
+                Ok(details) => {
+                    let selection = std::mem::take(&mut this.tools.selection);
+                    let mut form =
+                        OperationForm::new(operation, &details, this.names(cx), &selection);
+                    if let Some(sketch) = sketch {
+                        form.choose("sketch", sketch);
+                    }
+                    if joins {
+                        form.choose("operation", "join");
+                    }
+                    this.open_form(form, window, cx);
+                }
+                Err(error) => this
+                    .design
+                    .update(cx, |design, cx| design.show_error(&error, cx)),
+            });
+            if let Err(error) = opened {
+                log::debug!("the design closed before the tool opened: {error}");
+            }
+        }));
+    }
+
+    fn open_form(&mut self, form: OperationForm, window: &mut Window, cx: &mut Context<Self>) {
+        let version = self
+            .session(cx)
+            .map_or(0, |session| session.read(cx).design_version());
+        let form = cx.new(|_| form);
+        let events = [
+            cx.observe_in(&form, window, Self::form_changed),
+            cx.subscribe_in(&form, window, |this, _, event, window, cx| match event {
+                FormEvent::Submitted => this.confirm_form(window, cx),
+                FormEvent::Cancelled => {
+                    this.close_form(window, cx);
+                }
+            }),
+        ];
+        self.tools.form = Some(OpenForm {
+            form: form.clone(),
+            tried: None,
+            version,
+            is_running: false,
+            preview: None,
+            _events: events,
+        });
+        form.update(cx, |form, cx| {
+            form.start(window, cx);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.tools._start = None;
+        self.tools.preview = None;
+        let was_open = self.tools.form.take().is_some();
+        if was_open {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+        was_open
+    }
+
+    /// Shows what the values in the form would make.
+    fn form_changed(
+        &mut self,
+        form: Entity<OperationForm>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.notify();
+        let (operation, arguments) = {
+            let form = form.read(cx);
+            (form.operation, form.arguments(cx).ok())
+        };
+        let Some(open) = self.tools.form.as_mut().filter(|open| !open.is_running) else {
+            return;
+        };
+        if open.tried == arguments {
+            return;
+        }
+        open.tried = arguments.clone();
+        open.preview = None;
+        let Some(arguments) = arguments else {
+            self.tools.preview = None;
+            return;
+        };
+        if operation.is_instant {
+            self.confirm_form(window, cx);
+            return;
+        }
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let preview = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREVIEW_DELAY).await;
+            let part = session.update(cx, |session, cx| {
+                session.preview(operation.command, arguments, Part::read, cx)
+            });
+            let part = part.await;
+            let shown = this.update(cx, |this, cx| {
+                let refusal = match part {
+                    Ok(part) => {
+                        this.tools.preview = Some(Arc::new(part));
+                        None
+                    }
+                    Err(error) => {
+                        this.tools.preview = None;
+                        Some(first_line(&error))
+                    }
+                };
+                form.update(cx, |form, cx| {
+                    form.refusal = refusal;
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its preview: {error}");
+            }
+        });
+        if let Some(open) = &mut self.tools.form {
+            open.preview = Some(preview);
+        }
+    }
+
+    fn confirm_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.tools.form.as_mut().filter(|open| !open.is_running) else {
+            return;
+        };
+        let form = open.form.read(cx);
+        let operation = form.operation;
+        let Ok(arguments) = form.arguments(cx) else {
+            return;
+        };
+        let repeats = operation.is_instant && form.picks().next().is_some();
+        open.is_running = true;
+        open.preview = None;
+        let changed = self.design.update(cx, |design, cx| {
+            design.change(operation.command, arguments, cx)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = changed.await;
+            let done = this.update_in(cx, |this, window, cx| {
+                let Some(reply) = reply else {
+                    // The design says why. The values stay, to be corrected.
+                    if operation.is_instant {
+                        this.close_form(window, cx);
+                    } else if let Some(open) = &mut this.tools.form {
+                        open.is_running = false;
+                    }
+                    return;
+                };
+                let preview = this.tools.preview.take();
+                this.close_form(window, cx);
+                // It stays until the part itself has arrived.
+                this.tools.preview = preview.filter(|_| !this.has_new_scene(cx));
+                if operation.command == layout::EXTRUDE {
+                    this.sketch_on_body = None;
+                }
+                if repeats && operation.command != "sketch.delete" {
+                    this.tools.selection.clear();
+                    this.start_form(operation, window, cx);
+                }
+                if let Some(step) = reply["feature"].as_u64() {
+                    this._load_step = this.show_step(step.to_string().into(), cx);
+                }
+            });
+            if let Err(error) = done {
+                log::debug!("the design closed before its change ended: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn has_new_scene(&self, cx: &App) -> bool {
+        self.session(cx)
+            .is_some_and(|session| session.read(cx).design_version() == self.scene_version)
+    }
+
+    /// Keeps the tools in step with a part that has changed.
+    pub(crate) fn refresh_tools(&mut self, cx: &mut Context<Self>) {
+        self.tools.pending.clear();
+        self.tools.preview = None;
+        self.tools.selection.clear();
+        self.tools.report = None;
+        if self.active_plane().is_none() {
+            self.tools.drawing = None;
+            self.tools.dimension = None;
+        }
+        let version = self
+            .session(cx)
+            .map_or(0, |session| session.read(cx).design_version());
+        let is_outdated = self.tools.form.as_ref().is_some_and(|open| {
+            // What was picked may be gone.
+            !open.is_running
+                && open.version != version
+                && open.form.read(cx).picks().next().is_some()
+        });
+        if is_outdated {
+            self.tools.form = None;
+        } else if let Some(open) = &mut self.tools.form {
+            open.tried = None;
+            open.version = version;
+            open.form.update(cx, |_, cx| cx.notify());
+        }
+        self.load_components(cx);
+    }
+
+    fn load_components(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<ComponentList>("component.list", json!({}), cx)
+        });
+        self.tools._load_components = Some(cx.spawn(async move |this, cx| {
+            let list = list.await;
+            let shown = this.update(cx, |this, cx| {
+                match list {
+                    Ok(list) => {
+                        this.tools.components = list.components;
+                        this.tools.active_component = list.active;
+                    }
+                    Err(error) => log::warn!("could not read the components: {error:#}"),
+                }
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its components were read: {error}");
+            }
+        }));
+    }
+
+    /// Enter ends a curve with any number of points, and accepts a form.
+    pub(crate) fn confirm(&mut self, _: &menu::Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(drawing) = &mut self.tools.drawing {
+            let outline = drawing.outline();
+            let command = drawing.operation.command;
+            if let Some(parameters) = drawing.finish() {
+                self.draw(command, outline, parameters, cx);
+            }
+        } else if let Some(open) = &self.tools.form {
+            open.form.clone().update(cx, |form, cx| form.submit(cx));
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Takes back the last thing a person began. Returns whether there was one.
+    pub(crate) fn cancel_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(drawing) = &mut self.tools.drawing {
+            if drawing.has_points() {
+                drawing.clear();
+            } else {
+                self.tools.drawing = None;
+            }
+            return true;
+        }
+        if self.close_form(window, cx) {
+            return true;
+        }
+        self.tools.report.take().is_some() || !std::mem::take(&mut self.tools.selection).is_empty()
+    }
+
+    pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        if self.active_plane().is_some() {
+            let entities: Vec<_> = self
+                .tools
+                .selection
+                .iter()
+                .filter_map(|pick| match &pick.item {
+                    PickedItem::Curve { id, .. } | PickedItem::SketchPoint(id) => Some(id.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            if !entities.is_empty() {
+                let entities = json!({ "entities": entities });
+                self.change("sketch.delete", entities, cx);
+            }
+            return;
+        }
+        let step = self.session(cx).and_then(|session| {
+            let history = session.read(cx).state().history.as_ref()?;
+            let mut steps = history.steps.iter();
+            let step = steps.find(|step| Some(&step.id) == self.selected_step.as_ref())?;
+            Some(step.name.clone())
+        });
+        if let Some(step) = step {
+            let features = json!({ "features": [step.as_ref()] });
+            self.change("timeline.delete", features, cx);
+        }
+    }
+
+    pub(crate) fn find_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let picker = search_picker(
+            "Find a tool…",
+            |text, _| Task::ready(Ok(matching(&text))),
+            move |choice, window, cx| {
+                let run = this.update(cx, |this, cx| this.run_tool(&choice.id, window, cx));
+                if let Err(error) = run {
+                    log::debug!("the design closed before the choice: {error}");
+                }
+            },
+            window,
+            cx,
+        );
+        window.focus(&picker.focus_handle(cx), cx);
+        let dismissed =
+            cx.subscribe_in(&picker, window, |this, _, _: &DismissEvent, window, cx| {
+                this.tools.search = None;
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            });
+        self.tools.search = Some((picker, dismissed));
+        cx.notify();
+    }
+
+    fn draw(
+        &mut self,
+        command: &str,
+        outline: Vec<Position>,
+        parameters: Value,
+        cx: &mut Context<Self>,
+    ) {
+        self.tools.pending.push(outline);
+        let drawn = self
+            .design
+            .update(cx, |design, cx| design.change(command, parameters, cx));
+        cx.spawn(async move |this, cx| {
+            if drawn.await.is_none()
+                && let Err(error) = this.update(cx, |this, cx| {
+                    this.tools.pending.clear();
+                    cx.notify();
+                })
+            {
+                log::debug!("the design closed before its curve was drawn: {error}");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_point(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let at = self.sketch_position(position);
+        let (Some(at), Some(drawing)) = (at, &mut self.tools.drawing) else {
+            return;
+        };
+        drawing.pointer = Some(at);
+        let (command, outline) = (drawing.operation.command, drawing.outline());
+        if let Some(parameters) = drawing.add(at) {
+            self.draw(command, outline, parameters, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes a press of the mouse while a drawing tool is on.
+    pub(crate) fn press_drawing(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.tools.pressed = Some(position);
+        self.tools.pointer = position;
+        self.add_point(position, cx);
+    }
+
+    /// The end of a drag is a point too, but the end of a click is not.
+    pub(crate) fn release_drawing(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pressed) = self.tools.pressed.take() else {
+            return;
+        };
+        let moved = position - pressed;
+        let is_drag = moved.x.as_f32().hypot(moved.y.as_f32()) > REACH;
+        let is_started = self.tools.drawing.as_ref().is_some_and(Drawing::has_points);
+        if is_drag && is_started {
+            self.add_point(position, cx);
+        }
+    }
+
+    /// Follows the mouse. Returns whether a drawing tool is on.
+    pub(crate) fn move_drawing(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let at = self.sketch_position(position);
+        let Some(drawing) = &mut self.tools.drawing else {
+            return false;
+        };
+        drawing.pointer = at;
+        self.tools.pointer = position;
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn selected_face(&self) -> Option<(Vector, bool)> {
+        match &self.tools.selection.last()?.item {
+            PickedItem::Face { point, is_flat, .. } => Some((*point, *is_flat)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn selected_plane(&self) -> Option<SharedString> {
+        match &self.tools.selection.last()?.item {
+            PickedItem::Plane(name) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    /// Takes a click: for the open form, or else to select something.
+    pub(crate) fn click_at(
+        &mut self,
+        position: Point<Pixels>,
+        extends: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(camera), Some(part)) = (self.camera, self.part.clone()) else {
+            return;
+        };
+        let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
+        let reach = REACH / camera.scale;
+        cx.notify();
+        if let Some(open) = self.tools.form.as_ref().filter(|open| !open.is_running) {
+            let form = open.form.clone();
+            let (accepted, wants_place) = {
+                let form = form.read(cx);
+                (form.accepts(), form.wants_place())
+            };
+            let Some(pick) = part.pick(ray, reach, accepted) else {
+                return;
+            };
+            if wants_place {
+                let seen = part.face_at(ray).map(|(_, point)| point);
+                self.pick_place(form, pick, seen, cx);
+            } else {
+                form.update(cx, |form, cx| form.take_pick(pick, cx));
+            }
+            return;
+        }
+        let accepted: &[Pickable] = if part.active_sketch.is_some() {
+            &[Pickable::SketchPoint, Pickable::Curve]
+        } else {
+            &[Pickable::Edge, Pickable::Face, Pickable::Plane]
+        };
+        let pick = part.pick(ray, reach, accepted);
+        let selection = &mut self.tools.selection;
+        if !extends {
+            selection.clear();
+        }
+        if let Some(pick) = pick {
+            match selection.iter().position(|other| other.is_same(&pick)) {
+                Some(same) => {
+                    selection.remove(same);
+                }
+                None => selection.push(pick),
+            }
+        }
+    }
+
+    /// A joint needs to know on which component a place is.
+    fn pick_place(
+        &mut self,
+        form: Entity<OperationForm>,
+        pick: Pick,
+        seen: Option<Vector>,
+        cx: &mut Context<Self>,
+    ) {
+        let (kind, point) = match pick.item {
+            PickedItem::Face { point, .. } => ("face", point),
+            // On a round edge, `edge` would be the rim and not the center.
+            PickedItem::Edge { point, .. } if pick.is_straight() => ("edge", point),
+            PickedItem::Edge { point, .. } => ("circle", point),
+            _ => return,
+        };
+        let (Some(session), Some(camera)) = (self.session(cx), self.camera) else {
+            return;
+        };
+        // The engine looks only ahead, so the ray starts in front of the part.
+        let origin = add(seen.unwrap_or(point), camera.back());
+        let direction = camera.back().map(|side| -side);
+        let rays = json!({ "rays": [{ "origin": origin, "dir": direction }] });
+        let hits = session.update(cx, |session, cx| {
+            session.query_as::<PickReply>("view.pick", rays, cx)
+        });
+        cx.spawn(async move |_, cx| {
+            let hit = hits
+                .await
+                .map(|reply| reply.hits.into_iter().flatten().next());
+            form.update(cx, |form, cx| {
+                form.refusal = match hit {
+                    Ok(Some(PickHit {
+                        occurrence_name: Some(occurrence),
+                    })) => {
+                        let item = PickedItem::Place {
+                            occurrence,
+                            kind,
+                            point,
+                        };
+                        let outline = pick.outline;
+                        form.take_pick(Pick { item, outline }, cx);
+                        None
+                    }
+                    Ok(Some(_)) => Some(
+                        "This body is in no component. Joints need one: choose New Component \
+                         before you model a part."
+                            .into(),
+                    ),
+                    Ok(None) => Some("Click a little further inside the part.".into()),
+                    Err(error) => Some(first_line(&error)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What stands out on the canvas: the selection, or what the form holds.
+    pub(crate) fn highlights(&self, cx: &App) -> (Vec<usize>, Vec<Segment>) {
+        let picks: Vec<_> = match &self.tools.form {
+            Some(open) => open.form.read(cx).picks().cloned().collect(),
+            None => self.tools.selection.clone(),
+        };
+        let faces = picks.iter().filter_map(|pick| match pick.item {
+            PickedItem::Face { index, .. } => Some(index),
+            _ => None,
+        });
+        let faces = faces.collect();
+        (
+            faces,
+            picks.into_iter().flat_map(|pick| pick.outline).collect(),
+        )
+    }
+
+    /// The curves that are not part of the sketch yet.
+    pub(crate) fn drafts(&self) -> Vec<Segment> {
+        let Some(plane) = self.active_plane() else {
+            return Vec::new();
+        };
+        let drawing = self.tools.drawing.as_ref().map(Drawing::outline);
+        let outlines = self.tools.pending.iter().cloned().chain(drawing);
+        outlines
+            .flat_map(|outline| segments_along(plane, &outline))
+            .collect()
+    }
+
+    pub(crate) fn is_tool_typing(&self, cx: &App) -> bool {
+        let form = self.tools.form.as_ref();
+        form.is_some_and(|open| open.form.read(cx).is_editing())
+            || self.tools.dimension.is_some()
+            || self.tools.search.is_some()
+    }
+
+    fn choice(
+        &self,
+        label: impl Into<SharedString>,
+        cx: &Context<Self>,
+        choose: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> MenuChoice {
+        let this = cx.weak_entity();
+        MenuChoice::new(label, move |window, cx| {
+            if let Err(error) = this.update(cx, |this, cx| choose(this, window, cx)) {
+                log::debug!("the design closed before the choice: {error}");
+            }
+        })
+    }
+
+    fn group_tools(&self, group: &'static Group, cx: &Context<Self>) -> Vec<Tool> {
+        let drawing = self.tools.drawing.as_ref();
+        let form = self.tools.form.as_ref();
+        let in_use = drawing
+            .map(|drawing| drawing.operation.command)
+            .or(form.map(|open| open.form.read(cx).operation.command));
+        let operations = group.menus.iter().flat_map(|menu| menu.operations);
+        let mut tools: Vec<_> = operations
+            .filter_map(|operation| {
+                // In a sketch, Extrude comes with the tools that end it.
+                let action = RunTool {
+                    command: operation.command.into(),
+                };
+                let button =
+                    ToolButton::new(operation.command, operation.icon?, operation.title, action);
+                let button = if operation.command == layout::RECTANGLE {
+                    ToolButton::new("rectangle", IconName::Rectangle, "Rectangle", Rectangle)
+                } else if operation.command == layout::EXTRUDE {
+                    ToolButton::new("extrude", IconName::Extrude, "Extrude", Extrude)
+                } else {
+                    button
+                };
+                Some(Tool::Button(
+                    button
+                        .active(in_use == Some(operation.command))
+                        .unavailable(self.unavailable(operation, cx)),
+                ))
+            })
+            .collect();
+        if !tools.is_empty() {
+            tools.push(Tool::Separator);
+        }
+        tools.extend(group.menus.iter().map(|menu| {
+            Tool::Menu {
+                id: menu.title,
+                label: menu.title.into(),
+                choices: menu
+                    .operations
+                    .iter()
+                    .map(|operation| {
+                        self.choice(operation.title, cx, |this, window, cx| {
+                            this.run_tool(operation.command, window, cx)
+                        })
+                        .unavailable(self.unavailable(operation, cx))
+                    })
+                    .collect(),
+            }
+        }));
+        tools
+    }
+
+    pub(crate) fn toolbar(&self, cx: &Context<Self>) -> Vec<Tool> {
+        if self.active_plane().is_some() {
+            let finish = ToolButton::new(
+                "finish-sketch",
+                IconName::Check,
+                "Finish Sketch",
+                FinishSketch,
+            );
+            let extrude = ToolButton::new("extrude", IconName::Extrude, "Extrude", Extrude)
+                .unavailable(self.refusal(layout::EXTRUDE, cx));
+            let mut tools = vec![Tool::Button(finish), Tool::Button(extrude), Tool::Separator];
+            tools.extend(self.group_tools(&layout::SKETCH, cx));
+            return tools;
+        }
+        let shown = self.tools.group;
+        let groups = layout::GROUPS.iter().enumerate();
+        let groups = groups.map(|(index, group)| {
+            self.choice(group.title, cx, move |this, _, cx| {
+                this.tools.group = index;
+                cx.notify();
+            })
+            .on(index == shown)
+        });
+        let sketch = match (self.selected_face(), self.selected_plane()) {
+            (Some(_), _) => "Sketch on Selected Face".into(),
+            (_, Some(plane)) => format!("Sketch on {plane}"),
+            _ => "Sketch on Ground Plane".into(),
+        };
+        let refusal = self.refusal("sketch.create", cx);
+        let mut planes = vec![
+            ("Ground (XY)".into(), "XY".into()),
+            ("Front (XZ)".into(), "XZ".into()),
+            ("Side (YZ)".into(), "YZ".into()),
+        ];
+        planes.extend(
+            self.names(cx)
+                .planes
+                .into_iter()
+                .map(|plane| (plane.clone(), plane)),
+        );
+        let planes = planes.into_iter().map(|(title, plane): (SharedString, _)| {
+            self.choice(title, cx, move |this, _, cx| this.sketch_on(&plane, cx))
+                .unavailable(refusal.clone())
+        });
+        let mut tools = vec![
+            Tool::Switch {
+                id: "tool-groups",
+                choices: groups.collect(),
+            },
+            Tool::Separator,
+            Tool::Button(
+                ToolButton::new("sketch", IconName::Pencil, sketch, StartSketch)
+                    .unavailable(refusal.clone()),
+            ),
+            Tool::Menu {
+                id: "sketch-plane",
+                label: "Sketch On".into(),
+                choices: planes.collect(),
+            },
+            Tool::Separator,
+        ];
+        let Some(group) = layout::GROUPS.get(shown) else {
+            return tools;
+        };
+        tools.extend(self.group_tools(group, cx));
+        if group.title == "Insert" {
+            let has_bodies = self
+                .part
+                .as_ref()
+                .is_some_and(|part| !part.bodies.is_empty());
+            tools.push(Tool::Menu {
+                id: "export",
+                label: "Export".into(),
+                choices: EXPORTS
+                    .into_iter()
+                    .map(|(title, extension)| {
+                        self.choice(title, cx, move |this, _, cx| this.export(extension, cx))
+                            .unavailable((!has_bodies).then_some("There is no body to export"))
+                    })
+                    .collect(),
+            });
+        }
+        tools
+    }
+
+    fn export(&mut self, extension: &'static str, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let file = session.read(cx).project().with_extension(extension);
+        let folder = file.parent().unwrap_or(&file);
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        let chosen = cx.prompt_for_new_path(folder, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let exported = async {
+                let Some(file) = chosen.await?? else {
+                    return Ok(None);
+                };
+                let path = json!({ "path": file });
+                session
+                    .update(cx, |session, cx| session.query("file.export", path, cx))
+                    .await?;
+                anyhow::Ok(Some(file))
+            };
+            let exported: Result<_> = exported.await;
+            let shown = this.update(cx, |this, cx| {
+                this.design.update(cx, |design, cx| match exported {
+                    Ok(Some(file)) => {
+                        design.show_notice(format!("Exported to {}.", file.display()), cx)
+                    }
+                    Ok(None) => {}
+                    Err(error) => design.show_error(&error, cx),
+                })
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its export ended: {error}");
+            }
+        })
+        .detach();
+    }
+
+    fn edit_dimension(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let dimensions = self.active_sketch().map(|sketch| &sketch.dimensions);
+        let Some(dimension) = dimensions.and_then(|dimensions| dimensions.get(index)) else {
+            return;
+        };
+        let text = dimension.expression.to_string();
+        self.tools.dimension = Some(FieldEditor::open(
+            index,
+            text,
+            window,
+            cx,
+            Self::commit_dimension,
+        ));
+        cx.notify();
+    }
+
+    fn commit_dimension(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.tools.dimension.take() else {
+            return;
+        };
+        let text = editing.text(cx).trim().to_owned();
+        let dimensions = self.active_sketch().map(|sketch| &sketch.dimensions);
+        let dimension = dimensions.and_then(|dimensions| dimensions.get(editing.index));
+        if let Some(dimension) = dimension
+            && !text.is_empty()
+            && text != dimension.expression.as_ref()
+        {
+            let name = dimension.parameter.clone();
+            self.set_parameter(&name, &text, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_dimension(&mut self, cx: &mut Context<Self>) {
+        self.tools.dimension = None;
+        cx.notify();
+    }
+
+    /// What the open tool shows in the panel, above the properties.
+    pub(crate) fn render_tool(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(open) = &self.tools.form {
+            let title = open.form.read(cx).operation.title;
+            return Some(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Label::new(title))
+                    .child(open.form.clone())
+                    .into_any_element(),
+            );
+        }
+        if let Some(drawing) = self.tools.drawing.as_ref().filter(|it| it.has_sides()) {
+            let button = |id: &'static str, icon, by: i32, cx: &mut Context<Self>| {
+                IconButton::new(id, icon)
+                    .icon_size(IconSize::Small)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(drawing) = &mut this.tools.drawing {
+                            drawing.change_sides(by);
+                            cx.notify();
+                        }
+                    }))
+            };
+            let sides = h_flex()
+                .gap_1()
+                .child(button("fewer-sides", IconName::Dash, -1, cx))
+                .child(Label::new(drawing.sides.to_string()).size(LabelSize::Small))
+                .child(button("more-sides", IconName::Plus, 1, cx));
+            return Some(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(Label::new(drawing.operation.title))
+                    .child(row("Sides", sides, cx))
+                    .into_any_element(),
+            );
+        }
+        let report = self.tools.report.as_ref()?;
+        let mut rows = v_flex().w_full().gap_0p5().child(Label::new(report.title));
+        for (name, value) in &report.rows {
+            let value = Label::new(value.clone()).size(LabelSize::Small);
+            rows = rows.child(row(name.clone(), value, cx));
+        }
+        Some(rows.into_any_element())
+    }
+
+    pub(crate) fn render_dimensions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dimensions = self.active_sketch()?.dimensions.clone();
+        if dimensions.is_empty() {
+            return None;
+        }
+        let mut rows = v_flex().w_full().gap_0p5().child(Label::new("Dimensions"));
+        for (index, dimension) in dimensions.into_iter().enumerate() {
+            let editing = self.tools.dimension.as_ref();
+            let value = match editing.filter(|editing| editing.index == index) {
+                Some(editing) => editing.render(cx, Self::commit_dimension, Self::cancel_dimension),
+                None => {
+                    let value = Label::new(dimension.expression).size(LabelSize::Small);
+                    editable_value(("dimension", index), value, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_dimension(index, window, cx)
+                        }))
+                        .into_any_element()
+                }
+            };
+            rows = rows.child(row(dimension.title, value, cx));
+        }
+        Some(rows.into_any_element())
+    }
+
+    /// The components of an assembly. New parts go into the active one.
+    pub(crate) fn render_components(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.tools.components.len() < 2 || self.active_plane().is_some() {
+            return None;
+        }
+        let mut rows = v_flex()
+            .w_full()
+            .gap_0p5()
+            .child(ui::Divider::horizontal())
+            .child(Label::new("Components"))
+            .child(
+                Label::new("New parts go into the one that is marked.")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            );
+        for component in &self.tools.components {
+            let id = component.id;
+            let bodies = match component.bodies.len() {
+                1 => "1 body".into(),
+                count => format!("{count} bodies"),
+            };
+            rows = rows.child(
+                ListItem::new(("component", id))
+                    .toggle_state(id == self.tools.active_component)
+                    .child(Label::new(component.name.clone()).size(LabelSize::Small))
+                    .end_slot(
+                        Label::new(bodies)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change("component.activate", json!({ "component": id }), cx)
+                    })),
+            );
+        }
+        Some(rows.into_any_element())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn form(&self) -> Option<&Entity<OperationForm>> {
+        self.tools.form.as_ref().map(|open| &open.form)
+    }
+}

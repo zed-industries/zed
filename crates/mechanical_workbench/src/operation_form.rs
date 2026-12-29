@@ -1,0 +1,834 @@
+//! A form for a command of the engine. The layout says what comes first, and
+//! the engine's own description adds the kinds of the values and all further
+//! options.
+
+use anyhow::{Result, bail, ensure};
+use engineering_workbench::{FieldEditor, editable_value};
+use gpui::{EventEmitter, PathPromptOptions, SharedString, Window};
+use serde_json::{Map, Value, json};
+use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
+
+use crate::{
+    layout::{Field, Input, Kind, Operation, Source, Target},
+    picking::{Pick, Pickable, PickedItem},
+    signature::{CommandDetails, ValueKind, title},
+    step_inspector::row,
+};
+
+/// The names that a design offers to choose from.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    pub sketches: Vec<SharedString>,
+    pub steps: Vec<SharedString>,
+    pub occurrences: Vec<SharedString>,
+    pub joints: Vec<SharedString>,
+    pub planes: Vec<SharedString>,
+    pub axes: Vec<SharedString>,
+}
+
+impl Names {
+    fn of(&self, source: Source) -> &[SharedString] {
+        match source {
+            Source::Sketches => &self.sketches,
+            Source::Steps => &self.steps,
+            Source::Occurrences => &self.occurrences,
+            Source::Joints => &self.joints,
+        }
+    }
+}
+
+struct Row {
+    name: SharedString,
+    label: SharedString,
+    input: Input,
+    kind: ValueKind,
+    is_required: bool,
+    /// Whether it only shows among the further options.
+    is_extra: bool,
+    value: RowValue,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum RowValue {
+    Nothing,
+    Text(String),
+    On(bool),
+    Picks(Vec<Pick>),
+    Names(Vec<SharedString>),
+}
+
+impl RowValue {
+    fn is_empty(&self) -> bool {
+        match self {
+            RowValue::Nothing => true,
+            RowValue::Text(text) => text.trim().is_empty(),
+            RowValue::On(_) => false,
+            RowValue::Picks(picks) => picks.is_empty(),
+            RowValue::Names(names) => names.is_empty(),
+        }
+    }
+}
+
+pub struct OperationForm {
+    pub operation: &'static Operation,
+    rows: Vec<Row>,
+    names: Names,
+    /// The row that takes what is clicked on the canvas.
+    picking: Option<usize>,
+    editing: Option<FieldEditor>,
+    shows_extras: bool,
+    /// Why the engine refuses the present values.
+    pub refusal: Option<SharedString>,
+}
+
+pub enum FormEvent {
+    Submitted,
+    Cancelled,
+}
+
+impl EventEmitter<FormEvent> for OperationForm {}
+
+/// A number if it is one, and an expression for the engine otherwise.
+fn number(text: &str) -> Value {
+    let Ok(number) = text.parse::<f64>() else {
+        return json!(text);
+    };
+    if number.fract() == 0. && number.abs() < 1e15 {
+        json!(number as i64)
+    } else {
+        json!(number)
+    }
+}
+
+impl Row {
+    fn of(field: &Field, details: &[crate::signature::Parameter]) -> Self {
+        let kind = details
+            .iter()
+            .find(|parameter| parameter.name == field.name)
+            .map_or(ValueKind::Other, |parameter| parameter.kind.clone());
+        let value = match (field.first, field.input) {
+            (None, _) => RowValue::Nothing,
+            (Some(first), Input::Value) if kind == ValueKind::Toggle => {
+                RowValue::On(first == "true")
+            }
+            (Some(first), Input::Value | Input::Vector) => RowValue::Text(first.into()),
+            (Some(first), _) => RowValue::Names(vec![first.into()]),
+        };
+        Self {
+            name: field.name.into(),
+            label: field.label.into(),
+            input: field.input,
+            kind,
+            is_required: field.is_required,
+            is_extra: false,
+            value,
+        }
+    }
+
+    fn is_typed(&self) -> bool {
+        match self.input {
+            Input::Vector => true,
+            Input::Value => !matches!(self.kind, ValueKind::Toggle | ValueKind::Choice(_)),
+            _ => false,
+        }
+    }
+
+    /// Adds the parameters of this row. `text` is what is being typed.
+    fn write(&self, text: Option<String>, parameters: &mut Map<String, Value>) -> Result<()> {
+        let typed = text.map(RowValue::Text);
+        let value = typed.as_ref().unwrap_or(&self.value);
+        if value.is_empty() {
+            ensure!(
+                !self.is_required,
+                "{}",
+                if self.input.accepts().is_empty() {
+                    format!("Set {}.", self.label)
+                } else {
+                    format!("Click on the canvas to pick: {}.", self.label)
+                }
+            );
+            return Ok(());
+        }
+        let name = self.name.to_string();
+        match value {
+            RowValue::Nothing => {}
+            RowValue::On(is_on) => {
+                parameters.insert(name, json!(is_on));
+            }
+            RowValue::Text(text) => {
+                let text = text.trim();
+                let value = match (self.input, &self.kind) {
+                    (Input::Vector, _) => {
+                        json!(
+                            text.split(',')
+                                .map(|part| number(part.trim()))
+                                .collect::<Vec<_>>()
+                        )
+                    }
+                    (_, ValueKind::Number | ValueKind::Angle) => number(text),
+                    _ => json!(text),
+                };
+                parameters.insert(name, value);
+            }
+            RowValue::Names(names) => {
+                let value = match (self.input, names.as_slice()) {
+                    (Input::Direction, [axis, ..]) => match axis.as_ref() {
+                        "X" => json!([1, 0, 0]),
+                        "Y" => json!([0, 1, 0]),
+                        _ => json!([0, 0, 1]),
+                    },
+                    (Input::Sections, names) => {
+                        ensure!(names.len() > 1, "Choose at least two sketches.");
+                        let section = |name: &SharedString| json!({ "sketch": name.as_ref() });
+                        names.iter().map(section).collect()
+                    }
+                    (Input::Names(_), names) => {
+                        json!(names.iter().map(|name| name.as_ref()).collect::<Vec<_>>())
+                    }
+                    (_, [name, ..]) => json!(name.as_ref()),
+                    (_, []) => return Ok(()),
+                };
+                parameters.insert(name, value);
+            }
+            RowValue::Picks(picks) => self.write_picks(picks, parameters)?,
+        }
+        Ok(())
+    }
+
+    fn write_picks(&self, picks: &[Pick], parameters: &mut Map<String, Value>) -> Result<()> {
+        if let Input::Chain(sketch_name, curves_name) = self.input {
+            let mut curves = Vec::new();
+            let mut chosen = None;
+            for pick in picks {
+                if let PickedItem::Curve { sketch, id, .. } = &pick.item {
+                    ensure!(
+                        *chosen.get_or_insert(*sketch) == *sketch,
+                        "Pick curves of one sketch only."
+                    );
+                    curves.push(id.as_ref());
+                }
+            }
+            parameters.insert(sketch_name.into(), json!(chosen));
+            parameters.insert(curves_name.into(), json!(curves));
+            return Ok(());
+        }
+        if let (Input::Pick(Target::CurveAt), Some(PickedItem::Curve { at, .. })) =
+            (self.input, picks.first().map(|pick| &pick.item))
+        {
+            parameters.insert("at".into(), json!(at));
+        }
+        let mut values = Vec::new();
+        for pick in picks {
+            values.push(match (&pick.item, self.input) {
+                (PickedItem::Edge { direction, .. }, Input::Direction) => json!(direction),
+                (PickedItem::Face { point, .. }, Input::Pick(target) | Input::PickMany(target))
+                    if target == Target::Face =>
+                {
+                    json!(point)
+                }
+                (PickedItem::Edge { point, .. }, Input::Pick(target) | Input::PickMany(target))
+                    if target == Target::Edge =>
+                {
+                    json!(point)
+                }
+                (PickedItem::Corner(point), Input::Pick(target) | Input::PickMany(target))
+                    if target == Target::Vertex =>
+                {
+                    json!(point)
+                }
+                (PickedItem::Face { point, .. }, _) => json!({ "face": point }),
+                (PickedItem::Edge { point, .. }, _) => json!({ "edge": point }),
+                (PickedItem::Corner(point), _) => json!({ "vertex": point }),
+                (PickedItem::Body(name) | PickedItem::Plane(name), _) => json!(name.as_ref()),
+                (
+                    PickedItem::Place {
+                        occurrence,
+                        kind,
+                        point,
+                    },
+                    _,
+                ) => json!({ "occurrence": occurrence.as_ref(), *kind: point }),
+                (PickedItem::Curve { sketch, id, .. }, Input::Axis) => {
+                    json!({ "sketch": sketch, "curve": id.as_ref() })
+                }
+                (PickedItem::Curve { id, .. } | PickedItem::SketchPoint(id), _) => {
+                    json!(id.as_ref())
+                }
+                (PickedItem::Region(at), _) => json!({ "point": at }),
+            });
+        }
+        let value = if self.input.takes_many() {
+            Value::Array(values)
+        } else {
+            match values.into_iter().next() {
+                Some(value) => value,
+                None => bail!("Pick {} on the canvas.", self.label),
+            }
+        };
+        parameters.insert(self.name.to_string(), value);
+        Ok(())
+    }
+}
+
+impl OperationForm {
+    pub fn new(
+        operation: &'static Operation,
+        details: &CommandDetails,
+        names: Names,
+        selection: &[Pick],
+    ) -> Self {
+        let parameters = details.parameters();
+        let fields = match operation.kind {
+            Kind::Form(fields) => fields,
+            _ => &[],
+        };
+        let mut rows: Vec<_> = fields
+            .iter()
+            .map(|field| Row::of(field, &parameters))
+            .collect();
+        let is_covered = |name: &str| {
+            fields.iter().any(|field| match field.input {
+                Input::Chain(sketch, curves) => name == sketch || name == curves,
+                Input::Pick(Target::CurveAt) => name == "at" || name == field.name,
+                _ => name == field.name,
+            })
+        };
+        for parameter in parameters {
+            let is_simple = match parameter.kind {
+                ValueKind::Other => false,
+                ValueKind::Text => parameter.name == "name",
+                _ => true,
+            };
+            if is_simple && !is_covered(&parameter.name) {
+                rows.push(Row {
+                    label: title(&parameter.name).into(),
+                    name: parameter.name,
+                    input: Input::Value,
+                    kind: parameter.kind,
+                    is_required: false,
+                    is_extra: true,
+                    value: RowValue::Nothing,
+                });
+            }
+        }
+        let mut form = Self {
+            operation,
+            rows,
+            names,
+            picking: None,
+            editing: None,
+            shows_extras: false,
+            refusal: None,
+        };
+        form.take_selection(selection);
+        form.picking = form.next_to_pick(0);
+        form
+    }
+
+    /// Fills the rows with what was selected before the command.
+    fn take_selection(&mut self, selection: &[Pick]) {
+        let mut rest = selection.to_vec();
+        for row in &mut self.rows {
+            let is_pick = matches!(
+                row.input,
+                Input::Pick(_) | Input::PickMany(_) | Input::Plane
+            );
+            if !is_pick || !row.value.is_empty() {
+                continue;
+            }
+            let accepted = row.input.accepts();
+            let mut taken = Vec::new();
+            rest.retain(|pick| {
+                let has_room = row.input.takes_many() || taken.is_empty();
+                let is_taken = has_room && pick.is_accepted_by(accepted);
+                if is_taken && row.input != Input::Pick(Target::Place) {
+                    taken.push(pick.clone());
+                }
+                !is_taken
+            });
+            if !taken.is_empty() {
+                row.value = RowValue::Picks(taken);
+            }
+        }
+    }
+
+    fn next_to_pick(&self, from: usize) -> Option<usize> {
+        let mut rows = self.rows.iter().enumerate().skip(from);
+        let next = rows.find(|(_, row)| {
+            row.is_required && row.value.is_empty() && !row.input.accepts().is_empty()
+        });
+        next.map(|(index, _)| index)
+    }
+
+    /// Chooses a name for a row before the form is shown.
+    pub fn choose(&mut self, name: &str, choice: impl Into<SharedString>) {
+        if let Some(row) = self.rows.iter_mut().find(|row| row.name == name) {
+            row.value = RowValue::Names(vec![choice.into()]);
+        }
+    }
+
+    pub fn accepts(&self) -> &'static [Pickable] {
+        let row = self.picking.and_then(|index| self.rows.get(index));
+        row.map_or(&[], |row| row.input.accepts())
+    }
+
+    pub fn wants_place(&self) -> bool {
+        let row = self.picking.and_then(|index| self.rows.get(index));
+        row.is_some_and(|row| row.input == Input::Pick(Target::Place))
+    }
+
+    /// Takes a click on the canvas. A second click on the same takes it away.
+    pub fn take_pick(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        let Some(index) = self.picking else {
+            return;
+        };
+        let Some(row) = self.rows.get_mut(index) else {
+            return;
+        };
+        let sketch = match (&pick.item, row.input) {
+            (
+                PickedItem::Curve { sketch_name, .. },
+                Input::Sections | Input::Name(Source::Sketches),
+            ) => Some(sketch_name.clone()),
+            _ => None,
+        };
+        if let Some(sketch) = sketch {
+            toggle_name(&mut row.value, sketch, row.input.takes_many());
+        } else if row.input.takes_many() {
+            let mut picks = match std::mem::replace(&mut row.value, RowValue::Nothing) {
+                RowValue::Picks(picks) => picks,
+                _ => Vec::new(),
+            };
+            match picks.iter().position(|other| other.is_same(&pick)) {
+                Some(same) => {
+                    picks.remove(same);
+                }
+                None => picks.push(pick),
+            }
+            row.value = RowValue::Picks(picks);
+        } else {
+            row.value = RowValue::Picks(vec![pick]);
+        }
+        if !row.input.takes_many() {
+            self.picking = self.next_to_pick(index + 1).or(Some(index));
+        }
+        self.refusal = None;
+        cx.notify();
+    }
+
+    /// The lines around everything that is picked.
+    pub fn picks(&self) -> impl Iterator<Item = &Pick> {
+        self.rows.iter().flat_map(|row| match &row.value {
+            RowValue::Picks(picks) => picks.as_slice(),
+            _ => &[],
+        })
+    }
+
+    /// The parameters of the command, or what is missing.
+    pub fn arguments(&self, cx: &App) -> Result<Value> {
+        let mut parameters = Map::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            let editing = self.editing.as_ref();
+            let text = editing
+                .filter(|editing| editing.index == index)
+                .map(|editing| editing.text(cx));
+            row.write(text, &mut parameters)?;
+        }
+        Ok(Value::Object(parameters))
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    /// Opens the first value for typing, if there is nothing to pick first.
+    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.is_some() {
+            return;
+        }
+        let first = self
+            .rows
+            .iter()
+            .position(|row| row.is_typed() && !row.is_extra);
+        if let Some(index) = first {
+            self.edit(index, window, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn edit_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.rows.iter().position(|row| row.name == name).unwrap();
+        self.edit(index, window, cx);
+    }
+
+    fn edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
+        let Some(row) = self.rows.get(index) else {
+            return;
+        };
+        let text = match &row.value {
+            RowValue::Text(text) => text.clone(),
+            _ => String::new(),
+        };
+        self.editing = Some(FieldEditor::open(index, text, window, cx, Self::keep_edit));
+        cx.notify();
+    }
+
+    fn keep_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(editing) = self.editing.take() else {
+            return;
+        };
+        let text = editing.text(cx).trim().to_owned();
+        if let Some(row) = self.rows.get_mut(editing.index)
+            && !(text.is_empty() && row.is_required)
+        {
+            row.value = RowValue::Text(text);
+        }
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        self.editing = None;
+        cx.emit(FormEvent::Cancelled);
+        cx.notify();
+    }
+
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        self.keep_edit(cx);
+        match self.arguments(cx) {
+            Ok(_) => cx.emit(FormEvent::Submitted),
+            Err(missing) => self.refusal = Some(missing.to_string().into()),
+        }
+        cx.notify();
+    }
+
+    fn set_value(&mut self, index: usize, value: RowValue, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.value = value;
+            self.refusal = None;
+            cx.notify();
+        }
+    }
+
+    fn choose_file(
+        &mut self,
+        index: usize,
+        types: &'static [&'static str],
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Insert".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let chosen = chosen.await??;
+            let Some(file) = chosen.and_then(|files| files.into_iter().next()) else {
+                return anyhow::Ok(());
+            };
+            this.update(cx, |this, cx| {
+                let extension = file.extension().unwrap_or_default().to_string_lossy();
+                if types.contains(&extension.to_lowercase().as_str()) {
+                    let file = file.to_string_lossy().into_owned();
+                    this.set_value(index, RowValue::Text(file), cx);
+                } else {
+                    let types = types.join(", ");
+                    this.refusal = Some(format!("Choose a file of these types: {types}.").into());
+                    cx.notify();
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// The names a menu offers for a row, as the engine and as a person knows
+    /// them.
+    fn offered(&self, row: &Row) -> Vec<(SharedString, SharedString)> {
+        let same = |name: &SharedString| (name.clone(), name.clone());
+        let words = |names: &[&'static str]| -> Vec<(SharedString, SharedString)> {
+            names
+                .iter()
+                .map(|name| ((*name).into(), title(name).into()))
+                .collect()
+        };
+        match row.input {
+            Input::Choice(choices) => words(choices),
+            Input::Name(source) | Input::Names(source) => {
+                self.names.of(source).iter().map(same).collect()
+            }
+            Input::Sections => self.names.sketches.iter().map(same).collect(),
+            Input::Plane => {
+                let mut planes = vec![
+                    ("XY".into(), "Ground (XY)".into()),
+                    ("XZ".into(), "Front (XZ)".into()),
+                    ("YZ".into(), "Side (YZ)".into()),
+                ];
+                planes.extend(self.names.planes.iter().map(same));
+                planes
+            }
+            Input::Axis => {
+                let mut axes = words(&["X", "Y", "Z"]);
+                axes.extend([
+                    ("x".into(), "Across the Sketch".into()),
+                    ("y".into(), "Up the Sketch".into()),
+                ]);
+                axes.extend(self.names.axes.iter().map(same));
+                axes
+            }
+            Input::Direction => words(&["X", "Y", "Z"]),
+            Input::Value => match &row.kind {
+                ValueKind::Choice(choices) => choices
+                    .iter()
+                    .map(|choice| (choice.clone(), title(choice).into()))
+                    .collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    fn summary(&self, row: &Row) -> SharedString {
+        match &row.value {
+            RowValue::Picks(picks) => match picks.as_slice() {
+                [] => "Click to pick…".into(),
+                [pick] => pick.title(),
+                picks => format!("{} picked", picks.len()).into(),
+            },
+            RowValue::Names(names) => {
+                let offered = self.offered(row);
+                let shown = |name: &SharedString| {
+                    let known = offered.iter().find(|(offered, _)| offered == name);
+                    known.map_or_else(|| name.to_string(), |(_, title)| title.to_string())
+                };
+                names
+                    .iter()
+                    .map(shown)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+                    .into()
+            }
+            _ if row.input.accepts().is_empty() || !row.is_required => "Automatic".into(),
+            _ => "Click to pick…".into(),
+        }
+    }
+
+    fn render_menu(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
+        let offered = self.offered(row);
+        let (value, input) = (row.value.clone(), row.input);
+        let is_required = row.is_required;
+        let this = cx.weak_entity();
+        PopoverMenu::new(("form-menu", index))
+            .trigger(
+                Button::new(("form-choice", index), self.summary(row))
+                    .label_size(LabelSize::Small)
+                    .truncate(true)
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+            )
+            .menu(move |window, cx| {
+                let (offered, value, this) = (offered.clone(), value.clone(), this.clone());
+                Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                    let set = move |change: Box<dyn Fn(&mut RowValue)>| {
+                        let this = this.clone();
+                        move |_: &mut Window, cx: &mut App| {
+                            let set = this.update(cx, |this, cx| {
+                                if let Some(row) = this.rows.get(index) {
+                                    let mut value = row.value.clone();
+                                    change(&mut value);
+                                    this.set_value(index, value, cx);
+                                }
+                            });
+                            if let Err(error) = set {
+                                log::debug!("the form closed before the choice: {error}");
+                            }
+                        }
+                    };
+                    if !is_required && !input.takes_many() {
+                        let clear = set(Box::new(|value| *value = RowValue::Nothing));
+                        menu = menu.entry("Automatic", None, clear);
+                    }
+                    for (name, title) in offered {
+                        let is_on = match &value {
+                            RowValue::Names(names) => names.contains(&name),
+                            _ => false,
+                        };
+                        let toggle = set(Box::new(move |value| {
+                            toggle_name(value, name.clone(), input.takes_many());
+                        }));
+                        menu =
+                            menu.toggleable_entry(title, is_on, IconPosition::Start, None, toggle);
+                    }
+                    menu
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn render_value(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(editing) = self
+            .editing
+            .as_ref()
+            .filter(|editing| editing.index == index)
+        {
+            return editing.render(cx, Self::submit, Self::cancel_edit);
+        }
+        if row.is_typed() {
+            let (text, color) = match &row.value {
+                RowValue::Text(text) if !text.is_empty() => (text.clone(), Color::Default),
+                _ => ("Automatic".into(), Color::Muted),
+            };
+            let label = Label::new(text).size(LabelSize::Small).color(color);
+            return editable_value(("form-value", index), label, cx)
+                .on_click(cx.listener(move |this, _, window, cx| this.edit(index, window, cx)))
+                .into_any_element();
+        }
+        if row.kind == ValueKind::Toggle && row.input == Input::Value {
+            let is_on = row.value == RowValue::On(true);
+            return Checkbox::new(("form-toggle", index), ToggleState::from(is_on))
+                .on_click(cx.listener(move |this, state: &ToggleState, _, cx| {
+                    this.set_value(index, RowValue::On(state.selected()), cx);
+                }))
+                .into_any_element();
+        }
+        if let Input::File(types) = row.input {
+            let name = match &row.value {
+                RowValue::Text(path) => std::path::Path::new(path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+                _ => None,
+            };
+            return Button::new(
+                ("form-file", index),
+                name.unwrap_or_else(|| "Choose File…".into()),
+            )
+            .label_size(LabelSize::Small)
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_file(index, types, cx)))
+            .into_any_element();
+        }
+        let menu = (!self.offered(row).is_empty()).then(|| self.render_menu(index, row, cx));
+        if row.input.accepts().is_empty() {
+            return menu.unwrap_or_else(|| {
+                Label::new("There are none yet")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element()
+            });
+        }
+        let colors = cx.theme().colors();
+        let is_picking = self.picking == Some(index);
+        let has_picks = matches!(&row.value, RowValue::Picks(picks) if !picks.is_empty());
+        let target = div()
+            .id(("form-pick", index))
+            .flex_1()
+            .min_w_0()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .cursor_pointer()
+            .border_color(if is_picking {
+                colors.border_focused
+            } else {
+                colors.border_variant
+            })
+            .child(
+                Label::new(if menu.is_some() && !has_picks {
+                    "Click to pick…".into()
+                } else {
+                    self.summary(row)
+                })
+                .size(LabelSize::Small)
+                .color(if has_picks {
+                    Color::Default
+                } else {
+                    Color::Muted
+                })
+                .truncate(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.picking = Some(index);
+                cx.notify();
+            }));
+        v_flex()
+            .w_full()
+            .gap_0p5()
+            .child(h_flex().gap_1().child(target).when(has_picks, |target| {
+                target.child(
+                    IconButton::new(("form-clear", index), IconName::Close)
+                        .icon_size(IconSize::XSmall)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.picking = Some(index);
+                            this.set_value(index, RowValue::Nothing, cx);
+                        })),
+                )
+            }))
+            .children(menu.filter(|_| !has_picks))
+            .into_any_element()
+    }
+}
+
+fn toggle_name(value: &mut RowValue, name: SharedString, takes_many: bool) {
+    let mut names = match std::mem::replace(value, RowValue::Nothing) {
+        RowValue::Names(names) if takes_many => names,
+        _ => Vec::new(),
+    };
+    match names.iter().position(|other| *other == name) {
+        Some(index) => {
+            names.remove(index);
+        }
+        None => names.push(name),
+    }
+    *value = RowValue::Names(names);
+}
+
+impl Render for OperationForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut shown = v_flex().w_full().gap_0p5();
+        let missing = self.arguments(cx).err().map(|missing| missing.to_string());
+        for (index, row_shown) in self.rows.iter().enumerate() {
+            if row_shown.is_extra && !self.shows_extras {
+                continue;
+            }
+            let value = self.render_value(index, row_shown, cx);
+            shown = shown.child(row(row_shown.label.clone(), value, cx));
+        }
+        let note = |text: SharedString, color| Label::new(text).size(LabelSize::Small).color(color);
+        let hint = match (&self.refusal, &missing) {
+            (Some(refusal), _) => Some(note(refusal.clone(), Color::Error)),
+            (None, Some(missing)) => Some(note(missing.into(), Color::Muted)),
+            _ => None,
+        };
+        let has_extras = self.rows.iter().any(|row| row.is_extra);
+        let label = if self.shows_extras {
+            "Fewer Options"
+        } else {
+            "More Options"
+        };
+        shown
+            .children(hint)
+            .when(has_extras, |shown| {
+                shown.child(
+                    Button::new("form-extras", label)
+                        .label_size(LabelSize::Small)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.shows_extras = !this.shows_extras;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .pt_1()
+                    .gap_1()
+                    .child(
+                        Button::new("form-submit", self.operation.title)
+                            .style(ButtonStyle::Filled)
+                            .disabled(missing.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+                    )
+                    .child(
+                        Button::new("form-cancel", "Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancelled))),
+                    ),
+            )
+    }
+}

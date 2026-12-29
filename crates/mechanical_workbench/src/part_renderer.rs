@@ -19,7 +19,7 @@ pub struct Frame {
     pub camera: Camera,
     pub background: [f32; 4],
     pub edge_color: [f32; 4],
-    pub selected_face: Option<usize>,
+    pub selected_faces: Vec<usize>,
     pub selection_color: [f32; 4],
     /// The grid, the sketches and what is being drawn.
     pub lines: Vec<Lines>,
@@ -31,7 +31,7 @@ impl PartialEq for Frame {
             && self.camera == other.camera
             && self.background == other.background
             && self.edge_color == other.edge_color
-            && self.selected_face == other.selected_face
+            && self.selected_faces == other.selected_faces
             && self.selection_color == other.selection_color
             && self.lines == other.lines
     }
@@ -100,8 +100,8 @@ impl CanvasRenderer for PartRenderer {
             for body in &frame.part.bodies {
                 draw_faces(&encoder, indices, body.indices.clone(), body.color);
             }
-            let selected = frame.selected_face;
-            if let Some(face) = selected.and_then(|face| frame.part.faces.get(face)) {
+            let selected = frame.selected_faces.iter();
+            for face in selected.filter_map(|face| frame.part.faces.get(*face)) {
                 let color = frame.selection_color;
                 draw_faces(&encoder, indices, face.indices.clone(), color);
             }
@@ -147,7 +147,7 @@ pub mod tests {
             camera: Camera::facing(Plane::GROUND, 2.),
             background: [0., 0., 0., 1.],
             edge_color: [1., 1., 1., 1.],
-            selected_face: None,
+            selected_faces: Vec::new(),
             selection_color: [0., 1., 0., 1.],
             lines: vec![line(0., false)],
         };
@@ -163,7 +163,7 @@ pub mod tests {
         assert!(blue > 60 && green > 60 && red > 60, "the edge");
 
         frame.lines = vec![line(0., true)];
-        frame.selected_face = Some(0);
+        frame.selected_faces = vec![0];
         let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
         assert_eq!(at(&pixels, 70, 40), [255, 0, 0, 255]);
         let [blue, green, red, _] = at(&pixels, 70, 30);
