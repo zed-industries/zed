@@ -1588,6 +1588,12 @@
     // Default: medium
     "modal_max_width": "medium",
   },
+  // Settings related to the outline picker.
+  "outline": {
+    // Whether the editor follows the selected symbol while the outline preview is visible.
+    // When false, the editor stays in place until the selection is confirmed.
+    "follow_selection_with_preview": true,
+  },
   // Settings related to the command palette.
   "command_palette": {
     // Whether to use command history ranking for sorting in the command palette.

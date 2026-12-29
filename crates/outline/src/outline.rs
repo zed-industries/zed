@@ -11,11 +11,30 @@ use gpui::{
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
 use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
+use settings::Settings;
 use theme::ActiveTheme;
 use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
 use workspace::{DismissDecision, ModalView};
 
+#[derive(Clone, Debug, PartialEq)]
+struct OutlineSettings {
+    follow_selection_with_preview: bool,
+}
+
+impl Settings for OutlineSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        Self {
+            follow_selection_with_preview: content
+                .outline
+                .as_ref()
+                .and_then(|settings| settings.follow_selection_with_preview)
+                .unwrap_or(true),
+        }
+    }
+}
+
 pub fn init(cx: &mut App) {
+    OutlineSettings::register(cx);
     cx.observe_new(OutlineView::register).detach();
     zed_actions::outline::TOGGLE_OUTLINE
         .set(|view, window, cx| {
@@ -199,6 +218,8 @@ struct OutlineViewDelegate {
     selected_match_index: usize,
     prev_scroll_position: Option<Point<ScrollOffset>>,
     matches: Vec<OutlineSearchEntry>,
+    preview_visible: Option<bool>,
+    follow_selection_with_preview: bool,
 }
 
 enum OutlineRowHighlights {}
@@ -218,6 +239,9 @@ impl OutlineViewDelegate {
             prev_scroll_position: Some(editor.update(cx, |editor, cx| editor.scroll_position(cx))),
             active_editor: editor,
             outline: Arc::new(outline),
+            preview_visible: None,
+            follow_selection_with_preview: OutlineSettings::get_global(cx)
+                .follow_selection_with_preview,
         }
     }
 
@@ -234,17 +258,22 @@ impl OutlineViewDelegate {
         &mut self,
         ix: usize,
         navigate: bool,
-
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
-        let Some(selected_match) = self.matches.get(ix) else {
+        if ix >= self.matches.len() {
             self.selected_match_index = self.matches.len();
             return;
-        };
+        }
 
         self.selected_match_index = ix;
 
-        if navigate {
+        if navigate && (self.preview_visible != Some(true) || self.follow_selection_with_preview) {
+            self.reveal_selected_match(cx);
+        }
+    }
+
+    fn reveal_selected_match(&mut self, cx: &mut Context<Picker<OutlineViewDelegate>>) {
+        if let Some(selected_match) = self.matches.get(self.selected_match_index) {
             let outline_item = &self.outline.items[selected_match.candidate_id()];
 
             self.active_editor.update(cx, |active_editor, cx| {
@@ -289,6 +318,19 @@ impl PickerDelegate for OutlineViewDelegate {
 
     fn select_on_hover(&self) -> bool {
         false
+    }
+
+    fn preview_visibility_changed(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        if visible && self.preview_visible == Some(false) && !self.follow_selection_with_preview {
+            self.restore_active_editor(window, cx);
+        }
+
+        self.preview_visible = Some(visible);
     }
 
     fn set_selected_index(
@@ -410,7 +452,7 @@ impl PickerDelegate for OutlineViewDelegate {
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
         self.prev_scroll_position.take();
-        self.set_selected_index(self.selected_match_index, true, cx);
+        self.reveal_selected_match(cx);
 
         self.active_editor.update(cx, |active_editor, cx| {
             let highlight = active_editor
@@ -955,6 +997,260 @@ mod tests {
             selected_id, last_scored_id,
             "Selection should not default to the last scored match"
         );
+    }
+
+    #[gpui::test]
+    async fn test_outline_follows_selection_with_preview_by_default(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "a.rs": format!(
+                    "struct First;\n{}struct Second;\n",
+                    "\n".repeat(200)
+                )
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+
+        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
+
+        let worktree_id = workspace.update(cx, |workspace, cx| {
+            workspace.project().update(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            })
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        assert_eq!(outline_names(&outline_view, cx).len(), 2);
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        let navigated_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        assert_ne!(navigated_scroll, initial_scroll);
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            navigated_scroll
+        );
+
+        cx.dispatch_action(menu::Cancel);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_editor_stays_put_while_preview_is_visible(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .outline
+                        .get_or_insert_default()
+                        .follow_selection_with_preview = Some(false);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "a.rs": format!(
+                    "struct First;\n{}struct Second;\n",
+                    "\n".repeat(200)
+                )
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+
+        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
+
+        let worktree_id = workspace.update(cx, |workspace, cx| {
+            workspace.project().update(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            })
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+
+        assert_eq!(outline_names(&outline_view, cx).len(), 2);
+
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(menu::Confirm);
+
+        assert_single_caret_at_row(&editor, 201, cx);
+    }
+
+    #[gpui::test]
+    async fn test_outline_opening_preview_undoes_editor_navigation(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .outline
+                        .get_or_insert_default()
+                        .follow_selection_with_preview = Some(false);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/dir"),
+            json!({
+                "a.rs": format!(
+                    "struct First;\n{}struct Second;\n",
+                    "\n".repeat(200)
+                )
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+
+        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
+
+        let worktree_id = workspace.update(cx, |workspace, cx| {
+            workspace.project().update(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            })
+        });
+
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewHidden);
+
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert!(!highlighted_display_rows(&editor, cx).is_empty());
+        assert_ne!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
+        assert_eq!(
+            outline_view.read_with(cx, |picker, _| picker.delegate.selected_index()),
+            1
+        );
+
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(menu::Cancel);
     }
 
     fn open_outline_view(

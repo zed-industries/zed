@@ -4650,6 +4650,20 @@ These settings belong inside the `call_hierarchy` object.
 - Setting: `modal_max_width`
 - Default: `medium`
 
+## Outline
+
+These settings belong inside the `outline` object.
+
+### Follow Selection With Preview
+
+- Description: Whether the editor follows the selected symbol while the outline preview is visible. Set to `false` to keep the editor in place until you confirm a selection. When the preview is hidden, the editor follows the selection regardless of this setting. Reopen the outline picker after changing the setting.
+- Setting: `follow_selection_with_preview`
+- Default: `true`
+
+**Options**
+
+`boolean` values
+
 ## File Finder
 
 These settings belong inside the `file_finder` object.
