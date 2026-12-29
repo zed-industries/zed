@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use engineering_engine::solidcraft::{own_component, warning_in};
 use engineering_workbench::{MenuChoice, PlacedMenu, camera::Placement, open_files};
 use gpui::{MouseButton, MouseDownEvent, SharedString, Task, Window};
 use serde::Deserialize;
@@ -211,6 +212,15 @@ impl Components {
         placed.map(|it| it.occurrence.name.clone()).collect()
     }
 
+    #[cfg(test)]
+    pub fn fixed_names(&self) -> Vec<SharedString> {
+        let fixed = self
+            .placed()
+            .into_iter()
+            .filter(|it| it.occurrence.grounded);
+        fixed.map(|it| it.occurrence.name.clone()).collect()
+    }
+
     pub fn names(&self) -> Vec<SharedString> {
         let mut known = HashSet::new();
         let placed = self.placed().into_iter();
@@ -256,7 +266,15 @@ impl Components {
 
 /// What a person should know after a command that the engine carried out.
 pub fn notice_for(command: &str, reply: &Value) -> Option<String> {
-    let warning = engineering_engine::solidcraft::warning_in(reply);
+    let warning = warning_in(reply);
+    if let Some(name) = own_component(reply) {
+        let gathered =
+            format!("What was in no component before is now “{name}”, so that joints can hold it.");
+        return Some(match warning {
+            Some(warning) => format!("{gathered} {warning}"),
+            None => gathered,
+        });
+    }
     if command != UPDATE_LINKS || warning.is_some() {
         return warning;
     }

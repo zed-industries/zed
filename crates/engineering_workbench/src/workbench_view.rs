@@ -81,6 +81,12 @@ pub trait WorkbenchCanvas: Render + Sized {
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool>;
 
+    /// What goes in a row of its own above the tools, if there are so many tools
+    /// that they need one to themselves.
+    fn tabs(&self, _: &Context<Self>) -> Option<Vec<Tool>> {
+        None
+    }
+
     /// The tools at the right end of the toolbar.
     fn end_tools(&self, _cx: &Context<Self>) -> Vec<Tool> {
         Vec::new()
@@ -556,11 +562,13 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             .unavailable((!design.can_undo(cx)).then_some("Nothing to undo"));
         let redo = ToolButton::new("redo", IconName::Redo, "Redo", Redo)
             .unavailable((!design.can_redo(cx)).then_some("Nothing to redo"));
-        let mut tools = vec![Tool::Button(undo), Tool::Button(redo), Tool::Separator];
+        let undo_tools = [Tool::Button(undo), Tool::Button(redo), Tool::Separator];
         let can_check = design
             .session()
             .is_some_and(|session| session.read(cx).can_check());
-        tools.extend(self.canvas.update(cx, |canvas, cx| canvas.tools(cx)));
+        let (tabs, mut tools, end_tools) = self.canvas.update(cx, |canvas, cx| {
+            (canvas.tabs(cx), canvas.tools(cx), canvas.end_tools(cx))
+        });
         if can_check {
             let check = ToolButton::new("check", IconName::ListTodo, "Check Design", CheckDesign);
             tools.extend([
@@ -568,9 +576,23 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                 Tool::Button(check.active(self.check.is_some())),
             ]);
         }
-        let end_tools = self.canvas.update(cx, |canvas, cx| canvas.end_tools(cx));
         let render = |tool: Tool| tool.render(&self.focus_handle);
-        h_flex()
+        let (first_row, second_row) = match tabs {
+            Some(tabs) => (undo_tools.into_iter().chain(tabs).collect(), Some(tools)),
+            None => {
+                let tools: Vec<_> = undo_tools.into_iter().chain(tools).collect();
+                (tools, None)
+            }
+        };
+        let row = |tools: Vec<Tool>| {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_1()
+                .children(tools.into_iter().map(render))
+        };
+        v_flex()
             .flex_none()
             .w_full()
             .px_2()
@@ -581,13 +603,17 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             .bg(cx.theme().colors().toolbar_background)
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_wrap()
+                    .w_full()
                     .gap_1()
-                    .children(tools.into_iter().map(render)),
+                    .child(row(first_row))
+                    .children(end_tools.into_iter().map(render)),
             )
-            .children(end_tools.into_iter().map(render))
+            .children(second_row.map(|tools| {
+                h_flex()
+                    .w_full()
+                    .debug_selector(|| "tool-row".into())
+                    .child(row(tools))
+            }))
     }
 
     /// The tabs that keep this file open as text, also in hidden workbench tabs.

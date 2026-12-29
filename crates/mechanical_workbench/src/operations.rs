@@ -4,6 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
+use engineering_engine::solidcraft::GATHER_BODIES;
 use engineering_workbench::{
     FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool, ToolButton,
     camera::{Camera, Segment, Vector, add, scaled, subtract},
@@ -695,6 +696,7 @@ impl PartCanvas {
                 FormEvent::Cancelled => {
                     this.close_form(window, cx);
                 }
+                FormEvent::GatherBodies => this.gather_bodies(window, cx),
             }),
         ];
         self.tools.form = Some(OpenForm {
@@ -875,6 +877,34 @@ impl PartCanvas {
             });
             if let Err(error) = done {
                 log::debug!("the design closed before its change ended: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Puts the bodies outside of components into one, and starts the tool again.
+    fn gather_bodies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.tools.form else {
+            return;
+        };
+        let operation = open.form.read(cx).operation;
+        self.close_form(window, cx);
+        let gathered = self
+            .design
+            .update(cx, |design, cx| design.change(GATHER_BODIES, json!({}), cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(reply) = gathered.await else {
+                return;
+            };
+            let shown = this.update_in(cx, |this, window, cx| {
+                if let Some(notice) = notice_for(GATHER_BODIES, &reply) {
+                    this.design
+                        .update(cx, |design, cx| design.show_notice(notice, cx));
+                }
+                this.start_form(operation, None, window, cx);
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its bodies were gathered: {error}");
             }
         })
         .detach();
@@ -1196,6 +1226,10 @@ impl PartCanvas {
             });
             let held = held.ok().flatten();
             form.update(cx, |form, cx| {
+                form.offers_component = matches!(
+                    &hit,
+                    Ok(Some(hit)) if hit.occurrence_name.is_none()
+                );
                 form.refusal = match hit {
                     Ok(Some(PickHit {
                         occurrence_name: Some(occurrence),
@@ -1212,9 +1246,7 @@ impl PartCanvas {
                         None
                     }
                     Ok(Some(_)) => Some(
-                        "This body is in no component. Joints need one: choose New Component \
-                         before you model a part."
-                            .into(),
+                        "This body is in no component yet, and joints hold only components.".into(),
                     ),
                     Ok(None) => Some("Click a little further inside the part.".into()),
                     Err(error) => Some(first_line(&error)),
@@ -1329,9 +1361,12 @@ impl PartCanvas {
         let in_use = drawing
             .map(|drawing| drawing.operation.command)
             .or(form.map(|open| open.form.read(cx).operation.command));
-        let operations = group.menus.iter().flat_map(|menu| menu.operations);
-        let mut tools: Vec<_> = operations
-            .filter_map(|operation| {
+        let mut tools = Vec::new();
+        for menu in group.menus {
+            if !tools.is_empty() {
+                tools.push(Tool::Separator);
+            }
+            let buttons = menu.operations.iter().filter_map(|operation| {
                 // In a sketch, Extrude comes with the tools that end it.
                 let action = RunTool {
                     command: operation.command.into(),
@@ -1350,28 +1385,58 @@ impl PartCanvas {
                         .active(in_use == Some(operation.command))
                         .unavailable(self.unavailable(operation, cx)),
                 ))
-            })
-            .collect();
-        if !tools.is_empty() {
-            tools.push(Tool::Separator);
-        }
-        tools.extend(group.menus.iter().map(|menu| {
-            Tool::Menu {
+            });
+            tools.extend(buttons);
+            let choices = menu.operations.iter().map(|operation| {
+                self.choice(operation.title, cx, |this, window, cx| {
+                    this.run_tool(operation.command, window, cx)
+                })
+                .unavailable(self.unavailable(operation, cx))
+            });
+            tools.push(Tool::Menu {
                 id: menu.title,
                 label: menu.title.into(),
-                choices: menu
-                    .operations
-                    .iter()
-                    .map(|operation| {
-                        self.choice(operation.title, cx, |this, window, cx| {
-                            this.run_tool(operation.command, window, cx)
-                        })
-                        .unavailable(self.unavailable(operation, cx))
-                    })
-                    .collect(),
-            }
-        }));
+                choices: choices.collect(),
+            });
+        }
         tools
+    }
+
+    /// The groups of tools to choose from, or the one that belongs to what is open.
+    pub(crate) fn tool_groups(&self, cx: &Context<Self>) -> Tool {
+        let choices = if self.active_plane().is_some() {
+            vec![MenuChoice::new(layout::SKETCH.title, |_, _| {}).on(true)]
+        } else {
+            let shown = self.tools.group;
+            let groups = layout::GROUPS.iter().enumerate();
+            let groups = groups.map(|(index, group)| {
+                self.choice(group.title, cx, move |this, _, cx| {
+                    this.tools.group = index;
+                    cx.notify();
+                })
+                .on(index == shown)
+            });
+            groups.collect()
+        };
+        Tool::Switch {
+            id: "tool-groups",
+            choices,
+        }
+    }
+
+    pub(crate) fn export_menu(&self, cx: &Context<Self>) -> Tool {
+        let has_bodies = self.has_bodies();
+        let choices = EXPORTS.into_iter().map(|(title, extension)| {
+            self.choice(title, cx, move |this, _, cx| {
+                this.export_with("file.export", json!({}), extension, cx)
+            })
+            .unavailable((!has_bodies).then_some("There is no body to export"))
+        });
+        Tool::Menu {
+            id: "export",
+            label: "Export".into(),
+            choices: choices.collect(),
+        }
     }
 
     pub(crate) fn toolbar(&self, cx: &Context<Self>) -> Vec<Tool> {
@@ -1388,15 +1453,6 @@ impl PartCanvas {
             tools.extend(self.group_tools(&layout::SKETCH, cx));
             return tools;
         }
-        let shown = self.tools.group;
-        let groups = layout::GROUPS.iter().enumerate();
-        let groups = groups.map(|(index, group)| {
-            self.choice(group.title, cx, move |this, _, cx| {
-                this.tools.group = index;
-                cx.notify();
-            })
-            .on(index == shown)
-        });
         let sketch = match (self.selected_face(), self.selected_plane()) {
             (Some(_), _) => "Sketch on Selected Face".into(),
             (_, Some(plane)) => format!("Sketch on {plane}"),
@@ -1419,11 +1475,6 @@ impl PartCanvas {
                 .unavailable(refusal.clone())
         });
         let mut tools = vec![
-            Tool::Switch {
-                id: "tool-groups",
-                choices: groups.collect(),
-            },
-            Tool::Separator,
             Tool::Button(
                 ToolButton::new("sketch", IconName::Pencil, sketch, StartSketch)
                     .unavailable(refusal.clone()),
@@ -1435,29 +1486,10 @@ impl PartCanvas {
             },
             Tool::Separator,
         ];
-        let Some(group) = layout::GROUPS.get(shown) else {
+        let Some(group) = layout::GROUPS.get(self.tools.group) else {
             return tools;
         };
         tools.extend(self.group_tools(group, cx));
-        if group.title == "Insert" {
-            let has_bodies = self
-                .part
-                .as_ref()
-                .is_some_and(|part| !part.bodies.is_empty());
-            tools.push(Tool::Menu {
-                id: "export",
-                label: "Export".into(),
-                choices: EXPORTS
-                    .into_iter()
-                    .map(|(title, extension)| {
-                        self.choice(title, cx, move |this, _, cx| {
-                            this.export_with("file.export", json!({}), extension, cx)
-                        })
-                        .unavailable((!has_bodies).then_some("There is no body to export"))
-                    })
-                    .collect(),
-            });
-        }
         tools
     }
 

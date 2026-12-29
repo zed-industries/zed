@@ -40,12 +40,20 @@ const INSERTS: [&str; 4] = [
 /// The design keeps the way to the file, so a copy would not do.
 const LINKS: [(&str, &str); 2] = [("component.insert_design", "path"), (INSERT_BOARD, "set")];
 const INSERT_BOARD: &str = "file.insert_gerber";
+const INSERT_STEP: &str = "file.insert_step";
 const EXPORT: &str = "file.export";
 const SHEET_EXPORT: &str = "drawing.export";
 /// Commands that write a file only if they get a path.
 const MOTION_EXPORTS: [&str; 2] = ["motion.export", "motion.export_animation"];
-/// How far apart the two parts of a new assembly are, in millimetres.
+/// How far a file that comes into a design is from what is there already, in
+/// millimetres.
 const ASSEMBLY_GAP: f64 = 10.;
+/// Makes a component of the bodies that are in none. The engine does not have
+/// this as one command.
+pub const GATHER_BODIES: &str = "zee.gather_bodies";
+/// Where the reply to an insertion names the component that the bodies of the
+/// design became.
+const OWN_COMPONENT: &str = "own_component";
 /// Marks the design that a preview or playback goes back to.
 const CHECKPOINT: &str = "zee";
 
@@ -435,32 +443,6 @@ impl SolidCraft {
         self.tool(&connection, "new_design", name).await?;
         Ok(connection)
     }
-
-    /// Where the bodies are, by their names.
-    async fn extents(&self, connection: &Connection) -> Result<HashMap<String, [[f64; 3]; 2]>> {
-        #[derive(Deserialize)]
-        struct Measured {
-            bodies: Vec<MeasuredBody>,
-        }
-        #[derive(Deserialize)]
-        struct MeasuredBody {
-            name: String,
-            bbox: Option<Sides>,
-        }
-        #[derive(Deserialize)]
-        struct Sides {
-            min: [f64; 3],
-            max: [f64; 3],
-        }
-        let reply = self.tool(connection, "measure", json!({})).await?;
-        let bodies = serde_json::from_str::<Measured>(&reply)?.bodies.into_iter();
-        Ok(bodies
-            .filter_map(|body| {
-                let sides = body.bbox?;
-                Some((body.name, [sides.min, sides.max]))
-            })
-            .collect())
-    }
 }
 
 /// The command that brings a file into a design, and its parameters.
@@ -469,11 +451,19 @@ pub fn insertion(file: &Path) -> Option<(&'static str, Value)> {
     match extension.as_str() {
         "sc" => Some(("component.insert_design", json!({ "path": file }))),
         "kicad_pcb" => Some((INSERT_BOARD, json!({ "set": file }))),
-        extension if is_step_extension(extension) => {
-            Some(("file.insert_step", json!({ "path": file })))
-        }
+        extension if is_step_extension(extension) => Some((INSERT_STEP, json!({ "path": file }))),
         _ => None,
     }
+}
+
+fn insertion_commands() -> impl Iterator<Item = &'static str> {
+    let links = LINKS.iter().map(|(command, _)| *command);
+    links.chain(std::iter::once(INSERT_STEP))
+}
+
+/// The component that the bodies of a design became when a file came into it.
+pub fn own_component(reply: &Value) -> Option<&str> {
+    reply[OWN_COMPONENT].as_str()
 }
 
 /// Creates a design with two others in it, side by side. Returns what the
@@ -489,7 +479,6 @@ pub async fn create_assembly(
     let engine = SolidCraft::locate(file.to_owned()).within(project_folder);
     let connection = engine.start_design(executor).await?;
     let mut warnings = Vec::new();
-    let mut before = HashMap::default();
     for part in parts {
         let shown = part.file_name().unwrap_or_default().to_string_lossy();
         let (command, parameters) =
@@ -498,37 +487,7 @@ pub async fn create_assembly(
             .run_raw(&connection, command, parameters)
             .await
             .with_context(|| format!("SolidCraft could not insert {shown}"))?;
-        let reply: Value = serde_json::from_str(&reply)?;
-        warnings.extend(warning_in(&reply));
-        let extents = engine.extents(&connection).await?;
-        let (old, new): (Vec<_>, Vec<_>) = extents
-            .iter()
-            .partition(|(name, _)| before.contains_key(*name));
-        let around = |bodies: Vec<(&String, &[[f64; 3]; 2])>| {
-            let sides = bodies.into_iter().map(|(_, sides)| *sides);
-            sides.reduce(|[min, max], [other_min, other_max]| {
-                [
-                    std::array::from_fn(|axis| min[axis].min(other_min[axis])),
-                    std::array::from_fn(|axis| max[axis].max(other_max[axis])),
-                ]
-            })
-        };
-        if let (Some(old), Some(new)) = (around(old), around(new)) {
-            let middle = |[min, max]: [[f64; 3]; 2], axis: usize| (min[axis] + max[axis]) / 2.;
-            let beside = json!({
-                "occurrence": reply["occurrence"],
-                "space": "world",
-                "translate": [
-                    old[1][0] + ASSEMBLY_GAP - new[0][0],
-                    middle(old, 1) - middle(new, 1),
-                    old[0][2] - new[0][2],
-                ],
-            });
-            engine
-                .run_raw(&connection, "occurrence.move", beside)
-                .await?;
-        }
-        before = extents;
+        warnings.extend(warning_in(&serde_json::from_str(&reply)?));
     }
     engine
         .tool(&connection, "save", json!({ "path": file }))
@@ -891,6 +850,13 @@ impl EngineAdapter for SolidCraft {
             if command == "joint.drive" {
                 return drive_joint(&requests, arguments, &last_drive).await;
             }
+            if insertion_commands().any(|insertion| insertion == command) {
+                return insert_beside(&requests, &command, arguments).await;
+            }
+            if command == GATHER_BODIES {
+                let name = gather_own_bodies(&requests, false).await?;
+                return Ok(json!({ OWN_COMPONENT: name }).to_string());
+            }
             let is_batch = command == "batch";
             let reply = if is_batch || TOOLS.contains(&command.as_str()) {
                 mcp::call(&requests, &command, arguments)
@@ -930,6 +896,159 @@ async fn inspect(requests: &Requests) -> Result<Design> {
     let arguments = json!({ "measure": false, "bodies": false, "sketches": false });
     let reply = mcp::call(requests, "inspect_design", arguments).await?;
     Ok(serde_json::from_str(&reply.into_result()?)?)
+}
+
+#[derive(Deserialize)]
+struct ComponentNames {
+    components: Vec<ComponentBodies>,
+}
+
+#[derive(Deserialize)]
+struct ComponentBodies {
+    id: u64,
+    name: String,
+    bodies: Vec<String>,
+    #[serde(default)]
+    occurrences: Vec<Grounding>,
+}
+
+#[derive(Deserialize)]
+struct Grounding {
+    grounded: bool,
+}
+
+/// Where the bodies are, by their names.
+async fn extents(requests: &Requests) -> Result<HashMap<String, [[f64; 3]; 2]>> {
+    #[derive(Deserialize)]
+    struct Measured {
+        bodies: Vec<MeasuredBody>,
+    }
+    #[derive(Deserialize)]
+    struct MeasuredBody {
+        name: String,
+        bbox: Option<Sides>,
+    }
+    #[derive(Deserialize)]
+    struct Sides {
+        min: [f64; 3],
+        max: [f64; 3],
+    }
+    let reply = mcp::call(requests, "measure", json!({})).await?;
+    let measured: Measured = serde_json::from_str(&reply.into_result()?)?;
+    let bodies = measured.bodies.into_iter();
+    Ok(bodies
+        .filter_map(|body| {
+            let sides = body.bbox?;
+            Some((body.name, [sides.min, sides.max]))
+        })
+        .collect())
+}
+
+/// Joints only hold components, so the bodies that a design has outside of
+/// them become one. It stays where it is, unless something else does and
+/// `is_base` is not set: a joint between two fixed parts could move neither.
+/// Returns the name.
+async fn gather_own_bodies(requests: &Requests, is_base: bool) -> Result<Option<String>> {
+    let run = async |command: &str, parameters: Value| {
+        execute(requests, command, parameters).await?.into_result()
+    };
+    let names: ComponentNames = serde_json::from_str(&run("component.list", json!({})).await?)?;
+    let mut placed = names.components.iter().flat_map(|it| &it.occurrences);
+    let is_fixed = is_base || !placed.any(|it| it.grounded);
+    let own = names.components.into_iter().find(|it| it.id == 0);
+    let Some(own) = own.filter(|own| !own.bodies.is_empty()) else {
+        return Ok(None);
+    };
+    let made = run("component.from_bodies", json!({ "bodies": own.bodies })).await?;
+    let made: Value = serde_json::from_str(&made)?;
+    let made = made["components"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut shown = None;
+    for component in made {
+        let mut name = component["body"].as_str().unwrap_or_default().to_owned();
+        if made.len() == 1 {
+            // The name of the body alone says little next to other parts.
+            let better = format!("{} body", own.name);
+            let renaming = json!({ "component": component["component"], "name": better });
+            run("component.rename", renaming).await?;
+            name = better;
+        }
+        if is_fixed {
+            let fixed = json!({ "occurrence": format!("{name}:1"), "grounded": true });
+            run("occurrence.ground", fixed).await?;
+        }
+        shown.get_or_insert(name);
+    }
+    Ok(shown)
+}
+
+/// Brings a file into a design, next to what is there. Without this it would
+/// be inside the other parts and fixed there.
+async fn insert_beside(requests: &Requests, command: &str, parameters: Value) -> Result<String> {
+    let before = extents(requests).await?;
+    let inserted = execute(requests, command, parameters)
+        .await?
+        .into_result()?;
+    if before.is_empty() {
+        return Ok(inserted);
+    }
+    let mut reply: Value = serde_json::from_str(&inserted)?;
+    let placed = async {
+        let own_component = gather_own_bodies(requests, true).await?;
+        if own_component.is_some() {
+            // The engine fixes the first component of a design.
+            let released = json!({ "occurrence": reply["occurrence"], "grounded": false });
+            execute(requests, "occurrence.ground", released)
+                .await?
+                .into_result()?;
+        }
+        move_beside(requests, &reply["occurrence"], &before).await?;
+        anyhow::Ok(own_component)
+    };
+    // The file is in the design by now, so this is no reason to report a failure.
+    match placed.await {
+        Ok(Some(name)) => reply[OWN_COMPONENT] = json!(name),
+        Ok(None) => {}
+        Err(error) => log::warn!("an inserted file is not beside the other parts: {error:#}"),
+    }
+    Ok(reply.to_string())
+}
+
+async fn move_beside(
+    requests: &Requests,
+    occurrence: &Value,
+    before: &HashMap<String, [[f64; 3]; 2]>,
+) -> Result<()> {
+    let after = extents(requests).await?;
+    let new = after.iter().filter(|(name, _)| !before.contains_key(*name));
+    let around = |sides: Vec<[[f64; 3]; 2]>| {
+        sides
+            .into_iter()
+            .reduce(|[min, max], [other_min, other_max]| {
+                [
+                    std::array::from_fn(|axis| min[axis].min(other_min[axis])),
+                    std::array::from_fn(|axis| max[axis].max(other_max[axis])),
+                ]
+            })
+    };
+    let old = around(before.values().copied().collect());
+    let new = around(new.map(|(_, sides)| *sides).collect());
+    let (Some(old), Some(new)) = (old, new) else {
+        return Ok(());
+    };
+    let middle = |[min, max]: [[f64; 3]; 2], axis: usize| (min[axis] + max[axis]) / 2.;
+    let beside = json!({
+        "occurrence": occurrence,
+        "space": "world",
+        "translate": [
+            old[1][0] + ASSEMBLY_GAP - new[0][0],
+            middle(old, 1) - middle(new, 1),
+            old[0][2] - new[0][2],
+        ],
+    });
+    execute(requests, "occurrence.move", beside)
+        .await?
+        .into_result()?;
+    Ok(())
 }
 
 /// Every drive is a step to undo. While a person drags, each one takes the

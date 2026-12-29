@@ -4752,54 +4752,63 @@ impl Render for Pane {
                         .focus_follows_mouse(self.focus_follows_mouse, cx)
                     })
                     .child(
-                        // drag target
-                        div()
-                            .invisible()
-                            .absolute()
-                            .bg(cx.theme().colors().drop_target_background)
-                            .group_drag_over::<DraggedTab>("", |style| style.visible())
-                            .group_drag_over::<DraggedSelection>("", |style| style.visible())
-                            .when(accepts_external_paths, |div| {
-                                div.group_drag_over::<ExternalPaths>("", |style| style.visible())
-                            })
-                            .when_some(self.can_drop_predicate.clone(), |this, p| {
-                                this.can_drop(move |a, window, cx| p(a, window, cx))
-                            })
-                            .on_drop(cx.listener(move |this, dragged_tab, window, cx| {
-                                this.handle_tab_drop(
-                                    dragged_tab,
-                                    this.active_item_index(),
-                                    true,
-                                    window,
-                                    cx,
-                                )
-                            }))
-                            .on_drop(cx.listener(
-                                move |this, selection: &DraggedSelection, window, cx| {
-                                    this.handle_dragged_selection_drop(selection, None, window, cx)
-                                },
-                            ))
-                            .on_drop(cx.listener(move |this, paths, window, cx| {
-                                this.handle_external_paths_drop(paths, window, cx)
-                            }))
-                            .map(|div| {
-                                let size = DefiniteLength::Fraction(0.5);
-                                match self.drag_split_direction {
-                                    None => div.top_0().right_0().bottom_0().left_0(),
-                                    Some(SplitDirection::Up) => {
-                                        div.top_0().left_0().right_0().h(size)
+                        // An item can show a native view, which keeps the mouse from
+                        // everything behind it, so the group that the drag target
+                        // listens to has to be in front of the item.
+                        div().absolute().inset_0().group("").child(
+                            // drag target
+                            div()
+                                .invisible()
+                                .absolute()
+                                .bg(cx.theme().colors().drop_target_background)
+                                .group_drag_over::<DraggedTab>("", |style| style.visible())
+                                .group_drag_over::<DraggedSelection>("", |style| style.visible())
+                                .when(accepts_external_paths, |div| {
+                                    div.group_drag_over::<ExternalPaths>("", |style| {
+                                        style.visible()
+                                    })
+                                })
+                                .when_some(self.can_drop_predicate.clone(), |this, p| {
+                                    this.can_drop(move |a, window, cx| p(a, window, cx))
+                                })
+                                .on_drop(cx.listener(move |this, dragged_tab, window, cx| {
+                                    this.handle_tab_drop(
+                                        dragged_tab,
+                                        this.active_item_index(),
+                                        true,
+                                        window,
+                                        cx,
+                                    )
+                                }))
+                                .on_drop(cx.listener(
+                                    move |this, selection: &DraggedSelection, window, cx| {
+                                        this.handle_dragged_selection_drop(
+                                            selection, None, window, cx,
+                                        )
+                                    },
+                                ))
+                                .on_drop(cx.listener(move |this, paths, window, cx| {
+                                    this.handle_external_paths_drop(paths, window, cx)
+                                }))
+                                .map(|div| {
+                                    let size = DefiniteLength::Fraction(0.5);
+                                    match self.drag_split_direction {
+                                        None => div.top_0().right_0().bottom_0().left_0(),
+                                        Some(SplitDirection::Up) => {
+                                            div.top_0().left_0().right_0().h(size)
+                                        }
+                                        Some(SplitDirection::Down) => {
+                                            div.left_0().bottom_0().right_0().h(size)
+                                        }
+                                        Some(SplitDirection::Left) => {
+                                            div.top_0().left_0().bottom_0().w(size)
+                                        }
+                                        Some(SplitDirection::Right) => {
+                                            div.top_0().bottom_0().right_0().w(size)
+                                        }
                                     }
-                                    Some(SplitDirection::Down) => {
-                                        div.left_0().bottom_0().right_0().h(size)
-                                    }
-                                    Some(SplitDirection::Left) => {
-                                        div.top_0().left_0().bottom_0().w(size)
-                                    }
-                                    Some(SplitDirection::Right) => {
-                                        div.top_0().bottom_0().right_0().w(size)
-                                    }
-                                }
-                            }),
+                                }),
+                        ),
                     )
             })
             .on_mouse_down(

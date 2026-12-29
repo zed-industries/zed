@@ -94,11 +94,15 @@ pub struct OperationForm {
     shows_extras: bool,
     /// Why the engine refuses the present values.
     pub refusal: Option<SharedString>,
+    /// Whether the refusal is about a body that is in no component.
+    pub offers_component: bool,
 }
 
 pub enum FormEvent {
     Submitted,
     Cancelled,
+    /// The bodies outside of components should become one.
+    GatherBodies,
 }
 
 impl EventEmitter<FormEvent> for OperationForm {}
@@ -362,6 +366,7 @@ impl OperationForm {
             editing: None,
             shows_extras: false,
             refusal: None,
+            offers_component: false,
         };
         form.take_selection(selection);
         form.picking = form.next_to_pick(0);
@@ -961,6 +966,16 @@ impl Render for OperationForm {
         };
         shown
             .children(hint)
+            .when(self.offers_component && self.refusal.is_some(), |shown| {
+                shown.child(
+                    div().debug_selector(|| "gather-bodies".into()).child(
+                        Button::new("gather-bodies", "Make It a Component")
+                            .label_size(LabelSize::Small)
+                            .style(ButtonStyle::Filled)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::GatherBodies))),
+                    ),
+                )
+            })
             .when(has_extras, |shown| {
                 shown.child(
                     Button::new("form-extras", label)

@@ -1256,6 +1256,8 @@ pub struct Workbench {
 /// Returns whether the two fit together.
 #[derive(Clone, Copy)]
 pub struct CombineFiles {
+    /// What comes of the two files, such as "New Assembly".
+    pub title: &'static str,
     /// Whether the two fit together, by their names.
     pub fits: fn(dropped: &Path, target: &Path) -> bool,
     /// Asks what to make of them.
@@ -1277,6 +1279,19 @@ fn file_combiners(dropped: &ProjectPath, target: &ProjectPath, cx: &App) -> Vec<
 /// Whether a workbench makes something of a file that is dropped on another.
 pub fn can_combine_files(dropped: &ProjectPath, target: &ProjectPath, cx: &App) -> bool {
     dropped != target && !file_combiners(dropped, target, cx).is_empty()
+}
+
+/// What a workbench would make of two files, if anything.
+pub fn combination_title(
+    dropped: &ProjectPath,
+    target: &ProjectPath,
+    cx: &App,
+) -> Option<&'static str> {
+    if dropped == target {
+        return None;
+    }
+    let combiners = file_combiners(dropped, target, cx);
+    combiners.first().map(|combine| combine.title)
 }
 
 /// Asks the workbenches what to make of a file that was dropped on another.

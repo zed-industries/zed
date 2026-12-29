@@ -326,8 +326,9 @@ impl<S: Study> StudyCanvas<S> {
         &mut self,
         _: &mut Window,
         _: &mut Context<Self>,
-    ) -> Result<gpui::Empty, SharedString> {
-        Ok(gpui::Empty)
+    ) -> Result<gpui::Div, SharedString> {
+        // Like a native view, it keeps the mouse from what is behind it.
+        Ok(div().size_full().occlude())
     }
 
     fn paint_space(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -391,8 +392,7 @@ impl<S: Study> StudyCanvas<S> {
             .debug_selector(|| "wind-tunnel".into())
             .absolute()
             .inset_0()
-            // What is dragged has to reach the pane behind.
-            .when(!cx.has_active_drag(), |input| input.occlude())
+            .occlude()
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))

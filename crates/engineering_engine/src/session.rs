@@ -25,6 +25,8 @@ pub struct EngineSession {
     commands: Arc<[CommandDefinition]>,
     state: DesignState,
     design_version: u64,
+    /// Ends when the change that was asked for last is done.
+    last_change: Option<oneshot::Receiver<()>>,
     _lifecycle: Task<()>,
 }
 
@@ -86,6 +88,7 @@ impl EngineSession {
             commands: Arc::default(),
             state: DesignState::default(),
             design_version: 0,
+            last_change: None,
             _lifecycle: Task::ready(()),
         };
         this.start(cx);
@@ -137,6 +140,7 @@ impl EngineSession {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.connection = None;
+        self.last_change = None;
         self.set_status(EngineStatus::Starting, cx);
         let adapter = self.adapter.clone();
         let project = self.project.clone();
@@ -232,7 +236,7 @@ impl EngineSession {
 
     /// Runs a command that can change the design, then refreshes the state.
     pub fn run(
-        &self,
+        &mut self,
         command: &str,
         arguments: Value,
         cx: &mut Context<Self>,
@@ -319,26 +323,26 @@ impl EngineSession {
         cx.background_spawn(async move { receiver.await? })
     }
 
-    pub fn roll_history(&self, position: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
+    pub fn roll_history(&mut self, position: usize, cx: &mut Context<Self>) -> Task<Result<()>> {
         self.change(Reread::No, cx, move |adapter, connection, _| {
             adapter.roll_history(connection, position)
         })
     }
 
-    pub fn save(&self, mode: SaveMode, cx: &mut Context<Self>) -> Task<Result<SaveOutcome>> {
+    pub fn save(&mut self, mode: SaveMode, cx: &mut Context<Self>) -> Task<Result<SaveOutcome>> {
         self.change(Reread::No, cx, move |adapter, connection, _| {
             adapter.save(connection, mode)
         })
     }
 
-    pub fn recover(&self, recovery: Recovery, cx: &mut Context<Self>) -> Task<Result<()>> {
+    pub fn recover(&mut self, recovery: Recovery, cx: &mut Context<Self>) -> Task<Result<()>> {
         self.change(Reread::Yes, cx, move |adapter, connection, _| {
             adapter.recover(connection, recovery)
         })
     }
 
     /// Reads the project from disk again and gives up all unsaved changes.
-    pub fn discard_changes(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+    pub fn discard_changes(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         self.change(Reread::Yes, cx, |adapter, connection, project| {
             adapter.reopen(connection, project, true)
         })
@@ -346,7 +350,7 @@ impl EngineSession {
 
     /// Looks for files that something else changed, and reads them again
     /// unless that would lose unsaved changes.
-    pub fn check_disk(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
+    pub fn check_disk(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let checked = self.change(Reread::No, cx, |_, _, _| {
             futures::future::ready(Ok(())).boxed()
         });
@@ -368,8 +372,10 @@ impl EngineSession {
         })
     }
 
+    /// Changes wait for each other. A save could otherwise overtake the edit
+    /// before it, and an old state could replace a newer one.
     fn change<T: Send + 'static>(
-        &self,
+        &mut self,
         reread: Reread,
         cx: &mut Context<Self>,
         change: impl for<'a> FnOnce(
@@ -386,7 +392,14 @@ impl EngineSession {
         };
         let adapter = self.adapter.clone();
         let project = self.project.clone();
+        let (done, is_done) = oneshot::channel::<()>();
+        let previous = self.last_change.replace(is_done);
         cx.spawn(async move |this, cx| {
+            // Dropping this lets the next change start, also after a failure.
+            let _done = done;
+            if let Some(previous) = previous {
+                previous.await.ok();
+            }
             let (reply, state) = cx
                 .background_spawn({
                     let connection = connection.clone();
@@ -467,6 +480,21 @@ mod tests {
 
         let refused = session.update(cx, |session, cx| session.run("unknown", json!({}), cx));
         assert!(refused.await.unwrap_err().to_string().contains("unknown"));
+    }
+
+    #[gpui::test(iterations = 20)]
+    async fn test_changes_happen_in_the_order_they_were_asked_for(cx: &mut TestAppContext) {
+        let session = session(&FakeEngine::default(), cx);
+        cx.run_until_parked();
+        let edits = session.update(cx, |session, cx| {
+            [(); 3].map(|()| session.run("edit", json!({}), cx))
+        });
+        let mut revisions = Vec::new();
+        for edit in edits {
+            revisions.push(edit.await.unwrap()["revision"].clone());
+        }
+        assert_eq!(revisions, [1, 2, 3]);
+        session.read_with(cx, |session, _| assert_eq!(session.state().revision, 3));
     }
 
     #[gpui::test]

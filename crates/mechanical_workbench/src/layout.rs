@@ -197,6 +197,12 @@ impl Operation {
         self
     }
 
+    /// For a second place, where the tool is only in the list.
+    const fn without_icon(mut self) -> Self {
+        self.icon = None;
+        self
+    }
+
     /// Whether the command belongs to the open sketch.
     pub fn is_for_sketch(&self) -> bool {
         self.command.starts_with("sketch.")
@@ -873,14 +879,15 @@ const PLASTIC: Menu = Menu {
 const COMPONENTS: Menu = Menu {
     title: "Components",
     operations: &[
+        INSERT_DESIGN,
+        INSERT_BOARD,
+        INSERT_CAD_FILE,
         form(
             "component.create",
             "New Component",
             &[field("name", "Name", Input::Value).optional()],
         )
         .icon(IconName::Box),
-        INSERT_DESIGN,
-        INSERT_BOARD,
         form("component.from_bodies", "Components from Bodies", &[BODIES]),
         form(
             "occurrence.copy",
@@ -921,6 +928,16 @@ const INSERT_BOARD: Operation = instant(
 )
 .icon(IconName::Footprint);
 
+const INSERT_CAD_FILE: Operation = instant(
+    "file.insert_step",
+    "Insert STEP or CAD File",
+    &[field(
+        "path",
+        "File",
+        Input::File(&["step", "stp", "iges", "igs", "3dm", "fcstd"]),
+    )],
+);
+
 const OCCURRENCE: Field = field("occurrence", "Component", Input::Name(Source::Occurrences));
 
 const PLACE: Menu = Menu {
@@ -958,9 +975,35 @@ const PLACE: Menu = Menu {
     ],
 };
 
-const CONTACT: Menu = Menu {
-    title: "Contact",
+const MOTION: Menu = Menu {
+    title: "Motion",
     operations: &[
+        motion_study("motion.study", "Motion Study").icon(IconName::PlayOutlined),
+        form(
+            "joint.motion_link",
+            "Motion Link",
+            &[JOINT_A, JOINT_B, value("ratio", "Ratio", "1")],
+        ),
+        form(
+            "joint.gear",
+            "Gear Pair",
+            &[
+                JOINT_A,
+                JOINT_B,
+                value("ra", "First Radius", "10"),
+                value("rb", "Second Radius", "20"),
+            ],
+        ),
+        form(
+            "joint.rack_pinion",
+            "Rack and Pinion",
+            &[JOINT_A, JOINT_B, value("radius", "Radius", "10")],
+        ),
+        form(
+            "joint.screw",
+            "Screw",
+            &[JOINT_A, JOINT_B, value("pitch", "Pitch", "2")],
+        ),
         form(
             "contact.create",
             "Contact Set",
@@ -996,7 +1039,7 @@ const OCCURRENCES: Field = field(
 );
 const JOINT: Field = field("joint", "Joint", Input::Name(Source::Joints));
 
-const ASSEMBLE: Menu = Menu {
+const JOINTS_MENU: Menu = Menu {
     title: "Joints",
     operations: &[
         form(
@@ -1020,7 +1063,6 @@ const ASSEMBLE: Menu = Menu {
                 option("name", "Name"),
             ],
         ),
-        motion_study("motion.study", "Motion Study"),
         form(
             "joint.as_built",
             "Joint Where They Are",
@@ -1037,31 +1079,6 @@ const ASSEMBLE: Menu = Menu {
             &[JOINT, option("min", "Lowest"), option("max", "Highest")],
         ),
         form("joint.delete", "Delete Joint", &[JOINT]),
-        form(
-            "joint.motion_link",
-            "Motion Link",
-            &[JOINT_A, JOINT_B, value("ratio", "Ratio", "1")],
-        ),
-        form(
-            "joint.gear",
-            "Gear Pair",
-            &[
-                JOINT_A,
-                JOINT_B,
-                value("ra", "First Radius", "10"),
-                value("rb", "Second Radius", "20"),
-            ],
-        ),
-        form(
-            "joint.rack_pinion",
-            "Rack and Pinion",
-            &[JOINT_A, JOINT_B, value("radius", "Radius", "10")],
-        ),
-        form(
-            "joint.screw",
-            "Screw",
-            &[JOINT_A, JOINT_B, value("pitch", "Pitch", "2")],
-        ),
     ],
 };
 
@@ -1071,18 +1088,9 @@ const JOINT_B: Field = field("b", "Second Joint", Input::Name(Source::Joints));
 const INSERT: Menu = Menu {
     title: "Insert",
     operations: &[
-        INSERT_DESIGN,
-        INSERT_BOARD,
-        form(
-            "file.insert_step",
-            "STEP or CAD File",
-            &[field(
-                "path",
-                "File",
-                Input::File(&["step", "stp", "iges", "igs", "3dm", "fcstd"]),
-            )],
-        )
-        .icon(IconName::Download),
+        INSERT_DESIGN.without_icon(),
+        INSERT_BOARD.without_icon(),
+        INSERT_CAD_FILE,
         form(
             "file.insert_mesh",
             "Mesh",
@@ -1156,30 +1164,26 @@ const INSPECT: Menu = Menu {
 };
 
 /// The groups of tools for a part. An open sketch has [`SKETCH`] instead.
+///
+/// The menus are in the order that SolidCraft and Fusion have them in: what
+/// makes shapes, what changes them, what helps to place them, what measures
+/// them and what comes from files. An assembly starts with what comes in.
 pub const GROUPS: &[Group] = &[
     Group {
         title: "Model",
-        menus: &[CREATE, MODIFY, PATTERN, CONSTRUCT],
+        menus: &[CREATE, MODIFY, PATTERN, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
         title: "Surface",
-        menus: &[SURFACE_CREATE, SURFACE_MODIFY, CONSTRUCT],
+        menus: &[SURFACE_CREATE, SURFACE_MODIFY, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
         title: "Sheet & Plastic",
-        menus: &[SHEET, PLASTIC],
+        menus: &[SHEET, PLASTIC, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
         title: "Assemble",
-        menus: &[COMPONENTS, ASSEMBLE, PLACE, CONTACT, EXPLODE],
-    },
-    Group {
-        title: "Insert",
-        menus: &[INSERT],
-    },
-    Group {
-        title: "Inspect",
-        menus: &[INSPECT],
+        menus: &[COMPONENTS, JOINTS_MENU, PLACE, MOTION, EXPLODE, INSPECT],
     },
 ];
 

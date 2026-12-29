@@ -1842,8 +1842,7 @@ impl PartCanvas {
             .id("sheet-canvas")
             .absolute()
             .inset_0()
-            // What is dragged has to reach the pane behind.
-            .when(!cx.has_active_drag(), |input| input.occlude())
+            .occlude()
             .on_scroll(cx.listener(Self::scroll_sheet))
             .on_pinch(cx.listener(Self::pinch_sheet))
             .on_mouse_move(cx.listener(Self::move_on_sheet))

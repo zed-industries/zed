@@ -1168,6 +1168,51 @@ impl ProjectPanel {
                 .is_some_and(|context_menu| context_menu.menu.focus_handle(cx).is_focused(window))
     }
 
+    /// What a workbench can make of a file together with others.
+    fn combinations(&self, path: &ProjectPath, cx: &App) -> Combinations {
+        let project = self.project.read(cx);
+        let marked = self.effective_entries();
+        let mut marked = marked
+            .iter()
+            .filter_map(|entry| project.path_for_entry(entry.entry_id, cx));
+        let marked = match (marked.next(), marked.next(), marked.next()) {
+            (Some(first), Some(second), None) if first == *path => Some(second),
+            (Some(first), Some(second), None) if second == *path => Some(first),
+            _ => None,
+        };
+        let marked = marked.filter(|other| workspace::can_combine_files(other, path, cx));
+        let open = self.workspace.upgrade().and_then(|workspace| {
+            let open = workspace.read(cx).active_item(cx)?.project_path(cx)?;
+            workspace::can_combine_files(path, &open, cx).then_some(open)
+        });
+        let worktree = project.worktree_for_id(path.worktree_id, cx);
+        let files = worktree.iter().flat_map(|it| it.read(cx).files(true, 0));
+        let others = files.filter(|file| {
+            let mut names = file.path.components();
+            names.all(|name| !name.starts_with('.'))
+        });
+        let mut title = None;
+        let mut others: Vec<_> = others
+            .filter_map(|file| {
+                let other = ProjectPath {
+                    worktree_id: path.worktree_id,
+                    path: file.path.clone(),
+                };
+                title = Some(workspace::combination_title(&other, path, cx)?);
+                Some(other)
+            })
+            .collect();
+        // The files beside it are the most likely ones.
+        others.sort_by_key(|other| other.path.parent() != path.path.parent());
+        others.truncate(MOST_COMBINATIONS);
+        Combinations {
+            title,
+            marked,
+            open,
+            others,
+        }
+    }
+
     fn deploy_context_menu(
         &mut self,
         placement: ContextMenuPlacement,
@@ -1238,15 +1283,28 @@ impl ProjectPanel {
                 path: entry.path.clone(),
             };
             let workspace = self.workspace.clone();
+            let combinations = if is_dir {
+                Combinations::default()
+            } else {
+                self.combinations(&project_path, cx)
+            };
+            let project = self.project.clone();
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 let menu = menu.context(self.focus_handle.clone());
+                let has_own_entries = !open_with.is_empty() || !combinations.is_empty();
                 let menu = if open_with.is_empty() {
                     menu
                 } else {
+                    let (project_path, workspace) = (project_path.clone(), workspace.clone());
                     menu.submenu("Open With", move |menu, _, _| {
                         workbench_entries(menu, &open_with, &project_path, &workspace)
                     })
-                    .separator()
+                };
+                let menu = combinations.add_to(menu, project_path, project, workspace);
+                let menu = if has_own_entries {
+                    menu.separator()
+                } else {
+                    menu
                 };
                 menu.map(|menu| {
                     if is_read_only {
@@ -7713,6 +7771,86 @@ fn workbenches_for_entry(entry: &Entry, worktree: &Worktree, cx: &App) -> Vec<Wo
         &entry.path
     };
     WorkbenchKind::all_for_path(named, cx)
+}
+/// More files than this would make the list too long to choose from.
+const MOST_COMBINATIONS: usize = 15;
+
+/// The files that a workbench can put together with one that was right-clicked.
+#[derive(Default)]
+struct Combinations {
+    /// What comes of it.
+    title: Option<&'static str>,
+    /// The other one of two marked files.
+    marked: Option<ProjectPath>,
+    /// The file that is open.
+    open: Option<ProjectPath>,
+    others: Vec<ProjectPath>,
+}
+
+impl Combinations {
+    fn is_empty(&self) -> bool {
+        self.open.is_none() && self.others.is_empty()
+    }
+
+    fn add_to(
+        self,
+        mut menu: ContextMenu,
+        path: ProjectPath,
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+    ) -> ContextMenu {
+        let shown = |path: &ProjectPath| path.path.file_name().unwrap_or_default().to_owned();
+        if let Some(open) = self.open {
+            let (path, project) = (path.clone(), project.clone());
+            let label = format!("Put Together With {}…", shown(&open));
+            menu = menu.entry(label, None, move |window, cx| {
+                add_to_open_file(&project, &path, &open, &workspace, window, cx);
+            });
+        }
+        let Some(title) = self.title else {
+            return menu;
+        };
+        let combine = move |other: ProjectPath| {
+            let (path, project) = (path.clone(), project.clone());
+            move |window: &mut Window, cx: &mut App| {
+                workspace::combine_files(&project, &other, &path, window, cx);
+            }
+        };
+        if let Some(marked) = self.marked {
+            let label = format!("{title} With {}…", shown(&marked));
+            return menu.entry(label, None, combine(marked));
+        }
+        let others = self.others;
+        menu.submenu(format!("{title} With"), move |menu, _, _| {
+            others.iter().fold(menu, |menu, other| {
+                let label = other.path.as_unix_str().to_owned();
+                menu.entry(label, None, combine(other.clone()))
+            })
+        })
+    }
+}
+
+/// Does what dropping the file on the open one would do.
+fn add_to_open_file(
+    project: &Entity<Project>,
+    path: &ProjectPath,
+    open: &ProjectPath,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let entry = project.read(cx).entry_for_path(path, cx);
+    let entry = entry.map(|entry| entry.id);
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    let is_taken = entry.zip(pane.ok()).is_some_and(|(entry, pane)| {
+        pane.update(cx, |pane, cx| {
+            let item = pane.active_item();
+            item.is_some_and(|item| item.handle_drop(pane, &entry, window, cx))
+        })
+    });
+    if !is_taken {
+        workspace::combine_files(project, path, open, window, cx);
+    }
 }
 
 fn workbench_entries(

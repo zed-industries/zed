@@ -590,8 +590,9 @@ impl PartCanvas {
         &mut self,
         _: &mut Window,
         _: &mut Context<Self>,
-    ) -> Result<gpui::Empty, SharedString> {
-        Ok(gpui::Empty)
+    ) -> Result<gpui::Div, SharedString> {
+        // Like a native view, it keeps the mouse from what is behind it.
+        Ok(div().size_full().occlude())
     }
 
     #[cfg(not(any(target_os = "macos", test)))]
@@ -951,6 +952,7 @@ impl WorkbenchCanvas for PartCanvas {
     const NAME: &'static str = "PartView";
     const PANEL_TITLE: &'static str = "Properties";
     const COMBINE: Option<CombineFiles> = Some(CombineFiles {
+        title: "New Assembly",
         fits: crate::assembly::fits,
         offer: crate::assembly::combine,
     });
@@ -1086,6 +1088,16 @@ impl WorkbenchCanvas for PartCanvas {
         self.toolbar(cx)
     }
 
+    fn tabs(&self, cx: &Context<Self>) -> Option<Vec<Tool>> {
+        let on_sheet = self.is_on_sheet();
+        Some(
+            (!on_sheet)
+                .then(|| self.tool_groups(cx))
+                .into_iter()
+                .collect(),
+        )
+    }
+
     fn end_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
         let mut tools = self.drawing_tools(cx);
         if self.is_on_sheet() {
@@ -1105,6 +1117,7 @@ impl WorkbenchCanvas for PartCanvas {
         );
         tools.extend([
             Tool::Separator,
+            self.export_menu(cx),
             self.view_menu(cx),
             Tool::Button(
                 section
@@ -1206,8 +1219,7 @@ impl Render for PartCanvas {
             .id("part-canvas")
             .absolute()
             .inset_0()
-            // What is dragged has to reach the pane behind.
-            .when(!cx.has_active_drag(), |input| input.occlude())
+            .occlude()
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
@@ -3112,6 +3124,94 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_what_is_inserted_can_be_joined(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 60, "width": 40, "height": 10, "corner": [0, 0, 0] }),
+        );
+        let arm = create_box(&mut part, "arm", [30, 10, 5]).await;
+        part.change("component.insert_design", json!({ "path": arm }));
+        part.wait_until("both are components", |canvas, _| {
+            canvas.components.occurrence_names() == ["arm:1", "bracket body:1"]
+                || canvas.components.occurrence_names() == ["bracket body:1", "arm:1"]
+        });
+        // 60 mm of bracket, 10 mm between them and 30 mm of arm.
+        let extent = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.part.as_ref().unwrap().extent());
+        let extent = extent.unwrap();
+        assert!((extent.max[0] - extent.min[0] - 100.).abs() < 0.01);
+        // The arm is 10 mm beside the bracket, and centred on it.
+        part.change(
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "a": { "occurrence": "arm:1", "face": [85, 20, 0] },
+                "b": { "occurrence": "bracket body:1", "face": [30, 20, 10] },
+            }),
+        );
+        part.wait_until("there is a joint", |canvas, _| {
+            canvas.joint_values().len() == 1
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_joint_makes_a_component_of_loose_bodies(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 60, "width": 40, "height": 10, "corner": [0, 0, 0] }),
+        );
+        part.look_down();
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            canvas.run_tool("joint.create", window, cx)
+        });
+        part.wait_for_form();
+        part.click([30., 20.]);
+        part.wait_until("the form says what is missing", |canvas, cx| {
+            canvas
+                .form()
+                .is_some_and(|form| form.read(cx).offers_component)
+        });
+        part.click_on("gather-bodies");
+        part.wait_until("the body is a component", |canvas, _| {
+            canvas.components.occurrence_names() == ["bracket body:1"]
+        });
+        part.wait_for_form();
+        part.click([30., 20.]);
+        part.wait_until("the form takes the part", |canvas, cx| {
+            let form = canvas.form().map(|form| form.read(cx));
+            form.is_some_and(|form| form.refusal.is_none() && form.picks().next().is_some())
+        });
+    }
+
+    #[gpui::test]
+    async fn test_loose_bodies_stay_free_beside_a_fixed_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        // The engine fixes the first component of an empty design.
+        let arm = create_box(&mut part, "arm", [30, 10, 5]).await;
+        part.change("component.insert_design", json!({ "path": arm }));
+        part.change(
+            "solid.box",
+            json!({ "length": 60, "width": 40, "height": 10, "corner": [50, 0, 0] }),
+        );
+        part.change(engineering_engine::solidcraft::GATHER_BODIES, json!({}));
+        part.wait_until("the body is a component", |canvas, _| {
+            canvas.components.occurrence_names().len() == 2
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.components.fixed_names(), ["arm:1"]);
+        });
+    }
+
+    #[gpui::test]
     async fn test_plays_a_motion_without_changing_the_design(cx: &mut TestAppContext) {
         let Some(mut part) = open_part(cx).await else {
             return;
@@ -3226,13 +3326,13 @@ mod tests {
         // in its way.
         part.change(
             "occurrence.move",
-            json!({ "occurrence": "post:1", "translate": [28, 42, 5] }),
+            json!({ "occurrence": "post:1", "translate": [-92, 14, 5] }),
         );
         part.change(
             "joint.create",
             json!({
                 "type": "revolute",
-                "a": { "occurrence": "lever:1", "face": [20, 3, 0] },
+                "a": { "occurrence": "lever:1", "face": [90, 30, 0] },
                 "b": { "occurrence": "plate:1", "face": [30, 30, 5] },
             }),
         );
@@ -3315,7 +3415,7 @@ mod tests {
         }
         part.change(
             "occurrence.move",
-            json!({ "occurrence": "lever:1", "translate": [-40, 0, 0] }),
+            json!({ "occurrence": "lever:1", "translate": [-110, -15, 0] }),
         );
         part.wait_until("the components are known", |canvas, _| {
             canvas.components.occurrence_names().len() == 2
