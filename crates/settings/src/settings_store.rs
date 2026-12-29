@@ -16,6 +16,7 @@ use serde_json::Value;
 use settings_content::{CommandAliasTarget, ParseStatus};
 use std::{
     any::{Any, TypeId, type_name},
+    cell::RefCell,
     fmt::Debug,
     ops::Range,
     path::{Path, PathBuf},
@@ -143,9 +144,10 @@ pub struct SettingsLocation<'a> {
 
 pub struct SettingsStore {
     /// Each open preview records the profile it displaced, in preview order across windows.
-    profile_previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
+    /// Changing which selector owns a preview must not notify settings observers.
+    profile_previews: RefCell<Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>>,
     /// The profile already applied to the effective settings.
-    active_profile: Option<ActiveSettingsProfileName>,
+    applied_profile: Option<ActiveSettingsProfileName>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -320,8 +322,8 @@ impl SettingsStore {
             extension_settings: None,
             language_semantic_token_rules: HashMap::default(),
 
-            profile_previews: Vec::new(),
-            active_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
+            profile_previews: RefCell::default(),
+            applied_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -345,9 +347,8 @@ impl SettingsStore {
     pub fn observe_active_settings_profile_name(cx: &mut App) -> gpui::Subscription {
         cx.observe_global::<ActiveSettingsProfileName>(|cx| {
             let profile = cx.try_global::<ActiveSettingsProfileName>();
-            if cx.global::<Self>().active_profile.as_ref() != profile {
-                let profile = profile.cloned();
-                Self::update_global(cx, |store, cx| store.confirm_profile(profile, cx));
+            if cx.global::<Self>().applied_profile.as_ref() != profile {
+                Self::confirm_profile(profile.cloned(), cx);
             }
         })
     }
@@ -514,50 +515,56 @@ impl SettingsStore {
 
     /// Previewed settings may update the UI, but must not authorize network requests.
     pub fn is_previewing_profile(&self) -> bool {
-        !self.profile_previews.is_empty()
+        !self.profile_previews.borrow().is_empty()
     }
 
     pub fn preview_profile(
-        &mut self,
         selector: gpui::EntityId,
         profile: Option<ActiveSettingsProfileName>,
         cx: &mut App,
     ) {
+        let store = cx.global::<Self>();
         // Another selector can take ownership of the same preview.
         if cx.try_global::<ActiveSettingsProfileName>() == profile.as_ref()
-            && self
+            && store
                 .profile_previews
+                .borrow()
                 .last()
                 .is_none_or(|(id, _)| *id == selector)
         {
             return;
         }
-        let previous = self.remove_preview(selector, cx);
-        self.profile_previews.push((selector, previous));
-        self.apply_profile(profile, cx);
+        let was_previewing = store.is_previewing_profile();
+        let previous = store.remove_preview(selector, cx);
+        store
+            .profile_previews
+            .borrow_mut()
+            .push((selector, previous));
+        Self::apply_profile(profile, was_previewing, cx);
     }
 
-    pub fn dismiss_profile_preview(&mut self, selector: gpui::EntityId, cx: &mut App) {
-        let previous = self.remove_preview(selector, cx);
-        self.apply_profile(previous, cx);
+    pub fn dismiss_profile_preview(selector: gpui::EntityId, cx: &mut App) {
+        let store = cx.global::<Self>();
+        if !store.is_previewing_profile() {
+            return;
+        }
+        let previous = store.remove_preview(selector, cx);
+        Self::apply_profile(previous, true, cx);
     }
 
     fn remove_preview(
-        &mut self,
+        &self,
         selector: gpui::EntityId,
         cx: &App,
     ) -> Option<ActiveSettingsProfileName> {
+        let mut previews = self.profile_previews.borrow_mut();
         let active = cx.try_global::<ActiveSettingsProfileName>();
-        if active != self.active_profile.as_ref() {
+        if active != self.applied_profile.as_ref() {
             // An external profile change can precede its observer in the same update.
-            self.profile_previews.clear();
-        } else if let Some(index) = self
-            .profile_previews
-            .iter()
-            .position(|(id, _)| *id == selector)
-        {
-            let (_, previous) = self.profile_previews.remove(index);
-            let Some((_, next)) = self.profile_previews.get_mut(index) else {
+            previews.clear();
+        } else if let Some(index) = previews.iter().position(|(id, _)| *id == selector) {
+            let (_, previous) = previews.remove(index);
+            let Some((_, next)) = previews.get_mut(index) else {
                 return previous;
             };
             // Dismissing an older selector must not disturb a newer preview.
@@ -566,12 +573,18 @@ impl SettingsStore {
         active.cloned()
     }
 
-    pub fn confirm_profile(&mut self, profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
-        self.profile_previews.clear();
-        self.apply_profile(profile, cx);
+    pub fn confirm_profile(profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
+        let store = cx.global::<Self>();
+        let was_previewing = store.is_previewing_profile();
+        store.profile_previews.borrow_mut().clear();
+        Self::apply_profile(profile, was_previewing, cx);
     }
 
-    fn apply_profile(&mut self, profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
+    fn apply_profile(
+        profile: Option<ActiveSettingsProfileName>,
+        was_previewing: bool,
+        cx: &mut App,
+    ) {
         if cx.try_global::<ActiveSettingsProfileName>() != profile.as_ref() {
             if let Some(profile) = &profile {
                 cx.set_global(profile.clone());
@@ -579,10 +592,16 @@ impl SettingsStore {
                 cx.remove_global::<ActiveSettingsProfileName>();
             }
         }
-        // A store notification may already be queued. Publish the flag and values together.
-        if self.active_profile != profile {
-            self.active_profile = profile;
-            self.recompute_values(None, cx);
+        let store = cx.global::<Self>();
+        let profile_changed = store.applied_profile != profile;
+        if profile_changed || was_previewing != store.is_previewing_profile() {
+            // A store notification may already be queued. Publish the flag and values together.
+            Self::update(cx, |store, cx| {
+                if profile_changed {
+                    store.applied_profile = profile;
+                    store.recompute_values(None, cx);
+                }
+            });
         }
     }
 
@@ -1962,6 +1981,77 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[gpui::test]
+    fn test_profile_local_disable_ai(cx: &mut App) {
+        struct DisableAi(bool);
+        impl Settings for DisableAi {
+            fn from_settings(content: &SettingsContent) -> Self {
+                Self(content.project.disable_ai.unwrap().0)
+            }
+        }
+
+        let mut store = SettingsStore::test(cx);
+        store.register_setting::<DisableAi>();
+        cx.set_global(store);
+        let selector = cx.new(|_| ());
+        let worktree_id = WorktreeId::from_usize(1);
+        let set_local = |path: &str, settings: Option<&str>, cx: &mut App| {
+            SettingsStore::update(cx, |store, cx| {
+                store
+                    .set_local_settings(
+                        worktree_id,
+                        LocalSettingsPath::InWorktree(rel_path(path).into()),
+                        LocalSettingsKind::Settings,
+                        settings,
+                        cx,
+                    )
+                    .unwrap();
+            });
+        };
+        let other = SettingsLocation {
+            worktree_id,
+            path: rel_path("other/file"),
+        };
+        set_local("other", Some(r#"{"tab_size":4}"#), cx);
+        let work = Some(ActiveSettingsProfileName("Work".into()));
+        for (settings, local, expected) in [
+            (
+                r#"{"profiles":{"Work":{"settings":{"disable_ai":true}}}}"#,
+                Some(r#"{"tab_size":5}"#),
+                true,
+            ),
+            (
+                r#"{"disable_ai":true,"profiles":{"Work":{"base":"default"}}}"#,
+                None,
+                false,
+            ),
+        ] {
+            SettingsStore::update(cx, |store, cx| {
+                store.set_user_settings(settings, cx).unwrap()
+            });
+            SettingsStore::preview_profile(selector.entity_id(), work.clone(), cx);
+            assert_eq!(DisableAi::get_global(cx).0, expected);
+            set_local("root1", local, cx);
+            assert_eq!(DisableAi::get_global(cx).0, expected);
+            SettingsStore::confirm_profile(work.clone(), cx);
+            assert_eq!(DisableAi::get(Some(other), cx).0, expected);
+            SettingsStore::confirm_profile(None, cx);
+        }
+
+        set_local("root1", Some(r#"{"disable_ai":true}"#), cx);
+        SettingsStore::preview_profile(selector.entity_id(), work.clone(), cx);
+        assert!(DisableAi::get(Some(other), cx).0);
+        set_local("root1", Some(r#"{"disable_ai":false}"#), cx);
+        SettingsStore::confirm_profile(work, cx);
+        assert!(!DisableAi::get_global(cx).0);
+        assert!(!DisableAi::get(Some(other), cx).0);
+
+        set_local("root1", Some(r#"{"disable_ai":true}"#), cx);
+        set_local("other", None, cx);
+        set_local("root1", Some(r#"{"disable_ai":false}"#), cx);
+        assert!(!DisableAi::get(Some(other), cx).0);
     }
 
     #[gpui::test]

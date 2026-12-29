@@ -191,10 +191,12 @@ impl SettingsProfileSelectorDelegate {
 
     fn preview(&self, profile: Option<SettingsProfile>, cx: &mut App) {
         let selector = self.selector.entity_id();
-        SettingsStore::update(cx, |store, cx| match profile {
-            Some(profile) => store.preview_profile(selector, profile.into_active_name(), cx),
-            None => store.dismiss_profile_preview(selector, cx),
-        });
+        match profile {
+            Some(profile) => {
+                SettingsStore::preview_profile(selector, profile.into_active_name(), cx)
+            }
+            None => SettingsStore::dismiss_profile_preview(selector, cx),
+        }
     }
 }
 
@@ -270,9 +272,7 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
             return;
         };
         self.preview_enabled = false;
-        SettingsStore::update(cx, |store, cx| {
-            store.confirm_profile(profile_name.into_active_name(), cx)
-        });
+        SettingsStore::confirm_profile(profile_name.into_active_name(), cx);
         self.selector
             .update(cx, |_, cx| {
                 cx.emit(DismissEvent);
@@ -678,7 +678,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_settings_notifications(cx: &mut TestAppContext) {
-        let (_, cx) = init_test(
+        let mut other_app = cx.clone();
+        let (workspace, cx) = init_test(
             json!({
                 "buffer_font_size": 10.0,
                 "profiles": {"Work": {"settings": {"buffer_font_size": 20.0}}}
@@ -701,8 +702,29 @@ mod tests {
         });
 
         cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        let picker = active_settings_profile_picker(&workspace, cx);
+        for end in 1..="disabled".len() {
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_query(&"disabled"[..end], window, cx);
+            });
+            cx.run_until_parked();
+        }
+        cx.dispatch_action(Cancel);
+        changes.read_with(cx, |changes, _| assert_eq!(changes.len(), 0));
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
         cx.dispatch_action(picker::TogglePreview);
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(picker::TogglePreview);
+        second.dispatch_action(Cancel);
+        changes.read_with(cx, |changes, _| assert_eq!(changes.len(), 1));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         cx.dispatch_action(Cancel);
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
@@ -815,9 +837,7 @@ mod tests {
             (Dismissal::CancelAfterExternalChange, Some("External")),
             (Dismissal::Confirm, Some("Preview")),
         ] {
-            cx.update(|_, cx| {
-                SettingsStore::update(cx, |store, cx| store.confirm_profile(None, cx))
-            });
+            cx.update(|_, cx| SettingsStore::confirm_profile(None, cx));
             cx.dispatch_action(settings_profile_selector::Toggle);
             cx.dispatch_action(picker::TogglePreview);
             cx.dispatch_action(SelectNext);
