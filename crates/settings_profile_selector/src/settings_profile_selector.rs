@@ -1,13 +1,12 @@
-use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
+use fuzzy::{StringMatch, StringMatchCandidate, match_strings_sync};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, Focusable, Render, Task,
     WeakEntity, Window,
 };
 use picker::{Picker, PickerDelegate, TogglePreview};
 use settings::{ActiveSettingsProfileName, SettingsStore};
-use std::sync::Arc;
 use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
-use workspace::{DismissDecision, ModalView, Workspace};
+use workspace::{DismissDecision, ModalView, MultiWorkspace, MultiWorkspaceEvent, Workspace};
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &zed_actions::settings_profile_selector::Toggle, cx| {
@@ -22,15 +21,32 @@ fn toggle_settings_profile_selector(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let workspace_id = cx.entity_id();
     workspace.toggle_modal(window, cx, |window, cx| {
         let delegate = SettingsProfileSelectorDelegate::new(cx.entity().downgrade(), window, cx);
+        // A new window can open the selector before its MultiWorkspace is attached.
+        cx.defer_in(window, move |selector, window, cx| {
+            let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
+                return;
+            };
+            selector._subscriptions.push(cx.subscribe(
+                &multi_workspace,
+                move |this, _, event, cx| {
+                    if let MultiWorkspaceEvent::WorkspaceRemoved(id) = event
+                        && *id == workspace_id
+                    {
+                        this.disable_preview(cx);
+                    }
+                },
+            ));
+        });
         SettingsProfileSelector::new(delegate, window, cx)
     });
 }
 
 pub struct SettingsProfileSelector {
     picker: Entity<Picker<SettingsProfileSelectorDelegate>>,
-    _window_closed: gpui::Subscription,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl ModalView for SettingsProfileSelector {
@@ -51,9 +67,9 @@ impl Focusable for SettingsProfileSelector {
 impl Render for SettingsProfileSelector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .capture_action(cx.listener(|this, _: &picker::TogglePreview, _, cx| {
+            .capture_action(cx.listener(|this, _: &picker::TogglePreview, window, cx| {
                 this.picker.update(cx, |picker, cx| {
-                    picker.delegate.toggle_preview(cx);
+                    picker.delegate.toggle_preview(window, cx);
                 });
             }))
             .child(self.picker.clone())
@@ -81,12 +97,13 @@ impl SettingsProfileSelector {
         cx.on_release(Self::disable_preview).detach();
         Self {
             picker,
-            _window_closed: window_closed,
+            _subscriptions: vec![window_closed],
         }
     }
 
     fn disable_preview(&mut self, cx: &mut App) {
         self.picker.update(cx, |picker, cx| {
+            picker.cancel_pending_confirmation();
             picker.delegate.disable_preview(cx);
         });
     }
@@ -95,7 +112,7 @@ impl SettingsProfileSelector {
 pub struct SettingsProfileSelectorDelegate {
     matches: Vec<StringMatch>,
     profile_names: Vec<SettingsProfile>,
-    candidates: Arc<Vec<StringMatchCandidate>>,
+    candidates: Vec<StringMatchCandidate>,
     selected_index: usize,
     preview_enabled: bool,
     selector: WeakEntity<SettingsProfileSelector>,
@@ -114,56 +131,43 @@ impl SettingsProfileSelectorDelegate {
             .collect();
         profile_names.insert(0, SettingsProfile::Disabled);
 
-        let candidates = Arc::new(
-            profile_names
-                .iter()
-                .enumerate()
-                .map(|(id, profile_name)| {
-                    StringMatchCandidate::new(id, &display_name(profile_name))
-                })
-                .collect::<Vec<_>>(),
-        );
-        let matches = candidates
+        let candidates = profile_names
             .iter()
-            .map(|candidate| StringMatch {
-                candidate_id: candidate.id,
-                score: 0.0,
-                positions: Default::default(),
-                string: candidate.string.clone(),
-            })
-            .collect();
-
-        let profile_name = cx
+            .enumerate()
+            .map(|(id, profile_name)| StringMatchCandidate::new(id, &display_name(profile_name)))
+            .collect::<Vec<_>>();
+        let active = cx
             .try_global::<ActiveSettingsProfileName>()
-            .map(|p| p.0.clone());
+            .map(|name| name.0.as_str());
+        let selected_index = profile_names
+            .iter()
+            .position(|profile| profile.name() == active)
+            .unwrap_or(0);
 
-        let mut this = Self {
-            matches,
+        Self {
+            matches: Vec::new(),
             profile_names,
             candidates,
-            selected_index: 0,
+            selected_index,
             preview_enabled: false,
             selector,
-        };
-
-        if let Some(profile_name) = profile_name {
-            this.select_if_matching(&profile_name);
         }
-
-        this
-    }
-
-    fn select_if_matching(&mut self, profile_name: &str) {
-        self.selected_index = self
-            .matches
-            .iter()
-            .position(|mat| mat.string == profile_name)
-            .unwrap_or(self.selected_index);
     }
 
     fn selected_profile_name(&self) -> Option<&SettingsProfile> {
         let selected_match = self.matches.get(self.selected_index)?;
         self.profile_names.get(selected_match.candidate_id)
+    }
+
+    // A stashed picker can still receive queued actions and mouse events from its last frame.
+    fn is_active(&self, window: &Window, cx: &App) -> bool {
+        Workspace::for_window(window, cx)
+            .and_then(|workspace| {
+                workspace
+                    .read(cx)
+                    .active_modal::<SettingsProfileSelector>(cx)
+            })
+            .is_some_and(|selector| selector.entity_id() == self.selector.entity_id())
     }
 
     fn update_preview(&self, cx: &mut App) {
@@ -172,7 +176,10 @@ impl SettingsProfileSelectorDelegate {
         }
     }
 
-    fn toggle_preview(&mut self, cx: &mut Context<Picker<Self>>) {
+    fn toggle_preview(&mut self, window: &Window, cx: &mut Context<Picker<Self>>) {
+        if !self.is_active(window, cx) {
+            return;
+        }
         if self.preview_enabled {
             self.disable_preview(cx);
         } else {
@@ -215,6 +222,10 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         self.matches.len()
     }
 
+    fn match_id(&self, ix: usize) -> Option<usize> {
+        self.matches.get(ix).map(|mat| mat.candidate_id)
+    }
+
     fn selected_index(&self) -> usize {
         self.selected_index
     }
@@ -222,52 +233,46 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
     fn set_selected_index(
         &mut self,
         ix: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
-        self.selected_index = ix;
-        self.update_preview(cx);
+        if self.is_active(window, cx) {
+            self.selected_index = ix;
+            self.update_preview(cx);
+        }
     }
 
     fn update_matches(
         &mut self,
         query: String,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) -> Task<()> {
-        let background = cx.background_executor().clone();
-        let candidates = self.candidates.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let matches = match_strings(
-                candidates,
-                &query,
-                false,
-                true,
-                100,
-                Default::default(),
-                background,
-            )
-            .await;
-
-            this.update_in(cx, |this, _, cx| {
-                this.delegate.matches = matches;
-                this.delegate.selected_index = this
-                    .delegate
-                    .selected_index
-                    .min(this.delegate.matches.len().saturating_sub(1));
-                this.delegate.update_preview(cx);
-            })
-            .ok();
-        })
+        // Match the small list of profile names before another selector can confirm.
+        self.matches = match_strings_sync(
+            &self.candidates,
+            &query,
+            false,
+            true,
+            100,
+            &Default::default(),
+        );
+        self.selected_index = self
+            .selected_index
+            .min(self.matches.len().saturating_sub(1));
+        self.update_preview(cx);
+        Task::ready(())
     }
 
     fn confirm(
         &mut self,
         _: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
+        if !self.is_active(window, cx) {
+            return;
+        }
         let Some(profile_name) = self.selected_profile_name().cloned() else {
             return;
         };
@@ -367,7 +372,7 @@ mod tests {
     use serde_json::json;
     use settings::Settings;
     use theme_settings::ThemeSettings;
-    use workspace::{self, AppState, MultiWorkspace};
+    use workspace::{self, AppState};
     use zed_actions::settings_profile_selector;
 
     fn active_profile(cx: &App) -> SettingsProfile {
@@ -677,6 +682,161 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_profile_pending_match(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(json!({"profiles":{"Work":{"settings":{}}}}), cx).await;
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_profile(cx, Some("Work"), true);
+        let picker = active_settings_profile_picker(&workspace, cx);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.update_matches("Work".into(), window, cx);
+            SettingsStore::confirm_profile(None, cx);
+        });
+        cx.run_until_parked();
+        assert_profile(cx, None, false);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.update_matches("Wo".into(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_profile(cx, Some("Work"), true);
+        cx.dispatch_action(Cancel);
+        assert_profile(cx, None, false);
+    }
+
+    #[cfg(debug_assertions)] // GPUI records row bounds only in debug builds.
+    #[gpui::test]
+    async fn test_profile_stale_mouse_up(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, MouseButton, MouseUpEvent, PlatformInput};
+
+        let mut other_app = cx.clone();
+        let (_, first) = init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
+        let (workspace, second) = add_test_window(&mut other_app).await;
+        for button in [MouseButton::Left, MouseButton::Right] {
+            first.update(|window, _| window.activate_window());
+            first.run_until_parked();
+            first.dispatch_action(settings_profile_selector::Toggle);
+            first.dispatch_action(SelectNext);
+            first.dispatch_action(picker::TogglePreview);
+            assert_profile(first, Some("Work"), true);
+
+            second.update(|window, _| window.activate_window());
+            second.run_until_parked();
+            second.dispatch_action(settings_profile_selector::Toggle);
+            let picker = active_settings_profile_picker(&workspace, second);
+            let position = second
+                .debug_bounds("picker-item-1")
+                .expect("Work row")
+                .center();
+            second.simulate_mouse_down(position, button, Modifiers::none());
+            second.dispatch_action(menu::SelectFirst);
+            second.update(|window, cx| {
+                // Release before the next frame clears the hidden picker's handlers.
+                assert!(workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx)));
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            });
+            second.run_until_parked();
+            picker.read_with(second, |picker, _| {
+                assert_eq!(picker.delegate.selected_index(), 0)
+            });
+            assert_profile(first, Some("Work"), true);
+            first.dispatch_action(Cancel);
+            assert_profile(first, None, false);
+        }
+
+        second.dispatch_action(workspace::ReopenLastPicker);
+        let picker = active_settings_profile_picker(&workspace, second);
+        let position = second
+            .debug_bounds("picker-item-0")
+            .expect("Disabled row")
+            .center();
+        second.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
+        picker.update_in(second, |picker, window, cx| {
+            picker.update_matches("Work".into(), window, cx);
+        });
+        second.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+        assert_profile(second, None, false);
+        second.simulate_click(position, Modifiers::none());
+        assert_profile(second, Some("Work"), false);
+    }
+
+    #[gpui::test]
+    async fn test_profile_early_workspace_removal(cx: &mut TestAppContext) {
+        let mut other = cx.clone();
+        let (_, spare) = init_test(json!({"profiles":{"Work":{"settings":{}}}}), cx).await;
+        let project = Project::test(
+            FakeFs::new(other.executor()),
+            ["/test".as_ref()],
+            &mut other,
+        )
+        .await;
+        let (mw, first) = other.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                let mut workspace = Workspace::test_new(project, window, cx);
+                assert!(workspace.multi_workspace().is_none());
+                toggle_settings_profile_selector(&mut workspace, window, cx);
+                workspace
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace = mw.read_with(first, |mw, _| mw.workspace().clone());
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        assert_profile(first, Some("Work"), true);
+        let removal = first.update(|window, cx| {
+            let key = workspace.read(cx).project_group_key(cx);
+            mw.update(cx, |mw, cx| mw.remove_project_group(&key, window, cx))
+        });
+        spare.update(|window, _| window.activate_window());
+        assert!(removal.await.unwrap());
+        spare.run_until_parked();
+        spare.read(|cx| assert_eq!(cx.windows().len(), 2));
+        assert_profile(spare, None, false);
+    }
+
+    #[gpui::test]
+    async fn test_dismissed_picker_ignores_pending_actions(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (_, first) = init_test(json!({"profiles":{"Work":{"settings": {}}}}), cx).await;
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        assert_profile(first, Some("Work"), true);
+
+        let (workspace, second) = add_test_window(&mut other_app).await;
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        let picker = active_settings_profile_picker(&workspace, second);
+        picker.update_in(second, |picker, window, cx| {
+            picker.update_matches("Work".into(), window, cx);
+            window.dispatch_action(Confirm.boxed_clone(), cx);
+            window.dispatch_action(Cancel.boxed_clone(), cx);
+        });
+        second.run_until_parked();
+        assert_profile(first, Some("Work"), true);
+
+        second.dispatch_action(workspace::ReopenLastPicker);
+        second.update(|window, cx| {
+            window.dispatch_action(picker::TogglePreview.boxed_clone(), cx);
+            assert!(workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx)));
+        });
+        second.run_until_parked();
+        first.dispatch_action(Cancel);
+        assert_profile(first, None, false);
+    }
+
+    #[gpui::test]
     async fn test_preview_settings_notifications(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
         let (workspace, cx) = init_test(
@@ -741,6 +901,43 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_preview_workspace_removal(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (workspace, first) =
+            init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        assert_profile(first, Some("Work"), true);
+
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(menu::SelectFirst);
+        second.dispatch_action(picker::TogglePreview);
+        assert_profile(second, None, true);
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        let removal = first.update(|window, cx| {
+            let key = workspace.read(cx).project_group_key(cx);
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .unwrap()
+                .update(cx, |mw, cx| mw.remove_project_group(&key, window, cx))
+        });
+        second.update(|window, _| window.activate_window());
+        assert!(removal.await.expect("removing the project group"));
+        second.run_until_parked();
+        second.read(|cx| assert_eq!(cx.windows().len(), 2));
+        assert_profile(second, None, true);
+        second.dispatch_action(Cancel);
+        assert_profile(second, None, false);
     }
 
     #[gpui::test]

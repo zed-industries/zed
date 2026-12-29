@@ -168,6 +168,10 @@ pub trait PickerDelegate: Sized + 'static {
     /// typename of the delegate but then a rename would break persistence.
     fn name() -> &'static str;
     fn match_count(&self) -> usize;
+    /// A stable identity for pickers where filtering can replace a row during a click.
+    fn match_id(&self, _ix: usize) -> Option<usize> {
+        None
+    }
     fn selected_index(&self) -> usize;
     fn separators_after_indices(&self) -> Vec<usize> {
         Vec::new()
@@ -978,6 +982,11 @@ impl<D: PickerDelegate> Picker<D> {
         cx.notify();
     }
 
+    /// Discard a confirmation queued while matches are loading, without cancelling the search.
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.confirm_on_update = None;
+    }
+
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.delegate.should_dismiss() {
             self.select_instead_of_open = false;
@@ -1354,6 +1363,8 @@ impl<D: PickerDelegate> Picker<D> {
         ix: usize,
     ) -> impl IntoElement + use<D> {
         let item_bounds = self.item_bounds.clone();
+        let match_id = self.delegate.match_id(ix);
+        let is_current = move |picker: &Self| picker.delegate.match_id(ix) == match_id;
         let selectable =
             ix < self.delegate.match_count() && self.delegate.can_select(ix, window, cx);
 
@@ -1381,7 +1392,8 @@ impl<D: PickerDelegate> Picker<D> {
         let focus_handle = self.focus_handle(cx);
 
         div()
-            .id(("item", ix))
+            .id(("item", match_id.unwrap_or(ix)))
+            .debug_selector(move || format!("picker-item-{ix}"))
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
@@ -1428,23 +1440,35 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                if is_current(this) {
+                    this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                }
             }))
             // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
             // and produces right mouse button events. This matches platforms norms
             // but means that UIs which depend on holding ctrl down (such as the tab
             // switcher) can't be clicked on. Hence, this handler.
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+            .map(|row| {
+                if match_id.is_some() {
+                    row.on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.is_right_click() && is_current(this) {
+                            this.handle_click(ix, event.modifiers().platform, window, cx)
+                        }
+                    }))
+                } else {
                     // We specifically want to use the platform key here, as
                     // ctrl will already be held down for the tab switcher.
-                    this.handle_click(ix, event.modifiers.platform, window, cx)
-                }),
-            )
+                    row.on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.handle_click(ix, event.modifiers.platform, window, cx)
+                        }),
+                    )
+                }
+            })
             .when(self.delegate.select_on_hover(), |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    if *hovered {
+                    if *hovered && is_current(this) {
                         this.set_hovered_index(ix, window, cx);
                         cx.notify();
                     }
