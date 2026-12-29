@@ -919,6 +919,7 @@ fn into_copilot_chat(
                         | MessageContent::ToolResult(_)
                         | MessageContent::Image(_)
                         | MessageContent::Compaction(_)
+                        | MessageContent::ToolSet(_)
                         | MessageContent::ReasoningEffort { .. } => None,
                     }) {
                         buffer.push_str(string);

@@ -120,6 +120,8 @@ pub struct LanguageModel {
     pub supports_ultrafast_mode: bool,
     /// Whether instruction updates can retain their positions in conversation history.
     pub supports_system_prompt_updates: bool,
+    pub supports_tool_updates: bool,
+    pub supports_incremental_reasoning_effort: bool,
     /// The effort levels that can be used when thinking.
     pub supported_effort_levels: Arc<[LanguageModelEffortLevel]>,
     /// Whether this model supports provider-side automatic context
@@ -218,6 +220,8 @@ impl LanguageModel {
             supports_fast_mode: false,
             supports_ultrafast_mode: false,
             supports_system_prompt_updates: false,
+            supports_tool_updates: false,
+            supports_incremental_reasoning_effort: false,
             supported_effort_levels: Arc::default(),
             supports_server_side_compaction: false,
             supports_explicit_compaction: false,

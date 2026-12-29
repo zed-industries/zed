@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -295,6 +295,9 @@ pub enum MessageContent {
     Image(LanguageModelImage),
     ToolUse(LanguageModelToolUse),
     ToolResult(LanguageModelToolResult),
+    /// Complete definitions in effect for subsequent assistant messages.
+    /// Historical context only; `LanguageModelRequest::tools` governs the next reply.
+    ToolSet(Vec<LanguageModelRequestTool>),
     Compaction(CompactedContext),
     /// Captured reasoning selection at this system-message boundary.
     ReasoningEffort {
@@ -362,7 +365,7 @@ impl MessageContent {
                 signature.is_none() && text.chars().all(|c| c.is_whitespace())
             }
             MessageContent::ToolResult(tool_result) => tool_result.is_content_empty(),
-            MessageContent::ReasoningEffort { .. } => true,
+            MessageContent::ReasoningEffort { .. } | MessageContent::ToolSet(_) => true,
             MessageContent::RedactedThinking(_)
             | MessageContent::ToolUse(_)
             | MessageContent::Image(_)
@@ -417,6 +420,7 @@ impl LanguageModelRequestMessage {
                 MessageContent::RedactedThinking(_)
                 | MessageContent::ToolUse(_)
                 | MessageContent::Image(_)
+                | MessageContent::ToolSet(_)
                 | MessageContent::ReasoningEffort { .. }
                 | MessageContent::Compaction(_) => {}
             }
@@ -429,7 +433,7 @@ impl LanguageModelRequestMessage {
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub struct LanguageModelRequestTool {
     pub name: String,
     pub description: String,
@@ -479,7 +483,7 @@ impl LanguageModelRequestTool {
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum LanguageModelRequestToolInput {
     Function {
         input_schema: serde_json::Value,
@@ -539,6 +543,7 @@ pub struct LanguageModelRequest {
     pub prompt_id: Option<String>,
     pub intent: Option<CompletionIntent>,
     pub messages: Vec<LanguageModelRequestMessage>,
+    /// Complete set available for the next reply, independent of historical snapshots.
     pub tools: Vec<LanguageModelRequestTool>,
     pub tool_choice: Option<LanguageModelToolChoice>,
     pub stop: Vec<String>,
@@ -554,6 +559,87 @@ pub struct LanguageModelRequest {
     /// capped requests when unsupported. `None` preserves the provider's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
+}
+
+/// A complete set at a reply boundary, in declaration order.
+pub struct ToolSnapshot<'a> {
+    pub before_message: usize,
+    pub tools: &'a [LanguageModelRequestTool],
+    pub by_name: HashMap<&'a str, &'a LanguageModelRequestTool>,
+}
+
+impl<'a> ToolSnapshot<'a> {
+    /// Newly active or redefined tools, including tools returning after a gap.
+    pub fn additions_since(
+        &self,
+        previous: &Self,
+    ) -> impl Iterator<Item = &'a LanguageModelRequestTool> {
+        self.tools
+            .iter()
+            .filter(|tool| previous.by_name.get(tool.name.as_str()) != Some(tool))
+    }
+}
+
+/// Historical tool sets at assistant boundaries, followed by the live set.
+///
+/// The index is the message before which the set takes effect (`messages.len()`
+/// for the next reply). A retry can leave several captures with no intervening
+/// answer. Only the last one before an answer matters, and a trailing capture
+/// never overrides the live set.
+pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
+    let mut snapshots = Vec::new();
+    let mut pending = None;
+    let mut after_user = false;
+    for (index, message) in request.messages.iter().enumerate() {
+        match message.role {
+            Role::System => {
+                for content in &message.content {
+                    if let MessageContent::ToolSet(tools) = content {
+                        pending = Some(tools.as_slice());
+                    }
+                }
+            }
+            Role::User => after_user = !message.contents_empty(),
+            Role::Assistant => {
+                if let Some(tools) = pending.take() {
+                    snapshots.push((index, tools, after_user));
+                }
+                after_user = false;
+            }
+        }
+    }
+    snapshots.push((request.messages.len(), request.tools.as_slice(), after_user));
+    snapshots.dedup_by(|left, right| left.1 == right.1);
+    if snapshots.len() < 2 {
+        return Vec::new();
+    }
+    // Search results refer to deferred definitions by name. Don't replay a
+    // snapshot that would change the meaning of an earlier search.
+    let non_eager =
+        |tool: &&LanguageModelRequestTool| tool.loading != LanguageModelToolLoading::Eager;
+    let mut history = Vec::with_capacity(snapshots.len());
+    for (before_message, tools, after_user) in snapshots {
+        // Neither API accepts an update between partial assistant replies.
+        let by_name: HashMap<_, _> = tools
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool))
+            .collect();
+        if !after_user
+            || by_name.len() != tools.len()
+            || tools
+                .iter()
+                .filter(non_eager)
+                .ne(request.tools.iter().filter(non_eager))
+        {
+            return Vec::new();
+        }
+        history.push(ToolSnapshot {
+            before_message,
+            tools,
+            by_name,
+        });
+    }
+    history
 }
 
 impl LanguageModelRequest {

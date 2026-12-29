@@ -796,6 +796,8 @@ pub fn language_model(model: &ChatGptModel) -> LanguageModel {
         })
         .collect();
     LanguageModel {
+        supports_system_prompt_updates: true,
+        supports_tool_updates: open_ai::supports_additional_tools(model.id()),
         supports_tools: true,
         supports_images: model.supports_images(),
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,
