@@ -1321,6 +1321,22 @@ mod tests {
             assert!(notice.starts_with("The 3D model is in a-3d.sc"), "{notice}");
         });
         assert!(model.exists());
+
+        let step = folder.path().join("a.step");
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.export_step(&authoring::ExportBoard, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_new_path_selection(|_| Some(step.clone()));
+        wait_until(&canvas, cx, |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            !canvas.is_building_model && notice.is_some_and(|it| it.starts_with("Exported"))
+        });
+        assert!(
+            std::fs::read_to_string(&step)
+                .unwrap()
+                .starts_with("ISO-10303-21")
+        );
     }
 
     const SHEET: &str = r#"(kicad_sch

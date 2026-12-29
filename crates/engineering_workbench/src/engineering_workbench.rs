@@ -41,7 +41,7 @@ pub use chart::{
     Axis, Chart, ChartCursor, ChartEvent, ChartHandle, ChartHold, ChartLine, ChartMark, Shape,
     Tone, render_chart,
 };
-pub use design::{Design, DesignEvent, Discipline};
+pub use design::{Design, DesignEvent, Discipline, require_trust};
 pub use field_editor::{FieldEditor, editable_value};
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
 pub use scope::{Plot, Scope, render_scopes};
@@ -71,6 +71,7 @@ pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, c
                 Box::new(cx.new(|cx| WorkbenchView::<C>::new(project, abs_path, project_path, cx)))
             },
             new_document: Some(("New Design…", || Box::new(A::default()))),
+            combine: C::COMBINE,
         },
         cx,
     );

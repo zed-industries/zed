@@ -59,6 +59,64 @@ pub struct Segment {
     pub end: Vector,
 }
 
+/// Turns, sizes and moves shapes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub columns: [Vector; 3],
+    pub origin: Vector,
+}
+
+impl Placement {
+    pub const NONE: Self = Self {
+        columns: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        origin: [0.; 3],
+    };
+
+    pub fn direction(&self, vector: Vector) -> Vector {
+        std::array::from_fn(|axis| {
+            (0..3)
+                .map(|column| self.columns[column][axis] * vector[column])
+                .sum()
+        })
+    }
+
+    pub fn point(&self, point: Vector) -> Vector {
+        add(self.origin, self.direction(point))
+    }
+
+    pub fn within(&self, outer: &Self) -> Self {
+        Self {
+            columns: self.columns.map(|column| outer.direction(column)),
+            origin: outer.point(self.origin),
+        }
+    }
+
+    /// The way back, for a placement that turns and moves but does not size.
+    pub fn inverse(&self) -> Self {
+        let columns = std::array::from_fn(|row| self.columns.map(|column| column[row]));
+        let turned = Self {
+            columns,
+            origin: [0.; 3],
+        };
+        Self {
+            origin: scaled(turned.direction(self.origin), -1.),
+            ..turned
+        }
+    }
+
+    /// Between two placements that are near each other.
+    pub fn toward(&self, other: &Self, share: f32) -> Self {
+        let between = |from: Vector, to: Vector| add(from, scaled(subtract(to, from), share));
+        let column = |index: usize| between(self.columns[index], other.columns[index]);
+        let first = normalized(column(0));
+        let third = normalized(cross(first, column(1)));
+        Self {
+            columns: [first, cross(third, first), third],
+            origin: between(self.origin, other.origin),
+        }
+    }
+}
+
 /// Where a sketch lies in space.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub struct Plane {

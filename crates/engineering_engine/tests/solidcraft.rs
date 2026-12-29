@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use engineering_engine::{EngineSession, EngineStatus, SaveMode, solidcraft::SolidCraft};
+use engineering_engine::{
+    EngineSession, EngineStatus, SaveMode,
+    solidcraft::{SolidCraft, create_assembly, create_part},
+};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
@@ -262,4 +265,63 @@ async fn test_exchanges_files_with_other_folders(cx: &mut TestAppContext) {
         session.run("file.insert_step", missing, cx)
     });
     assert!(refused.await.is_err());
+}
+
+#[gpui::test]
+async fn test_puts_two_files_beside_each_other(cx: &mut TestAppContext) {
+    if std::env::var_os("ZEE_SOLIDCRAFT").is_none() {
+        eprintln!("skipped: ZEE_SOLIDCRAFT is not set");
+        return;
+    }
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let executor = cx.executor();
+    let file = |name: &str| root.join(name);
+    for (name, length) in [("a.sc", 40), ("b.sc", 20)] {
+        let command = json!({ "command": "solid.box", "params": {
+            "length": length, "width": 10, "height": 5, "corner": [0, 0, 0],
+        } });
+        create_part(vec![command], false, &file(name), &executor)
+            .await
+            .unwrap();
+    }
+    let assembly = file("a-assembly.sc");
+    let parts = [file("a.sc"), file("b.sc")];
+    let parts = [parts[0].as_path(), parts[1].as_path()];
+    create_assembly(parts, &assembly, &root, &executor)
+        .await
+        .unwrap();
+    // It never replaces a file.
+    assert!(
+        create_assembly(parts, &assembly, &root, &executor)
+            .await
+            .is_err()
+    );
+
+    let engine = SolidCraft::locate(assembly.clone());
+    let project: Arc<Path> = assembly.clone().into();
+    let session = cx.new(|cx| EngineSession::new(Arc::new(engine), project, cx));
+    let part = Part {
+        _folder: folder,
+        file: assembly,
+        session,
+    };
+    part.wait_for(cx, |status| *status == EngineStatus::Ready);
+    let measured = part
+        .session
+        .update(cx, |session, cx| session.query("measure", json!({}), cx));
+    let measured = measured.await.unwrap();
+    let mut sides: Vec<_> = measured["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|body| {
+            let end = |name: &str| body["bbox"][name][0].as_f64().unwrap().round();
+            (end("min"), end("max"))
+        })
+        .collect();
+    sides.sort_by(|one, other| one.0.total_cmp(&other.0));
+    let gap = sides[1].0 - sides[0].1;
+    assert_eq!((sides[0], gap), ((0., 40.), 10.));
 }

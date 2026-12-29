@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::SystemTime,
@@ -41,6 +42,10 @@ const LINKS: [(&str, &str); 2] = [("component.insert_design", "path"), (INSERT_B
 const INSERT_BOARD: &str = "file.insert_gerber";
 const EXPORT: &str = "file.export";
 const SHEET_EXPORT: &str = "drawing.export";
+/// Commands that write a file only if they get a path.
+const MOTION_EXPORTS: [&str; 2] = ["motion.export", "motion.export_animation"];
+/// How far apart the two parts of a new assembly are, in millimetres.
+const ASSEMBLY_GAP: f64 = 10.;
 /// Marks the design that a preview or playback goes back to.
 const CHECKPOINT: &str = "zee";
 
@@ -61,6 +66,33 @@ pub struct SolidCraft {
     turn: Arc<TurnLock<()>>,
     /// The revision after a joint was driven, if that made a step to undo.
     last_drive: Arc<Mutex<Option<u64>>>,
+    /// How many steps there were to undo when a STEP file was last read or saved.
+    /// The engine calls such a design unsaved from the start.
+    saved_undo: Mutex<usize>,
+}
+
+/// Whether a file is in the format that CAD programs exchange. It holds only
+/// the shapes, so a design that comes from it is saved as another file.
+pub fn is_step(file: &Path) -> bool {
+    let extension = file.extension().and_then(|extension| extension.to_str());
+    extension.is_some_and(is_step_extension)
+}
+
+pub fn is_step_extension(extension: &str) -> bool {
+    ["step", "stp"]
+        .iter()
+        .any(|step| extension.eq_ignore_ascii_case(step))
+}
+
+/// The file itself, or one with a number if the name is taken.
+pub fn free_name(file: &Path) -> PathBuf {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = file.extension().unwrap_or_default().to_string_lossy();
+    let numbered = (2..).map(|number| file.with_file_name(format!("{stem}-{number}.{extension}")));
+    let mut names = std::iter::once(file.to_owned()).chain(numbered);
+    names
+        .find(|name| !name.exists())
+        .unwrap_or_else(|| file.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +171,7 @@ impl SolidCraft {
             known_file: Mutex::default(),
             turn: Arc::default(),
             last_drive: Arc::default(),
+            saved_undo: Mutex::default(),
         }
     }
 
@@ -193,12 +226,7 @@ impl SolidCraft {
             "{} already exists.",
             self.design.display()
         );
-        let connection = self.connect(executor)?;
-        mcp::handshake(&connection).await?;
-        let name = self.design.file_stem().unwrap_or_default();
-        let name = name.to_string_lossy();
-        self.tool(&connection, "new_design", json!({ "name": name }))
-            .await?;
+        let connection = self.start_design(executor).await?;
         self.tool(&connection, "save", json!({ "path": self.design }))
             .await?;
         Ok(())
@@ -276,7 +304,9 @@ impl SolidCraft {
         parameters: &mut Value,
     ) -> Result<Option<(PathBuf, PathBuf)>> {
         let is_insert = INSERTS.contains(&command);
-        if !is_insert && ![EXPORT, SHEET_EXPORT].contains(&command) {
+        let writes = [EXPORT, SHEET_EXPORT].contains(&command)
+            || MOTION_EXPORTS.contains(&command) && !parameters["path"].is_null();
+        if !is_insert && !writes {
             return Ok(None);
         }
         let file = parameters["path"].as_str().context("Choose a file.")?;
@@ -384,8 +414,146 @@ impl SolidCraft {
         self.tool(connection, "open", json!({ "path": self.design }))
             .await?;
         *self.known_file.lock() = stamp;
+        *self.saved_undo.lock() = 0;
         Ok(())
     }
+
+    fn is_modified(&self, design: &Design) -> bool {
+        if is_step(&self.design) {
+            design.undo != *self.saved_undo.lock()
+        } else {
+            design.dirty
+        }
+    }
+
+    /// Starts an empty design that is in no file yet.
+    async fn start_design(&self, executor: &BackgroundExecutor) -> Result<Connection> {
+        let connection = self.connect(executor)?;
+        mcp::handshake(&connection).await?;
+        let name = self.design.file_stem().unwrap_or_default();
+        let name = json!({ "name": name.to_string_lossy() });
+        self.tool(&connection, "new_design", name).await?;
+        Ok(connection)
+    }
+
+    /// Where the bodies are, by their names.
+    async fn extents(&self, connection: &Connection) -> Result<HashMap<String, [[f64; 3]; 2]>> {
+        #[derive(Deserialize)]
+        struct Measured {
+            bodies: Vec<MeasuredBody>,
+        }
+        #[derive(Deserialize)]
+        struct MeasuredBody {
+            name: String,
+            bbox: Option<Sides>,
+        }
+        #[derive(Deserialize)]
+        struct Sides {
+            min: [f64; 3],
+            max: [f64; 3],
+        }
+        let reply = self.tool(connection, "measure", json!({})).await?;
+        let bodies = serde_json::from_str::<Measured>(&reply)?.bodies.into_iter();
+        Ok(bodies
+            .filter_map(|body| {
+                let sides = body.bbox?;
+                Some((body.name, [sides.min, sides.max]))
+            })
+            .collect())
+    }
+}
+
+/// The command that brings a file into a design, and its parameters.
+pub fn insertion(file: &Path) -> Option<(&'static str, Value)> {
+    let extension = file.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "sc" => Some(("component.insert_design", json!({ "path": file }))),
+        "kicad_pcb" => Some((INSERT_BOARD, json!({ "set": file }))),
+        extension if is_step_extension(extension) => {
+            Some(("file.insert_step", json!({ "path": file })))
+        }
+        _ => None,
+    }
+}
+
+/// Creates a design with two others in it, side by side. Returns what the
+/// engine warns about, if anything. The design appears only when it is
+/// complete, and nothing is replaced.
+pub async fn create_assembly(
+    parts: [&Path; 2],
+    file: &Path,
+    project_folder: &Path,
+    executor: &BackgroundExecutor,
+) -> Result<Option<String>> {
+    ensure!(!file.exists(), "{} already exists.", file.display());
+    let engine = SolidCraft::locate(file.to_owned()).within(project_folder);
+    let connection = engine.start_design(executor).await?;
+    let mut warnings = Vec::new();
+    let mut before = HashMap::default();
+    for part in parts {
+        let shown = part.file_name().unwrap_or_default().to_string_lossy();
+        let (command, parameters) =
+            insertion(part).with_context(|| format!("{shown} cannot be part of an assembly"))?;
+        let reply = engine
+            .run_raw(&connection, command, parameters)
+            .await
+            .with_context(|| format!("SolidCraft could not insert {shown}"))?;
+        let reply: Value = serde_json::from_str(&reply)?;
+        warnings.extend(warning_in(&reply));
+        let extents = engine.extents(&connection).await?;
+        let (old, new): (Vec<_>, Vec<_>) = extents
+            .iter()
+            .partition(|(name, _)| before.contains_key(*name));
+        let around = |bodies: Vec<(&String, &[[f64; 3]; 2])>| {
+            let sides = bodies.into_iter().map(|(_, sides)| *sides);
+            sides.reduce(|[min, max], [other_min, other_max]| {
+                [
+                    std::array::from_fn(|axis| min[axis].min(other_min[axis])),
+                    std::array::from_fn(|axis| max[axis].max(other_max[axis])),
+                ]
+            })
+        };
+        if let (Some(old), Some(new)) = (around(old), around(new)) {
+            let middle = |[min, max]: [[f64; 3]; 2], axis: usize| (min[axis] + max[axis]) / 2.;
+            let beside = json!({
+                "occurrence": reply["occurrence"],
+                "space": "world",
+                "translate": [
+                    old[1][0] + ASSEMBLY_GAP - new[0][0],
+                    middle(old, 1) - middle(new, 1),
+                    old[0][2] - new[0][2],
+                ],
+            });
+            engine
+                .run_raw(&connection, "occurrence.move", beside)
+                .await?;
+        }
+        before = extents;
+    }
+    engine
+        .tool(&connection, "save", json!({ "path": file }))
+        .await?;
+    Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+}
+
+/// Writes the solid model of a circuit board to a STEP file. The person has
+/// agreed to replace a file that is there already.
+pub async fn export_board(
+    board: &Path,
+    file: &Path,
+    executor: &BackgroundExecutor,
+) -> Result<Option<String>> {
+    let folder = board.parent().context("the board has no folder")?;
+    let engine = SolidCraft::locate(board.with_extension("sc")).within(folder);
+    let connection = engine.start_design(executor).await?;
+    let reply = engine
+        .run_raw(&connection, INSERT_BOARD, json!({ "set": board }))
+        .await
+        .context("SolidCraft could not build the board")?;
+    engine
+        .run_raw(&connection, EXPORT, json!({ "path": file }))
+        .await?;
+    Ok(warning_in(&serde_json::from_str(&reply)?))
 }
 
 /// Creates a design from commands. The file appears only when it is complete,
@@ -440,12 +608,7 @@ pub async fn create_board_model(
     ensure!(!file.exists(), "{} already exists.", file.display());
     let folder = board.parent().context("the board has no folder")?;
     let engine = SolidCraft::locate(file.to_owned()).within(folder);
-    let connection = engine.connect(executor)?;
-    mcp::handshake(&connection).await?;
-    let name = file.file_stem().unwrap_or_default().to_string_lossy();
-    engine
-        .tool(&connection, "new_design", json!({ "name": name }))
-        .await?;
+    let connection = engine.start_design(executor).await?;
     let reply = engine
         .run_raw(&connection, INSERT_BOARD, json!({ "set": board }))
         .await
@@ -546,7 +709,7 @@ impl EngineAdapter for SolidCraft {
                     path: file,
                     kind: "part".into(),
                     item_count: design.timeline.len(),
-                    is_modified: design.dirty,
+                    is_modified: self.is_modified(&design),
                     pages: Vec::new(),
                 }],
                 unavailable: commands
@@ -584,7 +747,10 @@ impl EngineAdapter for SolidCraft {
             let _turn = self.turn.lock().await;
             if !discard_changes {
                 let design = self.design(connection).await?;
-                ensure!(!design.dirty, "The design has unsaved changes.");
+                ensure!(
+                    !self.is_modified(&design),
+                    "The design has unsaved changes."
+                );
             }
             self.load(connection).await
         }
@@ -594,10 +760,24 @@ impl EngineAdapter for SolidCraft {
     fn save<'a>(
         &'a self,
         connection: &'a Connection,
-        _mode: SaveMode,
+        mode: SaveMode,
     ) -> BoxFuture<'a, Result<SaveOutcome>> {
         async move {
             let _turn = self.turn.lock().await;
+            if is_step(&self.design) {
+                ensure!(
+                    mode != SaveMode::Checked,
+                    "a STEP file becomes a part only when a person saves it"
+                );
+                let file = free_name(&self.design.with_extension("sc"));
+                self.tool(connection, "save", json!({ "path": file }))
+                    .await?;
+                *self.saved_undo.lock() = self.design(connection).await?.undo;
+                return Ok(SaveOutcome {
+                    saved_as: Some(file),
+                    ..SaveOutcome::default()
+                });
+            }
             // It refuses by itself to replace a file that something else changed.
             self.tool(connection, "save", json!({})).await?;
             self.note_file();

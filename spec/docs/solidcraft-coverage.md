@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 209 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 213 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -17,8 +17,6 @@ Zee has 209 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `joint.cam`
 - `assembly.constraint.create`
-- `motion.study`
-- `motion.trace`
 
 ## ASSEMBLY
 
@@ -77,7 +75,6 @@ Zee has 209 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `frame.end_plate`
 - `frame.gusset`
 - `weld.create`
-- `joint.origin`
 - `shaft_spline.insert`
 
 ## EDIT
@@ -139,7 +136,6 @@ Zee has 209 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `inspect.environment_map`
 - `inspect.accessibility`
 - `inspect.curvature_map`
-- `inspect.thickness`
 - `inspect.continuity`
 - `inspect.control_net`
 - `inspect.socket_reach`

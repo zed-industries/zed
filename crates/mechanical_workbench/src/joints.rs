@@ -17,6 +17,13 @@ const FREE_TRAVEL: f64 = 100.;
 #[derive(Deserialize)]
 struct JointList {
     joints: Vec<JointEntry>,
+    #[serde(default)]
+    origins: Vec<JointOrigin>,
+}
+
+#[derive(Deserialize)]
+struct JointOrigin {
+    name: SharedString,
 }
 
 #[derive(Deserialize)]
@@ -46,15 +53,15 @@ struct Limits {
 
 /// One way in which a joint moves.
 #[derive(Clone, Debug, PartialEq)]
-struct JointValue {
-    joint: u64,
+pub struct JointValue {
+    pub joint: u64,
     /// Which of the values of the joint it is.
-    index: usize,
-    title: SharedString,
-    unit: SharedString,
-    value: f64,
-    lowest: f64,
-    highest: f64,
+    pub index: usize,
+    pub title: SharedString,
+    pub unit: SharedString,
+    pub value: f64,
+    pub lowest: f64,
+    pub highest: f64,
 }
 
 impl JointValue {
@@ -125,6 +132,8 @@ struct Drive {
 #[derive(Default)]
 pub struct Joints {
     names: Vec<SharedString>,
+    /// The places that a person marked for joints.
+    origins: Vec<SharedString>,
     values: Vec<JointValue>,
     is_driving: bool,
     next: Option<Drive>,
@@ -134,6 +143,14 @@ pub struct Joints {
 impl Joints {
     pub fn names(&self) -> Vec<SharedString> {
         self.names.clone()
+    }
+
+    pub fn origins(&self) -> Vec<SharedString> {
+        self.origins.clone()
+    }
+
+    pub fn values(&self) -> &[JointValue] {
+        &self.values
     }
 }
 
@@ -151,10 +168,13 @@ impl PartCanvas {
             let list: Result<JointList> = list.await;
             let shown = this.update(cx, |this, cx| {
                 this.joints.names.clear();
+                this.joints.origins.clear();
                 this.joints.values = match list {
                     Ok(list) => {
                         let names = list.joints.iter().map(|joint| joint.name.clone());
                         this.joints.names = names.collect();
+                        let origins = list.origins.iter().map(|origin| origin.name.clone());
+                        this.joints.origins = origins.collect();
                         list.values()
                     }
                     Err(error) => {

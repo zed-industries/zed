@@ -187,7 +187,7 @@ impl WorkbenchKind {
         match self {
             Self::Programming | Self::Picker => &[],
             Self::ElectricalCad => &["kicad_sch", "kicad_pcb"],
-            Self::MechanicalCad => &["sc"],
+            Self::MechanicalCad => &["sc", "step", "stp"],
             Self::ElectronicsSimulation => &["circuit"],
             Self::MechanismSimulation => &["mechanism"],
             Self::ControlDesign => &["control"],

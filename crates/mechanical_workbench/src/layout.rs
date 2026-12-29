@@ -25,6 +25,10 @@ pub enum Kind {
     Draw(Shape, &'static [Step]),
     /// Reads from the design and shows what it found.
     Report,
+    /// The same, for a report that needs some values first.
+    Check(&'static [Field]),
+    /// Starts a study in the panel.
+    MotionStudy,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +99,9 @@ pub enum Target {
     Geometry,
     /// Where a joint sits on a component.
     Place,
+    /// A place on a component, as parameters of the command itself. The name
+    /// of the one for the point starts with this.
+    PlaceOf(&'static str),
     Curve,
     /// A curve, and the place where it was clicked as `at`.
     CurveAt,
@@ -169,6 +176,18 @@ const fn draw(
 const fn report(command: &'static str, title: &'static str) -> Operation {
     let mut operation = form(command, title, &[]);
     operation.kind = Kind::Report;
+    operation
+}
+
+const fn check(command: &'static str, title: &'static str, fields: &'static [Field]) -> Operation {
+    let mut operation = form(command, title, &[]);
+    operation.kind = Kind::Check(fields);
+    operation
+}
+
+const fn motion_study(command: &'static str, title: &'static str) -> Operation {
+    let mut operation = form(command, title, &[]);
+    operation.kind = Kind::MotionStudy;
     operation
 }
 
@@ -920,6 +939,16 @@ const PLACE: Menu = Menu {
         )
         .icon(IconName::HandMove),
         form(
+            "occurrence.align",
+            "Align Components",
+            &[
+                pick("occurrence", "Face to Move", Target::PlaceOf("from_")),
+                pick("to_face", "Onto Face", Target::Face),
+                option("flip", "Flip"),
+                option("angle", "Angle"),
+            ],
+        ),
+        form(
             "occurrence.ground",
             "Fix in Place or Release",
             &[OCCURRENCE],
@@ -983,6 +1012,15 @@ const ASSEMBLE: Menu = Menu {
             ],
         )
         .icon(IconName::LinkageJoint),
+        form(
+            "joint.origin",
+            "Joint Origin",
+            &[
+                pick("occurrence", "Place", Target::PlaceOf("")),
+                option("name", "Name"),
+            ],
+        ),
+        motion_study("motion.study", "Motion Study"),
         form(
             "joint.as_built",
             "Joint Where They Are",
@@ -1104,6 +1142,16 @@ const INSPECT: Menu = Menu {
         report("inspect.center_of_mass", "Center of Mass"),
         report("inspect.interference", "Interference"),
         report("assembly.bom", "Bill of Materials"),
+        check(
+            "inspect.thickness",
+            "Wall Thickness for 3D Printing",
+            &[value("min", "Thinnest Wall", "1")],
+        ),
+        check(
+            "inspect.overhang.report",
+            "Overhangs for 3D Printing",
+            &[value("angle", "Steepest Angle from Vertical", "45")],
+        ),
     ],
 };
 

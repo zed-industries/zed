@@ -25,6 +25,7 @@ pub struct Names {
     pub steps: Vec<SharedString>,
     pub occurrences: Vec<SharedString>,
     pub joints: Vec<SharedString>,
+    pub origins: Vec<SharedString>,
     pub components: Vec<SharedString>,
     pub links: Vec<SharedString>,
     pub views: Vec<SharedString>,
@@ -241,6 +242,19 @@ impl Row {
         ) {
             parameters.insert(place.into(), json!(at));
         }
+        if let (
+            Input::Pick(Target::PlaceOf(prefix)),
+            Some(PickedItem::Place {
+                occurrence,
+                kind,
+                point,
+            }),
+        ) = (self.input, picks.first().map(|pick| &pick.item))
+        {
+            parameters.insert("occurrence".into(), json!(occurrence.as_ref()));
+            parameters.insert(format!("{prefix}{kind}"), json!(point));
+            return Ok(());
+        }
         let mut values = Vec::new();
         for pick in picks {
             values.push(match (&pick.item, self.input) {
@@ -304,7 +318,7 @@ impl OperationForm {
     ) -> Self {
         let parameters = details.parameters();
         let fields = match operation.kind {
-            Kind::Form(fields) => fields,
+            Kind::Form(fields) | Kind::Check(fields) => fields,
             _ => &[],
         };
         let mut rows: Vec<_> = fields
@@ -367,7 +381,7 @@ impl OperationForm {
                 let wanted = row.input.wanted();
                 let has_room = wanted.is_none_or(|wanted| taken.len() < wanted);
                 let is_taken = has_room && pick.is_accepted_by(accepted);
-                if is_taken && row.input != Input::Pick(Target::Place) {
+                if is_taken && !row.input.is_place() {
                     taken.push(pick.clone());
                 }
                 !is_taken
@@ -452,7 +466,7 @@ impl OperationForm {
 
     pub fn wants_place(&self) -> bool {
         let row = self.picking.and_then(|index| self.rows.get(index));
-        row.is_some_and(|row| row.input == Input::Pick(Target::Place))
+        row.is_some_and(|row| row.input.is_place())
     }
 
     /// Takes a click on the canvas. A second click on the same takes it away.
@@ -653,6 +667,7 @@ impl OperationForm {
             Input::Name(source) | Input::Names(source) => {
                 self.names.of(source).iter().map(same).collect()
             }
+            Input::Pick(Target::Place) => self.names.origins.iter().map(same).collect(),
             Input::Sections => self.names.sketches.iter().map(same).collect(),
             Input::Plane => {
                 let mut planes = vec![

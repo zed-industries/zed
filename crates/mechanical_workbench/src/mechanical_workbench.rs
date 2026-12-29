@@ -1,11 +1,13 @@
 //! The Mechanical CAD workbench: parts, built up in steps by an engine.
 
+mod assembly;
 mod components;
 mod drawing;
 mod handles;
 mod item_menu;
 mod joints;
 mod layout;
+mod motion;
 mod operation_form;
 mod operations;
 mod part;
@@ -18,6 +20,7 @@ mod sheet;
 mod sheet_view;
 mod signature;
 mod step_inspector;
+mod view_options;
 
 use engineering_engine::solidcraft::SolidCraft;
 use futures::FutureExt as _;
@@ -36,6 +39,7 @@ actions!(
 );
 
 pub fn init(cx: &mut App) {
+    view_options::ViewOptions::register(cx);
     engineering_workbench::register::<PartCanvas, NewDesign>(
         |chosen, executor| {
             async move {

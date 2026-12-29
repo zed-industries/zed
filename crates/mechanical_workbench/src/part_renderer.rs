@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use engineering_workbench::{
-    camera::Camera,
+    camera::{Camera, Placement},
     depth_canvas::{DepthCanvas, Lines, View, draw_faces},
     native_canvas::{CanvasArea, CanvasRenderer, upload},
 };
@@ -21,6 +21,11 @@ pub struct Frame {
     pub edge_color: [f32; 4],
     pub selected_faces: Vec<usize>,
     pub selection_color: [f32; 4],
+    /// Whether the outlines of a body show, by its place in the list.
+    pub outlined: Vec<bool>,
+    /// Where the bodies are during a motion, seen from where the part has them.
+    /// Empty when nothing moves.
+    pub placements: Vec<Placement>,
     /// What a cut would take away, drawn see-through.
     pub removed: Option<Arc<Part>>,
     pub removal_color: [f32; 4],
@@ -36,6 +41,8 @@ impl PartialEq for Frame {
             && self.edge_color == other.edge_color
             && self.selected_faces == other.selected_faces
             && self.selection_color == other.selection_color
+            && self.outlined == other.outlined
+            && self.placements == other.placements
             && self.removed.as_ref().map(Arc::as_ptr) == other.removed.as_ref().map(Arc::as_ptr)
             && self.removal_color == other.removal_color
             && self.lines == other.lines
@@ -56,6 +63,8 @@ struct UploadedPart {
     vertices: Option<Buffer>,
     indices: Option<Buffer>,
     edges: Option<Buffer>,
+    /// The edges of each body.
+    body_edges: Vec<Range<usize>>,
 }
 
 impl UploadedPart {
@@ -71,6 +80,7 @@ impl UploadedPart {
                 vertices: upload(device, &part.vertices)?,
                 indices: upload(device, &part.indices)?,
                 edges: upload(device, &part.edges)?,
+                body_edges: part.body_edges(),
                 part: part.clone(),
             });
         }
@@ -107,16 +117,26 @@ impl CanvasRenderer for PartRenderer {
         let corners = extents.map(|extent| extent.corners());
         let lines = frame.lines.iter().flat_map(|lines| &lines.segments);
         let ends = lines.flat_map(|segment| [segment.start, segment.end]);
-        let points = corners.flatten().chain(ends);
-        View::new(&frame.camera, points, area).show(&encoder);
+        let corners: Vec<_> = corners.flatten().collect();
+        let moved = frame.placements.iter();
+        let moved = moved.flat_map(|placement| corners.iter().map(|it| placement.point(*it)));
+        let points = corners.iter().copied().chain(moved).chain(ends);
+        let view = View::new(&frame.camera, points, area);
+        let view_of = |body: usize| match frame.placements.get(body) {
+            Some(placement) => view.placed(placement),
+            None => view,
+        };
+        view.show(&encoder);
         if let (Some(vertices), Some(indices)) = (&uploaded.vertices, &uploaded.indices) {
             encoder.setRenderPipelineState(&canvas.faces);
             // SAFETY: The shader reads the vertices that the indices name, and
             // `Part` checked that they exist.
             unsafe { encoder.setVertexBuffer_offset_atIndex(Some(vertices), 0, 0) };
-            for body in &frame.part.bodies {
+            for (index, body) in frame.part.bodies.iter().enumerate() {
+                view_of(index).show(&encoder);
                 draw_faces(&encoder, indices, body.indices.clone(), body.color);
             }
+            view.show(&encoder);
             for cap in &frame.part.caps {
                 if let Some(body) = frame.part.bodies.get(cap.body) {
                     let color = mixed(body.color, frame.edge_color);
@@ -133,8 +153,15 @@ impl CanvasRenderer for PartRenderer {
             canvas.draw_lines(&encoder, lines, area)?;
         }
         if let Some(edges) = &uploaded.edges {
-            let (count, width) = (frame.part.edges.len(), area.scale_factor);
-            canvas.draw_segments(&encoder, edges, count, frame.edge_color, width);
+            let bodies = uploaded.body_edges.iter().zip(&frame.outlined);
+            for (index, (range, is_outlined)) in bodies.enumerate() {
+                if *is_outlined {
+                    view_of(index).show(&encoder);
+                    let (color, width) = (frame.edge_color, area.scale_factor);
+                    canvas.draw_segments(&encoder, edges, range.clone(), color, width);
+                }
+            }
+            view.show(&encoder);
         }
         if let Some(removed) = &frame.removed {
             let uploaded = UploadedPart::keep(&mut self.removed, removed, &canvas.device)?;
@@ -188,6 +215,8 @@ pub mod tests {
             edge_color: [1., 1., 1., 1.],
             selected_faces: Vec::new(),
             selection_color: [0., 1., 0., 1.],
+            outlined: vec![true; 2],
+            placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             lines: vec![line(0., false)],
@@ -212,6 +241,44 @@ pub mod tests {
     }
 
     #[test]
+    fn test_draws_bodies_where_a_motion_puts_them() {
+        let part = Arc::new(crate::section::tests::cubes(&[20.]));
+        let mut frame = Frame {
+            part,
+            camera: Camera::facing(Plane::GROUND, 1.),
+            background: [0., 0., 0., 1.],
+            edge_color: [0., 0., 1., 1.],
+            selected_faces: Vec::new(),
+            selection_color: [0., 1., 0., 1.],
+            outlined: vec![true],
+            placements: Vec::new(),
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
+            lines: Vec::new(),
+        };
+        let draw = |frame: &Frame| picture::<PartRenderer>(frame, 200, 200).unwrap();
+        // The columns where the body shows in the middle row, first and last.
+        let reach = |pixels: &[[u8; 4]], row: usize| {
+            let row = pixels[row * 200..][..200].iter();
+            let mut shown = row.enumerate().filter(|(_, pixel)| pixel[..3] != [0; 3]);
+            let first = shown.next().map(|(column, _)| column);
+            first.map(|first| (first, shown.next_back().unwrap().0))
+        };
+        let still = reach(&draw(&frame), 100).unwrap();
+        // A quarter turn around the origin, and then to the right.
+        frame.placements = vec![Placement {
+            columns: [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]],
+            origin: [50., 0., 0.],
+        }];
+        let moved = reach(&draw(&frame), 100).unwrap();
+        assert_eq!((still.0 + 50, still.1 + 50), moved);
+        let has_edges = |pixels: &[[u8; 4]]| pixels.iter().any(|pixel| pixel[0] > 60);
+        assert!(has_edges(&draw(&frame)));
+        frame.outlined = vec![false];
+        assert!(!has_edges(&draw(&frame)));
+    }
+
+    #[test]
     fn test_draws_what_a_section_opens() {
         let part = crate::section::tests::cubes(&[20., 8.]);
         let extent = part.solid_extent().unwrap();
@@ -224,6 +291,8 @@ pub mod tests {
             edge_color: [1., 1., 1., 1.],
             selected_faces: Vec::new(),
             selection_color: [0., 1., 0., 1.],
+            outlined: vec![true; 2],
+            placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             lines: Vec::new(),
@@ -252,6 +321,8 @@ pub mod tests {
             edge_color: [1., 1., 1., 1.],
             selected_faces: vec![0],
             selection_color: [0., 1., 0., 1.],
+            outlined: vec![true; 2],
+            placements: Vec::new(),
             removed: None,
             removal_color: [1., 0., 0., 0.5],
             lines: Vec::new(),

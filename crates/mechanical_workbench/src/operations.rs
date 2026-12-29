@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::Result;
 use engineering_workbench::{
     FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool, ToolButton,
-    camera::{Segment, Vector, add},
+    camera::{Camera, Segment, Vector, add, scaled, subtract},
     editable_value, search_picker,
 };
 use gpui::{
@@ -34,6 +34,10 @@ use crate::{
 
 /// How near a click has to be to an edge or a point, in pixels.
 const REACH: f32 = 6.;
+/// How many thin places a check looks for on each body.
+const MOST_PLACES: u32 = 64;
+/// How far the mark of a found place reaches to each side, in pixels.
+const PLACE_MARK: f32 = 7.;
 const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 const EXPORTS: [(&str, &str); 5] = [
     ("STEP", "step"),
@@ -88,6 +92,8 @@ struct OpenForm {
 struct Report {
     title: &'static str,
     rows: Vec<(String, String)>,
+    /// The places that it found, to show them on the part.
+    marks: Vec<Vector>,
 }
 
 /// The reply to SolidCraft's `view.pick` command.
@@ -175,9 +181,59 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
                 rows.push(("Components".into(), "None".into()));
             }
         }
+        "inspect.thickness" => {
+            for body in list(&reply["bodies"]) {
+                let thinnest = &body["thinnest"]["thickness"];
+                if thinnest.is_number() {
+                    rows.push((text(&body["body"]), format!("{} mm", number(thinnest))));
+                }
+                let places = list(&body["thin_places"]).len();
+                if places > 0 {
+                    rows.push(("Too Thin".into(), format!("{places} places, marked")));
+                }
+            }
+            if reply["complete"] == false {
+                rows.push(("Not Finished".into(), "Some places were not checked".into()));
+            }
+        }
+        "inspect.overhang.report" => {
+            let faces = list(&reply["faces"]);
+            for face in &faces {
+                let steepest = number(&face["steepest_angle_deg"]);
+                let area = number(&face["area_mm2"]);
+                rows.push((text(&face["body"]), format!("{steepest}°, {area} mm²")));
+            }
+            let total = number(&reply["total_area_mm2"]);
+            rows.push(if faces.is_empty() {
+                ("Overhangs".into(), "None".into())
+            } else {
+                ("All, Marked".into(), format!("{total} mm²"))
+            });
+            if reply["complete"] == false {
+                rows.push(("Not Finished".into(), "Some faces were not checked".into()));
+            }
+        }
         _ => {}
     }
     rows
+}
+
+fn report_places(command: &str, reply: &Value) -> Vec<Vector> {
+    let places = |list: &Value, name: &str| -> Vec<Vector> {
+        let list = list.as_array().into_iter().flatten();
+        list.filter_map(|place| Vector::deserialize(&place[name]).ok())
+            .collect()
+    };
+    match command {
+        "inspect.thickness" => {
+            let bodies = reply["bodies"].as_array().into_iter().flatten();
+            bodies
+                .flat_map(|body| places(&body["thin_places"], "point"))
+                .collect()
+        }
+        "inspect.overhang.report" => places(&reply["faces"], "steepest_point_mm"),
+        _ => Vec::new(),
+    }
 }
 
 fn matching(text: &str) -> Vec<SearchChoice> {
@@ -299,6 +355,7 @@ impl PartCanvas {
             return;
         }
         self.close_form(window, cx);
+        self.hide_motion(cx);
         self.tools.report = None;
         let was_drawing = self.tools.drawing.take();
         match operation.kind {
@@ -310,8 +367,9 @@ impl PartCanvas {
                     self.tools.drawing = Drawing::new(operation);
                 }
             }
-            Kind::Report => self.run_report(operation, cx),
-            Kind::Form(_) => self.start_form(operation, None, window, cx),
+            Kind::Report => self.run_report(operation, json!({}), cx),
+            Kind::MotionStudy => self.new_study(cx),
+            Kind::Form(_) | Kind::Check(_) => self.start_form(operation, None, window, cx),
         }
         cx.notify();
     }
@@ -329,19 +387,26 @@ impl PartCanvas {
             return;
         };
         self.close_tools();
+        self.hide_motion(cx);
         self.tools.selection.clear();
         self.start_form(operation, Some((field, name.clone())), window, cx);
         cx.notify();
     }
 
-    fn run_report(&mut self, operation: &'static Operation, cx: &mut Context<Self>) {
+    fn run_report(
+        &mut self,
+        operation: &'static Operation,
+        mut arguments: Value,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session(cx) else {
             return;
         };
-        let arguments = match operation.command {
-            "measure" => json!({ "summary": true }),
-            _ => json!({}),
-        };
+        match operation.command {
+            "measure" => arguments["summary"] = json!(true),
+            "inspect.thickness" => arguments["places"] = json!(MOST_PLACES),
+            _ => {}
+        }
         let reply = session.update(cx, |session, cx| {
             session.query(operation.command, arguments, cx)
         });
@@ -353,6 +418,7 @@ impl PartCanvas {
                         this.tools.report = Some(Report {
                             title: operation.title,
                             rows: report_rows(operation.command, &reply),
+                            marks: report_places(operation.command, &reply),
                         });
                     }
                     Err(error) => this
@@ -374,6 +440,7 @@ impl PartCanvas {
             links: self.components.linked_names(),
             views: self.components.view_names(),
             joints: self.joints.names(),
+            origins: self.joints.origins(),
             ..Names::default()
         };
         if let Some(session) = self.session(cx)
@@ -548,6 +615,9 @@ impl PartCanvas {
             self.confirm_form(window, cx);
             return;
         }
+        if matches!(operation.kind, Kind::Check(_)) {
+            return;
+        }
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -615,6 +685,11 @@ impl PartCanvas {
         let Ok(arguments) = form.arguments(cx) else {
             return;
         };
+        if matches!(operation.kind, Kind::Check(_)) {
+            self.close_form(window, cx);
+            self.run_report(operation, arguments, cx);
+            return;
+        }
         let repeats = operation.is_instant && form.picks().next().is_some();
         open.is_running = true;
         open.preview = None;
@@ -1014,6 +1089,28 @@ impl PartCanvas {
         )
     }
 
+    /// Crosses at the places that a check found, as large at every zoom.
+    pub(crate) fn report_marks(&self, camera: &Camera) -> Vec<Segment> {
+        let report = self
+            .tools
+            .report
+            .as_ref()
+            .filter(|_| !self.motion.is_shown());
+        let marks = report.map(|report| report.marks.as_slice());
+        let size = PLACE_MARK / camera.scale;
+        let (right, up) = (scaled(camera.right, size), scaled(camera.up, size));
+        let arms = [add(right, up), subtract(right, up)];
+        let marks = marks.unwrap_or_default().iter();
+        marks
+            .flat_map(|at| {
+                arms.map(|arm| Segment {
+                    start: subtract(*at, arm),
+                    end: add(*at, arm),
+                })
+            })
+            .collect()
+    }
+
     /// The curves that are not part of the sketch yet.
     pub(crate) fn drafts(&self) -> Vec<Segment> {
         let Some(plane) = self.active_plane() else {
@@ -1335,6 +1432,13 @@ impl PartCanvas {
             rows = rows.child(row(dimension.title, value, cx));
         }
         Some(rows.into_any_element())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_text(&self) -> String {
+        let rows = self.tools.report.iter().flat_map(|report| &report.rows);
+        let rows = rows.map(|(name, value)| format!("{name}: {value}"));
+        rows.collect::<Vec<_>>().join("\n")
     }
 
     #[cfg(test)]

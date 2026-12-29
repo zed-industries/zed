@@ -1248,6 +1248,32 @@ pub struct Workbench {
     pub open: BuildWorkbenchItem,
     /// The action that starts a new document, and its label.
     pub new_document: Option<(&'static str, fn() -> Box<dyn Action>)>,
+    /// Offers to make something new of two files.
+    pub combine: Option<CombineFiles>,
+}
+
+/// Takes the project, the file that a person dropped, and the one it fell on.
+/// Returns whether the two fit together.
+pub type CombineFiles =
+    fn(&Entity<Project>, &ProjectPath, &ProjectPath, &mut Window, &mut App) -> bool;
+
+/// Asks the workbenches what to make of a file that was dropped on another.
+/// Returns whether one of them took it.
+pub fn combine_files(
+    project: &Entity<Project>,
+    dropped: &ProjectPath,
+    target: &ProjectPath,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let registry = cx.try_global::<WorkbenchRegistry>();
+    let workbenches = registry
+        .into_iter()
+        .flat_map(|registry| registry.0.values());
+    let combine: Vec<_> = workbenches.filter_map(|it| it.combine).collect();
+    combine
+        .into_iter()
+        .any(|combine| combine(project, dropped, target, window, cx))
 }
 
 #[derive(Default)]
@@ -21051,6 +21077,7 @@ mod tests {
                             Box::new(cx.new(|cx| TestItem::new(cx).with_label("registered")))
                         },
                         new_document: None,
+                        combine: None,
                     },
                     cx,
                 )
@@ -21093,6 +21120,7 @@ mod tests {
                     Workbench {
                         open: |_, _, _, cx| Box::new(cx.new(TestItem::new)),
                         new_document: None,
+                        combine: None,
                     },
                     cx,
                 );

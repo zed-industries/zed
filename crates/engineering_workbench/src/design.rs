@@ -12,7 +12,8 @@ use gpui::{
 };
 use language::Buffer;
 use project::{
-    LocalEditReservation, OpenAsText, Project, ProjectPath, trusted_worktrees::TrustedWorktrees,
+    LocalEditReservation, OpenAsText, Project, ProjectPath, WorktreeId,
+    trusted_worktrees::TrustedWorktrees,
 };
 use serde_json::{Value, json};
 use workspace::{WorkbenchKind, item::SaveOptions};
@@ -66,6 +67,25 @@ pub enum DesignEvent {
 
 impl EventEmitter<DesignEvent> for Design {}
 
+/// The engines read files that a design names, and run outside Zee.
+pub fn require_trust(
+    project: &Entity<Project>,
+    worktree: WorktreeId,
+    kind: WorkbenchKind,
+    cx: &mut App,
+) -> Result<()> {
+    let title = kind.title();
+    let project = project.read(cx);
+    ensure!(project.is_local(), "{title} requires a local project.");
+    let store = project.worktree_store();
+    let trust = TrustedWorktrees::try_get_global(cx).context("Project trust is unavailable.")?;
+    ensure!(
+        trust.update(cx, |trust, cx| trust.require_trust(&store, worktree, cx)),
+        "{title} is disabled in restricted projects. Trust the project, then retry."
+    );
+    Ok(())
+}
+
 impl Design {
     pub(crate) fn new(
         discipline: Discipline,
@@ -116,7 +136,7 @@ impl Design {
         self.error.as_ref()
     }
 
-    pub(crate) fn project(&self) -> &Entity<Project> {
+    pub fn project(&self) -> &Entity<Project> {
         &self.project
     }
 
@@ -136,7 +156,8 @@ impl Design {
 
     fn connect(&mut self, cx: &mut Context<Self>) {
         self.error = None;
-        if let Err(error) = self.require_trust(cx) {
+        let worktree = self.project_path.worktree_id;
+        if let Err(error) = require_trust(&self.project, worktree, self.discipline.kind, cx) {
             self.error = Some(format!("{error:#}").into());
             cx.notify();
             return;
@@ -176,22 +197,6 @@ impl Design {
             Some(session) => session.update(cx, |session, cx| session.restart(cx)),
             None => self.connect(cx),
         }
-    }
-
-    /// The engine reads files that a design names, and runs outside Zee.
-    fn require_trust(&self, cx: &mut App) -> Result<()> {
-        let title = self.discipline.kind.title();
-        let project = self.project.read(cx);
-        ensure!(project.is_local(), "{title} requires a local project.");
-        let worktree = self.project_path.worktree_id;
-        let store = project.worktree_store();
-        let trust =
-            TrustedWorktrees::try_get_global(cx).context("Project trust is unavailable.")?;
-        ensure!(
-            trust.update(cx, |trust, cx| trust.require_trust(&store, worktree, cx)),
-            "{title} is disabled in restricted projects. Trust the project, then retry."
-        );
-        Ok(())
     }
 
     fn handle_session_event(
@@ -380,13 +385,15 @@ impl Design {
         }
     }
 
+    /// Returns the new file that has the design now, if it could not go into its
+    /// own.
     pub(crate) fn save(
         &mut self,
         options: SaveOptions,
         cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
+    ) -> Task<Result<Option<PathBuf>>> {
         let Some(session) = self.session.clone().filter(|_| self.is_dirty(cx)) else {
-            return Task::ready(Ok(()));
+            return Task::ready(Ok(None));
         };
         let mode = if options.autosave {
             SaveMode::Checked
@@ -399,22 +406,27 @@ impl Design {
                 // Unfinished work stays unsaved until a person saves it.
                 Err(error) if mode == SaveMode::Checked => {
                     log::info!("the design was not saved automatically: {error:#}");
-                    return Ok(());
+                    return Ok(None);
                 }
                 outcome => outcome?,
             };
             this.update(cx, |this, cx| {
-                this.notice = (!outcome.unfinished.is_empty()).then(|| Notice {
-                    text: format!(
-                        "Saved. The checks found new problems: {}.",
-                        outcome.unfinished.join(", ")
-                    )
-                    .into(),
-                    is_error: false,
-                    text_buffers: Vec::new(),
-                    _text_events: Vec::new(),
-                });
-                cx.notify();
+                this.dismiss_notice(cx);
+                if !outcome.unfinished.is_empty() {
+                    let problems = outcome.unfinished.join(", ");
+                    let notice = format!("Saved. The checks found new problems: {problems}.");
+                    this.show_notice(notice, cx);
+                }
+                if let Some(file) = &outcome.saved_as {
+                    let shown = file.file_name().unwrap_or_default().to_string_lossy();
+                    let notice = format!(
+                        "Saved as {shown}. {} is unchanged, because its format holds only the \
+                         shape.",
+                        this.file_name
+                    );
+                    this.show_notice(notice, cx);
+                }
+                outcome.saved_as
             })
         })
     }

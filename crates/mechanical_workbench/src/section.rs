@@ -312,9 +312,7 @@ impl PartCanvas {
     pub(crate) fn set_section(&mut self, section: Option<Section>, cx: &mut Context<Self>) {
         self.section = section;
         self.section_distance = None;
-        self.cut_part = self.cut_open(self.part.clone());
-        self.cut_shown = None;
-        cx.notify();
+        self.reopen_part(cx);
     }
 
     fn section_along(&self, (title, normal): (&'static str, Vector)) -> Option<Section> {

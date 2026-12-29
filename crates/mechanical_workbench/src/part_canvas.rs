@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::Result;
-use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft::SolidCraft};
+use engineering_engine::{
+    DesignDocument, EngineSession, HistoryStep,
+    solidcraft::{SolidCraft, is_step, is_step_extension},
+};
 use engineering_workbench::{
     Design, DesignEvent, Discipline, FieldEditor, MenuChoice, PlacedMenu, Tool, ToolButton,
     ViewCube, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
@@ -21,7 +24,7 @@ use gpui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ui::prelude::*;
-use workspace::WorkbenchKind;
+use workspace::{CombineFiles, WorkbenchKind};
 
 #[cfg(target_os = "macos")]
 use crate::part_renderer::{Frame, PartRenderer};
@@ -31,12 +34,14 @@ use crate::{
     handles::Dragged,
     joints::Joints,
     layout,
+    motion::Studies,
     operations::Tools,
     part::{Part, SketchCurve, segments_along},
     picking::plane_outline,
     section::Section,
     sheet_view::Sheets,
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
+    view_options::ViewOptions,
 };
 
 const ZOOM_STEP: f32 = 1.25;
@@ -111,12 +116,14 @@ pub struct PartCanvas {
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
     pub(crate) joints: Joints,
     pub(crate) components: Components,
+    pub(crate) motion: Studies,
     pub(crate) sheets: Sheets,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
     pub(crate) _load_step: Task<()>,
     _inspector_events: Option<Subscription>,
     _design_events: Subscription,
+    _view_events: Subscription,
 }
 
 struct Gesture {
@@ -173,25 +180,40 @@ impl PartCanvas {
         self.cut_part.as_ref().or(self.part.as_ref()).cloned()
     }
 
-    pub(crate) fn cut_open(&self, part: Option<Arc<Part>>) -> Option<Arc<Part>> {
-        Some(Arc::new(self.section.as_ref()?.cut(&*part?)))
+    /// What is left of a part without its hidden layers and what a section takes
+    /// away, unless that is all of it.
+    fn cut_open(&self, part: &Part, cx: &App) -> Option<Arc<Part>> {
+        let options = ViewOptions::of(cx);
+        let hides = part.bodies.iter().any(|body| options.hides(body));
+        let shown = hides.then(|| part.without(|body| options.hides(body)));
+        match self.section.as_ref().filter(|_| !self.motion.is_shown()) {
+            Some(section) => Some(Arc::new(section.cut(shown.as_ref().unwrap_or(part)))),
+            None => shown.map(Arc::new),
+        }
+    }
+
+    /// Takes the layers and the section into account again.
+    pub(crate) fn reopen_part(&mut self, cx: &mut Context<Self>) {
+        let part = self.part.as_ref();
+        self.cut_part = part.and_then(|part| self.cut_open(part, cx));
+        self.cut_shown = None;
+        cx.notify();
     }
 
     /// What to draw: the part, or the preview or the step in its place.
-    fn shown_part(&mut self) -> Option<Arc<Part>> {
+    fn shown_part(&mut self, cx: &App) -> Option<Arc<Part>> {
         let other = self.playback.as_ref().or(self.tools.preview.as_ref());
         let Some(other) = other.cloned() else {
             return self.seen_part();
         };
-        if self.section.is_none() {
-            return Some(other);
-        }
         if let Some([whole, cut]) = &self.cut_shown
             && Arc::ptr_eq(whole, &other)
         {
             return Some(cut.clone());
         }
-        let cut = self.cut_open(Some(other.clone()))?;
+        let Some(cut) = self.cut_open(&other, cx) else {
+            return Some(other);
+        };
         self.cut_shown = Some([other, cut.clone()]);
         Some(cut)
     }
@@ -414,7 +436,7 @@ impl PartCanvas {
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_on_sheet() {
             self.cancel_on_sheet();
-        } else if !self.cancel_tool(window, cx) {
+        } else if !self.cancel_tool(window, cx) && !self.hide_motion(cx) {
             self.selected_step = None;
             self.inspector = None;
         }
@@ -537,6 +559,8 @@ impl PartCanvas {
         self.release_drawing(event.position, cx);
         if let Some(gesture) = self.gesture.take().filter(|gesture| !gesture.has_moved) {
             match gesture.button {
+                // The parts are not where they seem to be.
+                _ if self.motion.is_shown() => {}
                 MouseButton::Left => {
                     let is_selecting = !self.tools.is_in_use();
                     self.click_at(event.position, event.modifiers.shift, cx);
@@ -581,7 +605,7 @@ impl PartCanvas {
 
     fn paint_part(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
-        let Some(part) = self.shown_part() else {
+        let Some(part) = self.shown_part(cx) else {
             return;
         };
         let camera = *self.camera.get_or_insert_with(|| {
@@ -648,7 +672,7 @@ impl PartCanvas {
                 ..sketch_lines(along(helping), true)
             });
         }
-        let is_playing = self.playback.is_some();
+        let is_playing = self.playback.is_some() || self.motion.is_shown();
         let removed = self.tools.removed.clone().filter(|_| !is_playing);
         let removal = color(cx.theme().status().error);
         if let Some(removed) = &removed {
@@ -705,7 +729,28 @@ impl PartCanvas {
             on_top: false,
         });
         lines.retain(|lines| !lines.segments.is_empty());
+        let options = ViewOptions::of(cx);
+        let outlined = part.bodies.iter().map(|body| options.shows_outline(body));
+        let outlined = outlined.collect();
+        let placements = self.motion_of(&part);
+        let marks = Lines {
+            segments: self.report_marks(&camera),
+            color: color(cx.theme().status().warning),
+            width: 3.,
+            on_top: true,
+        };
+        let trace = Lines {
+            width: 2.,
+            ..sketch_lines(self.motion_trace(), true)
+        };
+        lines.extend(
+            [marks, trace]
+                .into_iter()
+                .filter(|it| !it.segments.is_empty()),
+        );
         Frame {
+            outlined,
+            placements,
             part,
             camera,
             background: color(colors.editor_background),
@@ -724,6 +769,9 @@ impl PartCanvas {
             return Some("Reading the file… A board with many parts can take a minute.");
         }
         let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
+        if self.motion.is_shown() {
+            return Some("The motion only shows here. Press Escape to put the parts back.");
+        }
         if let Some(drawing) = &self.tools.drawing {
             return Some(if let Some(hint) = drawing.hint() {
                 hint
@@ -741,6 +789,10 @@ impl PartCanvas {
             None if part.bodies.is_empty() && part.sketches.is_empty() => {
                 Some("Choose Sketch to start a part.")
             }
+            None if is_step(self.design.read(cx).abs_path()) => Some(
+                "A STEP file holds only the shape. When you save changes, they go into a new part \
+                 beside it.",
+            ),
             None => None,
         }
     }
@@ -848,10 +900,11 @@ impl WorkbenchCanvas for PartCanvas {
                 file,
             ))
         },
-        reads_extension: |extension| extension == "sc",
+        reads_extension: |extension| extension == "sc" || is_step_extension(extension),
     };
     const NAME: &'static str = "PartView";
     const PANEL_TITLE: &'static str = "Properties";
+    const COMBINE: Option<CombineFiles> = Some(crate::assembly::combine);
 
     fn new(design: Entity<Design>, focus_handle: FocusHandle, cx: &mut Context<Self>) -> Self {
         let design_events = cx.subscribe(&design, |this, _, event, cx| match event {
@@ -886,13 +939,23 @@ impl WorkbenchCanvas for PartCanvas {
             inspector: None,
             joints: Joints::default(),
             components: Components::default(),
+            motion: Studies::default(),
             sheets: Sheets::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             _load_step: Task::ready(()),
             _inspector_events: None,
             _design_events: design_events,
+            _view_events: cx.observe_global::<ViewOptions>(|this, cx| {
+                // The faces have other places in the list now.
+                this.tools.selection.clear();
+                this.reopen_part(cx);
+            }),
         }
+    }
+
+    fn take_file(&mut self, file: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.offer_file(file, window, cx)
     }
 
     fn read_scene(scene: &[u8]) -> Result<Part> {
@@ -906,12 +969,13 @@ impl WorkbenchCanvas for PartCanvas {
     fn show_scene(&mut self, scene: Arc<Part>, cx: &mut Context<Self>) {
         let previous = self.active_plane();
         self.part = Some(scene);
-        self.cut_part = self.cut_open(self.part.clone());
+        self.reopen_part(cx);
         self.scene_version = self
             .session(cx)
             .map_or(0, |session| session.read(cx).design_version());
         self.load_joints(cx);
         self.refresh_tools(cx);
+        self.load_motion(cx);
         match (previous, self.active_plane()) {
             (None, Some(plane)) => {
                 let before = self.camera;
@@ -992,6 +1056,7 @@ impl WorkbenchCanvas for PartCanvas {
         );
         tools.extend([
             Tool::Separator,
+            self.view_menu(cx),
             Tool::Button(
                 section
                     .active(self.section.is_some())
@@ -1040,6 +1105,7 @@ impl WorkbenchCanvas for PartCanvas {
             .children(self.render_dimensions(cx))
             .children(self.render_components(cx))
             .children(self.render_joints(cx))
+            .children(self.render_motion(cx))
             .into_any_element()
     }
 
@@ -1052,6 +1118,7 @@ impl WorkbenchCanvas for PartCanvas {
             || self.section_distance.is_some()
             || self.is_tool_typing(cx)
             || self.is_sheet_typing()
+            || self.motion.is_typing()
     }
 
     fn needs_panel(&self) -> bool {
@@ -1145,17 +1212,17 @@ impl Render for PartCanvas {
 
 #[cfg(test)]
 mod tests {
-    use std::{path::PathBuf, time::Duration};
+    use std::time::Duration;
 
     use collections::HashSet;
     use engineering_workbench::camera::Vector;
     use engineering_workbench::{TogglePanel, TogglePlayback, Undo, WorkbenchView};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
-        Project,
+        Project, ProjectPath,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
     };
-    use workspace::{Item as _, Workspace, item::SaveOptions};
+    use workspace::{Item as _, MultiWorkspace, item::SaveOptions};
 
     use super::*;
     use crate::{
@@ -1168,7 +1235,8 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 24] = [
+    const BUILT_IN: [&str; 25] = [
+        "motion.trace",
         "inspect.section",
         "sketch.create",
         "sketch.finish",
@@ -1205,6 +1273,22 @@ mod tests {
     }
 
     impl TestPart<'_> {
+        /// Waits until the project knows of a file that was just written.
+        fn wait_for_file(&mut self, file: &std::path::Path) -> ProjectPath {
+            for _ in 0..500 {
+                self.cx.run_until_parked();
+                let path = self.project.read_with(self.cx, |project, cx| {
+                    let path = project.project_path_for_absolute_path(file, cx)?;
+                    project.entry_for_path(&path, cx).map(|_| path)
+                });
+                if let Some(path) = path {
+                    return path;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the project does not know {}", file.display());
+        }
+
         fn wait_until(&mut self, what: &str, is_expected: impl Fn(&PartCanvas, &App) -> bool) {
             for _ in 0..500 {
                 self.cx.run_until_parked();
@@ -1219,8 +1303,11 @@ mod tests {
                 let status = canvas
                     .session(cx)
                     .map(|session| session.read(cx).status().clone());
-                let error = canvas.design.read(cx).error();
-                panic!("waited in vain until {what}, at {status:?}, error {error:?}");
+                let design = canvas.design.read(cx);
+                let (error, notice) = (design.error(), design.notice_text());
+                panic!(
+                    "waited in vain until {what}, at {status:?}, error {error:?}, notice {notice:?}"
+                );
             });
         }
 
@@ -1424,8 +1511,9 @@ mod tests {
                 trust.trust(&store, HashSet::from_iter([worktree]), cx);
             });
         });
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let (windows, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = windows.read_with(cx, |windows, _| windows.workspace().clone());
         let view = workspace.update_in(cx, |workspace, window, cx| {
             let view = cx.new(|cx| WorkbenchView::new(project.clone(), file.clone(), path, cx));
             workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
@@ -2185,9 +2273,10 @@ mod tests {
             let parameters = details.parameters();
             let mut given = Vec::new();
             match operation.kind {
-                Kind::Form(fields) => {
+                Kind::Form(fields) | Kind::Check(fields) => {
                     for field in fields {
                         match field.input {
+                            Input::Pick(layout::Target::PlaceOf(_)) => given.push(field.name),
                             Input::Chain(sketch, curves) => given.extend([sketch, curves]),
                             input => {
                                 given.extend([field.name].into_iter().chain(input.place_name()))
@@ -2210,7 +2299,7 @@ mod tests {
                         }
                     }
                 }
-                Kind::Report => {}
+                Kind::Report | Kind::MotionStudy => {}
             }
             for name_given in &given {
                 if !parameters.iter().any(|known| known.name == *name_given)
@@ -2954,6 +3043,308 @@ mod tests {
 
     fn body_count(canvas: &PartCanvas) -> usize {
         canvas.part.as_ref().unwrap().bodies.len()
+    }
+
+    async fn create_box(part: &mut TestPart<'_>, name: &str, sides: [u32; 3]) -> PathBuf {
+        let file = part.file.with_file_name(format!("{name}.sc"));
+        let [length, width, height] = sides;
+        let command = json!({ "command": "solid.box", "params": {
+            "length": length, "width": width, "height": height, "corner": [0, 0, 0],
+        } });
+        let executor = part.cx.executor();
+        engineering_engine::solidcraft::create_part(vec![command], false, &file, &executor)
+            .await
+            .unwrap();
+        file
+    }
+
+    #[gpui::test]
+    async fn test_plays_a_motion_without_changing_the_design(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        for (name, sides) in [("plate", [60, 40, 5]), ("lever", [20, 10, 5])] {
+            let file = create_box(&mut part, name, sides).await;
+            part.change("component.insert_design", json!({ "path": file }));
+        }
+        // The lever lies on the plate and turns around their middles.
+        part.change(
+            "joint.create",
+            json!({
+                "type": "revolute",
+                "a": { "occurrence": "lever:1", "face": [10, 5, 0] },
+                "b": { "occurrence": "plate:1", "face": [30, 20, 5] },
+            }),
+        );
+        part.wait_until("there is a joint", |canvas, _| {
+            canvas.joint_values().len() == 1
+        });
+        let sides = |canvas: &PartCanvas| {
+            let part = canvas.part.as_ref().unwrap();
+            let placements = canvas.motion_of(part);
+            let is_lever = |body: &crate::part::Body| body.within.iter().any(|it| it == "lever:1");
+            let index = part.bodies.iter().position(is_lever).unwrap();
+            let corners = part.indices[part.bodies[index].indices.clone()].iter();
+            let corners = corners.map(|corner| {
+                let at = part.vertices[*corner as usize].position;
+                placements.get(index).map_or(at, |it| it.point(at))
+            });
+            let extent = Extent::around(corners).unwrap();
+            (
+                extent.size().map(f32::round),
+                extent.middle().map(f32::round),
+            )
+        };
+        let still = part.canvas.read_with(part.cx, |canvas, _| sides(canvas));
+        assert_eq!(still.1, [30., 20., 8.]);
+
+        part.click_on("new-study");
+        part.wait_until("the study is shown", |canvas, _| {
+            canvas.motion.names() == ["Motion 1"] && canvas.motion.is_shown()
+        });
+        // At the end of the four seconds, it has turned by a quarter.
+        let time = part.cx.debug_bounds("motion-time").unwrap();
+        let end = point(time.right() - px(1.), time.center().y);
+        part.cx.simulate_click(end, Modifiers::default());
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.motion.step(), Some(80.))
+        });
+        part.click_on("motion-value-1");
+        part.cx.simulate_input("90");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the motion is known", |canvas, _| canvas.motion.has_poses());
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.motion.points(), [(0, 0.), (80, 90.)]);
+            let (size, middle) = sides(canvas);
+            assert_eq!(size, [10., 20., 5.]);
+            assert_eq!(middle, still.1);
+        });
+
+        part.click_on("check-motion");
+        part.wait_until("the motion is checked", |canvas, _| {
+            canvas.motion.collisions() == Some(0)
+        });
+
+        // Playing goes on from the start, because it was at the end.
+        part.click_on("play-motion");
+        assert!(
+            part.canvas
+                .read_with(part.cx, |canvas, _| canvas.motion.is_playing())
+        );
+        for _ in 0..130 {
+            part.cx.executor().advance_clock(Duration::from_millis(16));
+        }
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let step = canvas.motion.step().unwrap();
+            assert!((35. ..45.).contains(&step), "{step}");
+        });
+        for _ in 0..140 {
+            part.cx.executor().advance_clock(Duration::from_millis(16));
+        }
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert!(!canvas.motion.is_playing());
+            assert_eq!(canvas.motion.step(), Some(80.));
+        });
+
+        // Escape puts the parts back, and the design is what it was.
+        part.act(menu::Cancel);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert!(!canvas.motion.is_shown());
+            assert_eq!(sides(canvas), still);
+            assert_eq!(canvas.joint_values(), [0.]);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_aligns_components_and_marks_joint_origins(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        for (name, sides) in [("plate", [60, 40, 5]), ("lever", [20, 10, 5])] {
+            let file = create_box(&mut part, name, sides).await;
+            part.change("component.insert_design", json!({ "path": file }));
+        }
+        part.change(
+            "occurrence.move",
+            json!({ "occurrence": "lever:1", "translate": [-40, 0, 0] }),
+        );
+        part.wait_until("the components are known", |canvas, _| {
+            canvas.components.occurrence_names().len() == 2
+        });
+        part.look_down();
+        part.run("occurrence.align");
+        part.wait_for_form();
+        part.click([-30., 5.]);
+        part.wait_until("the lever is picked", |canvas, cx| {
+            canvas.form().unwrap().read(cx).picks().count() == 1
+        });
+        part.click([30., 20.]);
+        part.wait_for_preview();
+        part.confirm();
+        let top = |canvas: &PartCanvas| canvas.part.as_ref().unwrap().extent().unwrap().max[2];
+        part.wait_until("the faces touch", |canvas, _| top(canvas) == 10.);
+
+        part.look_down();
+        part.run("joint.origin");
+        part.wait_for_form();
+        part.click([5., 5.]);
+        part.wait_until("the place is picked", |canvas, cx| {
+            canvas.form().unwrap().read(cx).picks().count() == 1
+        });
+        part.confirm();
+        part.wait_until("the origin can be used by joints", |canvas, _| {
+            canvas.joints.origins() == ["Joint Origin1"]
+        });
+    }
+
+    #[gpui::test]
+    async fn test_finds_what_a_printer_cannot_make(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        // A thin plate that sticks out from the top of a block.
+        let boxes = [([20, 20, 20], [0., 0., 0.]), ([40, 20, 1], [20., 0., 15.])];
+        for ([length, width, height], corner) in boxes {
+            part.change(
+                "solid.box",
+                json!({
+                    "length": length, "width": width, "height": height, "corner": corner,
+                    "operation": "join",
+                }),
+            );
+        }
+        let marks = |canvas: &PartCanvas| {
+            let camera = canvas.camera.unwrap();
+            canvas.report_marks(&camera).len() / 2
+        };
+        part.run("inspect.overhang.report");
+        part.wait_for_form();
+        part.confirm();
+        part.wait_until("the overhang is marked", |canvas, _| marks(canvas) > 0);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert!(
+                canvas.report_text().contains("800 mm²"),
+                "{}",
+                canvas.report_text()
+            );
+        });
+
+        part.run("inspect.thickness");
+        part.wait_for_form();
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            let form = canvas.form().unwrap().clone();
+            form.update(cx, |form, cx| form.edit_named("min", window, cx));
+        });
+        part.cx.run_until_parked();
+        part.cx.simulate_input("2");
+        part.confirm();
+        part.wait_until("the thin plate is found", |canvas, _| {
+            canvas.report_text().contains("1 mm") && marks(canvas) > 0
+        });
+    }
+
+    #[gpui::test]
+    async fn test_step_files_and_dropped_files(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.cx.update(|_, cx| crate::init(cx));
+        let plate = create_box(&mut part, "plate", [60, 40, 5]).await;
+        part.change(
+            "solid.box",
+            json!({ "length": 20, "width": 10, "height": 5 }),
+        );
+        let step = part.file.with_file_name("shape.step");
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx).unwrap());
+        let exported = session.update(part.cx, |session, cx| {
+            session.query("file.export", json!({ "path": step }), cx)
+        });
+        exported.await.unwrap();
+
+        // The open part has changes, which an assembly would not have.
+        let offer = |part: &mut TestPart, file: &std::path::Path| {
+            let is_taken = part.canvas.update_in(part.cx, |canvas, window, cx| {
+                canvas.offer_file(file.to_owned(), window, cx)
+            });
+            assert!(is_taken);
+        };
+        offer(&mut part, &plate);
+        part.cx.simulate_prompt_answer("New Assembly");
+        part.wait_until("it asks to save first", |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            notice.is_some_and(|notice| notice.starts_with("Save bracket.sc first"))
+        });
+        let project = part.project.clone();
+        let save = part.view.update_in(part.cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project, window, cx)
+        });
+        save.await.unwrap();
+        offer(&mut part, &plate);
+        part.cx.simulate_prompt_answer("New Assembly");
+        let assembly = part.file.with_file_name("bracket-assembly.sc");
+        part.wait_until("the assembly is there", |_, _| assembly.exists());
+
+        // The same from the project panel, with a file that is not open.
+        let project = part.project.clone();
+        let paths = [&step, &plate].map(|file| part.wait_for_file(file));
+        let [dropped, target] = &paths;
+        let is_offered = part.cx.update(|window, cx| {
+            // Text has no place in an assembly.
+            let notes = ProjectPath {
+                worktree_id: target.worktree_id,
+                path: util::rel_path::rel_path("notes.txt").into(),
+            };
+            assert!(!workspace::combine_files(
+                &project, &notes, target, window, cx
+            ));
+            workspace::combine_files(&project, dropped, target, window, cx)
+        });
+        assert!(is_offered);
+        part.cx.simulate_prompt_answer("New Assembly");
+        let assembly = part.file.with_file_name("plate-assembly.sc");
+        part.wait_until("the second assembly is there", |_, _| assembly.exists());
+
+        // A STEP file goes into the open part as a copy.
+        let before = part
+            .canvas
+            .read_with(part.cx, |canvas, _| body_count(canvas));
+        offer(&mut part, &step);
+        part.cx.simulate_prompt_answer("Insert into bracket.sc");
+        part.wait_until("the shape is inserted", |canvas, _| {
+            body_count(canvas) == before + 1
+        });
+
+        // Opened on its own, it is saved as a part beside it.
+        let project = part.project.clone();
+        let path = part.wait_for_file(&step);
+        let original = std::fs::read(&step).unwrap();
+        let view = part.cx.update(|_, cx| {
+            cx.new(|cx| WorkbenchView::<PartCanvas>::new(project.clone(), step.clone(), path, cx))
+        });
+        part.canvas = view.read_with(part.cx, |view, _| view.canvas().clone());
+        part.view = view;
+        part.wait_until("the shape is shown", |canvas, _| {
+            canvas
+                .part
+                .as_ref()
+                .is_some_and(|part| part.bodies.len() == 1)
+        });
+        part.view
+            .read_with(part.cx, |view, cx| assert!(!view.is_dirty(cx)));
+        part.change(
+            "solid.box",
+            json!({ "length": 5, "width": 5, "height": 50 }),
+        );
+        part.view
+            .read_with(part.cx, |view, cx| assert!(view.is_dirty(cx)));
+        let save = part.view.update_in(part.cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project, window, cx)
+        });
+        save.await.unwrap();
+        assert!(step.with_extension("sc").exists());
+        assert_eq!(std::fs::read(&step).unwrap(), original);
     }
 
     #[gpui::test]

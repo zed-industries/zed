@@ -1,22 +1,23 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{any::Any, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Problem, Recovery};
 use gpui::{
-    AnyElement, App, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, Subscription, Task, actions,
+    AnyElement, App, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, Subscription, Task,
+    actions,
 };
 use language::Capability;
 use project::{Project, ProjectEntryId, ProjectPath};
 use serde_json::Value;
 use ui::{CommonAnimationExt as _, Tooltip, prelude::*};
 use workspace::{
-    Item, ItemNavHistory, OpenOptions, Pane, SaveIntent, Workspace,
+    CombineFiles, Item, ItemNavHistory, OpenOptions, Pane, SaveIntent, Workspace,
     item::{ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
 };
 
 use crate::{
-    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton,
+    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton, open_files,
     side_panel::SidePanel,
 };
 
@@ -108,6 +109,15 @@ pub trait WorkbenchCanvas: Render + Sized {
     /// What a right click on a step of the history offers, in groups.
     fn step_choices(&self, _step: &HistoryStep, _cx: &mut Context<Self>) -> Vec<Vec<MenuChoice>> {
         Vec::new()
+    }
+
+    /// What to make of two files of the project, for a person who drops one of
+    /// them on the other in the project panel.
+    const COMBINE: Option<CombineFiles> = None;
+
+    /// Takes a file that a person dropped on the canvas. Otherwise it opens.
+    fn take_file(&mut self, _: PathBuf, _: &mut Window, _: &mut Context<Self>) -> bool {
+        false
     }
 
     /// Shows where a problem is, which can be before the first scene.
@@ -1233,11 +1243,48 @@ impl<C: WorkbenchCanvas> Item for WorkbenchView<C> {
         &mut self,
         options: SaveOptions,
         _: Entity<Project>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.design
-            .update(cx, |design, cx| design.save(options, cx))
+        let saved = self
+            .design
+            .update(cx, |design, cx| design.save(options, cx));
+        let workspace = Workspace::for_window(window, cx).map(|workspace| workspace.downgrade());
+        cx.spawn_in(window, async move |_, cx| {
+            if let Some((file, workspace)) = saved.await?.zip(workspace) {
+                open_files(&workspace, C::DISCIPLINE.kind, vec![file], cx).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn handle_drop(
+        &self,
+        active_pane: &Pane,
+        dropped: &dyn Any,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        // At a side of the pane, the file opens beside the design.
+        if active_pane.drag_split_direction.is_some() {
+            return false;
+        }
+        let file = if let Some(entry) = dropped.downcast_ref::<ProjectEntryId>() {
+            let project = self.design.read(cx).project().read(cx);
+            let path = project.path_for_entry(*entry, cx);
+            path.and_then(|path| project.absolute_path(&path, cx))
+        } else if let Some(paths) = dropped.downcast_ref::<ExternalPaths>() {
+            match paths.paths() {
+                [path] => Some(path.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        file.is_some_and(|file| {
+            self.canvas
+                .update(cx, |canvas, cx| canvas.take_file(file, window, cx))
+        })
     }
 
     fn reload(

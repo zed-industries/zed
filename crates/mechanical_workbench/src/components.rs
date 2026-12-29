@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use engineering_workbench::{MenuChoice, PlacedMenu, open_files};
+use engineering_workbench::{MenuChoice, PlacedMenu, camera::Placement, open_files};
 use gpui::{MouseButton, MouseDownEvent, SharedString, Task, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,7 @@ const ROOT: u64 = 0;
 
 /// The reply to SolidCraft's `component.list` command.
 #[derive(Default, Deserialize)]
-struct ComponentList {
+pub struct ComponentList {
     active: u64,
     components: Vec<Component>,
 }
@@ -47,6 +47,8 @@ struct Occurrence {
     name: SharedString,
     #[serde(default)]
     grounded: bool,
+    /// Where it is in its parent, column by column.
+    transform: Option<[[f32; 4]; 4]>,
 }
 
 /// The reply to SolidCraft's `component.links` command.
@@ -109,16 +111,59 @@ impl Link {
     /// The workbench that opens the file.
     fn kind(&self) -> Option<WorkbenchKind> {
         match self.file.as_ref()?.extension()?.to_str()? {
-            "sc" => Some(WorkbenchKind::MechanicalCad),
+            "sc" | "step" | "stp" => Some(WorkbenchKind::MechanicalCad),
             "kicad_pcb" => Some(WorkbenchKind::ElectricalCad),
             _ => None,
         }
     }
 }
 
+impl Occurrence {
+    fn placement(&self) -> Placement {
+        let Some(columns) = self.transform else {
+            return Placement::NONE;
+        };
+        let [x, y, z, origin] = columns.map(|[x, y, z, _]| [x, y, z]);
+        Placement {
+            columns: [x, y, z],
+            origin,
+        }
+    }
+}
+
+impl ComponentList {
+    fn component(&self, id: u64) -> Option<&Component> {
+        self.components.iter().find(|it| it.id == id)
+    }
+
+    /// Where every component is in the design, by the names on the way to it.
+    pub fn placements(&self) -> HashMap<String, Placement> {
+        let mut placements = HashMap::new();
+        let mut open = vec![(ROOT, String::new(), Placement::NONE, 0)];
+        while let Some((parent, path, outer, depth)) = open.pop() {
+            let Some(parent) = self
+                .component(parent)
+                .filter(|_| depth <= self.components.len())
+            else {
+                continue;
+            };
+            for occurrence in &parent.children {
+                let path = match path.as_str() {
+                    "" => occurrence.name.to_string(),
+                    path => format!("{path}/{}", occurrence.name),
+                };
+                let placement = occurrence.placement().within(&outer);
+                placements.insert(path.clone(), placement);
+                open.push((occurrence.component, path, placement, depth + 1));
+            }
+        }
+        placements
+    }
+}
+
 impl Components {
     fn component(&self, id: u64) -> Option<&Component> {
-        self.list.components.iter().find(|it| it.id == id)
+        self.list.component(id)
     }
 
     /// The components in the order of the tree. What is inside a linked one
@@ -306,7 +351,7 @@ impl PartCanvas {
         !self.components.links.is_empty()
     }
 
-    fn open_linked(
+    pub(crate) fn open_linked(
         &mut self,
         kind: WorkbenchKind,
         file: PathBuf,

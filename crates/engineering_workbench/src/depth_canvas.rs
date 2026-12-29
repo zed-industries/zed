@@ -1,6 +1,6 @@
 //! Draws shapes that can hide each other, for canvases with three dimensions.
 
-use std::{mem, ptr::NonNull};
+use std::{mem, ops::Range, ptr::NonNull};
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{Hsla, Rgba};
@@ -15,7 +15,7 @@ use objc2_metal::{
 };
 
 use crate::{
-    camera::{Camera, Segment, Vector, dot, subtract},
+    camera::{Camera, Placement, Segment, Vector, dot, subtract},
     native_canvas::{CanvasArea, PIXEL_FORMAT, SAMPLE_COUNT, sampled_texture, upload},
 };
 
@@ -72,6 +72,25 @@ impl View {
             size: area.pixels(),
             scale: camera.scale * area.scale_factor,
             reach: reach * 1.01,
+        }
+    }
+
+    /// The view in which shapes look as if they were placed somewhere else. The
+    /// placement must not size them.
+    pub fn placed(&self, placement: &Placement) -> Self {
+        let back = placement.inverse();
+        let seen = |[x, y, z, _]: [f32; 4]| [x, y, z];
+        let direction = |side| {
+            let [x, y, z] = back.direction(seen(side));
+            [x, y, z, 0.]
+        };
+        let [x, y, z] = back.point(seen(self.target));
+        Self {
+            right: direction(self.right),
+            up: direction(self.up),
+            back: direction(self.back),
+            target: [x, y, z, 0.],
+            ..*self
         }
     }
 
@@ -193,7 +212,8 @@ impl DepthCanvas {
             encoder.setDepthStencilState(Some(&self.always));
         }
         let width = lines.width * area.scale_factor;
-        self.draw_segments(encoder, &segments, lines.segments.len(), lines.color, width);
+        let all = 0..lines.segments.len();
+        self.draw_segments(encoder, &segments, all, lines.color, width);
         encoder.setDepthStencilState(Some(&self.nearest));
         Ok(())
     }
@@ -204,15 +224,20 @@ impl DepthCanvas {
         &self,
         encoder: &Encoder,
         segments: &ProtocolObject<dyn MTLBuffer>,
-        count: usize,
+        range: Range<usize>,
         color: [f32; 4],
         width: f32,
     ) {
+        if range.is_empty() {
+            return;
+        }
         encoder.setRenderPipelineState(&self.lines);
         set_color(encoder, color);
-        // SAFETY: The buffer holds `count` segments, and Metal copies the width.
+        let offset = range.start * mem::size_of::<Segment>();
+        // SAFETY: Callers name a range that lies inside the segments, and Metal
+        // copies the width.
         unsafe {
-            encoder.setVertexBuffer_offset_atIndex(Some(segments), 0, 0);
+            encoder.setVertexBuffer_offset_atIndex(Some(segments), offset, 0);
             encoder.setVertexBytes_length_atIndex(
                 NonNull::from(&width).cast(),
                 mem::size_of::<f32>(),
@@ -222,7 +247,7 @@ impl DepthCanvas {
                 MTLPrimitiveType::TriangleStrip,
                 0,
                 4,
-                count,
+                range.len(),
             );
         }
     }
@@ -243,7 +268,7 @@ pub fn set_color(encoder: &Encoder, color: [f32; 4]) {
 pub fn draw_faces(
     encoder: &Encoder,
     indices: &ProtocolObject<dyn MTLBuffer>,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
     color: [f32; 4],
 ) {
     if range.is_empty() {

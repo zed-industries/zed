@@ -2,7 +2,7 @@ use std::{collections::HashMap, ops::Range};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use engineering_workbench::camera::{
-    Extent, Plane, Ray, Segment, Vector, Vertex, add, cross, dot, normalized, subtract,
+    Extent, Placement, Plane, Ray, Segment, Vector, Vertex, cross, dot, normalized, subtract,
 };
 use gpui::SharedString;
 use serde::Deserialize;
@@ -46,6 +46,12 @@ pub struct Cap {
 pub struct NamedPlane {
     pub name: SharedString,
     pub plane: Plane,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BoardLayer {
+    Copper,
+    Lettering,
 }
 
 #[derive(Debug)]
@@ -238,69 +244,36 @@ struct BufferView {
     stride: Option<usize>,
 }
 
-/// Turns, sizes and moves what a node holds.
-#[derive(Clone, Copy)]
-struct Placement {
-    columns: [Vector; 3],
-    origin: Vector,
-}
-
-impl Placement {
-    const NONE: Self = Self {
-        columns: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-        origin: [0.; 3],
-    };
-
-    fn of(node: &Node) -> Self {
-        if let Some(matrix) = node.matrix {
-            let column = |index: usize| std::array::from_fn(|axis| matrix[index * 4 + axis]);
-            return Self {
-                columns: [column(0), column(1), column(2)],
-                origin: column(3),
-            };
-        }
-        let [x, y, z, w] = node.rotation.unwrap_or([0., 0., 0., 1.]);
-        let scale = node.scale.unwrap_or([1.; 3]);
-        let columns = [
-            [
-                1. - 2. * (y * y + z * z),
-                2. * (x * y + z * w),
-                2. * (x * z - y * w),
-            ],
-            [
-                2. * (x * y - z * w),
-                1. - 2. * (x * x + z * z),
-                2. * (y * z + x * w),
-            ],
-            [
-                2. * (x * z + y * w),
-                2. * (y * z - x * w),
-                1. - 2. * (x * x + y * y),
-            ],
-        ];
-        Self {
-            columns: std::array::from_fn(|axis| columns[axis].map(|side| side * scale[axis])),
-            origin: node.translation.unwrap_or_default(),
-        }
+fn placement_of(node: &Node) -> Placement {
+    if let Some(matrix) = node.matrix {
+        let column = |index: usize| std::array::from_fn(|axis| matrix[index * 4 + axis]);
+        return Placement {
+            columns: [column(0), column(1), column(2)],
+            origin: column(3),
+        };
     }
-
-    fn direction(&self, vector: Vector) -> Vector {
-        std::array::from_fn(|axis| {
-            (0..3)
-                .map(|column| self.columns[column][axis] * vector[column])
-                .sum()
-        })
-    }
-
-    fn point(&self, point: Vector) -> Vector {
-        add(self.origin, self.direction(point))
-    }
-
-    fn within(&self, outer: &Self) -> Self {
-        Self {
-            columns: self.columns.map(|column| outer.direction(column)),
-            origin: outer.point(self.origin),
-        }
+    let [x, y, z, w] = node.rotation.unwrap_or([0., 0., 0., 1.]);
+    let scale = node.scale.unwrap_or([1.; 3]);
+    let columns = [
+        [
+            1. - 2. * (y * y + z * z),
+            2. * (x * y + z * w),
+            2. * (x * z - y * w),
+        ],
+        [
+            2. * (x * y - z * w),
+            1. - 2. * (x * x + z * z),
+            2. * (y * z + x * w),
+        ],
+        [
+            2. * (x * z + y * w),
+            2. * (y * z - x * w),
+            1. - 2. * (x * x + y * y),
+        ],
+    ];
+    Placement {
+        columns: std::array::from_fn(|axis| columns[axis].map(|side| side * scale[axis])),
+        origin: node.translation.unwrap_or_default(),
     }
 }
 
@@ -390,6 +363,20 @@ impl<'a> Glb<'a> {
     }
 }
 
+impl Body {
+    /// Which layer of a circuit board it is, by the name that the engine gives
+    /// it, such as `Silkscreen F.SilkS`.
+    pub fn layer(&self) -> Option<BoardLayer> {
+        if self.name.contains(".SilkS") {
+            Some(BoardLayer::Lettering)
+        } else if self.name.contains(".Cu") {
+            Some(BoardLayer::Copper)
+        } else {
+            None
+        }
+    }
+}
+
 impl Part {
     /// Reads the text about the design and the GLB file that follows it, as
     /// the SolidCraft adapter describes.
@@ -472,7 +459,7 @@ impl Part {
             "the shapes contain themselves"
         );
         let node = glb.gltf.nodes.get(node).context("the shapes lack a node")?;
-        let placement = Placement::of(node).within(&outer);
+        let placement = placement_of(node).within(&outer);
         if let Some(mesh) = node.mesh {
             let mesh = glb
                 .gltf
@@ -593,45 +580,89 @@ impl Part {
 
     /// Only the bodies that another part does not have.
     pub fn added_to(&self, other: &Self) -> Self {
-        let mut known: HashMap<(&str, usize), usize> = HashMap::new();
+        let key = |body: &Body| (body.name.clone(), body.indices.len());
+        let mut known: HashMap<(SharedString, usize), usize> = HashMap::new();
         for body in &other.bodies {
-            let key = (body.name.as_ref(), body.indices.len());
-            *known.entry(key).or_default() += 1;
+            *known.entry(key(body)).or_default() += 1;
         }
-        let mut added = Self::default();
-        for (index, body) in self.bodies.iter().enumerate() {
-            if let Some(count) = known.get_mut(&(body.name.as_ref(), body.indices.len()))
-                && *count > 0
-            {
-                *count -= 1;
-                continue;
+        self.bodies_that(|body| {
+            let count = known.get_mut(&key(body));
+            match count.filter(|count| **count > 0) {
+                Some(count) => {
+                    *count -= 1;
+                    false
+                }
+                None => true,
             }
-            let start = added.indices.len();
-            for face in self.faces.iter().filter(|face| face.body == index) {
-                let (first, first_edge) = (added.indices.len(), added.edges.len());
+        })
+    }
+
+    /// The part without some of its bodies.
+    pub fn without(&self, is_hidden: impl Fn(&Body) -> bool) -> Self {
+        Self {
+            sketches: self.sketches.clone(),
+            active_sketch: self.active_sketch.clone(),
+            planes: self.planes.clone(),
+            ..self.bodies_that(|body| !is_hidden(body))
+        }
+    }
+
+    fn bodies_that(&self, mut is_kept: impl FnMut(&Body) -> bool) -> Self {
+        let mut kept = Self::default();
+        let mut places: HashMap<u32, u32> = HashMap::new();
+        let mut faces = self.faces.iter().peekable();
+        for (index, body) in self.bodies.iter().enumerate() {
+            let is_kept = is_kept(body);
+            let start = kept.indices.len();
+            while let Some(face) = faces.next_if(|face| face.body == index) {
+                if !is_kept {
+                    continue;
+                }
+                let (first, first_edge) = (kept.indices.len(), kept.edges.len());
                 let corners = self.indices.get(face.indices.clone()).unwrap_or_default();
                 for corner in corners {
                     if let Some(vertex) = self.vertices.get(*corner as usize) {
-                        added.indices.push(added.vertices.len() as u32);
-                        added.vertices.push(*vertex);
+                        let next = kept.vertices.len() as u32;
+                        let place = *places.entry(*corner).or_insert(next);
+                        if place == next {
+                            kept.vertices.push(*vertex);
+                        }
+                        kept.indices.push(place);
                     }
                 }
                 let edges = self.edges.get(face.edges.clone()).unwrap_or_default();
-                added.edges.extend_from_slice(edges);
-                added.faces.push(Face {
-                    body: added.bodies.len(),
-                    indices: first..added.indices.len(),
-                    edges: first_edge..added.edges.len(),
+                kept.edges.extend_from_slice(edges);
+                kept.faces.push(Face {
+                    body: kept.bodies.len(),
+                    indices: first..kept.indices.len(),
+                    edges: first_edge..kept.edges.len(),
                 });
             }
-            added.bodies.push(Body {
-                name: body.name.clone(),
-                within: body.within.clone(),
-                color: body.color,
-                indices: start..added.indices.len(),
-            });
+            if is_kept {
+                kept.bodies.push(Body {
+                    name: body.name.clone(),
+                    within: body.within.clone(),
+                    color: body.color,
+                    indices: start..kept.indices.len(),
+                });
+            }
         }
-        added
+        kept
+    }
+
+    /// The edges of each body, by its place in the list.
+    pub fn body_edges(&self) -> Vec<Range<usize>> {
+        let mut edges = vec![0..0; self.bodies.len()];
+        for face in &self.faces {
+            if let Some(range) = edges.get_mut(face.body) {
+                if range.start == range.end {
+                    *range = face.edges.clone();
+                } else {
+                    range.end = range.end.max(face.edges.end);
+                }
+            }
+        }
+        edges
     }
 
     /// Around the bodies only.

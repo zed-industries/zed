@@ -319,6 +319,7 @@ impl PartCanvas {
                 .on(self.section.is_some())
                 .unavailable((!has_bodies).then_some("There is no body to cut")),
         );
+        choices.extend(self.layer_choices(cx));
         if !self.tools.is_in_use() {
             choices.push(self.choice("Show All Bodies", cx, |this, _, cx| {
                 // The engine's own Show All brings back every used sketch too.

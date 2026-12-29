@@ -1,4 +1,4 @@
-use engineering_engine::solidcraft::create_board_model;
+use engineering_engine::solidcraft::{create_board_model, export_board};
 use engineering_workbench::{SearchChoice, SearchPicker, open_files, search_picker};
 use workspace::Workspace;
 
@@ -35,6 +35,8 @@ actions!(
         UpdateFromSchematic,
         /// Opens the board as a solid model in Mechanical CAD.
         OpenIn3D,
+        /// Writes the solid model of the board to a STEP file.
+        ExportBoard,
     ]
 );
 
@@ -767,16 +769,10 @@ impl DesignCanvas {
         .detach();
     }
 
-    /// Shows the board in a solid design that stays linked to its file. The
-    /// design is created beside the board the first time.
-    pub(super) fn open_in_3d(&mut self, _: &OpenIn3D, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_board(cx) || self.is_building_model {
-            return;
-        }
-        let (board, is_dirty) = {
-            let design = self.design.read(cx);
-            (design.abs_path().clone(), design.is_dirty(cx))
-        };
+    /// Whether the board can be built from its file. A person is told to save it
+    /// first.
+    fn is_board_saved(&mut self, cx: &mut Context<Self>) -> bool {
+        let is_dirty = self.design.read(cx).is_dirty(cx);
         if is_dirty {
             self.design.update(cx, |design, cx| {
                 design.show_notice(
@@ -784,8 +780,69 @@ impl DesignCanvas {
                     cx,
                 )
             });
+        }
+        !is_dirty
+    }
+
+    /// Asks for a STEP file to write the solid model of the board to.
+    pub(super) fn export_step(&mut self, _: &ExportBoard, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_board(cx) || self.is_building_model || !self.is_board_saved(cx) {
             return;
         }
+        let board = self.design.read(cx).abs_path().clone();
+        let suggested = board.with_extension("step");
+        let name = suggested.file_name().unwrap_or_default().to_string_lossy();
+        let folder = board.parent().unwrap_or(&board);
+        let chosen = cx.prompt_for_new_path(folder, Some(&name));
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let exported = async {
+                let Some(file) = chosen.await?? else {
+                    return Ok(None);
+                };
+                this.update(cx, |this, cx| {
+                    this.is_building_model = true;
+                    let notice = "Building the STEP file. A board with many parts can take a \
+                                  minute.";
+                    this.design
+                        .update(cx, |design, cx| design.show_notice(notice, cx));
+                    cx.notify();
+                })?;
+                let written = cx.background_spawn({
+                    let file = file.clone();
+                    async move { export_board(&board, &file, &executor).await }
+                });
+                let warning = written.await?.map(|warning| format!(" {warning}"));
+                let done = format!("Exported to {}.", file.display());
+                anyhow::Ok(Some(done + &warning.unwrap_or_default()))
+            }
+            .await;
+            let shown = this.update(cx, |this, cx| {
+                this.is_building_model = false;
+                this.design.update(cx, |design, cx| match exported {
+                    Ok(Some(notice)) => design.show_notice(notice, cx),
+                    Ok(None) => {}
+                    Err(error) => design.show_error(&error, cx),
+                });
+                cx.notify();
+            });
+            if let Err(error) = shown {
+                log::debug!("the board closed before its export ended: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Shows the board in a solid design that stays linked to its file. The
+    /// design is created beside the board the first time.
+    pub(super) fn open_in_3d(&mut self, _: &OpenIn3D, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_board(cx) || self.is_building_model {
+            return;
+        }
+        if !self.is_board_saved(cx) {
+            return;
+        }
+        let board = self.design.read(cx).abs_path().clone();
         let Some(workspace) = Workspace::for_window(window, cx) else {
             return;
         };
@@ -856,6 +913,7 @@ impl DesignCanvas {
             .on_action(window.listener_for(canvas, Self::choose_footprint))
             .on_action(window.listener_for(canvas, Self::update_from_schematic))
             .on_action(window.listener_for(canvas, Self::open_in_3d))
+            .on_action(window.listener_for(canvas, Self::export_step))
             .on_action(window.listener_for(canvas, |this, _: &DrawWire, _, cx| {
                 this.start_tool(ToolKind::Wire(Vec::new()), cx)
             }))
@@ -905,6 +963,13 @@ impl DesignCanvas {
                 .active(matches!(kind, Some(ToolKind::Outline(_)))),
                 ToolButton::new("open-in-3d", IconName::Box, "Open in 3D", OpenIn3D)
                     .unavailable(self.is_building_model.then_some("The model is being built")),
+                ToolButton::new(
+                    "export-step",
+                    IconName::Download,
+                    "Export STEP",
+                    ExportBoard,
+                )
+                .unavailable(self.is_building_model.then_some("The model is being built")),
             ]
         } else {
             vec![

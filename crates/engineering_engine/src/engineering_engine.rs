@@ -9,7 +9,10 @@ mod session;
 pub mod simulator;
 pub mod solidcraft;
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context as _, Result, bail};
 use futures::{FutureExt as _, future::BoxFuture};
@@ -152,6 +155,8 @@ pub enum SaveMode {
 pub struct SaveOutcome {
     /// What a checked save would have refused, in short.
     pub unfinished: Vec<SharedString>,
+    /// The new file that has the design now, if it could not go into its own.
+    pub saved_as: Option<PathBuf>,
 }
 
 /// A mistake that an engine found in a design.

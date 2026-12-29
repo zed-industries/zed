@@ -419,6 +419,7 @@ impl EngineAdapter for Kelvin {
                     .as_deref()
                     .map(unfinished_checks)
                     .unwrap_or_default(),
+                ..SaveOutcome::default()
             })
         }
         .boxed()

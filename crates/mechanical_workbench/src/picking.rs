@@ -43,7 +43,8 @@ impl Input {
                     Target::Vertex => &[Corner],
                     Target::Body => &[Body],
                     Target::Geometry => &[Corner, Edge, Face],
-                    Target::Place => &[Edge, Face],
+                    Target::Place | Target::PlaceOf("") => &[Edge, Face],
+                    Target::PlaceOf(_) => &[Face],
                     Target::Crossing => &[Edge, Face],
                     Target::Curve | Target::CurveAt | Target::CurveNear => &[Curve],
                     Target::Spot => &[Spot],
@@ -58,6 +59,11 @@ impl Input {
             Input::Direction => &[Edge],
             _ => &[],
         }
+    }
+
+    /// Whether a pick has to say on which component it is.
+    pub fn is_place(&self) -> bool {
+        matches!(self, Input::Pick(Target::Place | Target::PlaceOf(_)))
     }
 
     pub fn takes_many(&self) -> bool {

@@ -5411,6 +5411,20 @@ impl ProjectPanel {
             return;
         }
 
+        if is_file
+            && !Self::is_copy_modifier_set(&window.modifiers())
+            && let [dropped] = entries.iter().collect::<Vec<_>>().as_slice()
+            && dropped.entry_id != target_entry_id
+        {
+            let project = self.project.clone();
+            let path = |entry| project.read(cx).path_for_entry(entry, cx);
+            if let (Some(dropped), Some(target)) = (path(dropped.entry_id), path(target_entry_id))
+                && workspace::combine_files(&project, &dropped, &target, window, cx)
+            {
+                return;
+            }
+        }
+
         if Self::is_copy_modifier_set(&window.modifiers()) {
             let _ = maybe!({
                 let project = self.project.read(cx);
