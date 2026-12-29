@@ -147,7 +147,7 @@ impl Extent {
         })
     }
 
-    fn middle(&self) -> Vector {
+    pub fn middle(&self) -> Vector {
         scaled(add(self.min, self.max), 0.5)
     }
 }
@@ -214,6 +214,15 @@ impl Camera {
         self.scale = scale_for(canvas.width, across(self.right))
             .min(scale_for(canvas.height, across(self.up)))
             .clamp(SMALLEST_SCALE, LARGEST_SCALE);
+    }
+
+    /// Where a point shows on the canvas.
+    pub fn shown_at(&self, point: Vector, canvas: Size<Pixels>) -> Point<Pixels> {
+        let offset = scaled(subtract(point, self.target), self.scale);
+        gpui::point(
+            canvas.width / 2. + gpui::px(dot(offset, self.right)),
+            canvas.height / 2. - gpui::px(dot(offset, self.up)),
+        )
     }
 
     /// The line of all points that a point of the canvas shows.
@@ -302,6 +311,8 @@ mod tests {
         let mut camera = Camera::new();
         let cursor = point(px(130.), px(350.));
         let before = camera.ray(cursor, canvas()).origin;
+        let shown = camera.shown_at(before, canvas()) - cursor;
+        assert!(shown.x.as_f32().hypot(shown.y.as_f32()) < 1e-2);
         camera.zoom(3., cursor, canvas());
         assert_close(camera.ray(cursor, canvas()).origin, before);
         camera.pan(point(px(40.), px(-5.)));

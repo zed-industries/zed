@@ -14226,6 +14226,63 @@ async fn test_clicking_an_incompatible_file_offers_workbenches(cx: &mut gpui::Te
     panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_none()));
 }
 
+#[gpui::test]
+async fn test_open_with_lists_the_other_workbenches(cx: &mut gpui::TestAppContext) {
+    init_test_with_editor(cx);
+    let window_size = size(px(800.), px(600.));
+    let tree = json!({"folder": {}, "notes.txt": ""});
+    let (panel, mut cx) = open_panel_with_tree(tree, window_size, cx).await;
+    let cx = &mut cx;
+    let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+    let right_click = |name: &str, cx: &mut VisualTestContext| {
+        let row = panel.read_with(cx, |panel, cx| {
+            let worktree = panel.project.read(cx).visible_worktrees(cx).next().unwrap();
+            let entry = worktree.read(cx).entry_for_path(rel_path(name));
+            entry_row_bounds(panel, entry.unwrap().id)
+        });
+        cx.simulate_mouse_down(row.center(), MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(row.center(), MouseButton::Right, Modifiers::none());
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| assert!(panel.context_menu.is_some()));
+    };
+
+    // The first line is "New File" where no other workbench opens the file.
+    right_click("notes.txt", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| assert!(panel.state.edit_state.is_some()));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+
+    workspace.update_in(cx, |workspace, window, cx| {
+        let programming = workspace.active_pane().clone();
+        workspace.open_workbench_tab(&programming, window, cx);
+        let cad = workspace.active_pane().clone();
+        workspace.choose_workbench(&cad, WorkbenchKind::MechanicalCad, window, cx);
+    });
+    cx.run_until_parked();
+
+    right_click("folder", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| assert!(panel.state.edit_state.is_some()));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+
+    right_click("notes.txt", cx);
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(menu::SelectChild);
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.active_workbench(cx), WorkbenchKind::Programming);
+        assert!(workspace.active_item(cx).is_some());
+    });
+}
+
 async fn open_panel_with_tree(
     tree: serde_json::Value,
     window_size: Size<Pixels>,

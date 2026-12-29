@@ -34,6 +34,29 @@ pub struct Field {
     pub input: Input,
     pub first: Option<&'static str>,
     pub is_required: bool,
+    /// Where the arrow on the canvas points that sets this size.
+    pub along: Option<Along>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Along {
+    /// Away from the plane of the chosen sketch.
+    Sketch,
+    /// Out of the picked face.
+    Outward,
+    /// Into the picked face.
+    Inward,
+    /// Away from the chosen plane.
+    Plane,
+    /// From the picked edge to where it will be rounded or cut.
+    Edge,
+}
+
+impl Along {
+    /// Whether the engine refuses a size that goes the other way.
+    pub fn is_positive(self) -> bool {
+        matches!(self, Along::Inward | Along::Edge)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,6 +184,7 @@ const fn field(name: &'static str, label: &'static str, input: Input) -> Field {
         input,
         first: None,
         is_required: true,
+        along: None,
     }
 }
 
@@ -174,6 +198,11 @@ const fn value(name: &'static str, label: &'static str, first: &'static str) -> 
 impl Field {
     const fn optional(mut self) -> Self {
         self.is_required = false;
+        self
+    }
+
+    const fn along(mut self, along: Along) -> Self {
+        self.along = Some(along);
         self
     }
 
@@ -246,7 +275,7 @@ const CREATE: Menu = Menu {
             EXTRUDE,
             "Extrude",
             &[
-                value("distance", "Distance", "10"),
+                value("distance", "Distance", "10").along(Along::Sketch),
                 PROFILE,
                 REGIONS,
                 OPERATION,
@@ -273,7 +302,7 @@ const CREATE: Menu = Menu {
             &[
                 POSITION,
                 value("diameter", "Diameter", "5"),
-                value("depth", "Depth", "10"),
+                value("depth", "Depth", "10").along(Along::Inward),
             ],
         )
         .icon(IconName::Hole),
@@ -392,19 +421,22 @@ const MODIFY: Menu = Menu {
         form(
             "solid.press_pull",
             "Press Pull",
-            &[FACE, value("distance", "Distance", "5")],
+            &[
+                FACE,
+                value("distance", "Distance", "5").along(Along::Outward),
+            ],
         )
         .icon(IconName::PressPull),
         form(
             "solid.fillet",
             "Fillet",
-            &[EDGES, value("radius", "Radius", "2")],
+            &[EDGES, value("radius", "Radius", "2").along(Along::Edge)],
         )
         .icon(IconName::Fillet),
         form(
             "solid.chamfer",
             "Chamfer",
-            &[EDGES, value("distance", "Distance", "2")],
+            &[EDGES, value("distance", "Distance", "2").along(Along::Edge)],
         )
         .icon(IconName::Chamfer),
         form(
@@ -412,7 +444,7 @@ const MODIFY: Menu = Menu {
             "Shell",
             &[
                 pick_many("faces", "Faces to Open", Target::Face),
-                value("thickness", "Thickness", "2"),
+                value("thickness", "Thickness", "2").along(Along::Inward),
             ],
         )
         .icon(IconName::Shell),
@@ -461,7 +493,10 @@ const MODIFY: Menu = Menu {
         form(
             "solid.offset_face",
             "Offset Face",
-            &[FACES, value("distance", "Distance", "2")],
+            &[
+                FACES,
+                value("distance", "Distance", "2").along(Along::Outward),
+            ],
         ),
         form(
             "solid.transform_face",
@@ -585,7 +620,7 @@ const CONSTRUCT: Menu = Menu {
             "Offset Plane",
             &[
                 field("base", "From", Input::Plane).first("XY"),
-                value("offset", "Distance", "20"),
+                value("offset", "Distance", "20").along(Along::Plane),
             ],
         )
         .icon(IconName::ConstructionPlane),
@@ -694,7 +729,10 @@ const SURFACE_CREATE: Menu = Menu {
         form(
             "surface.extrude",
             "Extrude Surface",
-            &[CURVES, value("distance", "Distance", "10")],
+            &[
+                CURVES,
+                value("distance", "Distance", "10").along(Along::Sketch),
+            ],
         )
         .icon(IconName::Extrude),
         form(

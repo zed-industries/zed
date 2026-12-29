@@ -30,6 +30,16 @@ pub struct Part {
     pub active_sketch: Option<Sketch>,
     /// The planes that a person constructed.
     pub planes: Vec<NamedPlane>,
+    /// What closes the bodies where a section cuts them.
+    pub caps: Vec<Cap>,
+    /// The lines along which a section cuts the bodies.
+    pub cut_edges: Vec<Segment>,
+}
+
+#[derive(Debug)]
+pub struct Cap {
+    pub body: usize,
+    pub indices: Range<usize>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -560,11 +570,26 @@ impl Part {
         Extent::around(corners.chain(ends))
     }
 
-    /// The nearest face on a line, and where the line meets it.
+    /// Around the bodies only.
+    pub fn solid_extent(&self) -> Option<Extent> {
+        Extent::around(self.vertices.iter().map(|vertex| vertex.position))
+    }
+
+    /// The nearest face on a line, and where the line meets it. Where a body is
+    /// cut there is no face.
     pub fn face_at(&self, ray: Ray) -> Option<(usize, Vector)> {
-        let mut nearest: Option<(usize, f32)> = None;
-        for (index, face) in self.faces.iter().enumerate() {
-            let corners = self.indices.get(face.indices.clone()).unwrap_or_default();
+        let (face, point) = self.surface_at(ray)?;
+        Some((face?, point))
+    }
+
+    /// Like `face_at`, but it also finds where a body is cut.
+    pub fn surface_at(&self, ray: Ray) -> Option<(Option<usize>, Vector)> {
+        let mut nearest: Option<(Option<usize>, f32)> = None;
+        let faces = self.faces.iter().enumerate();
+        let faces = faces.map(|(index, face)| (Some(index), &face.indices));
+        let caps = self.caps.iter().map(|cap| (None, &cap.indices));
+        for (index, indices) in faces.chain(caps) {
+            let corners = self.indices.get(indices.clone()).unwrap_or_default();
             for triangle in corners.as_chunks::<3>().0 {
                 let corners = triangle.map(|corner| self.vertices.get(corner as usize));
                 let [Some(one), Some(two), Some(three)] = corners else {

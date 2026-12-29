@@ -195,13 +195,14 @@ impl Pick {
     }
 }
 
-type Key = [i64; 3];
+pub type Key = [i64; 3];
 
 fn key(point: Vector) -> Key {
     point.map(|side| (side / SAME_POINT).round() as i64)
 }
 
-fn ends(segment: &Segment) -> [Key; 2] {
+/// The same for the edges of two faces that meet.
+pub fn ends(segment: &Segment) -> [Key; 2] {
     let mut ends = [key(segment.start), key(segment.end)];
     ends.sort_unstable();
     ends
@@ -361,7 +362,7 @@ impl Part {
 
     /// How deep a line of sight reaches before a face stops it.
     pub fn sight(&self, ray: Ray, reach: f32) -> f32 {
-        self.face_at(ray).map_or(f32::INFINITY, |(_, point)| {
+        self.surface_at(ray).map_or(f32::INFINITY, |(_, point)| {
             // An edge can lie a little behind the face next to it.
             dot(subtract(point, ray.origin), ray.direction) + 4. * reach
         })

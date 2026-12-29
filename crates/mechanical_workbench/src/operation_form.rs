@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
 
 use crate::{
-    layout::{Field, Input, Kind, Operation, Source, Target, meaning},
+    layout::{Along, Field, Input, Kind, Operation, Source, Target, meaning},
     picking::{Pick, Pickable, PickedItem},
     signature::{CommandDetails, ValueKind, title},
     step_inspector::row,
@@ -48,6 +48,7 @@ struct Row {
     is_required: bool,
     /// Whether it only shows among the further options.
     is_extra: bool,
+    along: Option<Along>,
     value: RowValue,
 }
 
@@ -124,6 +125,7 @@ impl Row {
             kind,
             is_required: field.is_required,
             is_extra: false,
+            along: field.along,
             value,
         }
     }
@@ -318,6 +320,7 @@ impl OperationForm {
                     kind: parameter.kind,
                     is_required: false,
                     is_extra: true,
+                    along: None,
                     value: RowValue::Nothing,
                 });
             }
@@ -382,6 +385,47 @@ impl OperationForm {
     pub fn choose(&mut self, name: &str, choice: impl Into<SharedString>) {
         if let Some(row) = self.rows.iter_mut().find(|row| row.name == name) {
             row.value = RowValue::Names(vec![choice.into()]);
+        }
+    }
+
+    pub fn chosen(&self, name: &str) -> Option<&str> {
+        let row = self.rows.iter().find(|row| row.name == name)?;
+        match &row.value {
+            RowValue::Names(names) => names.first().map(|name| name.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn sized_row(&self) -> Option<usize> {
+        self.rows.iter().position(|row| row.along.is_some())
+    }
+
+    /// The size that an arrow on the canvas sets. An expression has none.
+    pub fn sized(&self, cx: &App) -> Option<(Along, f32)> {
+        let index = self.sized_row()?;
+        let row = self.rows.get(index)?;
+        let editing = self.editing.as_ref();
+        let text = match editing.filter(|editing| editing.index == index) {
+            Some(editing) => editing.text(cx),
+            None => match &row.value {
+                RowValue::Text(text) => text.clone(),
+                _ => return None,
+            },
+        };
+        let size = text.trim().parse::<f32>().ok()?;
+        Some((row.along?, Some(size).filter(|size| size.is_finite())?))
+    }
+
+    pub fn set_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let Some(index) = self.sized_row() else {
+            return;
+        };
+        if self.editing.as_ref().is_some_and(|it| it.index == index) {
+            self.editing = None;
+        }
+        let text = RowValue::Text(size.to_string());
+        if self.rows.get(index).is_some_and(|row| row.value != text) {
+            self.set_value(index, text, cx);
         }
     }
 

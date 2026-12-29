@@ -42,7 +42,7 @@ const CURVE_TOOLS: [&str; 5] = [
 impl PartCanvas {
     /// Selects what is under the pointer, unless it is selected already.
     fn select_for_menu(&mut self, position: Point<Pixels>) {
-        let (Some(camera), Some(part)) = (self.camera, self.part.clone()) else {
+        let (Some(camera), Some(part)) = (self.camera, self.seen_part()) else {
             return;
         };
         let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
@@ -216,7 +216,7 @@ impl PartCanvas {
 
     /// What can be done with the bodies that the selection is on.
     fn body_choices(&self, cx: &Context<Self>) -> Option<Vec<MenuChoice>> {
-        let part = self.part.as_ref()?;
+        let part = self.seen_part()?;
         let mut bodies: Vec<usize> = Vec::new();
         for pick in &self.tools.selection {
             if let Some(body) = part.body_of(pick)
@@ -280,6 +280,12 @@ impl PartCanvas {
         choices.push(self.choice("Zoom to Fit", cx, |this, window, cx| {
             this.zoom_to_fit(&ZoomToFit, window, cx)
         }));
+        let has_bodies = self.has_bodies();
+        choices.push(
+            self.choice("Section View", cx, |this, _, cx| this.toggle_section(cx))
+                .on(self.section.is_some())
+                .unavailable((!has_bodies).then_some("There is no body to cut")),
+        );
         if !self.tools.is_in_use() {
             choices.push(self.choice("Show All Bodies", cx, |this, _, cx| {
                 // The engine's own Show All brings back every used sketch too.
@@ -291,7 +297,7 @@ impl PartCanvas {
     }
 
     fn selected_flat_plane(&self) -> Option<Plane> {
-        let part = self.part.as_ref()?;
+        let part = self.seen_part()?;
         match &self.tools.selection.last()?.item {
             PickedItem::Face {
                 index,

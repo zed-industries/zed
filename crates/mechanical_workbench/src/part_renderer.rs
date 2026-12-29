@@ -100,6 +100,12 @@ impl CanvasRenderer for PartRenderer {
             for body in &frame.part.bodies {
                 draw_faces(&encoder, indices, body.indices.clone(), body.color);
             }
+            for cap in &frame.part.caps {
+                if let Some(body) = frame.part.bodies.get(cap.body) {
+                    let color = mixed(body.color, frame.edge_color);
+                    draw_faces(&encoder, indices, cap.indices.clone(), color);
+                }
+            }
             let selected = frame.selected_faces.iter();
             for face in selected.filter_map(|face| frame.part.faces.get(*face)) {
                 let color = frame.selection_color;
@@ -116,6 +122,12 @@ impl CanvasRenderer for PartRenderer {
         encoder.endEncoding();
         Ok(commands)
     }
+}
+
+/// Tells where a body is cut from the faces next to it.
+fn mixed(body: [f32; 4], edge: [f32; 4]) -> [f32; 4] {
+    let [red, green, blue, _] = std::array::from_fn(|side| body[side] * 0.6 + edge[side] * 0.4);
+    [red, green, blue, body[3]]
 }
 
 #[cfg(test)]
@@ -168,5 +180,34 @@ pub mod tests {
         assert_eq!(at(&pixels, 70, 40), [255, 0, 0, 255]);
         let [blue, green, red, _] = at(&pixels, 70, 30);
         assert!(green > 150 && red == 0 && blue == 0);
+    }
+
+    #[test]
+    fn test_draws_what_a_section_opens() {
+        let part = crate::section::tests::cubes(&[20., 8.]);
+        let extent = part.solid_extent().unwrap();
+        let section =
+            crate::section::Section::through("Top", [0.; 3], [0., 0., 1.], extent, [0., 0., 1.]);
+        let frame = Frame {
+            part: Arc::new(section.cut(&part)),
+            camera: Camera::facing(Plane::GROUND, 2.),
+            background: [0., 0., 0., 1.],
+            edge_color: [1., 1., 1., 1.],
+            selected_faces: Vec::new(),
+            selection_color: [0., 1., 0., 1.],
+            lines: Vec::new(),
+        };
+        let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
+        let at = |x: usize, y: usize| pixels[y * 100 + x];
+        // Everywhere on the wall, without a seam.
+        for y in 15..85 {
+            for x in [15, 25, 75, 85] {
+                let [blue, green, red, _] = at(x, y);
+                assert!(red > 150 && green > 60 && blue == green, "at {x}, {y}");
+            }
+        }
+        let [blue, green, red, _] = at(50, 40);
+        assert!(red > 100 && green == 0 && blue == 0, "the hole");
+        assert_eq!(at(5, 5), [0, 0, 0, 255]);
     }
 }

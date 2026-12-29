@@ -258,6 +258,7 @@ pub enum IconName {
     RotateCw,
     Scissors,
     Screen,
+    SectionView,
     SelectAll,
     Send,
     Server,

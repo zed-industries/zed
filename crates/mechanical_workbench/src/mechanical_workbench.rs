@@ -1,6 +1,7 @@
 //! The Mechanical CAD workbench: parts, built up in steps by an engine.
 
 mod drawing;
+mod handles;
 mod item_menu;
 mod joints;
 mod layout;
@@ -11,6 +12,7 @@ mod part_canvas;
 #[cfg(target_os = "macos")]
 mod part_renderer;
 mod picking;
+mod section;
 mod signature;
 mod step_inspector;
 

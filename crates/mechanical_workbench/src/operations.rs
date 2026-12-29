@@ -79,6 +79,8 @@ struct OpenForm {
     version: u64,
     is_running: bool,
     preview: Option<Task<()>>,
+    /// Whether the preview has not come yet.
+    is_waiting: bool,
     _events: [Subscription; 2],
 }
 
@@ -246,6 +248,11 @@ impl PartCanvas {
     /// How near a click has to be to a line of the part, in millimetres.
     pub(crate) fn reach(&self) -> f32 {
         self.camera.map_or(0., |camera| REACH / camera.scale)
+    }
+
+    pub(crate) fn form_in_use(&self) -> Option<&Entity<OperationForm>> {
+        let open = self.tools.form.as_ref();
+        open.filter(|open| !open.is_running).map(|open| &open.form)
     }
 
     pub(crate) fn close_tools(&mut self) {
@@ -484,6 +491,7 @@ impl PartCanvas {
             version,
             is_running: false,
             preview: None,
+            is_waiting: false,
             _events: events,
         });
         form.update(cx, |form, cx| {
@@ -522,8 +530,15 @@ impl PartCanvas {
         if open.tried == arguments {
             return;
         }
+        // An arrow would start the preview anew with every move, and nothing
+        // would show before it rests. The end of the preview comes back here.
+        let is_dragged = self.dragged.is_some();
+        if is_dragged && open.is_waiting {
+            return;
+        }
         open.tried = arguments.clone();
         open.preview = None;
+        open.is_waiting = false;
         let Some(arguments) = arguments else {
             self.tools.preview = None;
             return;
@@ -536,12 +551,17 @@ impl PartCanvas {
             return;
         };
         let preview = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PREVIEW_DELAY).await;
+            if !is_dragged {
+                cx.background_executor().timer(PREVIEW_DELAY).await;
+            }
             let part = session.update(cx, |session, cx| {
                 session.preview(operation.command, arguments, Part::read, cx)
             });
             let part = part.await;
             let shown = this.update(cx, |this, cx| {
+                if let Some(open) = &mut this.tools.form {
+                    open.is_waiting = false;
+                }
                 let refusal = match part {
                     Ok(part) => {
                         this.tools.preview = Some(Arc::new(part));
@@ -564,6 +584,7 @@ impl PartCanvas {
         });
         if let Some(open) = &mut self.tools.form {
             open.preview = Some(preview);
+            open.is_waiting = true;
         }
     }
 
@@ -855,7 +876,7 @@ impl PartCanvas {
         extends: bool,
         cx: &mut Context<Self>,
     ) {
-        let (Some(camera), Some(part)) = (self.camera, self.part.clone()) else {
+        let (Some(camera), Some(part)) = (self.camera, self.seen_part()) else {
             return;
         };
         let ray = camera.ray(position - self.bounds.origin, self.bounds.size);

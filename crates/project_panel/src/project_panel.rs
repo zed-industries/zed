@@ -1231,8 +1231,24 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let mut open_with = workbenches_for_entry(entry, worktree, cx);
+            open_with.retain(|kind| *kind != self.workbench);
+            let project_path = ProjectPath {
+                worktree_id,
+                path: entry.path.clone(),
+            };
+            let workspace = self.workspace.clone();
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
-                menu.context(self.focus_handle.clone()).map(|menu| {
+                let menu = menu.context(self.focus_handle.clone());
+                let menu = if open_with.is_empty() {
+                    menu
+                } else {
+                    menu.submenu("Open With", move |menu, _, _| {
+                        workbench_entries(menu, &open_with, &project_path, &workspace)
+                    })
+                    .separator()
+                };
+                menu.map(|menu| {
                     if is_read_only {
                         menu.when(is_markdown, |menu| {
                             menu.action("Open Markdown Preview", Box::new(OpenMarkdownPreview))
@@ -1391,34 +1407,10 @@ impl ProjectPanel {
             worktree_id: worktree.id(),
             path: entry.path.clone(),
         };
-        let named = if entry.path.is_empty() {
-            worktree.root_name()
-        } else {
-            &entry.path
-        };
-        let kinds = WorkbenchKind::all_for_path(named, cx);
+        let kinds = workbenches_for_entry(entry, worktree, cx);
         let workspace = self.workspace.clone();
         let menu = ContextMenu::build(window, cx, |menu, _, _| {
-            kinds
-                .into_iter()
-                .fold(menu.header("Open In"), |menu, kind| {
-                    let (workspace, path) = (workspace.clone(), path.clone());
-                    menu.entry(kind.title(), None, move |window, cx| {
-                        let Some(workspace) = workspace.upgrade() else {
-                            return;
-                        };
-                        workspace.update(cx, |workspace, cx| {
-                            workspace
-                                .open_path_in_workbench(kind, path.clone(), window, cx)
-                                .detach_and_prompt_err(
-                                    "Failed to open file",
-                                    window,
-                                    cx,
-                                    |_, _, _| None,
-                                );
-                        });
-                    })
-                })
+            workbench_entries(menu.header("Open In"), &kinds, &path, &workspace)
         });
         self.show_context_menu(menu, ContextMenuPlacement::AtEntry, window, cx);
     }
@@ -7684,6 +7676,40 @@ impl StickyCandidate for StickyProjectPanelCandidate {
     fn depth(&self) -> usize {
         self.depth
     }
+}
+
+/// The environments that can open a file. A folder has none.
+fn workbenches_for_entry(entry: &Entry, worktree: &Worktree, cx: &App) -> Vec<WorkbenchKind> {
+    if !entry.is_file() {
+        return Vec::new();
+    }
+    let named = if entry.path.is_empty() {
+        worktree.root_name()
+    } else {
+        &entry.path
+    };
+    WorkbenchKind::all_for_path(named, cx)
+}
+
+fn workbench_entries(
+    menu: ContextMenu,
+    kinds: &[WorkbenchKind],
+    path: &ProjectPath,
+    workspace: &WeakEntity<Workspace>,
+) -> ContextMenu {
+    kinds.iter().fold(menu, |menu, kind| {
+        let (kind, path, workspace) = (*kind, path.clone(), workspace.clone());
+        menu.entry(kind.title(), None, move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .open_path_in_workbench(kind, path.clone(), window, cx)
+                    .detach_and_prompt_err("Failed to open file", window, cx, |_, _, _| None);
+            });
+        })
+    })
 }
 
 fn workbench_accepts_entry(workbench: WorkbenchKind, entry: &Entry, root_name: &RelPath) -> bool {
