@@ -315,8 +315,16 @@ pub(super) fn toggle_vi_mode(term: &mut AlacrittyTerm) {
     term.toggle_vi_mode();
 }
 
-pub(super) fn vi_motion(term: &mut AlacrittyTerm, motion: ViMotion) {
+/// Moves the vi cursor, extending the selection to it. Returns the new selection head, if any.
+pub(super) fn vi_motion(term: &mut AlacrittyTerm, motion: ViMotion) -> Option<Point> {
+    // Alacritty doesn't extend empty selections, so include the cell the selection starts in.
+    if let Some(selection) = term.selection.as_mut() {
+        selection.include_all();
+    }
     term.vi_motion(motion.to_alacritty());
+    term.selection
+        .is_some()
+        .then(|| terminal_point_from_alacritty(term.vi_mode_cursor.point))
 }
 
 fn alacritty_cursor_style(cursor_shape: SettingsCursorShape) -> AlacCursorStyle {
