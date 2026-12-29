@@ -1145,6 +1145,65 @@ mod tests {
             study.wait_for_export();
             let files = study.create("drone_part").await;
             is_one_solid(&files[0], &app).await;
+
+            // A propeller for a ship, with blades that lean.
+            for (name, text) in [
+                ("Diameter", "500"),
+                ("Pitch", "450"),
+                ("Hub Diameter", "100"),
+                ("Chord at Hub", "110"),
+                ("Chord in Middle", "150"),
+                ("Chord at Tip", "80"),
+                ("Blades", "4"),
+                ("Skew at Tip", "25"),
+                ("Rake", "8"),
+            ] {
+                study.set(2, name, text);
+            }
+            study.set(0, "Fluid", "2");
+            study.change("show_layout", json!({ "index": 1 }));
+            study.wait_until("it is compared with the B-series", |frame| {
+                let mut charts = frame.charts.iter();
+                charts.any(|chart| chart.id == "open_water" && chart.lines.len() == 6)
+                    && has_text(frame, 2, "Rake", "8°")
+            });
+            study.act(Export);
+            study.wait_for_export();
+            let files = study.create("ship_part").await;
+            is_one_solid(&files[0], &app).await;
+
+            // SolidCraft refuses some narrow blades that lean.
+            for (name, text) in [
+                ("Diameter", "254"),
+                ("Pitch", "120"),
+                ("Hub Diameter", "20"),
+                ("Chord at Hub", "18"),
+                ("Chord in Middle", "28"),
+                ("Chord at Tip", "10"),
+                ("Blades", "2"),
+                ("Skew at Tip", "30"),
+                ("Rake", "0"),
+            ] {
+                study.set(2, name, text);
+            }
+            study.wait_until("the blades are narrow", |frame| {
+                has_text(frame, 2, "Skew at Tip", "30°") && has_text(frame, 2, "Rake", "0°")
+            });
+            study.act(Export);
+            study.wait_for_export();
+            let path = study.root().join("narrow_part");
+            let create = |canvas: &mut StudyCanvas<_>, cx: &mut Context<_>| {
+                canvas.create_at(path.clone(), cx)
+            };
+            match study.canvas.update(study.cx, create).await {
+                Ok(files) => is_one_solid(&files[0], &app).await,
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    assert!(message.contains("Blade"), "{message}");
+                    assert!(!message.contains(['{', '\n']), "{message}");
+                    assert!(!path.with_extension("sc").exists());
+                }
+            }
         }
     }
 }

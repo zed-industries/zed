@@ -5,6 +5,7 @@ use serde_json::json;
 use super::{
     aerofoil::Aerofoil,
     fluid::{Fluid, FluidKind},
+    marine::{self, Series},
     propeller::{Piece, Propeller, Rotor},
     section::{Polar, Section, Stream},
     study::{Conditions, Measured as _},
@@ -486,4 +487,169 @@ fn designs_are_compared_and_swept() {
     let sweep = chart(&charts, "sweep");
     assert_eq!(sweep.title, "Efficiency by Forward Speed");
     assert!(sweep.lines.iter().all(|line| line.points.len() > 10));
+}
+
+#[test]
+fn the_b_series_has_its_published_values() {
+    // An example of the Massachusetts Institute of Technology.
+    let series = Series {
+        blades: 5,
+        area: 0.75,
+        pitch: 1.,
+    };
+    for (advance, share) in [(0.64, 0.61), (0.74, 0.67)] {
+        let found = marine::efficiency(advance, series.at(advance));
+        assert_near(found, share, 0.005);
+    }
+    assert_near(series.at(0.638)[0], 0.544 * 0.638_f64.powi(2), 0.001);
+    assert!(series.problem().is_none());
+    assert!(
+        Series {
+            pitch: 0.3,
+            ..series
+        }
+        .problem()
+        .is_some()
+    );
+}
+
+/// The propellers B4-40 and B4-70 as they were built, in water, against the
+/// measurements of the series.
+#[test]
+fn a_propeller_in_water_follows_the_b_series() {
+    // The chord, against the diameter, the area ratio, and the blades. Then
+    // the pitch against that of the tip.
+    const SHAPE: [[f64; 3]; 9] = [
+        [0.2, 1.662, 0.822],
+        [0.3, 1.882, 0.887],
+        [0.4, 2.050, 0.950],
+        [0.5, 2.152, 0.992],
+        [0.6, 2.187, 1.],
+        [0.7, 2.144, 1.],
+        [0.8, 1.970, 1.],
+        [0.9, 1.582, 1.],
+        [1.0, 0.2, 1.],
+    ];
+    let fluid = Fluid {
+        kind: FluidKind::Water,
+        depth: 50.,
+        ..Fluid::default()
+    };
+    let conditions = Conditions::default();
+    let (diameter, turns) = (0.5, 10.);
+    for area in [0.4, 0.7] {
+        let series = Series {
+            blades: 4,
+            area,
+            pitch: 1.,
+        };
+        let pieces = SHAPE.windows(2).flat_map(|pair| {
+            (0..3).map(move |step| {
+                let share = (f64::from(step) + 0.5) / 3.;
+                let between =
+                    |index: usize| pair[0][index] + (pair[1][index] - pair[0][index]) * share;
+                let radius = between(0) * diameter / 2.;
+                Piece {
+                    radius,
+                    width: (pair[1][0] - pair[0][0]) / 3. * diameter / 2.,
+                    chord: between(1) * diameter * area / 4.,
+                    angle: (series.pitch * between(2) * diameter)
+                        .atan2(TAU * radius)
+                        .to_degrees(),
+                }
+            })
+        });
+        let rotor = Rotor {
+            fluid: &fluid,
+            conditions: &conditions,
+            radius: diameter / 2.,
+            blades: 4,
+            pieces: pieces.collect(),
+        };
+        // The sections are flat below, so half of their thickness is camber.
+        let thickness = (0.0217 - 0.0014 * 4.) / (2.144 * area / 4.) * 100.;
+        let section = Section::new(&Aerofoil::naca(thickness / 2., 50., thickness));
+        let polars = rotor.polars(&section, turns * TAU, 3.);
+        for advance in [0.2, 0.4, 0.6, 0.8] {
+            let flight = rotor.fly(&polars, turns * TAU, advance * turns * diameter);
+            let unit = fluid.density() * turns.powi(2) * diameter.powi(4);
+            let own = [flight.thrust / unit, flight.torque / unit / diameter];
+            let [thrust, torque] = series.at(advance);
+            // Little thrust is left at the end, so the same error counts more.
+            let room = if advance < 0.7 { 0.16 } else { 0.26 };
+            assert_near(own[0], thrust, room * thrust);
+            assert_near(own[1], torque, 0.25 * torque);
+        }
+    }
+}
+
+#[test]
+fn a_ship_propeller_is_compared_and_warned_about() {
+    let mut propeller: Propeller = serde_json::from_value(json!({
+        "fluid": { "kind": "sea_water", "depth": 1. },
+        "shape": {
+            "diameter": 500., "pitch": 450., "blades": 4, "hub": 100.,
+            "root": 110., "middle": 150., "tip": 80.,
+        },
+        "test": { "turns": 600., "speed": 3. },
+    }))
+    .unwrap();
+    propeller.check().unwrap();
+    assert_near(propeller.shape.area_ratio(), 0.51, 0.02);
+    let results = propeller.solve(None);
+    let charts = Propeller::charts(&results);
+    let open = chart(&charts, "open_water");
+    assert_eq!(open.lines.len(), 6);
+    let [own, series] = [0, 3].map(|line| open.lines[line].points[0][1]);
+    assert_near(own, series, 0.3 * series);
+    assert!(chart(&charts, "cavitation").lines[1].points.len() > 5);
+    let says = |results: &_, text: &str| {
+        let readings = Propeller::readings(results, 3).join("; ");
+        assert!(readings.contains(text), "{readings}");
+    };
+    says(&results, "B-series: KT");
+    says(&results, "Keller");
+    assert!(marine::least_area(4, 1e4, 1e5, 0.5) > 0.2);
+
+    propeller.test.turns = 1_500.;
+    let results = propeller.solve(None);
+    let warnings = Propeller::warnings(&results).join("; ");
+    assert!(warnings.contains("Keller"), "{warnings}");
+    propeller.shape.blades = 1;
+    says(&propeller.solve(None), "no such propeller");
+    // Air does not boil.
+    let charts = Propeller::charts(&Propeller::default().solve(None));
+    assert!(charts.iter().all(|chart| chart.id != "cavitation"));
+    assert_eq!(chart(&charts, "open_water").lines.len(), 3);
+}
+
+/// Skew turns the sections around the axis, and rake moves them to the back.
+#[test]
+fn skew_and_rake_lean_the_blades() {
+    let mut propeller = Propeller::default();
+    let results = propeller.solve(None);
+    let planes = |propeller: &Propeller| {
+        let part = propeller.ask(&results, "solid", json!({})).unwrap();
+        let commands = part["commands"].as_array().unwrap().iter();
+        let sketches = commands.filter(|it| it["command"] == "sketch.create");
+        sketches
+            .map(|it| it["params"]["plane"].clone())
+            .take(9)
+            .collect::<Vec<_>>()
+    };
+    assert!(planes(&propeller).iter().all(|plane| plane == "XY"));
+    propeller.shape.skew = 30.;
+    propeller.shape.rake = 10.;
+    propeller.check().unwrap();
+    for (is_left_handed, side) in [(false, -1.), (true, 1.)] {
+        propeller.shape.is_left_handed = is_left_handed;
+        let planes = planes(&propeller);
+        assert_eq!(planes[0], "XY");
+        let at = |side: usize| planes[8]["origin"][side].as_f64().unwrap();
+        assert_near(at(0), side * 127. * 30_f64.to_radians().sin(), 1e-6);
+        assert_near(at(2), 127. * 30_f64.to_radians().cos(), 1e-6);
+        assert_near(at(1), -(117. * 10_f64.to_radians().tan() + 10.), 1e-6);
+    }
+    let same = propeller.solve(None);
+    assert_eq!(same.now.thrust, results.now.thrust);
 }

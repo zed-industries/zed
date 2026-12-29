@@ -3,6 +3,7 @@
 
 mod aerofoil;
 mod fluid;
+mod marine;
 mod propeller;
 mod section;
 mod space;
@@ -57,7 +58,12 @@ fn command(name: &str, parameters: Value) -> Value {
 
 /// A closed sketch of a section. The trailing edge is a short straight line,
 /// because no real edge is infinitely thin.
-fn sketch_section(name: &str, plane: &str, offset: f64, points: &[[f64; 2]]) -> Result<Vec<Value>> {
+fn sketch_section(
+    name: &str,
+    plane: Value,
+    offset: f64,
+    points: &[[f64; 2]],
+) -> Result<Vec<Value>> {
     let ends = (points.first(), points.last());
     let (Some(first), Some(last)) = ends else {
         return Err("The section has no points.".into());

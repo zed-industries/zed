@@ -201,11 +201,14 @@
       <requirement>Show the propeller turning in the 3D wind tunnel of WB-17, with the test conditions of WB-17.</requirement>
       <requirement>Apply to 3D creates one solid with the blades, the hub, and a hole for the shaft.</requirement>
       <requirement status="planned">Suggest a propeller for a wanted thrust, speed, and power, take the turning speed from a motor, and let the person draw chord and twist along the blade. Add ducts.</requirement>
-      <requirement status="planned">For water, show the thrust and torque coefficients, the cavitation number, and the blade area ratio, and let the person set skew and rake. Compare with the published Wageningen B-series.</requirement>
+      <requirement>For water, show the thrust and torque coefficients, the cavitation numbers, and the blade area ratio, and let the person set skew and rake. Plot the open-water curves beside the published Wageningen B-series, plot the cavitation along the blades, and warn when the blade area is below the least that Keller's formula asks for.</requirement>
       <engine role="propeller-methods" status="selected">The program of WB-17, with blade elements and vortices as in Drela's QPROP. Against measurements by the University of Illinois of an APC Slow Flyer 10x4.7 at four forward speeds, thrust is within 8% and power within 15%. The aerofoil of that propeller is not published, so its camber was chosen to fit; the slope of the curves was not.</engine>
       <limits as-of="2026-12-28">
         <limit>In the 3D wind tunnel the blades are lines that push the fluid with the calculated forces. Their shape is only drawn, so no flow comes off their surface.</limit>
-        <limit>No propeller in water has been compared with measurements yet.</limit>
+        <limit>In water the method was compared with the Wageningen B-series, which are curves fitted to measurements, for B4-40 and B4-70. Thrust was between 3% too low and 26% too high, and torque between 23% too low and 12% too high. No single measured propeller in water has been compared.</limit>
+        <limit>The B-series is shown only within its range: 2 to 7 blades, a blade area ratio of 0.3 to 1.05, and a pitch ratio of 0.5 to 1.4. Published copies of its torque table disagree in one term, which changes the torque by at most 1.2%.</limit>
+        <limit>Skew and rake change the shape only, not the calculated numbers.</limit>
+        <limit>SolidCraft refuses some skewed blades, mostly small and narrow ones. Then no file is created, and the message says so.</limit>
         <limit>The strength of the blades is not checked. A blade that breaks at full speed is dangerous.</limit>
         <limit>The pitch is the same along the blade.</limit>
         <limit>The wind tunnel shows one section, at 75% of the radius.</limit>

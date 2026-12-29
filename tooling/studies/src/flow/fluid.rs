@@ -253,11 +253,15 @@ impl Fluid {
         self.density() * speed.abs() * length / self.viscosity()
     }
 
+    /// How far the pressure can fall before the fluid boils, in Pa.
+    pub fn room(&self) -> Option<f64> {
+        Some(self.pressure() - self.vapour_pressure()?)
+    }
+
     /// How far the pressure can fall before the fluid boils, as a pressure
     /// coefficient at a speed.
     pub fn cavitation(&self, speed: f64) -> Option<f64> {
-        let room = self.pressure() - self.vapour_pressure()?;
-        Some(room / (0.5 * self.density() * speed * speed))
+        Some(self.room()? / (0.5 * self.density() * speed * speed))
     }
 
     pub fn readings(&self) -> Vec<String> {

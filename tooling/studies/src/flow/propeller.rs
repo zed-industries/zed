@@ -14,6 +14,7 @@ use super::{
     aerofoil::Aerofoil,
     command,
     fluid::Fluid,
+    marine::{self, Series},
     option,
     section::{Polar, Section},
     sketch_section,
@@ -67,6 +68,10 @@ pub struct Shape {
     pub tip: f64,
     /// Seen from behind, it turns counterclockwise.
     pub is_left_handed: bool,
+    /// How far the tips stay behind the roots, in degrees around the axis.
+    pub skew: f64,
+    /// How far the blades lean to the back, in degrees.
+    pub rake: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -117,6 +122,8 @@ impl Default for Shape {
             middle: 28.,
             tip: 10.,
             is_left_handed: false,
+            skew: 0.,
+            rake: 0.,
         }
     }
 }
@@ -193,26 +200,42 @@ impl Rotor<'_> {
         pieces.collect()
     }
 
+    /// The share of its angle that a blade works with. The flow curves along a
+    /// wide blade, which one line of vortices leaves out. This is Helmbold's
+    /// correction for short wings.
+    fn width_loss(&self) -> f64 {
+        let long = self.pieces.iter().map(|piece| piece.width).sum::<f64>();
+        let area = self
+            .pieces
+            .iter()
+            .map(|piece| piece.width * piece.chord)
+            .sum::<f64>();
+        1. / (2. * area / (long * long)).hypot(1.)
+    }
+
     pub fn fly(&self, polars: &[Polar], turning: f64, speed: f64) -> Flight {
         let density = self.fluid.density();
         let blades = self.blades as f64;
+        let wide = self.width_loss();
         let mut flight = Flight::default();
         for (piece, polar) in self.pieces.iter().zip(polars) {
             let around = turning * piece.radius;
             let flow = around.hypot(speed);
+            let zero = polar.zero();
             // One angle tells how much the vortices turn the flow.
             let at = |turned: f64| {
                 let forward = 0.5 * (speed + flow * turned.sin());
                 let across = 0.5 * (around + flow * turned.cos());
                 let own = forward.hypot(across);
                 let angle = piece.angle - forward.atan2(across).to_degrees();
+                let angle = zero + (angle - zero) * wide;
                 let ratio = (piece.radius / self.radius * forward / across.max(1e-9)).max(1e-4);
                 let ends = blades / 2. * (1. - piece.radius / self.radius) / ratio;
                 let loss = 2. / PI * (-ends).exp().acos();
-                let wide = 4. * ratio * self.radius / (PI * blades * piece.radius);
+                let swirl = 4. * ratio * self.radius / (PI * blades * piece.radius);
                 let vortex = (around - across) * 4. * PI * piece.radius / blades
                     * loss
-                    * (1. + wide * wide).sqrt();
+                    * (1. + swirl * swirl).sqrt();
                 let wanted = 0.5 * own * piece.chord * polar.at(angle).lift;
                 (vortex - wanted, [forward, across, own, angle, vortex])
             };
@@ -273,6 +296,36 @@ impl Shape {
     fn angle(&self, share: f64) -> f64 {
         let way = TAU * share * self.radius();
         self.pitch.atan2(way).to_degrees()
+    }
+
+    /// How far a section stays behind the root, in radians, and how far it is
+    /// moved to the back, in millimetres. Skew follows the pitch, so that the
+    /// blade stays in its own path.
+    fn lean(&self, share: f64) -> [f64; 2] {
+        let start = self.hub / self.diameter;
+        let place = ((share - start) / (1. - start)).clamp(0., 1.);
+        let behind = (self.skew * place * place).to_radians();
+        let out = (share - start).max(0.) * self.radius();
+        let back = out * self.rake.to_radians().tan() + self.pitch * behind / TAU;
+        [behind, back]
+    }
+
+    /// The area of all blades, laid out flat, against the circle around them.
+    pub fn area_ratio(&self) -> f64 {
+        const STEPS: usize = 200;
+        let start = self.hub / self.diameter;
+        let chords = (0..STEPS)
+            .map(|step| self.chord(start + (1. - start) * (step as f64 + 0.5) / STEPS as f64));
+        let blade = chords.sum::<f64>() / STEPS as f64 * (1. - start) * self.radius();
+        self.blades as f64 * blade / (PI * self.radius().powi(2))
+    }
+
+    fn series(&self) -> Series {
+        Series {
+            blades: self.blades,
+            area: self.area_ratio(),
+            pitch: self.pitch / self.diameter,
+        }
     }
 }
 
@@ -357,10 +410,23 @@ impl Propeller {
                 [side * (x * cosine + y * sine), y * cosine - x * sine]
             });
             let name = format!("Blade {}", index + 1);
+            let [behind, back] = shape.lean(share);
+            let (plane, offset) = if behind == 0. && back == 0. {
+                (json!("XY"), place)
+            } else {
+                // The plane turns with the section around the axis, which is Y.
+                let (sine, cosine) = (side * behind).sin_cos();
+                let plane = json!({
+                    "origin": [sine * place, -back, cosine * place],
+                    "x_dir": [cosine, 0., -sine],
+                    "y_dir": [0., 1., 0.],
+                });
+                (plane, 0.)
+            };
             commands.extend(sketch_section(
                 &name,
-                "XY",
-                place,
+                plane,
+                offset,
                 &points.collect::<Vec<_>>(),
             )?);
             names.push(json!({ "sketch": name }));
@@ -403,22 +469,29 @@ impl Propeller {
                 json!({ "target": "Hub", "tools": tools, "operation": operation }),
             ));
         }
+        let mut notes = Vec::new();
+        if shape.skew != 0. || shape.rake != 0. {
+            notes.push(
+                "Mechanical CAD cannot build every skewed blade, narrow ones least of all. If it refuses, no file is made: try less skew or wider blades."
+                    .into(),
+            );
+        }
+        notes.extend([
+            format!(
+                "It turns {} seen from behind, and pushes towards Y.",
+                if shape.is_left_handed {
+                    "counterclockwise"
+                } else {
+                    "clockwise"
+                }
+            ),
+            "Its strength is not checked. A blade that breaks at full speed is dangerous.".into(),
+            "It is a new part: later changes here do not reach it.".into(),
+        ]);
         Ok(Solid {
             commands,
             body: "Hub",
-            notes: vec![
-                format!(
-                    "It turns {} seen from behind, and pushes towards Y.",
-                    if shape.is_left_handed {
-                        "counterclockwise"
-                    } else {
-                        "clockwise"
-                    }
-                ),
-                "Its strength is not checked. A blade that breaks at full speed is dangerous."
-                    .into(),
-                "It is a new part: later changes here do not reach it.".into(),
-            ],
+            notes,
             options: vec![
                 SolidOption::new("height", "Hub Height (mm)", height),
                 SolidOption::new("hole", "Shaft Hole (mm)", hole),
@@ -435,10 +508,16 @@ const PLOTS: &[(&str, &str)] = &[
     ("thrust", "Thrust and Power"),
     ("blades", "Thrust Along the Blades"),
     ("pressure", "Pressure at 75% of the Radius"),
+    ("open_water", "Open Water, With the B-Series"),
+    ("cavitation", "Cavitation Along the Blades"),
     ("sweep", "Sweep of a Value"),
 ];
 const LAYOUTS: &[(&str, &[&str])] = &[
     ("Everyday", &["efficiency", "thrust", "blades", "pressure"]),
+    (
+        "Marine",
+        &["open_water", "cavitation", "blades", "pressure"],
+    ),
     ("Sweep", &["sweep", "efficiency"]),
 ];
 
@@ -450,6 +529,7 @@ impl Measured for Propeller {
         ("Efficiency", "%"),
         ("Thrust Coefficient", ""),
         ("Power Coefficient", ""),
+        ("Torque Coefficient", ""),
     ];
 
     fn outcomes(&self) -> Vec<f64> {
@@ -534,6 +614,8 @@ impl Subject for Propeller {
             middle,
             tip,
             is_left_handed,
+            skew,
+            rake,
         } = &mut self.shape;
         let blades = Kind::Whole {
             value: blades,
@@ -553,6 +635,8 @@ impl Subject for Propeller {
         add(PROPELLER, 5, "Chord in Middle", number(middle, "mm", size));
         add(PROPELLER, 6, "Chord at Tip", number(tip, "mm", size));
         add(PROPELLER, 7, "Turns", turns);
+        add(PROPELLER, 8, "Skew at Tip", number(skew, "°", [0., 60.]));
+        add(PROPELLER, 9, "Rake", number(rake, "°", [-20., 30.]));
         let Test {
             turns,
             speed,
@@ -701,7 +785,9 @@ impl Subject for Propeller {
                 ],
             )
             .upside_down(),
+            propeller.open_water(&coefficients, advance),
         ];
+        charts.extend(propeller.cavitation(now));
         if let Some((name, compared)) = &results.compared {
             study::compare_charts(&mut charts, Self::charts(compared), name);
         }
@@ -721,10 +807,23 @@ impl Subject for Propeller {
                 None => Vec::new(),
             },
             SPACE => Vec::new(),
-            PROPELLER => vec![format!(
-                "Blade angle at 75% = {}",
-                with_unit(propeller.shape.angle(SHOWN), "°")
-            )],
+            PROPELLER => {
+                let Series { area, pitch, .. } = propeller.shape.series();
+                let mut readings = vec![
+                    format!(
+                        "Blade angle at 75% = {}",
+                        with_unit(propeller.shape.angle(SHOWN), "°")
+                    ),
+                    format!("Pitch ratio = {pitch:.2}"),
+                    format!("Blade area ratio = {area:.2}"),
+                ];
+                if propeller.shape.skew != 0. || propeller.shape.rake != 0. {
+                    readings.push(
+                        "Skew and rake change the shape only. The numbers leave them out.".into(),
+                    );
+                }
+                readings
+            }
             _ => {
                 let power = now.torque * propeller.turning();
                 let [_, _, share] = propeller.coefficients(now, propeller.advance());
@@ -743,6 +842,9 @@ impl Subject for Propeller {
                 }
                 let tip = propeller.turning() * propeller.shape.radius() / 1e3;
                 readings.push(format!("Speed of the tips = {}", with_unit(tip, "m/s")));
+                if let Some(room) = propeller.fluid.room() {
+                    readings.extend(propeller.marine_readings(now, room));
+                }
                 readings.push(format!(
                     "Shown section meets the flow at {:.1}°",
                     results.shown_angle
@@ -768,6 +870,14 @@ impl Subject for Propeller {
             warnings.push(format!(
                 "Water boils on the blades from {:.0}% of the radius (cavitation), which costs thrust and wears them.",
                 piece[0] * 1e5 / shape.radius()
+            ));
+        }
+        let area = shape.area_ratio();
+        if let Some(least) = propeller.least_area(now)
+            && area < least
+        {
+            warnings.push(format!(
+                "The blade area ratio of {area:.2} is below {least:.2}, which Keller's rule asks for to keep cavitation small."
             ));
         }
         let working = now.pieces.iter().skip(PIECES / 3);
@@ -853,6 +963,130 @@ impl Propeller {
         }
     }
 
+    /// What a naval architect draws for a propeller, beside the one of the
+    /// B-series with the same blades, area, and pitch.
+    fn open_water(&self, own: &[(f64, [f64; 3])], advance: f64) -> Chart {
+        let line = |name: &str, tone, of: &dyn Fn(f64, [f64; 2]) -> f64| {
+            let points = own
+                .iter()
+                .map(|(ratio, [thrust, power, _])| [*ratio, of(*ratio, [*thrust, power / TAU])]);
+            Line::new(name, tone, points.filter(|point| point[1] >= 0.).collect())
+        };
+        let thrust = |_: f64, [thrust, _]: [f64; 2]| thrust;
+        let torque = |_: f64, [_, torque]: [f64; 2]| 10. * torque;
+        let mut lines = vec![
+            line("KT", Tone::Main, &thrust),
+            line("10 KQ", Tone::Second, &torque),
+            line("Efficiency", Tone::Third, &marine::efficiency),
+        ];
+        let series = self.shape.series();
+        if self.fluid.vapour_pressure().is_some() && series.problem().is_none() {
+            let last = own.last().map_or(0., |(ratio, _)| *ratio);
+            let points = (0..=60).map(|step| last * f64::from(step) / 60.);
+            let points = points.map(|ratio| (ratio, series.at(ratio)));
+            let points: Vec<_> = points.take_while(|(_, [thrust, _])| *thrust > 0.).collect();
+            let line = |name: &str, of: &dyn Fn(f64, [f64; 2]) -> f64| {
+                let points = points
+                    .iter()
+                    .map(|(ratio, both)| [*ratio, of(*ratio, *both)]);
+                Line::new(name, Tone::Muted, points.collect())
+            };
+            lines.extend([
+                line("B-Series KT", &thrust),
+                line("B-Series 10 KQ", &torque),
+                line("B-Series Efficiency", &marine::efficiency),
+            ]);
+        }
+        let mut chart = Chart::new(
+            "open_water",
+            "Open Water",
+            ("Advance Ratio", ""),
+            ("KT, 10 KQ, Efficiency", ""),
+            lines,
+        );
+        let now = own
+            .iter()
+            .min_by(|one, other| {
+                let far = |it: &(f64, [f64; 3])| (it.0 - advance).abs();
+                far(one).total_cmp(&far(other))
+            })
+            .filter(|(_, [thrust, ..])| *thrust >= 0.);
+        if let Some((ratio, [thrust, ..])) = now {
+            chart = chart.mark("Now", [*ratio, *thrust]);
+        }
+        chart
+    }
+
+    /// How low the pressure falls along the blades, and where the fluid boils.
+    fn cavitation(&self, now: &Flight) -> Option<Chart> {
+        self.fluid.room()?;
+        let limit = now
+            .pieces
+            .iter()
+            .filter_map(|piece| Some([piece[0] * 1e3, self.fluid.cavitation(piece[3])?]));
+        let suction = now.pieces.iter().map(|piece| [piece[0] * 1e3, -piece[4]]);
+        let suction: Vec<_> = suction.collect();
+        // Near the hub there is so much room that nothing else could be seen.
+        let most = suction.iter().map(|point| point[1]).fold(1., f64::max) * 3.;
+        let limit = limit.filter(|point| point[1] <= most).collect();
+        Some(Chart::new(
+            "cavitation",
+            "Cavitation Along the Blades",
+            ("Radius", "mm"),
+            ("Pressure Coefficient", ""),
+            vec![
+                Line::new("Suction", Tone::Main, suction),
+                Line::new("Boils Above", Tone::Limit, limit),
+            ],
+        ))
+    }
+
+    fn least_area(&self, now: &Flight) -> Option<f64> {
+        let room = self.fluid.room().filter(|room| *room > 0.)?;
+        let diameter = self.shape.diameter / 1e3;
+        let thrust = now.thrust;
+        (thrust > 0.).then(|| marine::least_area(self.shape.blades, thrust, room, diameter))
+    }
+
+    fn marine_readings(&self, now: &Flight, room: f64) -> Vec<String> {
+        let advance = self.advance();
+        let [thrust, power, _] = self.coefficients(now, advance);
+        let own = [thrust, power / TAU];
+        let half = 0.5 * self.fluid.density();
+        let around = 0.7 * self.turning() * self.shape.radius() / 1e3;
+        let speed = self.test.speed;
+        let mut readings = vec![format!(
+            "Advance ratio = {advance:.3}, KT = {:.4}, KQ = {:.5}",
+            own[0], own[1]
+        )];
+        let series = self.shape.series();
+        readings.push(match series.problem() {
+            Some(problem) => format!("The B-series has no such propeller: {problem}."),
+            None => {
+                let [thrust, torque] = series.at(advance);
+                if thrust > 0. {
+                    format!("B-series: KT = {thrust:.4}, KQ = {torque:.5}")
+                } else {
+                    "The propeller of the B-series no longer pushes at this speed.".into()
+                }
+            }
+        });
+        if speed > 0. {
+            let number = room / (half * speed * speed);
+            readings.push(format!(
+                "Cavitation number = {number:.2} at the forward speed"
+            ));
+        }
+        let number = room / (half * (speed * speed + around * around));
+        readings.push(format!(
+            "Cavitation number = {number:.3} at 70% of the radius"
+        ));
+        if let Some(least) = self.least_area(now) {
+            readings.push(format!("Least blade area ratio by Keller = {least:.2}"));
+        }
+        readings
+    }
+
     fn measure(&self, flight: &Flight) -> Vec<f64> {
         let [thrust, power, share] = self.coefficients(flight, self.advance());
         vec![
@@ -863,6 +1097,7 @@ impl Propeller {
             if share > 0. { share * 100. } else { f64::NAN },
             thrust,
             power,
+            power / TAU,
         ]
     }
 
@@ -987,11 +1222,13 @@ impl Propeller {
     fn blade(&self, blade: usize, cell: f64, origin: [f64; 3], hand: f64) -> Surface {
         let shape = &self.shape;
         let start = shape.hub / shape.diameter;
-        let turned = TAU * blade as f64 / shape.blades as f64;
-        // Along the blade, and where it moves to.
-        let along = [0., turned.sin() * hand, turned.cos()];
-        let forward = [0., turned.cos() * hand, -turned.sin()];
         let row = |share: f64, height: f64| {
+            let [behind, back_by] = shape.lean(share);
+            let back_by = back_by / 1e3 / cell;
+            let turned = TAU * blade as f64 / shape.blades as f64 - behind;
+            // Along the blade, and where it moves to.
+            let along = [0., turned.sin() * hand, turned.cos()];
+            let forward = [0., turned.cos() * hand, -turned.sin()];
             let chord = shape.chord(share) / 1e3 / cell;
             let (sine, cosine) = shape.angle(share).to_radians().sin_cos();
             let far = share * shape.radius() / 1e3 / cell;
@@ -1002,6 +1239,7 @@ impl Propeller {
                     let axis = f64::from(side == 0);
                     let place = origin[side]
                         + along[side] * far
+                        + axis * back_by
                         + back * (axis * sine - forward[side] * cosine)
                         - up * (axis * cosine + forward[side] * sine);
                     place as f32

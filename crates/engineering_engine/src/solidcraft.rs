@@ -521,15 +521,26 @@ impl EngineAdapter for SolidCraft {
             } else {
                 execute(&requests, &command, arguments)
             };
-            let reply = reply.await?.into_result()?;
-            if is_batch {
-                let batch: BatchReply = serde_json::from_str(&reply)?;
-                if !batch.ok {
-                    let error = batch.failed.map(|failed| failed.error);
-                    return Err(anyhow!(error.unwrap_or_else(|| "nothing was run".into())));
-                }
+            let reply = reply.await?.into_result();
+            if !is_batch {
+                return reply;
             }
-            Ok(reply)
+            // A batch that fails can also come as an error with the report as its text.
+            let report = match &reply {
+                Ok(report) => report.clone(),
+                Err(error) => error.to_string(),
+            };
+            match serde_json::from_str::<BatchReply>(&report) {
+                Ok(batch) if batch.ok => reply,
+                Ok(batch) => {
+                    let error = batch.failed.map(|failed| failed.error);
+                    let error = error.unwrap_or_else(|| "nothing was run".into());
+                    // The lines after the first are the modeller's own test log.
+                    let reason = error.lines().next().unwrap_or_default();
+                    Err(anyhow!("{}", reason.trim_end_matches(':')))
+                }
+                Err(error) => reply.and(Err(error.into())),
+            }
         }
         .boxed()
     }

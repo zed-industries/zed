@@ -327,7 +327,7 @@ impl Wing {
             });
             commands.extend(sketch_section(
                 name,
-                "XY",
+                "XY".into(),
                 place,
                 &points.collect::<Vec<_>>(),
             )?);
