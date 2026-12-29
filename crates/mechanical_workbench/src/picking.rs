@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use engineering_workbench::camera::{
-    Plane, Ray, Segment, Vector, add, dot, normalized, scaled, subtract,
+    Plane, Ray, Segment, Vector, add, cross, dot, normalized, scaled, subtract,
 };
 use gpui::SharedString;
 
@@ -276,7 +276,44 @@ impl Part {
 
     fn pick_body(&self, ray: Ray) -> Option<Pick> {
         let (index, _) = self.face_at(ray)?;
-        let body = self.faces.get(index)?.body;
+        self.body_pick(self.faces.get(index)?.body)
+    }
+
+    /// The body that a face or an edge belongs to.
+    pub fn body_of(&self, pick: &Pick) -> Option<usize> {
+        match &pick.item {
+            PickedItem::Face { index, .. } => Some(self.faces.get(*index)?.body),
+            PickedItem::Edge { .. } => {
+                let first = pick.outline.first()?;
+                let edge = self.edges.iter().position(|edge| edge == first)?;
+                let face = self.faces.iter().find(|face| face.edges.contains(&edge))?;
+                Some(face.body)
+            }
+            PickedItem::Body(name) => self.bodies.iter().position(|body| body.name == *name),
+            _ => None,
+        }
+    }
+
+    /// The plane of a flat face, seen from outside the part.
+    pub fn plane_of(&self, face: usize, origin: Vector) -> Option<Plane> {
+        let corner = *self.indices.get(self.faces.get(face)?.indices.start)?;
+        let normal = normalized(self.vertices.get(corner as usize)?.normal);
+        // Up stays up, but a face that looks up or down has no such side.
+        let across = if normal[2].abs() > 0.999 {
+            [1., 0., 0.]
+        } else {
+            cross([0., 0., 1.], normal)
+        };
+        let across = subtract(across, scaled(normal, dot(across, normal)));
+        let x_dir = normalized(across);
+        Some(Plane {
+            origin,
+            x_dir,
+            y_dir: cross(normal, x_dir),
+        })
+    }
+
+    pub fn body_pick(&self, body: usize) -> Option<Pick> {
         let faces = (0..self.faces.len()).filter(|face| self.faces[*face].body == body);
         Some(Pick {
             item: PickedItem::Body(self.bodies.get(body)?.name.clone()),
@@ -285,7 +322,7 @@ impl Part {
     }
 
     /// How deep a line of sight reaches before a face stops it.
-    fn sight(&self, ray: Ray, reach: f32) -> f32 {
+    pub fn sight(&self, ray: Ray, reach: f32) -> f32 {
         self.face_at(ray).map_or(f32::INFINITY, |(_, point)| {
             // An edge can lie a little behind the face next to it.
             dot(subtract(point, ray.origin), ray.direction) + 4. * reach

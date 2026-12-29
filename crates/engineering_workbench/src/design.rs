@@ -122,6 +122,11 @@ impl Design {
         self.notice.as_ref()
     }
 
+    /// What the line above the canvas says.
+    pub fn notice_text(&self) -> Option<&str> {
+        self.notice.as_ref().map(|notice| notice.text.as_ref())
+    }
+
     pub(crate) fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         cx.notify();

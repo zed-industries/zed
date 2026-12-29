@@ -9,11 +9,14 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
 
 use crate::{
-    layout::{Field, Input, Kind, Operation, Source, Target},
+    layout::{Field, Input, Kind, Operation, Source, Target, meaning},
     picking::{Pick, Pickable, PickedItem},
     signature::{CommandDetails, ValueKind, title},
     step_inspector::row,
 };
+
+/// More choices than this go into a menu.
+const MOST_CHOICES_IN_SIGHT: usize = 5;
 
 /// The names that a design offers to choose from.
 #[derive(Clone, Debug, Default)]
@@ -549,7 +552,13 @@ impl OperationForm {
         let words = |names: &[&'static str]| -> Vec<(SharedString, SharedString)> {
             names
                 .iter()
-                .map(|name| ((*name).into(), title(name).into()))
+                .map(|name| {
+                    let title = match *name {
+                        "new" => "New Body".into(),
+                        name => title(name),
+                    };
+                    ((*name).into(), title.into())
+                })
                 .collect()
         };
         match row.input {
@@ -662,6 +671,48 @@ impl OperationForm {
                 }))
             })
             .into_any_element()
+    }
+
+    /// The few choices that a person has to know of, all in sight.
+    fn render_choices(&self, index: usize, row: &Row, cx: &Context<Self>) -> Option<AnyElement> {
+        let Input::Choice(choices) = row.input else {
+            return None;
+        };
+        if !row.is_required || choices.len() > MOST_CHOICES_IN_SIGHT {
+            return None;
+        }
+        let chosen = match &row.value {
+            RowValue::Names(names) => names.first().cloned(),
+            _ => None,
+        };
+        let buttons = self.offered(row).into_iter().enumerate();
+        let buttons = buttons.map(|(place, (name, title))| {
+            let selector = format!("choice-{name}");
+            let is_on = chosen.as_ref() == Some(&name);
+            div().debug_selector(|| selector).child(
+                Button::new(("form-in-sight", index * 16 + place), title)
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .selected_style(ButtonStyle::Filled)
+                    .toggle_state(is_on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_value(index, RowValue::Names(vec![name.clone()]), cx)
+                    })),
+            )
+        });
+        let small =
+            |text: SharedString| Label::new(text).size(LabelSize::Small).color(Color::Muted);
+        let meaning = chosen.as_deref().and_then(meaning);
+        Some(
+            v_flex()
+                .w_full()
+                .py_1()
+                .gap_1()
+                .child(small(row.label.clone()))
+                .child(h_flex().w_full().flex_wrap().gap_1().children(buttons))
+                .children(meaning.map(|meaning| small(meaning.into())))
+                .into_any_element(),
+        )
     }
 
     fn render_value(&self, index: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -786,6 +837,10 @@ impl Render for OperationForm {
         let missing = self.arguments(cx).err().map(|missing| missing.to_string());
         for (index, row_shown) in self.rows.iter().enumerate() {
             if row_shown.is_extra && !self.shows_extras {
+                continue;
+            }
+            if let Some(choices) = self.render_choices(index, row_shown, cx) {
+                shown = shown.child(choices);
                 continue;
             }
             let value = self.render_value(index, row_shown, cx);

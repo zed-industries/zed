@@ -23474,6 +23474,7 @@ dependencies = [
  "editor",
  "electrical_workbench",
  "encoding_selector",
+ "engineering_workbench",
  "env_logger 0.11.8",
  "etw_tracing",
  "extension",

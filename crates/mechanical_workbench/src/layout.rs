@@ -199,10 +199,22 @@ const PATH: Field = field("path", "Path", Input::Chain("path_sketch", "path"));
 const CURVES: Field = field("curves", "Curves", Input::Chain("sketch", "curves"));
 const OPERATION: Field = field(
     "operation",
-    "Operation",
-    Input::Choice(&["new", "join", "cut", "intersect"]),
+    "Result",
+    Input::Choice(&["new", "join", "cut", "intersect", "new_component"]),
 )
-.optional();
+.first("new");
+
+/// What a choice of the result does, for those who do not know the word.
+pub fn meaning(choice: &str) -> Option<&'static str> {
+    Some(match choice {
+        "new" => "Stays a body of its own, even where it touches another.",
+        "join" => "Becomes one body with what it touches.",
+        "cut" => "Is taken away from the bodies it goes through.",
+        "intersect" => "Keeps only what it shares with a body.",
+        "new_component" => "Becomes a part of its own, which joints can move.",
+        _ => return None,
+    })
+}
 const AXIS: Field = field("axis", "Axis", Input::Axis);
 const PLANE: Field = field("plane", "Plane", Input::Plane);
 const SECTIONS: Field = field("sections", "Sketches", Input::Sections);
@@ -463,6 +475,11 @@ const MODIFY: Menu = Menu {
         ),
         form("solid.remove", "Remove Body", &[BODIES]),
         form(
+            "body.rename",
+            "Rename Body",
+            &[BODY, field("name", "New Name", Input::Value)],
+        ),
+        form(
             "material.assign",
             "Material",
             &[BODIES, value("material", "Material", "Steel")],
@@ -478,6 +495,14 @@ const MODIFY: Menu = Menu {
             &[
                 field("features", "Steps", Input::Names(Source::Steps)),
                 value("suppressed", "Suppress", "true"),
+            ],
+        ),
+        form(
+            "timeline.rename",
+            "Rename Step",
+            &[
+                field("feature", "Step", Input::Name(Source::Steps)),
+                field("name", "New Name", Input::Value),
             ],
         ),
         form(

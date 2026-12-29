@@ -4,7 +4,7 @@ use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineStatus, HistoryStep, Problem, Recovery};
 use gpui::{
     AnyElement, App, Entity, EntityId, EventEmitter, FocusHandle, Focusable, KeyContext,
-    PromptLevel, Subscription, Task, actions,
+    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, Subscription, Task, actions,
 };
 use language::Capability;
 use project::{Project, ProjectEntryId, ProjectPath};
@@ -15,7 +15,10 @@ use workspace::{
     item::{ItemBufferKind, ItemEvent, ItemHandle, SaveOptions},
 };
 
-use crate::{Design, DesignEvent, Discipline, Tool, ToolButton};
+use crate::{
+    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton,
+    side_panel::SidePanel,
+};
 
 const PANEL_WIDTH: Pixels = px(260.);
 const PROBLEMS_HEIGHT: Pixels = px(180.);
@@ -102,6 +105,11 @@ pub trait WorkbenchCanvas: Render + Sized {
         false
     }
 
+    /// What a right click on a step of the history offers, in groups.
+    fn step_choices(&self, _step: &HistoryStep, _cx: &mut Context<Self>) -> Vec<Vec<MenuChoice>> {
+        Vec::new()
+    }
+
     /// Shows where a problem is, which can be before the first scene.
     fn show_problem(&mut self, _problem: &Problem, _cx: &mut Context<Self>) {}
 }
@@ -125,7 +133,9 @@ pub struct WorkbenchView<C: WorkbenchCanvas> {
     canvas: Entity<C>,
     focus_handle: FocusHandle,
     nav_history: Option<ItemNavHistory>,
-    is_panel_open: bool,
+    /// Whether a person closed the panel that the tool in use asked for.
+    is_panel_dismissed: bool,
+    step_menu: Option<PlacedMenu>,
     has_scene: bool,
     scene_error: Option<SharedString>,
     /// The version of the design that the canvas shows.
@@ -134,7 +144,7 @@ pub struct WorkbenchView<C: WorkbenchCanvas> {
     playback: Option<Playback>,
     check: Option<Check>,
     _load_scene: Task<()>,
-    _subscriptions: [Subscription; 3],
+    _subscriptions: [Subscription; 4],
 }
 
 struct Playback {
@@ -220,13 +230,15 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             cx.subscribe(&design, Self::handle_design_event),
             cx.observe(&design, |_, _, cx| cx.notify()),
             cx.observe(&canvas, |_, _, cx| cx.notify()),
+            cx.observe_global::<SidePanel>(|_, cx| cx.notify()),
         ];
         Self {
             design,
             canvas,
             focus_handle,
             nav_history: None,
-            is_panel_open: true,
+            is_panel_dismissed: false,
+            step_menu: None,
             has_scene: false,
             scene_error: None,
             scene_version: None,
@@ -469,7 +481,62 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
     }
 
     fn toggle_panel(&mut self, _: &TogglePanel, _: &mut Window, cx: &mut Context<Self>) {
-        self.is_panel_open = !self.is_panel_open;
+        let is_shown = self.shows_panel(cx);
+        self.is_panel_dismissed = is_shown && self.canvas.read(cx).needs_panel();
+        SidePanel::set_open(!is_shown, cx);
+        cx.notify();
+    }
+
+    fn shows_panel(&self, cx: &App) -> bool {
+        if self.canvas.read(cx).needs_panel() {
+            !self.is_panel_dismissed
+        } else {
+            SidePanel::is_open(cx)
+        }
+    }
+
+    fn open_step_menu(
+        &mut self,
+        index: usize,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.design.read(cx).session() else {
+            return;
+        };
+        let Some(history) = &session.read(cx).state().history else {
+            return;
+        };
+        let Some(step) = history.steps.get(index).cloned() else {
+            return;
+        };
+        let is_last_active = history.position == index + 1;
+        let this = cx.weak_entity();
+        let roll_back = MenuChoice::new("Roll Back to Here", move |_, cx| {
+            let rolled = this.update(cx, |this, cx| {
+                this.design
+                    .update(cx, |design, cx| design.roll_history(index + 1, cx))
+            });
+            if let Err(error) = rolled {
+                log::debug!("the design closed before the choice: {error}");
+            }
+        })
+        .unavailable(is_last_active.then_some("The history already ends here"));
+        let mut groups = self
+            .canvas
+            .update(cx, |canvas, cx| canvas.step_choices(&step, cx));
+        groups.push(vec![roll_back]);
+        let focus_handle = self.focus_handle.clone();
+        let menu = PlacedMenu::open(
+            groups,
+            position,
+            focus_handle,
+            window,
+            cx,
+            |this: &mut Self| this.step_menu = None,
+        );
+        self.step_menu = Some(menu);
         cx.notify();
     }
 
@@ -880,6 +947,13 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                     this.canvas
                         .update(cx, |canvas, cx| canvas.select_step(&selected, cx))
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_step_menu(index, event.position, window, cx);
+                    }),
+                )
         });
         Some(
             h_flex()
@@ -908,7 +982,8 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                                     .color(Color::Muted),
                             )
                         }),
-                ),
+                )
+                .children(self.step_menu.as_ref().map(PlacedMenu::render)),
         )
     }
 
@@ -917,13 +992,6 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             ToolButton::new("zoom-out", IconName::Dash, "Zoom Out", ZoomOut),
             ToolButton::new("zoom-in", IconName::Plus, "Zoom In", ZoomIn),
             ToolButton::new("zoom-to-fit", IconName::Maximize, "Zoom to Fit", ZoomToFit),
-            ToolButton::new(
-                "toggle-panel",
-                IconName::ListTree,
-                C::PANEL_TITLE,
-                TogglePanel,
-            )
-            .active(self.is_panel_open),
         ];
         h_flex()
             .absolute()
@@ -934,6 +1002,59 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
             .occlude()
             .elevation_2(cx)
             .children(buttons.map(|button| button.render(&self.focus_handle)))
+    }
+
+    /// The panel beside the canvas, or the narrow strip that brings it back.
+    fn render_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let title = C::PANEL_TITLE;
+        let is_shown = self.shows_panel(cx);
+        let (icon, label) = if is_shown {
+            (IconName::ChevronRight, format!("Hide {title}"))
+        } else {
+            (IconName::ChevronLeft, format!("Show {title}"))
+        };
+        let toggle = div().debug_selector(|| "toggle-panel".into()).child(
+            ToolButton::new("toggle-panel", icon, label, TogglePanel).render(&self.focus_handle),
+        );
+        let content = is_shown.then(|| {
+            self.canvas
+                .update(cx, |canvas, cx| canvas.render_panel(window, cx))
+        });
+        let colors = cx.theme().colors();
+        let panel = v_flex()
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(colors.border)
+            .bg(colors.panel_background);
+        let Some(content) = content else {
+            return panel.p_0p5().child(toggle).into_any_element();
+        };
+        panel
+            .w(PANEL_WIDTH)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_between()
+                    .pl_2()
+                    .pr_0p5()
+                    .pt_0p5()
+                    .child(Label::new(title).size(LabelSize::Small).color(Color::Muted))
+                    .child(toggle),
+            )
+            .child(
+                v_flex()
+                    .id("design-panel")
+                    .debug_selector(|| "design-panel".into())
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_2()
+                    .gap_1()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .into_any_element()
     }
 
     fn render_loading(&self, step: impl Into<SharedString>, cx: &App) -> AnyElement {
@@ -1019,24 +1140,10 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
         if !self.has_scene {
             return self.render_loading("Drawing the design…", cx);
         }
-        let shows_panel = self.is_panel_open || self.canvas.read(cx).needs_panel();
-        let panel = shows_panel.then(|| {
-            let content = self
-                .canvas
-                .update(cx, |canvas, cx| canvas.render_panel(window, cx));
-            v_flex()
-                .id("design-panel")
-                .w(PANEL_WIDTH)
-                .h_full()
-                .flex_none()
-                .p_2()
-                .gap_1()
-                .overflow_y_scroll()
-                .border_l_1()
-                .border_color(cx.theme().colors().border)
-                .bg(cx.theme().colors().panel_background)
-                .child(content)
-        });
+        if !self.canvas.read(cx).needs_panel() {
+            self.is_panel_dismissed = false;
+        }
+        let panel = self.render_panel(window, cx);
         v_flex()
             .size_full()
             .child(self.render_toolbar(cx))
@@ -1055,7 +1162,7 @@ impl<C: WorkbenchCanvas> WorkbenchView<C> {
                             .child(self.canvas.clone())
                             .child(self.render_zoom_controls(cx)),
                     )
-                    .children(panel),
+                    .child(panel),
             )
             .children(self.render_problems(cx))
             .children(self.render_history(cx))

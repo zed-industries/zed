@@ -15,6 +15,7 @@ pub mod native_canvas;
 mod persistence;
 mod scope;
 mod search_picker;
+mod side_panel;
 mod slider;
 mod toolbar;
 mod viewport;
@@ -44,8 +45,9 @@ pub use field_editor::{FieldEditor, editable_value};
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
+pub use side_panel::PanelButton;
 pub use slider::{SliderMove, slider};
-pub use toolbar::{MenuChoice, Tool, ToolButton};
+pub use toolbar::{MenuChoice, PlacedMenu, Tool, ToolButton};
 pub use viewport::{Extent, Viewport, grid_step, middle};
 pub use workbench_view::{
     CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,
@@ -59,6 +61,7 @@ pub type CreateDesign = fn(PathBuf, BackgroundExecutor) -> BoxFuture<'static, Re
 /// Adds a workbench to the workspace. The action `A` starts a new design.
 pub fn register<C: WorkbenchCanvas, A: Action + Default>(create: CreateDesign, cx: &mut App) {
     register_serializable_item::<WorkbenchView<C>>(cx);
+    side_panel::SidePanel::register::<C>(cx);
     register_workbench(
         C::DISCIPLINE.kind,
         Workbench {

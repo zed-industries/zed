@@ -1,6 +1,9 @@
 use std::rc::Rc;
 
-use gpui::{Action, App, FocusHandle, Window};
+use gpui::{
+    Action, App, DismissEvent, Entity, FocusHandle, Focusable as _, Pixels, Point, Subscription,
+    Window, anchored, deferred,
+};
 use ui::{
     ContextMenu, ContextMenuEntry, Divider, DocumentationSide, PopoverMenu, Tooltip, prelude::*,
 };
@@ -158,36 +161,90 @@ impl Tool {
                 .menu(move |window, cx| {
                     let choices = choices.clone();
                     Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                        choices.into_iter().fold(menu, |menu, choice| {
-                            let MenuChoice {
-                                label,
-                                choose,
-                                is_on,
-                                unavailable,
-                            } = choice;
-                            let choose = move |window: &mut Window, cx: &mut App| {
-                                choose(window, cx);
-                            };
-                            if let Some(reason) = unavailable {
-                                return menu.item(
-                                    ContextMenuEntry::new(label)
-                                        .disabled(true)
-                                        .documentation_aside(DocumentationSide::Right, move |_| {
-                                            Label::new(reason.clone()).into_any_element()
-                                        }),
-                                );
-                            }
-                            match is_on {
-                                Some(is_on) => {
-                                    let place = IconPosition::Start;
-                                    menu.toggleable_entry(label, is_on, place, None, choose)
-                                }
-                                None => menu.entry(label, None, choose),
-                            }
-                        })
+                        choices.into_iter().fold(menu, add_choice)
                     }))
                 })
                 .into_any_element(),
         }
+    }
+}
+
+fn add_choice(menu: ContextMenu, choice: MenuChoice) -> ContextMenu {
+    let MenuChoice {
+        label,
+        choose,
+        is_on,
+        unavailable,
+    } = choice;
+    let choose = move |window: &mut Window, cx: &mut App| choose(window, cx);
+    if let Some(reason) = unavailable {
+        return menu.item(
+            ContextMenuEntry::new(label)
+                .disabled(true)
+                .documentation_aside(DocumentationSide::Right, move |_| {
+                    Label::new(reason.clone()).into_any_element()
+                }),
+        );
+    }
+    match is_on {
+        Some(is_on) => menu.toggleable_entry(label, is_on, IconPosition::Start, None, choose),
+        None => menu.entry(label, None, choose),
+    }
+}
+
+/// A menu that a right click opened, at the place of the click.
+pub struct PlacedMenu {
+    menu: Entity<ContextMenu>,
+    position: Point<Pixels>,
+    _dismissed: Subscription,
+}
+
+impl PlacedMenu {
+    /// Opens a menu with a line between the groups. `closed` has to drop it,
+    /// and `focus_handle` gets the focus back.
+    pub fn open<T: 'static>(
+        groups: Vec<Vec<MenuChoice>>,
+        position: Point<Pixels>,
+        focus_handle: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        closed: impl Fn(&mut T) + 'static,
+    ) -> Self {
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            let groups = groups.into_iter().filter(|group| !group.is_empty());
+            for (index, group) in groups.enumerate() {
+                if index > 0 {
+                    menu = menu.separator();
+                }
+                menu = group.into_iter().fold(menu, add_choice);
+            }
+            menu
+        });
+        window.focus(&menu.focus_handle(cx), cx);
+        let dismissed = cx.subscribe_in(
+            &menu,
+            window,
+            move |this, menu, _: &DismissEvent, window, cx| {
+                // The choice may have opened something that a person types in.
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    window.focus(&focus_handle, cx);
+                }
+                closed(this);
+                cx.notify();
+            },
+        );
+        Self {
+            menu,
+            position,
+            _dismissed: dismissed,
+        }
+    }
+
+    pub fn render(&self) -> impl IntoElement + use<> {
+        let menu = anchored()
+            .position(self.position)
+            .snap_to_window_with_margin(px(8.))
+            .child(self.menu.clone());
+        deferred(menu).with_priority(1)
     }
 }

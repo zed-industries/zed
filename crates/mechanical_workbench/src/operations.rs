@@ -227,6 +227,15 @@ impl Tools {
             || self.report.is_some()
             || self.drawing.as_ref().is_some_and(Drawing::has_sides)
     }
+
+    pub fn is_in_use(&self) -> bool {
+        self.form.is_some() || self.drawing.is_some()
+    }
+
+    /// Whether Enter would end what a person is doing.
+    pub fn can_confirm(&self) -> bool {
+        self.form.is_some() || self.drawing.as_ref().is_some_and(Drawing::is_open_ended)
+    }
 }
 
 impl PartCanvas {
@@ -234,7 +243,19 @@ impl PartCanvas {
         self.part.as_ref()?.active_sketch.as_ref()
     }
 
-    fn unavailable(&self, operation: &Operation, cx: &App) -> Option<SharedString> {
+    /// How near a click has to be to a line of the part, in millimetres.
+    pub(crate) fn reach(&self) -> f32 {
+        self.camera.map_or(0., |camera| REACH / camera.scale)
+    }
+
+    pub(crate) fn close_tools(&mut self) {
+        self.tools.form = None;
+        self.tools.drawing = None;
+        self.tools.report = None;
+        self.tools.preview = None;
+    }
+
+    pub(crate) fn unavailable(&self, operation: &Operation, cx: &App) -> Option<SharedString> {
         if operation.is_for_sketch() && self.active_plane().is_none() {
             return Some("Start a sketch first".into());
         }
@@ -281,8 +302,26 @@ impl PartCanvas {
                 }
             }
             Kind::Report => self.run_report(operation, cx),
-            Kind::Form(_) => self.start_form(operation, window, cx),
+            Kind::Form(_) => self.start_form(operation, None, window, cx),
         }
+        cx.notify();
+    }
+
+    /// Starts a tool with a name filled in, such as the sketch to extrude.
+    pub(crate) fn start_named(
+        &mut self,
+        command: &'static str,
+        field: &'static str,
+        name: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(operation) = layout::operation(command) else {
+            return;
+        };
+        self.close_tools();
+        self.tools.selection.clear();
+        self.start_form(operation, Some((field, name.clone())), window, cx);
         cx.notify();
     }
 
@@ -362,6 +401,7 @@ impl PartCanvas {
     fn start_form(
         &mut self,
         operation: &'static Operation,
+        chosen: Option<(&'static str, SharedString)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -370,8 +410,14 @@ impl PartCanvas {
         };
         let sketch = self.meant_sketch(cx);
         let active = self.active_sketch().map(|sketch| sketch.id);
+        let named = chosen.as_ref().and_then(|(_, name)| {
+            let mut sketches = self.part.as_ref()?.sketches.iter();
+            Some(sketches.find(|sketch| sketch.name == *name)?.id)
+        });
         let joins = self.sketch_on_body.is_some()
-            && active.is_none_or(|sketch| Some(sketch) == self.sketch_on_body);
+            && active
+                .or(named)
+                .is_none_or(|sketch| Some(sketch) == self.sketch_on_body);
         // The result shows from the side, so the sketch ends first.
         let finished = (active.is_some() && !operation.is_for_sketch()).then(|| {
             self.design.update(cx, |design, cx| {
@@ -402,6 +448,9 @@ impl PartCanvas {
                     }
                     if joins {
                         form.choose("operation", "join");
+                    }
+                    if let Some((field, name)) = chosen {
+                        form.choose(field, name);
                     }
                     this.open_form(form, window, cx);
                 }
@@ -554,7 +603,11 @@ impl PartCanvas {
                 }
                 if repeats && operation.command != "sketch.delete" {
                     this.tools.selection.clear();
-                    this.start_form(operation, window, cx);
+                    this.start_form(operation, None, window, cx);
+                }
+                if let Some(warning) = reply["warning"].as_str() {
+                    this.design
+                        .update(cx, |design, cx| design.show_notice(warning.to_owned(), cx));
                 }
                 if let Some(step) = reply["feature"].as_u64() {
                     this._load_step = this.show_step(step.to_string().into(), cx);
@@ -806,7 +859,7 @@ impl PartCanvas {
             return;
         };
         let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
-        let reach = REACH / camera.scale;
+        let reach = self.reach();
         cx.notify();
         if let Some(open) = self.tools.form.as_ref().filter(|open| !open.is_running) {
             let form = open.form.clone();
@@ -938,7 +991,7 @@ impl PartCanvas {
             || self.tools.search.is_some()
     }
 
-    fn choice(
+    pub(crate) fn choice(
         &self,
         label: impl Into<SharedString>,
         cx: &Context<Self>,

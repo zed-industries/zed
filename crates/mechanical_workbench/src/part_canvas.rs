@@ -3,7 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use engineering_engine::{DesignDocument, EngineSession, HistoryStep, solidcraft::SolidCraft};
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, Tool, ToolButton, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    Design, DesignEvent, Discipline, MenuChoice, PlacedMenu, Tool, ToolButton, WorkbenchCanvas,
+    ZoomIn, ZoomOut, ZoomToFit,
     camera::{Camera, Extent, Plane, Segment, add},
     canvas_error, grid_step,
 };
@@ -85,6 +86,7 @@ pub struct PartCanvas {
     pub(crate) bounds: Bounds<Pixels>,
     gesture: Option<Gesture>,
     pub(crate) tools: Tools,
+    pub(crate) item_menu: Option<PlacedMenu>,
     /// The sketch that was started on a face, so that its solid joins the body.
     pub(crate) sketch_on_body: Option<u64>,
     pub(crate) selected_step: Option<SharedString>,
@@ -152,7 +154,7 @@ impl PartCanvas {
             .detach();
     }
 
-    fn start_sketch(&mut self, _: &Sketch, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_sketch(&mut self, _: &Sketch, _: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -317,6 +319,10 @@ impl PartCanvas {
         }
     }
 
+    pub(crate) fn is_playing(&self) -> bool {
+        self.playback.is_some()
+    }
+
     fn change_camera(
         &mut self,
         cx: &mut Context<Self>,
@@ -334,7 +340,7 @@ impl PartCanvas {
         });
     }
 
-    fn zoom_to_fit(&mut self, _: &ZoomToFit, _: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn zoom_to_fit(&mut self, _: &ZoomToFit, _: &mut Window, cx: &mut Context<Self>) {
         let extent = self.part.as_ref().and_then(|part| part.extent());
         self.change_camera(cx, |camera, size| {
             camera.fit(extent.unwrap_or(EMPTY_EXTENT), size)
@@ -400,7 +406,7 @@ impl PartCanvas {
             self.press_drawing(event.position, cx);
             return;
         }
-        let is_orbit = (event.button == MouseButton::Left) != event.modifiers.shift;
+        let is_orbit = (event.button != MouseButton::Middle) != event.modifiers.shift;
         self.gesture = Some(Gesture {
             start: event.position,
             last: event.position,
@@ -442,13 +448,19 @@ impl PartCanvas {
         });
     }
 
-    fn handle_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn handle_release(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.release_drawing(event.position, cx);
-        if let Some(gesture) = self.gesture.take()
-            && !gesture.has_moved
-            && gesture.button == MouseButton::Left
-        {
-            self.click_at(event.position, event.modifiers.shift, cx);
+        if let Some(gesture) = self.gesture.take().filter(|gesture| !gesture.has_moved) {
+            match gesture.button {
+                MouseButton::Left => self.click_at(event.position, event.modifiers.shift, cx),
+                MouseButton::Right => self.open_item_menu(event.position, window, cx),
+                _ => {}
+            }
         }
         cx.notify();
     }
@@ -703,6 +715,7 @@ impl WorkbenchCanvas for PartCanvas {
             bounds: Bounds::default(),
             gesture: None,
             tools: Tools::default(),
+            item_menu: None,
             sketch_on_body: None,
             selected_step: None,
             inspector: None,
@@ -805,10 +818,7 @@ impl WorkbenchCanvas for PartCanvas {
                 .find(|step| Some(&step.id) == self.selected_step.as_ref())?;
             Some(step.name.clone())
         });
-        let panel = v_flex()
-            .w_full()
-            .gap_1()
-            .child(Label::new(step.unwrap_or_else(|| "Properties".into())));
+        let panel = v_flex().w_full().gap_1().children(step.map(Label::new));
         let panel = match &self.inspector {
             Some(Ok(inspector)) => panel.child(inspector.clone()),
             Some(Err(error)) => panel.child(Label::new(error.clone()).color(Color::Error)),
@@ -845,6 +855,10 @@ impl WorkbenchCanvas for PartCanvas {
     fn is_step_selected(&self, step: &HistoryStep) -> bool {
         self.selected_step.as_ref() == Some(&step.id)
     }
+
+    fn step_choices(&self, step: &HistoryStep, cx: &mut Context<Self>) -> Vec<Vec<MenuChoice>> {
+        self.choices_for_step(step, cx)
+    }
 }
 
 impl Render for PartCanvas {
@@ -862,12 +876,14 @@ impl Render for PartCanvas {
             .on_scroll(cx.listener(Self::handle_scroll))
             .on_pinch(cx.listener(Self::handle_pinch))
             .on_mouse_move(cx.listener(Self::handle_mouse_move));
-        for button in [MouseButton::Left, MouseButton::Middle] {
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
             input = input
                 .on_mouse_down(button, cx.listener(Self::handle_press))
                 .on_mouse_up(
                     button,
-                    cx.listener(|this, event: &MouseUpEvent, _, cx| this.handle_release(event, cx)),
+                    cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                        this.handle_release(event, window, cx)
+                    }),
                 );
         }
         div()
@@ -889,6 +905,7 @@ impl Render for PartCanvas {
                 ),
             )
             .children(self.render_labels(cx))
+            .children(self.item_menu.as_ref().map(PlacedMenu::render))
             .children(self.tools.search.as_ref().map(|(search, _)| {
                 gpui::deferred(
                     div()
@@ -908,7 +925,7 @@ mod tests {
     use std::{path::PathBuf, time::Duration};
 
     use collections::HashSet;
-    use engineering_workbench::{TogglePlayback, Undo, WorkbenchView};
+    use engineering_workbench::{TogglePanel, TogglePlayback, Undo, WorkbenchView};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
         Project,
@@ -1033,6 +1050,36 @@ mod tests {
         fn click(&mut self, position: [f32; 2]) {
             let at = self.on_screen(position);
             self.cx.simulate_click(at, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        fn right_click(&mut self, position: [f32; 2]) {
+            let at = self.on_screen(position);
+            let (right, none) = (MouseButton::Right, Modifiers::default());
+            self.cx.simulate_mouse_down(at, right, none);
+            self.cx.simulate_mouse_up(at, right, none);
+            self.cx.run_until_parked();
+        }
+
+        fn shows(&mut self, selector: &'static str) -> bool {
+            self.cx.debug_bounds(selector).is_some()
+        }
+
+        fn shows_entry(&mut self, label: &str) -> bool {
+            let selector: &'static str = Box::leak(format!("MENU_ITEM-{label}").into_boxed_str());
+            self.shows(selector)
+        }
+
+        fn click_on(&mut self, selector: &'static str) {
+            self.cx.run_until_parked();
+            let bounds = self.cx.debug_bounds(selector);
+            let place = bounds.unwrap_or_else(|| panic!("{selector} does not show"));
+            if selector.starts_with("choice-") {
+                // Otherwise the preview of the last choice would do.
+                self.canvas
+                    .update(self.cx, |canvas, _| canvas.tools.preview = None);
+            }
+            self.cx.simulate_click(place.center(), Modifiers::default());
             self.cx.run_until_parked();
         }
 
@@ -1502,6 +1549,214 @@ mod tests {
             form.refusal.is_some()
         });
         assert_eq!(part.face_count(), before);
+    }
+
+    #[gpui::test]
+    async fn test_asks_whether_touching_pieces_become_one_body(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let body_count = |canvas: &PartCanvas| canvas.part.as_ref().unwrap().bodies.len();
+        // The second block shares a side with the first one.
+        for (corners, bodies) in [
+            ([[-20., -10.], [0., 10.]], 1),
+            ([[0., -10.], [20., 10.]], 2),
+        ] {
+            part.act(Sketch);
+            part.wait_until("a sketch is open", |canvas, _| {
+                canvas.active_plane().is_some()
+            });
+            part.drag_rectangle(corners);
+            part.act(Extrude);
+            part.wait_for_preview();
+            let arguments = part.canvas.read_with(part.cx, |canvas, cx| {
+                canvas.form().unwrap().read(cx).arguments(cx).unwrap()
+            });
+            assert_eq!(arguments["operation"], "new");
+            if bodies == 2 {
+                for choice in ["choice-join", "choice-new_component", "choice-new"] {
+                    part.click_on(choice);
+                }
+            }
+            part.wait_for_preview();
+            part.confirm();
+            part.wait_until("there is another body", |canvas, _| {
+                body_count(canvas) == bodies
+            });
+        }
+        part.act(Undo);
+        part.wait_until("the second body is gone", |canvas, _| {
+            body_count(canvas) == 1 && canvas.part.as_ref().unwrap().sketches.len() == 1
+        });
+
+        // The same sketch again, from its own menu, but joined.
+        part.look_down();
+        part.right_click([20., 0.]);
+        part.click_on("MENU_ITEM-Extrude");
+        part.wait_for_preview();
+        part.click_on("choice-join");
+        part.wait_for_preview();
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.tools.preview.as_ref().unwrap().bodies.len(), 1);
+        });
+        part.confirm();
+        part.wait_until("the body is longer", |canvas, _| {
+            let part = canvas.part.as_ref().unwrap();
+            body_count(canvas) == 1 && part.extent().unwrap().max[0] == 20.
+        });
+
+        // A piece that touches nothing cannot really join, and the engine says so.
+        part.act(Sketch);
+        part.wait_until("a sketch is open", |canvas, _| {
+            canvas.active_plane().is_some()
+        });
+        part.drag_rectangle([[30., -10.], [40., 10.]]);
+        part.act(Extrude);
+        part.wait_for_preview();
+        part.click_on("choice-join");
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the warning shows", |canvas, cx| {
+            let notice = canvas.design.read(cx).notice_text();
+            notice.is_some_and(|notice| notice.contains("doesn't touch"))
+        });
+    }
+
+    #[gpui::test]
+    async fn test_right_click_offers_what_fits(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        for corner in [0, 40] {
+            let commands = json!({ "commands": [
+                { "command": "sketch.create", "params": { "plane": "XY" } },
+                { "command": "sketch.rectangle.two_point",
+                  "params": { "p0": [corner, 0], "p1": [corner + 20, 20] } },
+                { "command": "solid.extrude", "params": { "distance": 10 } },
+            ] });
+            part.change("batch", commands);
+        }
+        let body_count = |canvas: &PartCanvas| canvas.part.as_ref().unwrap().bodies.len();
+        part.wait_until("there are two bodies", |canvas, _| body_count(canvas) == 2);
+        part.look_down();
+
+        // A drag with the right button turns the view and opens nothing.
+        let from = part.on_screen([10., 10.]);
+        let (right, none) = (MouseButton::Right, Modifiers::default());
+        let before = part.canvas.read_with(part.cx, |canvas, _| canvas.camera);
+        part.cx.simulate_mouse_down(from, right, none);
+        part.cx
+            .simulate_mouse_move(from + point(px(40.), px(10.)), right, none);
+        part.cx
+            .simulate_mouse_up(from + point(px(40.), px(10.)), right, none);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_ne!(canvas.camera, before);
+            assert!(canvas.item_menu.is_none());
+        });
+        part.look_down();
+
+        part.right_click([10., 10.]);
+        assert!(!part.shows("MENU_ITEM-Fillet"));
+        for entry in ["Sketch on Face", "Press Pull", "Rename Body"] {
+            assert!(part.shows_entry(entry), "{entry} is missing");
+        }
+        part.click_on("MENU_ITEM-Hide Body1");
+        part.wait_until("the first body is hidden", |canvas, _| {
+            body_count(canvas) == 1
+        });
+        part.right_click([-20., -20.]);
+        part.click_on("MENU_ITEM-Show All Bodies");
+        part.wait_until("both bodies show", |canvas, _| body_count(canvas) == 2);
+        part.right_click([50., 10.]);
+        part.click_on("MENU_ITEM-Show Only Body2");
+        part.wait_until("the other body is hidden", |canvas, _| {
+            let bodies = &canvas.part.as_ref().unwrap().bodies;
+            bodies.len() == 1 && bodies[0].name == "Body2"
+        });
+        part.act(Undo);
+        part.wait_until("both bodies show again", |canvas, _| {
+            body_count(canvas) == 2
+        });
+
+        part.right_click([19.6, 10.]);
+        part.click_on("MENU_ITEM-Fillet");
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the edge is round", |canvas, _| {
+            canvas.part.as_ref().unwrap().faces.len() == 13
+        });
+
+        part.right_click([10., 10.]);
+        part.click_on("MENU_ITEM-Rename Body");
+        part.wait_for_form();
+        part.cx.simulate_input("Base");
+        part.confirm();
+        part.wait_until("the body has its name", |canvas, _| {
+            let bodies = &canvas.part.as_ref().unwrap().bodies;
+            bodies.iter().any(|body| body.name == "Base")
+        });
+
+        // Looking straight at a face puts the point that was clicked in front.
+        part.canvas.update(part.cx, |canvas, cx| {
+            let camera = canvas.camera.as_mut().unwrap();
+            camera.orbit(point(px(3.), px(3.)));
+            cx.notify();
+        });
+        part.cx.run_until_parked();
+        let middle = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.bounds.center());
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            let camera = canvas.camera.as_mut().unwrap();
+            camera.target = [10., 10., 10.];
+            canvas.open_item_menu(middle, window, cx);
+        });
+        part.cx.run_until_parked();
+        part.click_on("MENU_ITEM-Look Straight At");
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.camera.unwrap().back(), [0., 0., 1.]);
+        });
+
+        // The steps of the history have a menu too.
+        let step = part.cx.debug_bounds("history-step-1").unwrap().center();
+        part.cx.simulate_mouse_down(step, right, none);
+        part.cx.simulate_mouse_up(step, right, none);
+        part.click_on("MENU_ITEM-Suppress");
+        part.wait_until("the step is off", |canvas, _| body_count(canvas) == 1);
+        part.cx.simulate_mouse_down(step, right, none);
+        part.cx.simulate_mouse_up(step, right, none);
+        part.click_on("MENU_ITEM-Turn On Again");
+        part.wait_until("the step is on", |canvas, _| body_count(canvas) == 2);
+    }
+
+    #[gpui::test]
+    async fn test_the_side_panel_makes_way(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let width = |part: &mut TestPart| {
+            part.cx.run_until_parked();
+            part.canvas
+                .read_with(part.cx, |canvas, _| canvas.bounds.size.width)
+        };
+        let narrow = width(&mut part);
+        assert!(part.shows("design-panel"));
+        part.click_on("toggle-panel");
+        assert!(!part.shows("design-panel"));
+        assert!(width(&mut part) > narrow + px(200.));
+
+        // A tool that asks for something shows it all the same.
+        part.run("solid.box");
+        part.wait_for_form();
+        assert!(part.shows("design-panel"));
+        part.click_on("toggle-panel");
+        assert!(!part.shows("design-panel"));
+        part.act(TogglePanel);
+        part.cx.run_until_parked();
+        assert!(part.shows("design-panel"));
+        part.act(menu::Cancel);
+        part.wait_until("the form is closed", |canvas, _| canvas.form().is_none());
+        assert_eq!(width(&mut part), narrow);
     }
 
     #[gpui::test]

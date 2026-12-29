@@ -1678,6 +1678,7 @@
       "cmd-+": "engineering_workbench::ZoomIn",
       "cmd--": "engineering_workbench::ZoomOut",
       "cmd-0": "engineering_workbench::ZoomToFit",
+      "cmd-alt-p": "engineering_workbench::TogglePanel",
     },
   },
   {

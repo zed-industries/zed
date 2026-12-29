@@ -1,6 +1,7 @@
 //! The Mechanical CAD workbench: parts, built up in steps by an engine.
 
 mod drawing;
+mod item_menu;
 mod joints;
 mod layout;
 mod operation_form;
