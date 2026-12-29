@@ -295,7 +295,7 @@ impl PythonEnvKernelSpecification {
             .env_remove("__PYVENV_LAUNCHER__");
     }
 
-    async fn check_ipykernel(
+    pub(crate) async fn check_ipykernel(
         &self,
         working_directory: Option<&Path>,
         project_environment: &collections::HashMap<String, String>,
@@ -788,10 +788,37 @@ pub(crate) fn local_kernel_environment(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PythonKernelTrust {
+    Restricted,
+    Unrestricted,
+}
+
+impl PythonKernelTrust {
+    pub(crate) fn for_worktree(
+        project: &Entity<Project>,
+        worktree_id: WorktreeId,
+        cx: &mut App,
+    ) -> Self {
+        if project.read(cx).is_local()
+            && let Some(trust) = TrustedWorktrees::try_get_global(cx)
+        {
+            let worktree_store = project.read(cx).worktree_store();
+            if !trust.update(cx, |trust, cx| {
+                trust.require_trust(&worktree_store, worktree_id, cx)
+            }) {
+                return Self::Restricted;
+            }
+        }
+        Self::Unrestricted
+    }
+}
+
 pub(crate) fn python_env_kernel_specifications(
     project: &Entity<Project>,
     worktree_id: WorktreeId,
     working_directory: Option<&Path>,
+    trust: PythonKernelTrust,
     cx: &mut App,
 ) -> impl Future<Output = Result<Vec<KernelSpecification>>> + use<> {
     let python_language = LanguageName::new_static("Python");
@@ -819,17 +846,7 @@ pub(crate) fn python_env_kernel_specifications(
     let working_directory = working_directory
         .map(Arc::from)
         .or_else(|| worktree_root_path.clone());
-    let is_restricted = if project.read(cx).is_local() {
-        let worktree_store = project.read(cx).worktree_store();
-        TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
-            !trust.update(cx, |trust, cx| {
-                trust.require_trust(&worktree_store, worktree_id, cx)
-            })
-        })
-    } else {
-        false
-    };
-    let project_environment = if is_restricted {
+    let project_environment = if trust == PythonKernelTrust::Restricted {
         None
     } else {
         working_directory.as_deref().and_then(|directory| {
@@ -960,7 +977,7 @@ pub(crate) fn python_env_kernel_specifications(
                         environment_kind,
                     };
                     // Checking imports can run Python startup code from the project environment.
-                    if !is_restricted {
+                    if trust == PythonKernelTrust::Unrestricted {
                         spec.ipykernel = spec.check_ipykernel(working_directory.as_deref(), &project_environment, &executor).await;
                     }
                     Some(KernelSpecification::PythonEnv(spec))

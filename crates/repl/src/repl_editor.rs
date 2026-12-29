@@ -1,6 +1,7 @@
 //! REPL operations on an [`Editor`].
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
@@ -10,7 +11,10 @@ use language::{Buffer, BufferSnapshot, Language, LanguageName, Point};
 use project::{ProjectItem as _, WorktreeId};
 use workspace::{Workspace, notifications::NotificationId};
 
-use crate::kernels::{IpykernelAvailability, PythonEnvKernelSpecification};
+use crate::kernels::{
+    IpykernelAvailability, PythonEnvKernelSpecification, PythonKernelTrust,
+    local_kernel_environment,
+};
 use crate::repl_store::{KernelLocation, ReplStore};
 use crate::session::SessionEvent;
 use crate::{
@@ -88,10 +92,24 @@ pub fn install_ipykernel_and_assign(
     };
     let location = kernel_location_for_editor(weak_editor.clone(), cx)
         .context("editor is not in a worktree")?;
+    let editor = weak_editor.upgrade().context("editor was dropped")?;
+    let project = editor
+        .read(cx)
+        .project()
+        .context("editor is not in a project")?;
+    let project = project.clone();
+    anyhow::ensure!(
+        PythonKernelTrust::for_worktree(&project, location.worktree_id, cx)
+            == PythonKernelTrust::Unrestricted,
+        "trust this worktree before installing ipykernel"
+    );
+    let project = project.downgrade();
+    let working_directory = location
+        .working_directory
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
 
-    let python_path = env_spec.path.clone();
     let env_name = env_spec.name.clone();
-    let is_uv = env_spec.is_uv();
     let env_spec = env_spec.clone();
 
     struct IpykernelInstall;
@@ -113,41 +131,42 @@ pub fn install_ipykernel_and_assign(
     let weak_workspace = workspace.map(|w| w.downgrade());
     let window_handle = window.window_handle();
 
-    let install_task = cx.background_spawn(async move {
-        let output = if is_uv {
-            util::command::new_command("uv")
-                .args(&[
-                    "pip",
-                    "install",
-                    "ipykernel",
-                    "--python",
-                    &python_path.to_string_lossy(),
-                ])
-                .env_remove("PYTHONEXECUTABLE")
-                .env_remove("__PYVENV_LAUNCHER__")
-                .output()
-                .await
-                .context("failed to run uv pip install ipykernel")?
-        } else {
-            util::command::new_command(python_path.to_string_lossy().as_ref())
-                .args(&["-m", "pip", "install", "ipykernel"])
-                .env_remove("PYTHONEXECUTABLE")
-                .env_remove("__PYVENV_LAUNCHER__")
-                .output()
-                .await
-                .context("failed to run pip install ipykernel")?
-        };
-
-        if output.status.success() {
-            anyhow::Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("{}", stderr.lines().last().unwrap_or("unknown error"))
-        }
+    let executor = cx.background_executor().clone();
+    let install_task = executor.spawn({
+        let env_spec = env_spec.clone();
+        async move { install_ipykernel(&env_spec).await }
     });
 
     cx.spawn(async move |cx| {
-        let result = install_task.await;
+        let result = async {
+            install_task.await?;
+            let project_environment = cx.update(|cx| {
+                let project = project.upgrade().context("project was closed")?;
+                anyhow::ensure!(
+                    PythonKernelTrust::for_worktree(&project, location.worktree_id, cx)
+                        == PythonKernelTrust::Unrestricted,
+                    "the worktree is no longer trusted"
+                );
+                anyhow::Ok(local_kernel_environment(
+                    &project,
+                    Some(location.worktree_id),
+                    &working_directory,
+                    cx,
+                ))
+            })?;
+            let project_environment = match project_environment {
+                Some(environment) => environment.await.unwrap_or_default(),
+                None => collections::HashMap::default(),
+            };
+            verify_ipykernel(
+                &env_spec,
+                &working_directory,
+                &project_environment,
+                &executor,
+            )
+            .await
+        }
+        .await;
 
         match result {
             Ok(()) => {
@@ -174,12 +193,16 @@ pub fn install_ipykernel_and_assign(
                             store.mark_ipykernel_installed(cx, &location, &env_spec);
                         });
 
-                        let updated_spec =
-                            KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
-                                ipykernel: IpykernelAvailability::Available,
-                                ..env_spec
-                            });
-                        assign_kernelspec(updated_spec, weak_editor, window, cx).ok();
+                        if kernel_location_for_editor(weak_editor.clone(), cx).as_ref()
+                            == Some(&location)
+                        {
+                            let updated_spec =
+                                KernelSpecification::PythonEnv(PythonEnvKernelSpecification {
+                                    ipykernel: IpykernelAvailability::Available,
+                                    ..env_spec
+                                });
+                            assign_kernelspec(updated_spec, weak_editor, window, cx).ok();
+                        }
                     })
                     .ok();
             }
@@ -207,6 +230,55 @@ pub fn install_ipykernel_and_assign(
     .detach();
 
     Ok(())
+}
+
+async fn install_ipykernel(spec: &PythonEnvKernelSpecification) -> Result<()> {
+    let (mut command, installer) = if spec.is_uv() {
+        let mut command = util::command::new_command("uv");
+        command
+            .args(["pip", "install", "ipykernel", "--python"])
+            .arg(&spec.path);
+        (command, "uv pip")
+    } else {
+        let mut command = util::command::new_command(&spec.path);
+        command.args(["-m", "pip", "install", "ipykernel"]);
+        (command, "pip")
+    };
+
+    // An inherited module path can make pip think the selected interpreter already has ipykernel.
+    let output = command
+        .env_remove("PYTHONPATH")
+        .env_remove("PYTHONHOME")
+        .env_remove("PYTHONEXECUTABLE")
+        .env_remove("__PYVENV_LAUNCHER__")
+        .output()
+        .await
+        .with_context(|| format!("failed to run {installer} install ipykernel"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("{}", stderr.lines().last().unwrap_or("unknown error"));
+    }
+    Ok(())
+}
+
+async fn verify_ipykernel(
+    spec: &PythonEnvKernelSpecification,
+    working_directory: &Path,
+    project_environment: &collections::HashMap<String, String>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<()> {
+    match spec
+        .check_ipykernel(Some(working_directory), project_environment, executor)
+        .await
+    {
+        IpykernelAvailability::Available => Ok(()),
+        IpykernelAvailability::Missing => {
+            anyhow::bail!("ipykernel is still missing in the kernel's launch environment")
+        }
+        IpykernelAvailability::Unknown => {
+            anyhow::bail!("could not verify ipykernel in the kernel's launch environment")
+        }
+    }
 }
 
 pub fn run(
@@ -701,6 +773,68 @@ fn get_language(editor: WeakEntity<Editor>, cx: &mut App) -> Option<Arc<Language
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_ipykernel_install_verifies_launch_environment(cx: &mut gpui::TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let interpreter = directory.path().join("python");
+        std::fs::write(
+            &interpreter,
+            r#"#!/bin/sh
+case "$1" in
+    -m)
+        [ "$2 $3 $4" = "pip install ipykernel" ] || exit 1
+        [ -z "${PYTHONPATH+x}${PYTHONHOME+x}${PYTHONEXECUTABLE+x}${__PYVENV_LAUNCHER__+x}" ]
+        ;;
+    -I) exit 0 ;;
+    -c)
+        [ "$PYTHONPATH" = src ] || exit 2
+        [ -f src/installed ] || exit 10
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = PythonEnvKernelSpecification {
+            name: "Test Python".into(),
+            path: interpreter,
+            venv_path: None,
+            kernelspec: jupyter_protocol::JupyterKernelspec {
+                argv: Vec::new(),
+                display_name: "Test Python".into(),
+                language: "python".into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+            ipykernel: IpykernelAvailability::Missing,
+            environment_kind: None,
+        };
+        install_ipykernel(&spec)
+            .await
+            .expect("installer should exit successfully");
+
+        let executor = cx.executor();
+        let environment = [("PYTHONPATH".into(), "src".into())].into_iter().collect();
+        let error = verify_ipykernel(&spec, directory.path(), &environment, &executor)
+            .await
+            .expect_err(
+                "a successful installer does not imply that the kernel can import ipykernel",
+            );
+        assert!(error.to_string().contains("still missing"));
+
+        std::fs::create_dir(directory.path().join("src")).unwrap();
+        std::fs::write(directory.path().join("src/installed"), []).unwrap();
+        verify_ipykernel(&spec, directory.path(), &environment, &executor)
+            .await
+            .expect("the probe should use the launch directory and project environment");
+    }
     use gpui::App;
     use indoc::indoc;
     use language::{Buffer, Language, LanguageConfig, LanguageRegistry};

@@ -10,14 +10,18 @@ use gpui::{
 };
 use jupyter_websocket_client::RemoteServer;
 use language::{Language, LanguageName};
-use project::{Fs, Project, ProjectPath, WorktreeId};
+use project::{
+    Fs, Project, ProjectPath, WorktreeId,
+    trusted_worktrees::{PathTrust, TrustedWorktreesEvent},
+};
 use remote::RemoteConnectionOptions;
 use settings::{Settings, SettingsStore};
 use util::rel_path::RelPath;
 
 use crate::kernels::{
-    IpykernelAvailability, Kernel, PythonEnvKernelSpecification, list_remote_kernelspecs,
-    local_kernel_specifications, python_env_kernel_specifications, wsl_kernel_specifications,
+    IpykernelAvailability, Kernel, PythonEnvKernelSpecification, PythonKernelTrust,
+    list_remote_kernelspecs, local_kernel_specifications, python_env_kernel_specifications,
+    wsl_kernel_specifications,
 };
 use crate::{JupyterSettings, KernelSpecification, Session};
 
@@ -42,7 +46,7 @@ impl KernelLocation {
 }
 
 enum PythonDiscovery {
-    InProgress,
+    InProgress(PythonKernelTrust),
     RefreshAfterTrust,
 }
 
@@ -182,11 +186,24 @@ impl ReplStore {
         &mut self,
         location: KernelLocation,
         project: &Entity<Project>,
+        event: &TrustedWorktreesEvent,
         cx: &mut Context<Self>,
     ) {
+        let TrustedWorktreesEvent::Trusted(worktree_store, paths) = event else {
+            return;
+        };
+        if worktree_store != &project.read(cx).worktree_store().downgrade()
+            || !paths.contains(&PathTrust::Worktree(location.worktree_id))
+        {
+            return;
+        }
         if let Some(discovery) = self.fetching_python_kernelspecs.get_mut(&location) {
-            // The running discovery may have already decided to skip the availability check.
-            *discovery = PythonDiscovery::RefreshAfterTrust;
+            if matches!(
+                discovery,
+                PythonDiscovery::InProgress(PythonKernelTrust::Restricted)
+            ) {
+                *discovery = PythonDiscovery::RefreshAfterTrust;
+            }
         } else {
             self.refresh_python_kernelspecs(location, project, cx)
                 .detach_and_log_err(cx);
@@ -202,10 +219,10 @@ impl ReplStore {
         if self.fetching_python_kernelspecs.contains_key(&location) {
             return Task::ready(Ok(()));
         }
-        self.fetching_python_kernelspecs
-            .insert(location.clone(), PythonDiscovery::InProgress);
-
         let worktree_id = location.worktree_id;
+        let trust = PythonKernelTrust::for_worktree(project, worktree_id, cx);
+        self.fetching_python_kernelspecs
+            .insert(location.clone(), PythonDiscovery::InProgress(trust));
         let is_remote = project.read(cx).is_remote();
         // WSL does require access to global kernel specs, so we only exclude remote worktrees that aren't WSL.
         // TODO: a better way to handle WSL vs SSH/remote projects,
@@ -219,6 +236,7 @@ impl ReplStore {
             project,
             worktree_id,
             location.working_directory.as_deref(),
+            trust,
             cx,
         );
         let active_toolchain = project.read(cx).active_toolchain(

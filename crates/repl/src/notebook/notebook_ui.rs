@@ -16,7 +16,7 @@ use gpui::{
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
-use project::{Project, ProjectEntryId, ProjectPath};
+use project::{Project, ProjectEntryId, ProjectPath, trusted_worktrees::TrustedWorktrees};
 use settings::Settings as _;
 use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
@@ -229,6 +229,22 @@ impl NotebookEditor {
         editor.launch_kernel(window, cx);
         editor.refresh_language(cx);
         editor.refresh_kernelspecs(cx);
+
+        if editor.project.read(cx).is_local()
+            && let Some(trust) = TrustedWorktrees::try_get_global(cx)
+        {
+            cx.subscribe(&trust, |this, _, event, cx| {
+                ReplStore::global(cx).update(cx, |store, cx| {
+                    store.refresh_python_kernelspecs_after_trust(
+                        KernelLocation::at_worktree_root(this.worktree_id),
+                        &this.project,
+                        event,
+                        cx,
+                    );
+                });
+            })
+            .detach();
+        }
 
         cx.subscribe(&notebook_item, |this, _item, _event, cx| {
             this.refresh_language(cx);
@@ -2083,6 +2099,111 @@ mod tests {
             }
         ]
     }"#;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_open_notebook_refreshes_python_kernels_after_trust(cx: &mut TestAppContext) {
+        use crate::repl_sessions_ui::tests::TestPythonToolchainLister;
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            directory.path(),
+            json!({"test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL}),
+        )
+        .await;
+        let project = Project::test_with_worktree_trust(fs.clone(), [directory.path()], cx).await;
+        let lister = Arc::new(TestPythonToolchainLister::new("/usr/bin/true"));
+        let (worktree_id, worktree_store) = project.read_with(cx, |project, cx| {
+            project.languages().add(Arc::new(
+                Language::new(
+                    language::LanguageConfig {
+                        name: "Python".into(),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .with_manifest(Some(language::ManifestName::from(
+                    gpui::SharedString::new_static("pyproject.toml"),
+                )))
+                .with_toolchain_lister(Some(lister.clone())),
+            ));
+            (
+                project.worktrees(cx).next().unwrap().read(cx).id(),
+                project.worktree_store(),
+            )
+        });
+        let repl_store = cx.update(|cx| {
+            crate::init(fs, cx);
+            let store = ReplStore::global(cx);
+            // This test observes discovery, not the notebook's initial kernel launch.
+            store.update(cx, |store, cx| {
+                store.set_active_kernelspec(
+                    worktree_id,
+                    KernelSpecification::Jupyter(LocalKernelSpecification {
+                        name: "Unused kernel".into(),
+                        path: PathBuf::new(),
+                        kernelspec: JupyterKernelspec {
+                            argv: Vec::new(),
+                            display_name: "Unused kernel".into(),
+                            language: "python".into(),
+                            interrupt_mode: None,
+                            metadata: None,
+                            env: None,
+                        },
+                    }),
+                    cx,
+                );
+            });
+            store
+        });
+        let item = cx
+            .update(|cx| {
+                NotebookItem::try_open(&project, &(worktree_id, rel_path("test.ipynb")).into(), cx)
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        let window = cx.add_empty_window();
+        let _notebook =
+            window.update(|window, cx| cx.new(|cx| NotebookEditor::new(project, item, window, cx)));
+        let location = KernelLocation::at_worktree_root(worktree_id);
+        cx.condition(&repl_store, |store, _cx| {
+            store.has_python_kernelspecs(&location)
+        })
+        .await;
+        let available = |store: &ReplStore| {
+            store.kernel_specifications_at(&location).any(|spec| {
+                matches!(spec, KernelSpecification::PythonEnv(_)) && spec.has_ipykernel()
+            })
+        };
+        assert!(!repl_store.read_with(cx, |store, _cx| available(store)));
+        let calls_while_restricted = lister.calls();
+        let trust = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
+        trust.update(cx, |trust, cx| {
+            trust.trust(
+                &worktree_store,
+                [PathTrust::Worktree(worktree_id)].into_iter().collect(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            lister.calls(),
+            calls_while_restricted + 1,
+            "an already-open notebook must start discovery after trust is granted"
+        );
+        cx.condition(&repl_store, |store, _cx| available(store))
+            .await;
+    }
 
     #[test]
     fn test_upgrade_notebook_repairs_missing_cell_ids() -> anyhow::Result<()> {
