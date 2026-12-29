@@ -402,6 +402,8 @@ actions!(
         NewFile,
         /// Creates a project file, which lists the designs of a folder above its files.
         NewZeeProject,
+        /// Lists all parts of a Zee project, over its models and circuit boards.
+        ListProjectParts,
         /// Copies the selected file or directory.
         Copy,
         /// Duplicates the selected file or directory.
@@ -8111,6 +8113,7 @@ impl Render for ProjectPanel {
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(Self::new_file))
                         .on_action(cx.listener(Self::create_zee_project))
+                        .on_action(cx.listener(Self::list_project_parts))
                         .on_action(cx.listener(Self::new_directory))
                         .on_action(cx.listener(Self::rename))
                         .on_action(cx.listener(Self::delete))

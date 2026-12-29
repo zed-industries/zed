@@ -4,7 +4,10 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
-use engineering_engine::{EngineSession, solidcraft::GATHER_BODIES};
+use engineering_engine::{
+    EngineSession,
+    solidcraft::{GATHER_BODIES, NO_MATERIAL},
+};
 use engineering_workbench::{
     BillLine, BillOfMaterials, FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool,
     ToolButton,
@@ -239,8 +242,6 @@ const BILL_COLUMNS: [&str; 8] = [
     "Mass Each (g)",
     "Mass (g)",
 ];
-/// What the engine calls the material of a body that has none.
-const NO_MATERIAL: &str = "Default";
 
 fn mass(grams: f64) -> String {
     if grams >= 1000. {

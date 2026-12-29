@@ -50,9 +50,12 @@ name = "Boat"
 [[design]]
 name = "Drive"
 files = ["drive.circuit", "electronics/drive.kicad_pcb"]
+quantity = 2
 ```
 
-Paths start at the folder of the project file. A listed file goes to its design. Zee groups the others by name: the files of one KiCad project, files with the same name in nearby folders, and exports beside their source. Zee changes the file only when a person moves a file to a design or renames one.
+Paths start at the folder of the project file. A listed file goes to its design. Zee groups the others by name: the files of one KiCad project, files with the same name in nearby folders, and exports beside their source. Zee changes the file only when a person moves a file to a design, renames one, or sets how many of a design one product has.
+
+`project_bill.rs` in `engineering_workbench` lists the parts of all designs. One headless SolidCraft reads the .sc files one after another, and Kelvin lists the parts of each schematic. SolidCraft shows a linked file as one part, so Zee follows the links itself.
 
 ## Kelvin
 

@@ -1,3 +1,5 @@
+mod part_list;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -18,6 +20,8 @@ use crate::{
     CommandDefinition, Connection, DesignDocument, DesignState, EngineAdapter, History,
     HistoryStep, OpenedProject, Recovery, SaveMode, SaveOutcome, connection::Requests, mcp,
 };
+
+pub use part_list::{DesignParts, NO_MATERIAL, PartReader, UsedPart};
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_SOLIDCRAFT";
 /// The tools that are not commands of the design, which `execute` runs.

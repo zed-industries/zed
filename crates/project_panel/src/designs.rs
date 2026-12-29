@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use engineering_workbench::{BillSource, BuiltDesign, open_project_bill};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TomlError, value};
 use ui::Disclosure;
 
@@ -10,7 +11,9 @@ const PROJECT_HEADER: &str = "\
 # A Zee project. It lists the designs that Zee shows above the files.
 # Zee groups new files by their names. What is listed here goes before that,
 # so list a file to move it to another design. No file is moved on disk.
+# The parts list counts each design once, or as often as its quantity says.
 ";
+const QUANTITY: &str = "quantity";
 /// What the engines write beside a design, for other programs.
 const EXPORT_EXTENSIONS: [&str; 14] = [
     "stl", "3mf", "obj", "iges", "igs", "pdf", "dxf", "svg", "png", "gif", "csv", "zip", "c", "py",
@@ -45,10 +48,21 @@ pub(super) struct ZeeProject {
 struct Listed {
     name: Option<String>,
     designs: Vec<DesignFiles>,
+    /// How many of a design one product has, if it is not one.
+    quantities: BTreeMap<String, usize>,
 }
 
-#[cfg(test)]
 impl ZeeProject {
+    fn name(&self) -> String {
+        let listed = self.listed.as_ref().ok();
+        let name = listed.and_then(|listed| listed.name.clone());
+        name.unwrap_or_else(|| {
+            let stem = self.path.path.file_stem();
+            stem.unwrap_or_default().to_owned()
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn designs(&self) -> &[DesignFiles] {
         &self.designs
     }
@@ -63,12 +77,19 @@ fn read_project(text: &str) -> Result<Listed> {
     let name = document.get("name").and_then(Item::as_str);
     let mut listed = Listed {
         name: name.map(str::to_owned),
-        designs: Vec::new(),
+        ..Listed::default()
     };
     let designs = document.get("design").and_then(Item::as_array_of_tables);
     for design in designs.into_iter().flatten() {
         let name = design.get("name").and_then(Item::as_str);
         let name = name.context("A design has no name.")?.to_owned();
+        if let Some(quantity) = design.get(QUANTITY) {
+            let quantity = quantity.as_integer();
+            let quantity = quantity.and_then(|quantity| usize::try_from(quantity).ok());
+            let quantity = quantity
+                .with_context(|| format!("The quantity of “{name}” is not a whole number."))?;
+            listed.quantities.insert(name.clone(), quantity);
+        }
         let files = design.get("files").and_then(Item::as_array);
         let files = files.into_iter().flatten().map(|file| {
             let file = file.as_str().context("A file is not a text.")?;
@@ -86,36 +107,61 @@ fn read_project(text: &str) -> Result<Listed> {
 /// everything else that a person wrote.
 fn with_file_in(text: &str, file: &RelPath, design: Option<&str>) -> Result<String> {
     let mut document: DocumentMut = text.parse()?;
-    let is_missing = document.get("design").is_none();
-    if is_missing {
-        document.insert("design", Item::ArrayOfTables(ArrayOfTables::new()));
-    }
-    let designs = document
-        .get_mut("design")
-        .and_then(Item::as_array_of_tables_mut)
-        .context("“design” is not a list of designs.")?;
+    let designs = listed_designs(&mut document)?;
     for table in designs.iter_mut() {
         if let Some(files) = table.get_mut("files").and_then(Item::as_array_mut) {
             files.retain(|listed| listed.as_str() != Some(file.as_unix_str()));
         }
     }
     if let Some(design) = design {
-        let is_wanted = |table: &Table| table.get("name").and_then(Item::as_str) == Some(design);
-        if !designs.iter().any(is_wanted) {
-            let mut table = Table::new();
-            table.insert("name", value(design));
-            designs.push(table);
-        }
-        if let Some(table) = designs.iter_mut().find(|table| is_wanted(table)) {
-            table
-                .entry("files")
-                .or_insert_with(|| value(Array::new()))
-                .as_array_mut()
-                .context("The files of a design are not a list.")?
-                .push(file.as_unix_str());
-        }
+        table_of(designs, design)?
+            .entry("files")
+            .or_insert_with(|| value(Array::new()))
+            .as_array_mut()
+            .context("The files of a design are not a list.")?
+            .push(file.as_unix_str());
     }
     Ok(document.to_string())
+}
+
+fn with_quantity(text: &str, design: &str, quantity: usize) -> Result<String> {
+    let mut document: DocumentMut = text.parse()?;
+    let table = table_of(listed_designs(&mut document)?, design)?;
+    if quantity == 1 {
+        table.remove(QUANTITY);
+    } else if let Some(Item::Value(known)) = table.get_mut(QUANTITY) {
+        // A comment behind the number is a person's, so it stays.
+        let decor = known.decor().clone();
+        *known = i64::try_from(quantity)?.into();
+        *known.decor_mut() = decor;
+    } else {
+        table.insert(QUANTITY, value(i64::try_from(quantity)?));
+    }
+    Ok(document.to_string())
+}
+
+fn listed_designs(document: &mut DocumentMut) -> Result<&mut ArrayOfTables> {
+    if document.get("design").is_none() {
+        document.insert("design", Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+    document
+        .get_mut("design")
+        .and_then(Item::as_array_of_tables_mut)
+        .context("“design” is not a list of designs.")
+}
+
+/// The entry of a design, which is added if there is none.
+fn table_of<'a>(designs: &'a mut ArrayOfTables, design: &str) -> Result<&'a mut Table> {
+    let is_wanted = |table: &Table| table.get("name").and_then(Item::as_str) == Some(design);
+    if !designs.iter().any(is_wanted) {
+        let mut table = Table::new();
+        table.insert("name", value(design));
+        designs.push(table);
+    }
+    designs
+        .iter_mut()
+        .find(|table| is_wanted(table))
+        .context("the design was not added")
 }
 
 /// Follows a file or folder that got another name.
@@ -367,13 +413,13 @@ impl ProjectPanel {
         id: WorktreeId,
         change: impl FnOnce(&str) -> Result<Option<String>> + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<()>> {
         let Some(path) = self.zee_project(id).map(|project| project.path.clone()) else {
-            return;
+            return Task::ready(Ok(()));
         };
         let project = self.project.clone();
         let buffer = project.update(cx, |project, cx| project.open_buffer(path, cx));
-        let changed = cx.spawn(async move |_, cx| {
+        cx.spawn(async move |_, cx| {
             let buffer = buffer.await?;
             let has_changed = buffer.update(cx, |buffer, cx| {
                 anyhow::ensure!(
@@ -392,8 +438,7 @@ impl ProjectPanel {
                 saved.await?;
             }
             Ok(())
-        });
-        self.report_project_error(changed, cx);
+        })
     }
 
     fn report_project_error(&self, work: Task<Result<()>>, cx: &mut Context<Self>) {
@@ -426,11 +471,12 @@ impl ProjectPanel {
             });
         if is_listed {
             let new = new.path.clone();
-            self.change_project_file(
+            let changed = self.change_project_file(
                 old.worktree_id,
                 move |text| with_renamed(text, &old.path, &new),
                 cx,
             );
+            self.report_project_error(changed, cx);
         }
     }
 
@@ -467,6 +513,68 @@ impl ProjectPanel {
             Ok(())
         });
         self.report_project_error(created, cx);
+    }
+
+    /// The designs of a project with where their files are on disk.
+    fn built_designs(&self, id: WorktreeId, cx: &App) -> Vec<BuiltDesign> {
+        let worktree = self.project.read(cx).worktree_for_id(id, cx);
+        let (Some(project), Some(worktree)) = (self.zee_project(id), worktree) else {
+            return Vec::new();
+        };
+        let worktree = worktree.read(cx);
+        let listed = project.listed.as_ref().ok();
+        let quantity = |name: &str| listed?.quantities.get(name).copied();
+        let designs = project.designs.iter().map(|design| {
+            let files = design.files.iter().map(|file| worktree.absolutize(file));
+            BuiltDesign {
+                name: design.name.clone(),
+                quantity: quantity(&design.name).unwrap_or(1),
+                files: files.collect(),
+            }
+        });
+        designs.collect()
+    }
+
+    pub(super) fn list_project_parts(
+        &mut self,
+        _: &ListProjectParts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.selection.map(|selection| selection.worktree_id);
+        let selected = selected.filter(|id| self.zee_projects.contains_key(id));
+        if let Some(id) = selected.or_else(|| self.zee_projects.keys().min().copied()) {
+            self.open_bill(id, window, cx);
+        }
+    }
+
+    fn open_bill(&mut self, id: WorktreeId, window: &mut Window, cx: &mut Context<Self>) {
+        let worktree = self.project.read(cx).worktree_for_id(id, cx);
+        let (Some(project), Some(worktree)) = (self.zee_project(id), worktree) else {
+            return;
+        };
+        let (this, setter) = (cx.weak_entity(), cx.weak_entity());
+        let source = BillSource {
+            name: project.name().into(),
+            worktree: id,
+            folder: worktree.read(cx).abs_path().to_path_buf(),
+            designs: Box::new(move |cx| {
+                let designs = this.read_with(cx, |this, cx| this.built_designs(id, cx));
+                designs.unwrap_or_default()
+            }),
+            set_quantity: Box::new(move |design, quantity, cx| {
+                let change = move |text: &str| with_quantity(text, &design, quantity).map(Some);
+                let changed =
+                    setter.update(cx, |this, cx| this.change_project_file(id, change, cx));
+                changed.unwrap_or_else(|error| Task::ready(Err(error)))
+            }),
+        };
+        let opened = self.workspace.update(cx, |workspace, cx| {
+            open_project_bill(source, workspace, window, cx);
+        });
+        if let Err(error) = opened {
+            log::debug!("the window closed before the parts were listed: {error}");
+        }
     }
 
     pub(super) fn can_move_to_design(&self, path: &ProjectPath) -> bool {
@@ -507,7 +615,8 @@ impl ProjectPanel {
                         let change = move |text: &str| {
                             with_file_in(text, &path.path, design.as_deref()).map(Some)
                         };
-                        this.change_project_file(path.worktree_id, change, cx)
+                        let changed = this.change_project_file(path.worktree_id, change, cx);
+                        this.report_project_error(changed, cx);
                     });
                     if let Err(error) = moved {
                         log::debug!("the file list closed before the choice: {error}");
@@ -602,17 +711,29 @@ impl ProjectPanel {
                 .cursor_pointer()
                 .hover(|row| row.bg(cx.theme().colors().ghost_element_hover))
         };
-        let listed = project.listed.as_ref().ok();
-        let name = listed.and_then(|listed| listed.name.clone());
-        let name = name.unwrap_or_else(|| {
-            let stem = project.path.path.file_stem();
-            stem.unwrap_or_default().to_owned()
-        });
+        let name = project.name();
         let key = format!("zee-project-{id}");
         rows.push(
             row(key.clone(), 0.)
                 .child(Disclosure::new(key, !project.is_closed))
-                .child(Label::new(name).single_line())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Label::new(name).single_line()),
+                )
+                .child(
+                    div().debug_selector(|| "project-parts".into()).child(
+                        IconButton::new("project-parts", IconName::ListTree)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("Bill of Materials"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_bill(id, window, cx);
+                            })),
+                    ),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(project) = this.zee_projects.get_mut(&id) {
                         project.is_closed = !project.is_closed;
@@ -832,6 +953,15 @@ mod tests {
         let renamed = with_renamed(&moved, old, new).unwrap().unwrap();
         assert!(renamed.contains("\n  \"ship/ship.sc\""), "{renamed}");
         assert_eq!(with_renamed(&renamed, old, new).unwrap(), None);
+        let four = with_quantity(&renamed, "Hull", 4).unwrap();
+        let four = with_quantity(&four, "Mast", 2).unwrap();
+        let quantities = read_project(&four).unwrap().quantities;
+        assert_eq!(quantities, [("Hull".into(), 4), ("Mast".into(), 2)].into());
+        let one = with_quantity(&four.replace("= 4", "= 4 # legs"), "Hull", 0).unwrap();
+        assert!(one.contains("quantity = 0 # legs"), "{one}");
+        let one = with_quantity(&one, "Hull", 1).unwrap();
+        assert!(!one.contains("# legs"), "{one}");
+        assert!(read_project("[[design]]\nname = \"a\"\nquantity = -1").is_err());
         let freed = with_file_in(&renamed, hull, None).unwrap();
         assert!(!freed.contains("hull.sc"), "{freed}");
     }

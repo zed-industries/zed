@@ -15,6 +15,7 @@ mod live;
 #[cfg(target_os = "macos")]
 pub mod native_canvas;
 mod persistence;
+mod project_bill;
 mod scope;
 mod search_picker;
 mod side_panel;
@@ -48,6 +49,7 @@ pub use design::{Design, DesignEvent, Discipline, require_trust};
 pub use field_editor::{FieldEditor, editable_value};
 pub use file_chooser::choose_file;
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
+pub use project_bill::{BillSource, BuiltDesign, ProjectBill, open_project_bill};
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
 pub use side_panel::PanelButton;

@@ -14359,6 +14359,12 @@ async fn test_a_project_file_lists_designs(cx: &mut gpui::TestAppContext) {
         assert_eq!(workspace.active_workbench(cx), WorkbenchKind::MechanicalCad);
         assert!(workspace.active_item(cx).is_some());
     });
+
+    let button = cx.debug_bounds("project-parts").unwrap();
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-bill").is_some());
+    assert!(cx.debug_bounds("designs").is_some());
 }
 
 async fn open_panel_with_tree(
