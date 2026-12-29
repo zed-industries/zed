@@ -143,7 +143,9 @@ pub struct SettingsLocation<'a> {
 
 pub struct SettingsStore {
     /// Each open preview records the profile it displaced, in preview order across windows.
-    pub profile_previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
+    profile_previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
+    /// The profile already applied to the effective settings.
+    active_profile: Option<ActiveSettingsProfileName>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -319,6 +321,7 @@ impl SettingsStore {
             language_semantic_token_rules: HashMap::default(),
 
             profile_previews: Vec::new(),
+            active_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -341,9 +344,11 @@ impl SettingsStore {
 
     pub fn observe_active_settings_profile_name(cx: &mut App) -> gpui::Subscription {
         cx.observe_global::<ActiveSettingsProfileName>(|cx| {
-            Self::update_global(cx, |store, cx| {
-                store.recompute_values(None, cx);
-            });
+            let profile = cx.try_global::<ActiveSettingsProfileName>();
+            if cx.global::<Self>().active_profile.as_ref() != profile {
+                let profile = profile.cloned();
+                Self::update_global(cx, |store, cx| store.confirm_profile(profile, cx));
+            }
         })
     }
 
@@ -510,6 +515,75 @@ impl SettingsStore {
     /// Previewed settings may update the UI, but must not authorize network requests.
     pub fn is_previewing_profile(&self) -> bool {
         !self.profile_previews.is_empty()
+    }
+
+    pub fn preview_profile(
+        &mut self,
+        selector: gpui::EntityId,
+        profile: Option<ActiveSettingsProfileName>,
+        cx: &mut App,
+    ) {
+        // Another selector can take ownership of the same preview.
+        if cx.try_global::<ActiveSettingsProfileName>() == profile.as_ref()
+            && self
+                .profile_previews
+                .last()
+                .is_none_or(|(id, _)| *id == selector)
+        {
+            return;
+        }
+        let previous = self.remove_preview(selector, cx);
+        self.profile_previews.push((selector, previous));
+        self.apply_profile(profile, cx);
+    }
+
+    pub fn dismiss_profile_preview(&mut self, selector: gpui::EntityId, cx: &mut App) {
+        let previous = self.remove_preview(selector, cx);
+        self.apply_profile(previous, cx);
+    }
+
+    fn remove_preview(
+        &mut self,
+        selector: gpui::EntityId,
+        cx: &App,
+    ) -> Option<ActiveSettingsProfileName> {
+        let active = cx.try_global::<ActiveSettingsProfileName>();
+        if active != self.active_profile.as_ref() {
+            // An external profile change can precede its observer in the same update.
+            self.profile_previews.clear();
+        } else if let Some(index) = self
+            .profile_previews
+            .iter()
+            .position(|(id, _)| *id == selector)
+        {
+            let (_, previous) = self.profile_previews.remove(index);
+            let Some((_, next)) = self.profile_previews.get_mut(index) else {
+                return previous;
+            };
+            // Dismissing an older selector must not disturb a newer preview.
+            *next = previous;
+        }
+        active.cloned()
+    }
+
+    pub fn confirm_profile(&mut self, profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
+        self.profile_previews.clear();
+        self.apply_profile(profile, cx);
+    }
+
+    fn apply_profile(&mut self, profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
+        if cx.try_global::<ActiveSettingsProfileName>() != profile.as_ref() {
+            if let Some(profile) = &profile {
+                cx.set_global(profile.clone());
+            } else {
+                cx.remove_global::<ActiveSettingsProfileName>();
+            }
+        }
+        // A store notification may already be queued. Publish the flag and values together.
+        if self.active_profile != profile {
+            self.active_profile = profile;
+            self.recompute_values(None, cx);
+        }
     }
 
     /// Get the configured settings profile names.
