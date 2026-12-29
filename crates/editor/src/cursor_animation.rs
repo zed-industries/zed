@@ -113,7 +113,7 @@ fn snap_device_pixel(logical: f32, scale_factor: f32) -> f32 {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DeviceRect {
+pub(crate) struct DeviceRect {
     left: f32,
     top: f32,
     right: f32,
@@ -129,12 +129,12 @@ impl DeviceRect {
         Self {
             left,
             top,
-            right: left + width,
-            bottom: top + height,
+            right: (left + width).max(left),
+            bottom: (top + height).max(top),
         }
     }
 
-    fn from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+    pub(crate) fn from_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
         Self::from_geometry(CursorGeometry::from_bounds(bounds), scale_factor)
     }
 
@@ -147,7 +147,24 @@ impl DeviceRect {
         }
     }
 
-    fn intersect(self, other: Self) -> Self {
+    /// Matches GPUI's `Window::cover_bounds` used by `Window::snapped_content_mask`.
+    pub(crate) fn from_cover_bounds(bounds: Bounds<Pixels>, scale_factor: f32) -> Self {
+        if bounds.is_empty() {
+            return Self::default();
+        }
+        let left = (f32::from(bounds.left()) * scale_factor).floor();
+        let top = (f32::from(bounds.top()) * scale_factor).floor();
+        let right = (f32::from(bounds.right()) * scale_factor).ceil().max(left);
+        let bottom = (f32::from(bounds.bottom()) * scale_factor).ceil().max(top);
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    pub(crate) fn intersect(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -156,13 +173,94 @@ impl DeviceRect {
         }
     }
 
-    fn is_empty(self) -> bool {
+    pub(crate) fn is_empty(self) -> bool {
         self.right <= self.left || self.bottom <= self.top
     }
 
     fn area(self) -> f32 {
         (self.right - self.left).max(0.0) * (self.bottom - self.top).max(0.0)
     }
+
+    /// Derives a logical content mask whose intersection with `parent_mask` rounds via GPUI's
+    /// outward `cover_bounds` to the exact visible device-pixel intersection of `self` and
+    /// `parent_mask`.
+    pub(crate) fn to_content_mask(
+        self,
+        parent_mask: Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> Option<Bounds<Pixels>> {
+        if !scale_factor.is_finite() || scale_factor <= 0.0 || self.is_empty() {
+            return None;
+        }
+        let parent_device = Self::from_cover_bounds(parent_mask, scale_factor);
+        let (x, width) = axis_content_mask(
+            (self.left, self.right),
+            (parent_device.left, parent_device.right),
+            (parent_mask.origin.x.into(), parent_mask.size.width.into()),
+            scale_factor,
+        )?;
+        let (y, height) = axis_content_mask(
+            (self.top, self.bottom),
+            (parent_device.top, parent_device.bottom),
+            (parent_mask.origin.y.into(), parent_mask.size.height.into()),
+            scale_factor,
+        )?;
+        Some(Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(width), px(height)),
+        })
+    }
+}
+
+fn axis_content_mask(
+    (desired_min, desired_max): (f32, f32),
+    (parent_min, parent_max): (f32, f32),
+    (parent_origin, parent_size): (f32, f32),
+    scale_factor: f32,
+) -> Option<(f32, f32)> {
+    let visible_min = desired_min.max(parent_min);
+    let visible_max = desired_max.min(parent_max);
+    if !visible_min.is_finite() || !visible_max.is_finite() || visible_max <= visible_min {
+        return None;
+    }
+
+    let parent_end = parent_origin + parent_size;
+    let mask_start = if desired_min <= parent_min {
+        parent_origin
+    } else {
+        let mut value = visible_min / scale_factor;
+        while value * scale_factor < visible_min {
+            value = value.next_up();
+        }
+        value
+    };
+    let mut mask_end = if desired_max >= parent_max {
+        parent_end
+    } else {
+        let mut value = visible_max / scale_factor;
+        while value * scale_factor > visible_max {
+            value = value.next_down();
+        }
+        value
+    };
+
+    while mask_end > mask_start {
+        let mask_size = mask_end - mask_start;
+        let combined_origin = mask_start.max(parent_origin);
+        let combined_end = (mask_start + mask_size)
+            .min(parent_end)
+            .max(combined_origin);
+        let combined_size = combined_end - combined_origin;
+        if combined_size <= 0.0 {
+            return None;
+        }
+        if (combined_origin + combined_size) * scale_factor <= visible_max {
+            return Some((mask_start, mask_size));
+        }
+        mask_end = mask_end.next_down();
+    }
+
+    None
 }
 
 #[derive(Clone, Debug, Default)]

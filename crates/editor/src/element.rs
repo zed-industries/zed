@@ -18,7 +18,7 @@ use crate::{
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{
-        AnimatedCursor, CursorViewport, LogicalCursorPosition, Occluders,
+        AnimatedCursor, CursorViewport, DeviceRect, LogicalCursorPosition, Occluders,
         animated_corners_overlap_target,
     },
     display_map::{
@@ -11457,7 +11457,8 @@ impl CursorLayout {
     }
 
     pub fn paint(&mut self, origin: gpui::Point<Pixels>, window: &mut Window, cx: &mut App) {
-        let target_bounds = window.pixel_snap_bounds(self.bounds(origin));
+        let raw_target_bounds = self.bounds(origin);
+        let target_bounds = window.pixel_snap_bounds(raw_target_bounds);
 
         match self.animated_cursor {
             Some(AnimatedCursor::Trail(corners)) => {
@@ -11481,12 +11482,16 @@ impl CursorLayout {
                 }
                 window.paint_quad(fill(bounds, self.color));
 
-                if bounds.intersects(&target_bounds)
-                    && let Some(block_text) = &self.block_text
+                if let Some(block_text) = &self.block_text
                     && let Some(color) = self.block_text_color
                 {
-                    let text_mask = bounds.inset(px(0.25 / window.scale_factor()));
-                    if !text_mask.is_empty() {
+                    let scale_factor = window.scale_factor();
+                    let animated_device = DeviceRect::from_bounds(animated_bounds, scale_factor);
+                    let target_device = DeviceRect::from_bounds(raw_target_bounds, scale_factor);
+                    if !animated_device.intersect(target_device).is_empty()
+                        && let Some(text_mask) = animated_device
+                            .to_content_mask(window.content_mask().bounds, scale_factor)
+                    {
                         window.with_content_mask(
                             Some(ContentMask { bounds: text_mask }),
                             |window| {
@@ -15335,33 +15340,118 @@ mod tests {
             quad.bounds.intersect(&quad.content_mask.bounds)
         };
 
-        // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.75x, and clips.
-        for (scale, animated_bounds, parent_clip, expect_glyphs) in [
-            (1.0, rectangle(14.336, 0.0, 8.0, 24.0), None, true),
-            (1.25, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (1.5, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (1.75, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
-            (2.0, rectangle(17.664465, 0.0, 8.0, 24.0), None, true),
+        // 1. Exact fill/mask device-pixel agreement across scales, fractional 1.5x/1.75x,
+        // disjoint adjacent rects, and tight 1dp parent clips.
+        for (scale, target_origin, animated_bounds, parent_clip, expect_glyphs) in [
+            (
+                1.0,
+                point(px(16.0), px(0.0)),
+                rectangle(14.336, 0.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                1.25,
+                point(px(16.0), px(0.0)),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                1.5,
+                point(px(16.0), px(0.0)),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                None,
+                true,
+            ),
             (
                 1.75,
+                point(px(16.0), px(0.0)),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                2.0,
+                point(px(16.0), px(0.0)),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                None,
+                true,
+            ),
+            (
+                1.75,
+                point(px(16.0), px(0.0)),
                 rectangle(17.664465, 0.0, 8.0, 24.0),
                 Some(rectangle(20.0, 0.0, 50.0, 24.0)),
                 true,
             ),
             (
                 1.75,
+                point(px(16.0), px(0.0)),
                 rectangle(17.664465, 0.0, 8.0, 24.0),
                 Some(rectangle(80.0, 0.0, 50.0, 24.0)),
                 false,
             ),
-            (1.0, rectangle(0.0, 0.0, 8.0, 24.0), None, false),
+            (
+                1.0,
+                point(px(16.0), px(0.0)),
+                rectangle(0.0, 0.0, 8.0, 24.0),
+                None,
+                false,
+            ),
+            // Disjoint adjacent device rects at 1.5x ([82, 95) vs [95, 108)) whose snapped
+            // logical floats overlap (63.333336 > 63.333332) must not paint inverted glyphs.
+            (
+                1.5,
+                point(px(55.0), px(0.0)),
+                rectangle(63.4, 0.0, 9.0, 24.0),
+                None,
+                false,
+            ),
+            (
+                1.5,
+                point(px(63.4), px(0.0)),
+                rectangle(55.0, 0.0, 9.0, 24.0),
+                None,
+                false,
+            ),
+            // Tight 1dp visible fill under fractional parent clips on left, right, and 1.75x
+            // must preserve the inverted glyph with an identical mask to the painted fill.
+            (
+                1.5,
+                point(px(55.0), px(0.0)),
+                rectangle(55.0, 1.0, 9.0, 24.0),
+                Some(rectangle(63.25, 0.0, 100.0, 48.0)),
+                true,
+            ),
+            (
+                1.5,
+                point(px(55.0), px(0.0)),
+                rectangle(55.0, 1.0, 9.0, 24.0),
+                Some(rectangle(0.0, 0.0, 54.75, 48.0)),
+                true,
+            ),
+            (
+                1.5,
+                point(px(55.0), px(0.0)),
+                rectangle(55.0, 0.0, 9.0, 20.0),
+                Some(rectangle(0.0, 19.9, 100.0, 48.0)),
+                true,
+            ),
+            (
+                1.75,
+                point(px(18.0), px(0.0)),
+                rectangle(17.664465, 0.0, 8.0, 24.0),
+                Some(rectangle(25.6, 0.0, 50.0, 24.0)),
+                true,
+            ),
         ] {
             let scene = draw_case(
                 scale,
                 PaintCase {
                     text: "x",
                     line_height: 24.0,
-                    target_origin: point(px(16.0), px(0.0)),
+                    target_origin,
                     animated_bounds: Some(animated_bounds),
                     parent_clip,
                     shape: CursorShape::Block,
@@ -15369,9 +15459,14 @@ mod tests {
             );
             if expect_glyphs {
                 let fill_bounds = cursor_fill_bounds(&scene);
+                assert!(!fill_bounds.is_empty(), "scale={scale}");
                 assert!(!scene.sprites.is_empty(), "scale={scale}");
                 for sprite in &scene.sprites {
                     assert_eq!(sprite.mask, fill_bounds, "scale={scale}");
+                    assert!(
+                        !sprite.bounds.intersect(&sprite.mask).is_empty(),
+                        "scale={scale}"
+                    );
                 }
             } else {
                 assert!(scene.sprites.is_empty(), "scale={scale}");
