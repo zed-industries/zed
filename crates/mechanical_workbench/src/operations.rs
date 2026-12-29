@@ -26,6 +26,7 @@ use crate::{
     part::{Part, Sketch, segments_along},
     part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
     picking::{Pick, Pickable, PickedItem},
+    sheet_view::{SheetTool, UseSheetTool},
     signature::CommandDetails,
     step_inspector::row,
 };
@@ -279,6 +280,14 @@ impl PartCanvas {
     }
 
     pub(crate) fn run_tool(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_on_sheet() && command == layout::DIMENSION {
+            let tool = SheetTool::Dimension;
+            self.use_sheet_tool(&UseSheetTool { tool }, window, cx);
+            return;
+        }
+        if self.refuses_on_sheet(cx) {
+            return;
+        }
         let command = if self.active_plane().is_some() {
             for_sketch(command)
         } else {
@@ -732,6 +741,10 @@ impl PartCanvas {
     }
 
     pub(crate) fn delete_selection(&mut self, cx: &mut Context<Self>) {
+        if self.is_on_sheet() {
+            self.delete_from_sheet(cx);
+            return;
+        }
         if self.active_plane().is_some() {
             let entities: Vec<_> = self
                 .tools
@@ -761,6 +774,9 @@ impl PartCanvas {
     }
 
     pub(crate) fn find_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuses_on_sheet(cx) {
+            return;
+        }
         let this = cx.weak_entity();
         let picker = search_picker(
             "Find a tool…",
@@ -1161,8 +1177,10 @@ impl PartCanvas {
                 choices: EXPORTS
                     .into_iter()
                     .map(|(title, extension)| {
-                        self.choice(title, cx, move |this, _, cx| this.export(extension, cx))
-                            .unavailable((!has_bodies).then_some("There is no body to export"))
+                        self.choice(title, cx, move |this, _, cx| {
+                            this.export_with("file.export", json!({}), extension, cx)
+                        })
+                        .unavailable((!has_bodies).then_some("There is no body to export"))
                     })
                     .collect(),
             });
@@ -1170,7 +1188,14 @@ impl PartCanvas {
         tools
     }
 
-    fn export(&mut self, extension: &'static str, cx: &mut Context<Self>) {
+    /// Asks for a file, and runs a command that writes it.
+    pub(crate) fn export_with(
+        &mut self,
+        command: &'static str,
+        mut arguments: Value,
+        extension: &'static str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -1183,9 +1208,9 @@ impl PartCanvas {
                 let Some(file) = chosen.await?? else {
                     return Ok(None);
                 };
-                let path = json!({ "path": file });
+                arguments["path"] = json!(file);
                 session
-                    .update(cx, |session, cx| session.query("file.export", path, cx))
+                    .update(cx, |session, cx| session.query(command, arguments, cx))
                     .await?;
                 anyhow::Ok(Some(file))
             };

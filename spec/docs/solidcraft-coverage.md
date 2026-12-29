@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 199 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -29,8 +29,6 @@ Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## ASSEMBLY
 
-- `drawing.parts_list`
-- `drawing.balloon`
 - `drawing.balloon.auto`
 
 ## BATCH
@@ -169,9 +167,7 @@ Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## MEASURE
 
-- `drawing.dimension`
 - `drawing.hole_callout.planned`
-- `drawing.dimension.from_model.planned`
 - `drawing.dimension.chain`
 - `drawing.dimension.suggest`
 
@@ -194,13 +190,11 @@ Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## NOTES
 
-- `drawing.note`
 - `drawing.leader`
 - `drawing.note.chamfer`
 
 ## OUTPUT
 
-- `drawing.export`
 - `drawing.print`
 
 ## POSITION
@@ -239,8 +233,6 @@ Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## SYMBOLS
 
-- `drawing.centre_mark`
-- `drawing.centre_line`
 - `drawing.surface_texture`
 - `drawing.weld`
 
@@ -252,9 +244,6 @@ Zee has 188 of the 348 commands that SolidCraft shows on its own toolbar. These 
 ## VIEWS
 
 - `drawing.view.break`
-- `drawing.view.base.planned`
-- `drawing.view.section.planned`
-- `drawing.view.detail.planned`
 - `drawing.view.auxiliary.planned`
 - `drawing.view.pictorial`
 - `drawing.view.draft`

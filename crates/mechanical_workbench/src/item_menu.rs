@@ -180,7 +180,12 @@ impl PartCanvas {
             }
             Some(PickedItem::Edge { .. }) => groups.push(tools(&EDGE_TOOLS)),
             Some(PickedItem::Plane(name)) => {
-                groups.push(vec![start_sketch(format!("Sketch on {name}").into())]);
+                groups.push(vec![
+                    start_sketch(format!("Sketch on {name}").into()),
+                    self.choice(format!("Hide {name}"), cx, move |this, _, cx| {
+                        this.show_items(false, std::slice::from_ref(&name), cx)
+                    }),
+                ]);
             }
             Some(PickedItem::Curve {
                 sketch,
@@ -291,6 +296,10 @@ impl PartCanvas {
                 // The engine's own Show All brings back every used sketch too.
                 let bodies = json!({ "visible": true, "folder": "bodies" });
                 this.change("browser.visibility", bodies, cx);
+            }));
+            choices.push(self.choice("Show All Planes", cx, |this, _, cx| {
+                let planes = json!({ "visible": true, "folder": "construction" });
+                this.change("browser.visibility", planes, cx);
             }));
         }
         choices

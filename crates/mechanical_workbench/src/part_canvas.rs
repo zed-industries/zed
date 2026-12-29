@@ -34,6 +34,7 @@ use crate::{
     part::{Part, SketchCurve, segments_along},
     picking::plane_outline,
     section::Section,
+    sheet_view::Sheets,
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
 };
 
@@ -105,6 +106,7 @@ pub struct PartCanvas {
     pub(crate) is_over_handle: bool,
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
     pub(crate) joints: Joints,
+    pub(crate) sheets: Sheets,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
     pub(crate) _load_step: Task<()>,
@@ -201,6 +203,9 @@ impl PartCanvas {
     }
 
     pub(crate) fn start_sketch(&mut self, _: &Sketch, _: &mut Window, cx: &mut Context<Self>) {
+        if self.refuses_on_sheet(cx) {
+            return;
+        }
         let Some(session) = self.session(cx) else {
             return;
         };
@@ -381,12 +386,20 @@ impl PartCanvas {
     }
 
     fn zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if self.is_on_sheet() {
+            self.zoom_sheet(factor, cx);
+            return;
+        }
         self.change_camera(cx, |camera, size| {
             camera.zoom(factor, point(size.width / 2., size.height / 2.), size)
         });
     }
 
     pub(crate) fn zoom_to_fit(&mut self, _: &ZoomToFit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_on_sheet() {
+            self.fit_sheet(cx);
+            return;
+        }
         let extent = self.part.as_ref().and_then(|part| part.extent());
         self.change_camera(cx, |camera, size| {
             camera.fit(extent.unwrap_or(EMPTY_EXTENT), size)
@@ -394,7 +407,9 @@ impl PartCanvas {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.cancel_tool(window, cx) {
+        if self.is_on_sheet() {
+            self.cancel_on_sheet();
+        } else if !self.cancel_tool(window, cx) {
             self.selected_step = None;
             self.inspector = None;
         }
@@ -730,7 +745,30 @@ impl PartCanvas {
                 .top(place.y)
                 .into_any_element()
         });
-        hint.into_iter().chain(size).chain(dragged)
+        // The planes belong to the part and not to a step that is played.
+        let named = self.part.as_ref().filter(|_| self.playback.is_none());
+        let names = named
+            .zip(self.camera)
+            .into_iter()
+            .flat_map(|(part, camera)| {
+                let corner = part.plane_size() as f32;
+                let size = self.bounds.size;
+                part.planes.iter().map(move |named| {
+                    let place = camera.shown_at(named.plane.point_at([-corner, corner]), size);
+                    (named.name.clone(), place)
+                })
+            });
+        let names: Vec<_> = names
+            .map(|(name, place)| {
+                div()
+                    .absolute()
+                    .left(place.x)
+                    .top(place.y)
+                    .child(Label::new(name).size(LabelSize::XSmall).color(Color::Muted))
+                    .into_any_element()
+            })
+            .collect();
+        hint.into_iter().chain(size).chain(dragged).chain(names)
     }
 }
 
@@ -790,6 +828,7 @@ impl WorkbenchCanvas for PartCanvas {
         let design_events = cx.subscribe(&design, |this, _, event, cx| {
             if *event == DesignEvent::Changed {
                 this._load_step = this.load_step(cx);
+                this.refresh_sheets(cx);
             }
         });
         Self {
@@ -815,6 +854,7 @@ impl WorkbenchCanvas for PartCanvas {
             is_over_handle: false,
             inspector: None,
             joints: Joints::default(),
+            sheets: Sheets::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             _load_step: Task::ready(()),
@@ -867,6 +907,7 @@ impl WorkbenchCanvas for PartCanvas {
             .on_action(window.listener_for(canvas, Self::finish_sketch))
             .on_action(window.listener_for(canvas, Self::extrude))
             .on_action(window.listener_for(canvas, Self::run_tool_action))
+            .on_action(window.listener_for(canvas, Self::use_sheet_tool))
             .on_action(window.listener_for(canvas, Self::confirm))
             .on_action(
                 window.listener_for(canvas, |this, _: &ToggleSection, _, cx| {
@@ -894,10 +935,17 @@ impl WorkbenchCanvas for PartCanvas {
     }
 
     fn tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        if self.is_on_sheet() {
+            return self.sheet_toolbar(cx);
+        }
         self.toolbar(cx)
     }
 
-    fn end_tools(&self, _: &Context<Self>) -> Vec<Tool> {
+    fn end_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        let mut tools = self.drawing_tools(cx);
+        if self.is_on_sheet() {
+            return tools;
+        }
         let find = ToolButton::new(
             "find-tool",
             IconName::MagnifyingGlass,
@@ -910,17 +958,22 @@ impl WorkbenchCanvas for PartCanvas {
             "Section View",
             ToggleSection,
         );
-        vec![
+        tools.extend([
+            Tool::Separator,
             Tool::Button(
                 section
                     .active(self.section.is_some())
                     .unavailable((!self.has_bodies()).then_some("There is no body to cut")),
             ),
             Tool::Button(find.active(self.tools.search.is_some())),
-        ]
+        ]);
+        tools
     }
 
     fn render_panel(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(panel) = self.render_sheet_panel(cx) {
+            return panel;
+        }
         let section = self.render_section(cx);
         if let Some(tool) = self.render_tool(cx) {
             return v_flex()
@@ -963,7 +1016,10 @@ impl WorkbenchCanvas for PartCanvas {
             Some(Ok(inspector)) => inspector.read(cx).is_editing(),
             _ => false,
         };
-        inspector || self.section_distance.is_some() || self.is_tool_typing(cx)
+        inspector
+            || self.section_distance.is_some()
+            || self.is_tool_typing(cx)
+            || self.is_sheet_typing()
     }
 
     fn needs_panel(&self) -> bool {
@@ -971,6 +1027,7 @@ impl WorkbenchCanvas for PartCanvas {
     }
 
     fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
+        self.close_drawing(cx);
         self._load_step = self.show_step(step.id.clone(), cx);
         cx.notify();
     }
@@ -986,6 +1043,12 @@ impl WorkbenchCanvas for PartCanvas {
 
 impl Render for PartCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The history shows the part, also while a drawing is open.
+        if self.playback.is_none()
+            && let Some(sheet) = self.render_sheet(cx)
+        {
+            return sheet;
+        }
         let native_canvas = match self.native_canvas(window, cx) {
             Ok(native_canvas) => native_canvas,
             Err(error) => return canvas_error(error),
@@ -1071,7 +1134,9 @@ mod tests {
 
     /// Commands that Zee runs by itself, without a tool in the layout, and the
     /// section, which Zee cuts itself because the engine cuts only its own picture.
-    const BUILT_IN: [&str; 13] = [
+    /// The toolbar of the engine names the tools for drawings and not the
+    /// commands that they run in the end, so those names stand here.
+    const BUILT_IN: [&str; 24] = [
         "inspect.section",
         "sketch.create",
         "sketch.finish",
@@ -1085,6 +1150,17 @@ mod tests {
         "joint.drive",
         "joint.list",
         "file.export",
+        "drawing.view.base.planned",
+        "drawing.view.section.planned",
+        "drawing.view.detail.planned",
+        "drawing.dimension",
+        "drawing.dimension.from_model.planned",
+        "drawing.centre_mark",
+        "drawing.centre_line",
+        "drawing.note",
+        "drawing.balloon",
+        "drawing.parts_list",
+        "drawing.export",
     ];
 
     struct TestPart<'a> {
@@ -1340,6 +1416,324 @@ mod tests {
     fn test_positions_are_rounded() {
         assert_eq!(snapped([1.2, -3.7], 0.5), [1., -3.5]);
         assert_eq!(snapped([0.31, 0.], 0.1), [0.3, 0.]);
+    }
+
+    /// Clicks a place of the open sheet, in millimetres from its top left.
+    fn click_sheet(part: &mut TestPart, at: [f32; 2]) {
+        part.cx.run_until_parked();
+        let place = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.sheet_on_screen(at).unwrap());
+        part.cx.simulate_click(place, Modifiers::default());
+        part.cx.run_until_parked();
+    }
+
+    fn wait_for_objects(part: &mut TestPart, kind: &'static str, count: usize) {
+        let what = format!("the sheet has {count} of {kind}");
+        part.wait_until(&what, |canvas, _| canvas.sheet_objects(kind).len() == count);
+    }
+
+    #[gpui::test]
+    async fn test_draws_the_part_on_a_sheet(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        for (command, parameters) in [
+            ("sketch.create", json!({ "plane": "XY" })),
+            (
+                "sketch.rectangle.two_point",
+                json!({ "p0": [-30, -20], "p1": [30, 20] }),
+            ),
+            (
+                "sketch.circle.center",
+                json!({ "center": [10, 0], "radius": 6 }),
+            ),
+            ("sketch.finish", json!({})),
+            (
+                "solid.extrude",
+                json!({ "distance": 12, "profiles": [{ "point": [-20, 0] }] }),
+            ),
+        ] {
+            part.change(command, parameters);
+        }
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.create_drawing(cx));
+        wait_for_objects(&mut part, "view", 4);
+        // The widest upright view shows the hole from above.
+        let top = part.canvas.read_with(part.cx, |canvas, _| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let is_top = |[width, height]: [f32; 2]| (width / height - 1.5).abs() < 0.01;
+            views
+                .map(|(_, extent)| extent)
+                .find(|extent| is_top(extent.size()))
+                .unwrap()
+        });
+        let [x, y] = top.middle();
+        let scale = top.size()[0] / 60.;
+        let tool = |tool| crate::UseSheetTool { tool };
+
+        // One edge and a place, then two edges and a place.
+        part.act(tool(crate::SheetTool::Dimension));
+        click_sheet(&mut part, [x, top.max[1]]);
+        part.wait_until("the edge is found", |canvas, _| canvas.picked_lines() == 1);
+        click_sheet(&mut part, [x, top.max[1] + 15.]);
+        wait_for_objects(&mut part, "dimension", 1);
+        click_sheet(&mut part, [x + 16. * scale, y]);
+        part.wait_until("the hole is found", |canvas, _| canvas.picked_lines() == 1);
+        click_sheet(&mut part, [top.min[0], y + 5.]);
+        part.wait_until("the side is found", |canvas, _| canvas.picked_lines() == 2);
+        click_sheet(&mut part, [x, top.min[1] - 12.]);
+        wait_for_objects(&mut part, "dimension", 2);
+
+        part.act(tool(crate::SheetTool::CenterMark));
+        click_sheet(&mut part, [x + 16. * scale, y]);
+        wait_for_objects(&mut part, "centre_mark", 1);
+        part.act(menu::Cancel);
+
+        // The distance of the hole reads 40, and takes a tolerance.
+        let sizes: Vec<_> = part.canvas.read_with(part.cx, |canvas, _| {
+            let dimensions = canvas.sheet_objects("dimension").into_iter();
+            dimensions.map(|(_, extent)| extent).collect()
+        });
+        let above = sizes
+            .iter()
+            .find(|extent| extent.min[1] < top.min[1])
+            .unwrap();
+        click_sheet(&mut part, [above.middle()[0], above.min[1] + 1.]);
+        part.wait_until("the dimension is read", |canvas, _| {
+            let details = canvas.sheet_details();
+            details.is_some_and(|details| details["measured_text"] == "40.00")
+        });
+        part.click_on("sheet-field-Tolerance");
+        part.cx.simulate_input("H7");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the tolerance shows", |canvas, _| {
+            let details = canvas.sheet_details();
+            details.is_some_and(|details| details["text"] == "40.00 H7")
+        });
+        part.act(DeleteSelection);
+        wait_for_objects(&mut part, "dimension", 1);
+        part.act(Undo);
+        wait_for_objects(&mut part, "dimension", 2);
+
+        part.act(tool(crate::SheetTool::Note));
+        click_sheet(&mut part, [40., 270.]);
+        part.cx.simulate_input("Remove burrs");
+        part.cx.dispatch_action(menu::Confirm);
+        wait_for_objects(&mut part, "note", 1);
+        let note = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.sheet_objects("note")[0].1);
+        assert!((note.min[0] - 40.).abs() < 2., "{note:?}");
+        part.act(menu::Cancel);
+
+        // A drag moves what is under the mouse.
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        let [from, to] = part.canvas.read_with(part.cx, |canvas, _| {
+            let [x, y] = note.middle();
+            [[x, y], [x + 30., y - 10.]].map(|at| canvas.sheet_on_screen(at).unwrap())
+        });
+        part.cx.simulate_mouse_down(from, left, none);
+        part.cx.simulate_mouse_move(to, left, none);
+        part.cx.simulate_mouse_up(to, left, none);
+        part.wait_until("the note has moved", |canvas, _| {
+            let moved = canvas.sheet_objects("note")[0].1;
+            (moved.min[0] - note.min[0] - 30.).abs() < 0.2
+                && (moved.min[1] - note.min[1] + 10.).abs() < 0.2
+        });
+
+        part.act(menu::Cancel);
+        part.click_on("sheet-field-Title");
+        part.cx.simulate_input("Bracket");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the title is set", |canvas, _| {
+            canvas.sheet_cell("title") == Some("Bracket".into())
+        });
+
+        part.act(tool(crate::SheetTool::SectionView));
+        click_sheet(&mut part, [top.min[0] - 6., y]);
+        click_sheet(&mut part, [top.max[0] + 6., y + 0.5]);
+        click_sheet(&mut part, [x, top.min[1] - 5.]);
+        wait_for_objects(&mut part, "view", 5);
+        part.act(tool(crate::SheetTool::DetailView));
+        click_sheet(&mut part, [x + 10. * scale, y]);
+        click_sheet(&mut part, [x + 10. * scale + 8., y]);
+        wait_for_objects(&mut part, "view", 6);
+        part.act(tool(crate::SheetTool::ProjectedView));
+        click_sheet(&mut part, [x - 20. * scale, y]);
+        click_sheet(&mut part, [top.min[0] - 20., y]);
+        wait_for_objects(&mut part, "view", 7);
+
+        // The files go where the person says, and not where the engine may write.
+        let exports = tempfile::tempdir().unwrap();
+        for format in ["pdf", "dxf", "svg", "png"] {
+            let file = exports.path().join("sheet").with_extension(format);
+            part.canvas.update(part.cx, |canvas, cx| {
+                canvas.export_sheet(format, cx);
+            });
+            part.cx.run_until_parked();
+            part.cx.simulate_new_path_selection(|_| Some(file.clone()));
+            for _ in 0..200 {
+                part.cx.run_until_parked();
+                if file.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(std::fs::metadata(&file).unwrap().len() > 1000, "{format}");
+        }
+
+        // Tools for parts say why they do nothing.
+        part.act(Extrude);
+        part.canvas.read_with(part.cx, |canvas, cx| {
+            assert!(canvas.form().is_none());
+            let notice = canvas.design.read(cx).notice_text();
+            assert!(notice.unwrap().contains("Switch back to the part"));
+        });
+
+        // The drawing is part of the file, and follows the part.
+        let project = part.project.clone();
+        let saved = part.view.update_in(part.cx, |view, window, cx| {
+            view.save(SaveOptions::default(), project, window, cx)
+        });
+        part.wait_until("the part is saved", |canvas, cx| {
+            !canvas.design.read(cx).is_dirty(cx)
+        });
+        saved.await.unwrap();
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.close_drawing(cx));
+        part.cx.run_until_parked();
+        assert!(part.canvas.read_with(part.cx, |canvas, _| {
+            !canvas.is_on_sheet() && canvas.has_bodies()
+        }));
+        part.change(
+            "parameters.change",
+            json!({ "name": "d1", "expression": "24" }),
+        );
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.open_first_drawing(cx));
+        wait_for_objects(&mut part, "view", 7);
+        part.wait_until("a view is twice as deep", |canvas, _| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let mut ratios = views.map(|(_, extent)| extent.size()[0] / extent.size()[1]);
+            ratios.any(|ratio| (ratio - 60. / 24.).abs() < 0.01)
+        });
+    }
+
+    #[gpui::test]
+    async fn test_sheets_list_and_number_parts(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        for (command, parameters) in [
+            ("sketch.create", json!({ "plane": "XY" })),
+            (
+                "sketch.rectangle.two_point",
+                json!({ "p0": [-30, -20], "p1": [30, 20] }),
+            ),
+            ("sketch.finish", json!({})),
+            (
+                "solid.extrude",
+                json!({
+                    "distance": 12,
+                    "operation": "new_component",
+                    "profiles": [{ "point": [0, 0] }],
+                }),
+            ),
+        ] {
+            part.change(command, parameters);
+        }
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.create_drawing(cx));
+        wait_for_objects(&mut part, "view", 4);
+        let top = part.canvas.read_with(part.cx, |canvas, _| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let is_top = |[width, height]: [f32; 2]| (width / height - 1.5).abs() < 0.01;
+            views
+                .map(|(_, extent)| extent)
+                .find(|extent| is_top(extent.size()))
+                .unwrap()
+        });
+        let [x, y] = top.middle();
+        let tool = |tool| crate::UseSheetTool { tool };
+
+        part.act(tool(crate::SheetTool::CenterLine));
+        click_sheet(&mut part, [top.min[0], y + 5.]);
+        part.wait_until("one side is found", |canvas, _| canvas.picked_lines() == 1);
+        click_sheet(&mut part, [top.max[0], y + 5.]);
+        wait_for_objects(&mut part, "centre_line", 1);
+        part.act(menu::Cancel);
+
+        part.click_on("drawing-tables");
+        part.click_on("MENU_ITEM-Parts List");
+        wait_for_objects(&mut part, "parts_list", 1);
+        part.act(tool(crate::SheetTool::Balloon));
+        click_sheet(&mut part, [x + 5., top.max[1]]);
+        part.wait_until("the edge is found", |canvas, _| canvas.picked_lines() == 1);
+        let place = [x + 20., top.max[1] + 15.];
+        click_sheet(&mut part, place);
+        wait_for_objects(&mut part, "balloon", 1);
+        let balloon = part
+            .canvas
+            .read_with(part.cx, |canvas, _| canvas.sheet_objects("balloon")[0].1);
+        assert!(balloon.min[0] <= place[0] && place[0] <= balloon.max[0]);
+        assert!(balloon.min[1] <= place[1] && place[1] <= balloon.max[1]);
+        part.act(menu::Cancel);
+
+        let right = MouseButton::Right;
+        let at = part.canvas.read_with(part.cx, |canvas, _| {
+            canvas.sheet_on_screen([x - 10., y - 5.]).unwrap()
+        });
+        part.cx.simulate_mouse_down(at, right, Modifiers::default());
+        part.cx.simulate_mouse_up(at, right, Modifiers::default());
+        part.click_on("MENU_ITEM-Show Hidden Lines");
+        part.wait_until("hidden lines show", |canvas, _| {
+            canvas.sheet_details().is_some_and(|details| {
+                details["settings"]["visual_style"]["value"] == "visible_hidden"
+            })
+        });
+
+        let size = |canvas: &PartCanvas| canvas.sheet_size().map(|size| size.map(f32::round));
+        part.click_on("drawing-sheets");
+        part.click_on("MENU_ITEM-Paper A2");
+        part.wait_until("the paper is larger", |canvas, _| {
+            size(canvas) == Some([594., 420.])
+        });
+        part.click_on("drawing-sheets");
+        part.click_on("MENU_ITEM-Portrait");
+        part.wait_until("the paper is upright", |canvas, _| {
+            size(canvas) == Some([420., 594.])
+        });
+        part.click_on("drawing-sheets");
+        part.click_on("MENU_ITEM-Add Sheet");
+        wait_for_objects(&mut part, "view", 0);
+        part.click_on("drawing-sheets");
+        part.click_on("MENU_ITEM-Delete This Sheet");
+        wait_for_objects(&mut part, "view", 4);
+    }
+
+    #[gpui::test]
+    async fn test_planes_can_be_hidden(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "construct.plane.offset",
+            json!({ "base": "XY", "offset": 40 }),
+        );
+        let planes = |canvas: &PartCanvas| canvas.part.as_ref().unwrap().planes.len();
+        part.wait_until("the plane shows", |canvas, _| planes(canvas) == 1);
+        part.look_down();
+        part.right_click([3., 3.]);
+        assert!(part.shows_entry("Hide Plane1"));
+        part.click_on("MENU_ITEM-Hide Plane1");
+        part.wait_until("the plane is hidden", |canvas, _| planes(canvas) == 0);
+        part.right_click([3., 3.]);
+        part.click_on("MENU_ITEM-Show All Planes");
+        part.wait_until("the plane is back", |canvas, _| planes(canvas) == 1);
     }
 
     #[gpui::test]

@@ -296,6 +296,9 @@ fn clipped(edge: &Segment, height: &impl Fn(Vector) -> f32) -> Option<Segment> {
 
 impl PartCanvas {
     pub(crate) fn toggle_section(&mut self, cx: &mut Context<Self>) {
+        if self.refuses_on_sheet(cx) {
+            return;
+        }
         let section = match self.section {
             Some(_) => None,
             None => self

@@ -152,18 +152,23 @@ impl Tool {
                         .on_click(move |_, window, cx| choose(window, cx))
                 }))
                 .into_any_element(),
-            Tool::Menu { id, label, choices } => PopoverMenu::new(id)
-                .trigger(
-                    Button::new((id, 0usize), label)
-                        .label_size(LabelSize::Small)
-                        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+            Tool::Menu { id, label, choices } => div()
+                .flex_none()
+                .debug_selector(move || id.into())
+                .child(
+                    PopoverMenu::new(id)
+                        .trigger(
+                            Button::new((id, 0usize), label)
+                                .label_size(LabelSize::Small)
+                                .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                        )
+                        .menu(move |window, cx| {
+                            let choices = choices.clone();
+                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                choices.into_iter().fold(menu, add_choice)
+                            }))
+                        }),
                 )
-                .menu(move |window, cx| {
-                    let choices = choices.clone();
-                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                        choices.into_iter().fold(menu, add_choice)
-                    }))
-                })
                 .into_any_element(),
         }
     }

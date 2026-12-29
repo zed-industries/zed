@@ -36,6 +36,7 @@ const INSERTS: [&str; 4] = [
     "sketch.insert_dxf",
 ];
 const EXPORT: &str = "file.export";
+const SHEET_EXPORT: &str = "drawing.export";
 /// Marks the design that a preview or playback goes back to.
 const CHECKPOINT: &str = "zee";
 
@@ -233,7 +234,7 @@ impl SolidCraft {
         parameters: &mut Value,
     ) -> Result<Option<(PathBuf, PathBuf)>> {
         let is_insert = INSERTS.contains(&command);
-        if !is_insert && command != EXPORT {
+        if !is_insert && ![EXPORT, SHEET_EXPORT].contains(&command) {
             return Ok(None);
         }
         let file = parameters["path"].as_str().context("Choose a file.")?;
@@ -248,7 +249,9 @@ impl SolidCraft {
                 .with_context(|| format!("could not read {}", file.display()))?;
             return Ok(None);
         }
-        parameters["overwrite"] = json!(true);
+        if command == EXPORT {
+            parameters["overwrite"] = json!(true);
+        }
         Ok(Some((copy, file)))
     }
 
@@ -256,10 +259,13 @@ impl SolidCraft {
     /// sketches on them. The caller has the turn.
     async fn planes(&self, connection: &Connection, design: &Value) -> Result<Value> {
         let steps = design["timeline"].as_array().into_iter().flatten();
+        let hidden = design["hidden_origin"].as_array();
+        let is_hidden = |name: &str| hidden.is_some_and(|hidden| hidden.contains(&json!(name)));
         let names: Vec<_> = steps
             .filter(|step| step["type"] == "ConstructionPlane" && step["error"].is_null())
             .filter(|step| step["suppressed"] != true)
             .filter_map(|step| step["name"].as_str())
+            .filter(|name| !is_hidden(name))
             .collect();
         if names.is_empty() || !design["active_sketch"].is_null() {
             return Ok(json!([]));

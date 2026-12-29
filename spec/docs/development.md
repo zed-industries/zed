@@ -60,6 +60,8 @@ Mechanical CAD runs the official release of [SolidCraft](https://github.com/tang
 
 `layout.rs` in `mechanical_workbench` says which commands have a tool, in which menu, and what a person picks or types first. The engine's own description adds the further options. After a change to the layout or to the pinned version, run `ZEE_UPDATE_COVERAGE=1 script/zee test -p mechanical_workbench test_the_tools_fit_the_engine`: it fails if a command or a parameter no longer exists, and writes [what is still missing](solidcraft-coverage.md).
 
+Drawings are in `sheet.rs`, which reads the engine's `drawing.scene` into shapes in millimetres on paper, and `sheet_view.rs`, which has the tools and the panel. The engine lays out the sheet, so that the exported files match what Zee shows. While a drawing is open, the engine's undo covers that drawing only.
+
 ## Circuit simulator
 
 Electronics Simulation runs `zee-circuit`, a small program in `tooling/circuitjs` around a pinned revision of [circuitjs-rs](https://github.com/xVanTuring/circuitjs-rs), the Rust port of Falstad's simulator. `tooling/circuitjs/build` tests it and builds it in `~/Library/Caches/zee-tooling`, and does nothing when the result is current. To use another build, set `ZEE_CIRCUITJS` to its path.

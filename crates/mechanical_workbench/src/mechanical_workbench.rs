@@ -13,6 +13,8 @@ mod part_canvas;
 mod part_renderer;
 mod picking;
 mod section;
+mod sheet;
+mod sheet_view;
 mod signature;
 mod step_inspector;
 
@@ -22,6 +24,7 @@ use gpui::{App, actions};
 
 pub use operations::RunTool;
 pub use part_canvas::PartCanvas;
+pub use sheet_view::{SheetTool, UseSheetTool};
 
 actions!(
     mechanical_workbench,
