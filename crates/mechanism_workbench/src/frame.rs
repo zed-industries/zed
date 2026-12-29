@@ -48,9 +48,12 @@ pub struct Frame {
     pub joints: Vec<Joint>,
     pub links: Vec<Link>,
     pub springs: Vec<Spring>,
+    /// The edges of gears, cams, and rollers.
+    #[serde(default)]
+    pub wheels: Vec<Wheel>,
     /// Where the joints go whose paths are drawn.
     pub paths: Vec<Vec<[f32; 2]>>,
-    /// The link or the spring that is drawn at the moment.
+    /// The link, the spring, or the gears that are drawn at the moment.
     pub drawn: Option<[[f32; 2]; 2]>,
     pub hovered: Option<u32>,
     pub selected: Vec<u32>,
@@ -121,6 +124,23 @@ pub struct Angle {
 pub struct Spring {
     pub id: u32,
     pub joints: Vec<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Wheel {
+    pub id: u32,
+    /// The place of the link that it turns with.
+    pub link: Option<usize>,
+    pub outline: Vec<[f32; 2]>,
+    /// Whether the material is inside of the edge.
+    pub is_solid: bool,
+}
+
+impl Wheel {
+    fn width(&self) -> f32 {
+        let across = self.outline.iter().map(|at| at[0]);
+        across.clone().fold(f32::MIN, f32::max) - across.fold(f32::MAX, f32::min)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,7 +360,10 @@ impl Frame {
     /// The part of the canvas that the mechanism needs, also while it moves.
     pub fn extent(&self) -> Option<Extent> {
         let joints = self.joints.iter().map(|joint| joint.at);
-        let points = joints.chain(self.paths.iter().flatten().copied());
+        let wheels = self.wheels.iter().flat_map(|wheel| wheel.outline.iter());
+        let points = joints
+            .chain(self.paths.iter().flatten().copied())
+            .chain(wheels.copied());
         let extent = Extent::of(points.map(flipped));
         extent.min[0].is_finite().then_some(extent)
     }
@@ -385,6 +408,15 @@ impl Frame {
             if let Some(limits) = joint.limits.filter(|_| shows_angles || is_selected) {
                 painter.limits(joint.at, limits, window);
             }
+        }
+        // Small wheels stay visible in front of large ones on the same shaft.
+        let mut wheels: Vec<_> = self.wheels.iter().collect();
+        wheels.sort_by(|one, other| other.width().total_cmp(&one.width()));
+        for wheel in wheels {
+            let color = wheel.link.map_or(painter.muted, |link| {
+                link_colors.color_for_index(link as u32)
+            });
+            painter.wheel(wheel, color, self.outline(wheel.id, &painter), window);
         }
         for (index, link) in self.links.iter().enumerate() {
             let corners: Vec<_> = self.places(&link.joints, &painter).collect();
@@ -605,6 +637,18 @@ impl Painter {
                 }
             }
         }
+    }
+
+    fn wheel(&self, wheel: &Wheel, color: Hsla, outline: Option<Hsla>, window: &mut Window) {
+        let edge: Vec<_> = wheel.outline.iter().map(|at| self.on_canvas(*at)).collect();
+        if wheel.is_solid {
+            let mut inside = PathBuilder::fill();
+            inside.add_polygon(&edge, true);
+            paint(inside, self.background.blend(color.opacity(0.25)), window);
+        }
+        let width = if outline.is_some() { OUTLINE } else { px(1.5) };
+        let around = edge.iter().copied().chain(edge.first().copied());
+        self.line(around, width, outline.unwrap_or(color), window);
     }
 
     fn disc(&self, at: Point<Pixels>, radius: Pixels, color: Hsla, window: &mut Window) {

@@ -210,9 +210,9 @@ impl MechanismCanvas {
         if !plan.left_out.is_empty() {
             list = list.child(Label::new("Left out").mt_2());
         }
-        for spring in &plan.left_out {
-            let reason = small("Springs have no solid part yet").color(Color::Muted);
-            list = list.child(applied_line(spring.clone().into(), reason));
+        for (name, reason) in &plan.left_out {
+            let reason = small(*reason).color(Color::Muted);
+            list = list.child(applied_line(name.clone().into(), reason));
         }
         Some(self.render_apply_card(list, preview.is_creating, true, cx))
     }
@@ -323,8 +323,85 @@ mod tests {
         [0, 1].map(|axis| x * entry(0, axis) + y * entry(1, axis) + entry(3, axis))
     }
 
+    /// A motor whose gears turn a second wheel, which has a cam that lifts a rod.
+    fn cam_gear() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [-60., 0.], "ground": "fixed",
+                  "motor": { "link": 7, "speed": 60. } },
+                { "id": 2, "name": "B", "at": [-60., 8.] },
+                { "id": 3, "name": "C", "at": [0., 0.], "ground": "fixed" },
+                { "id": 4, "name": "D", "at": [0., 12.] },
+                { "id": 5, "name": "E", "at": [0., 55.], "ground": { "slider": { "angle": 90. } } },
+                { "id": 6, "name": "F", "at": [0., 100.], "ground": { "slider": { "angle": 90. } } },
+            ],
+            "links": [
+                { "id": 7, "name": "Pinion", "joints": [1, 2] },
+                { "id": 8, "name": "Camshaft", "joints": [3, 4] },
+                { "id": 9, "name": "Rod", "joints": [5, 6] },
+            ],
+            "gears": [
+                { "id": 10, "name": "Gears", "joints": [1, 3], "links": [7, 8], "teeth": [20, 40] },
+            ],
+            "cams": [
+                { "id": 11, "name": "Cam", "joint": 3, "link": 8, "follower": 5, "roller": 6.,
+                  "lift": 12., "angles": [120., 60., 120.] },
+            ],
+        })
+    }
+
+    #[gpui::test]
+    async fn test_solid_gears_and_cams_move_like_the_mechanism(cx: &mut TestAppContext) {
+        check_solid_parts(cam_gear(), 720., None, 0.05, cx).await;
+    }
+
+    /// Three shafts, where the middle one has a large and a small wheel.
+    fn gear_train() -> Value {
+        json!({
+            "version": 1,
+            "has_gravity": true,
+            "joints": [
+                { "id": 1, "name": "A", "at": [0., 0.], "ground": "fixed",
+                  "motor": { "link": 7, "speed": 60. } },
+                { "id": 2, "name": "B", "at": [0., 8.] },
+                { "id": 3, "name": "C", "at": [60., 0.], "ground": "fixed" },
+                { "id": 4, "name": "D", "at": [60., 20.] },
+                { "id": 5, "name": "E", "at": [120., 0.], "ground": "fixed" },
+                { "id": 6, "name": "F", "at": [120., 20.] },
+            ],
+            "links": [
+                { "id": 7, "name": "Input", "joints": [1, 2] },
+                { "id": 8, "name": "Middle", "joints": [3, 4] },
+                { "id": 9, "name": "Output", "joints": [5, 6] },
+            ],
+            "gears": [
+                { "id": 10, "name": "First", "joints": [1, 3], "links": [7, 8], "teeth": [20, 40] },
+                { "id": 11, "name": "Second", "joints": [3, 5], "links": [8, 9], "teeth": [20, 40] },
+            ],
+        })
+    }
+
+    #[gpui::test]
+    async fn test_a_solid_gear_train_turns_like_the_mechanism(cx: &mut TestAppContext) {
+        check_solid_parts(gear_train(), 1440., None, 1e-3, cx).await;
+    }
+
     #[gpui::test]
     async fn test_the_solid_parts_move_like_the_mechanism(cx: &mut TestAppContext) {
+        // The rocker starts at 108.435° from a level line.
+        let limits = Some(("D", [-98.435, 61.565]));
+        check_solid_parts(machine(), 360., limits, 1e-3, cx).await;
+    }
+
+    async fn check_solid_parts(
+        design: Value,
+        turns: f64,
+        limits: Option<(&str, [f64; 2])>,
+        tolerance: f64,
+        cx: &mut TestAppContext,
+    ) {
         let is_set = |name| std::env::var_os(name).is_some();
         if !is_set("ZEE_MECHANISM") || !is_set("ZEE_SOLIDCRAFT") {
             eprintln!("skipped: needs ZEE_MECHANISM and ZEE_SOLIDCRAFT");
@@ -335,7 +412,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path().canonicalize().unwrap();
         let mechanism = root.join("machine.mechanism");
-        std::fs::write(&mechanism, machine().to_string()).unwrap();
+        std::fs::write(&mechanism, design.to_string()).unwrap();
         let program = std::env::var_os("ZEE_MECHANISM").unwrap();
         let copies = root.join("copies");
         let simulator = Simulator::new(&MECHANISMS, program.into(), mechanism.clone(), copies);
@@ -343,9 +420,10 @@ mod tests {
         simulator.open(&connection, &mechanism).await.unwrap();
         let source = simulator.run_raw(&connection, "solid_source", json!({}));
         let source: SolidSource = serde_json::from_str(&source.await.unwrap()).unwrap();
-        assert_eq!(source.motor_range, Some([0., 360.]));
+        assert_eq!(source.motor_range, Some([0., turns]));
         let plan = Arc::new(plan(&source, Sizes::default()).unwrap());
         assert_eq!(plan.warnings, Vec::<String>::new());
+        assert!(plan.left_out.is_empty(), "{:?}", plan.left_out);
 
         let file = root.join("machine.sc");
         create(plan.clone(), file.clone(), executor.clone())
@@ -359,17 +437,17 @@ mod tests {
         engine.open(&connection, &file).await.unwrap();
         let list = ask(&engine, &connection, "joint.list", json!({})).await;
         let list = list["joints"].as_array().unwrap();
-        let rocker = list.iter().find(|joint| joint["name"] == "D").unwrap();
-        let limits = &rocker["values"][0]["limits"];
-        // The rocker starts at 108.435° from a level line.
-        for (side, expected) in [-98.435, 61.565].into_iter().enumerate() {
-            let limit = limits[side].as_f64().unwrap();
-            assert!((limit - expected).abs() < 1e-3, "{rocker}");
+        if let Some((name, expected)) = limits {
+            let joint = list.iter().find(|joint| joint["name"] == name).unwrap();
+            for (side, expected) in expected.into_iter().enumerate() {
+                let limit = joint["values"][0]["limits"][side].as_f64().unwrap();
+                assert!((limit - expected).abs() < 1e-3, "{joint}");
+            }
         }
         let joints = &source.design.joints;
         let turn = source.poses.len() - 1;
         for index in (0..turn).step_by(turn / 12) {
-            let angle = 360. * index as f64 / turn as f64;
+            let angle = turns * index as f64 / turn as f64;
             let drive = json!({ "joint": "A", "value": angle });
             ask(&engine, &connection, "joint.drive", drive).await;
             let hits = ask(&engine, &connection, "inspect.interference", json!({})).await;
@@ -381,7 +459,7 @@ mod tests {
                         let [x, y] = moved(&parts, &link.name, joint.at);
                         let gap = (x - expected[0]).hypot(y - expected[1]);
                         let place = format!("{} of {} at {angle}°", joint.name, link.name);
-                        assert!(gap < 1e-3, "{place} is off by {gap} mm");
+                        assert!(gap < tolerance, "{place} is off by {gap} mm");
                     }
                 }
             }

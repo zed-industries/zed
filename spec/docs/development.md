@@ -100,7 +100,9 @@ What the two simulators share on the side of Zee is in `engineering_workbench`: 
 
 `hinge.rs` measures the angle of a joint and its limits: from a level line on the ground, and otherwise from the first link to the second. The solver, the simulation, and the drawing all use that angle.
 
-**Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link, as thick as the link says, and puts the links in layers, so that no link hits another link or pin in any position of the turn. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
+**Apply to 3D** never changes the mechanism. `solid.rs` plans a plate for each link, as thick as the link says, and puts the links in layers, so that no link hits another link or pin in any position of the turn. Gear wheels, cams, and rollers get layers of their own, and a hub joins each one to its link. `apply.rs` lets SolidCraft build that plan in a temporary folder and copies the file to its place when the joints fit together. A test turns the motor joint of such a file and compares every joint with the 2D positions.
+
+`mesh.rs` holds the shapes of gear teeth and cams. In the simulation, teeth and rollers push on each other with stiff springs, and friction adds solver rounds only where a joint has it.
 
 `motion.rs` turns the curve of a motor with limits into its angle, and slows the whole motion down until it meets the largest acceleration.
 

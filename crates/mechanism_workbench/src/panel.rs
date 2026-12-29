@@ -146,7 +146,7 @@ fn hint_for(frame: &Frame) -> &'static str {
     if frame.joints.is_empty() {
         "Values of what you select are shown here."
     } else {
-        "Click a joint, a link, or a spring to measure and change it."
+        "Click a joint, a link, a spring, a gear, or a cam to measure and change it."
     }
 }
 

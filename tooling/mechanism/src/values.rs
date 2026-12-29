@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use crate::{
-    design::{Design, Ground, Result, are_limits},
+    design::{Design, Gears, Ground, Result, are_limits},
     hinge::Hinge,
     mechanism::set_length,
 };
@@ -28,6 +28,15 @@ pub const LENGTH: usize = 10;
 const STIFFNESS: usize = 20;
 const REST_LENGTH: usize = 21;
 const DAMPING: usize = 22;
+const FRICTION: usize = 18;
+const SLIDER_FRICTION: usize = 19;
+const TEETH: [usize; 2] = [23, 24];
+const WHEEL_LINKS: [usize; 2] = [25, 26];
+const RING: usize = 27;
+const LIFT: usize = 28;
+const ROLLER: usize = 29;
+/// The rise, the rest at the top, and the fall.
+const CAM_ANGLES: [usize; 3] = [30, 31, 32];
 
 /// How far a joint can turn each way when its limits are switched on.
 const FIRST_LIMIT: f64 = 45.;
@@ -79,7 +88,13 @@ pub fn name(design: &Design, id: u32) -> Option<String> {
         .map(|joint| format!("Joint {}", joint.name));
     let link = || design.link(id).map(|link| link.name.clone());
     let spring = || design.spring(id).map(|spring| spring.name.clone());
-    joint.or_else(link).or_else(spring)
+    let gears = || design.gears(id).map(|gears| gears.name.clone());
+    let cam = || design.cam(id).map(|cam| cam.name.clone());
+    joint
+        .or_else(link)
+        .or_else(spring)
+        .or_else(gears)
+        .or_else(cam)
 }
 
 /// The number in a row, without its unit.
@@ -95,6 +110,8 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
             MOTOR_SPEED => joint.motor.map(|motor| motor.speed),
             LOWEST => joint.limits.map(|[lowest, _]| lowest),
             HIGHEST => joint.limits.map(|[_, highest]| highest),
+            FRICTION => Some(joint.friction),
+            SLIDER_FRICTION => Some(joint.slider_friction),
             _ => None,
         };
     }
@@ -107,6 +124,20 @@ pub fn number(design: &Design, id: u32, row: usize) -> Option<f64> {
         }
         let [one, other] = *sides(link.joints.len()).get(row.checked_sub(LENGTH)?)?;
         return Some(design.length_of([link.joints[one], link.joints[other]]));
+    }
+    if let Some(gears) = design.gears(id) {
+        let side = TEETH.iter().position(|teeth| *teeth == row)?;
+        return Some(f64::from(gears.teeth[side]));
+    }
+    if let Some(cam) = design.cam(id) {
+        return match row {
+            LIFT => Some(cam.lift),
+            ROLLER => Some(cam.roller),
+            _ => {
+                let part = CAM_ANGLES.iter().position(|angle| *angle == row)?;
+                Some(cam.angles[part])
+            }
+        };
     }
     let spring = design.spring(id)?;
     match row {
@@ -122,6 +153,8 @@ pub fn range(row: usize, value: f64) -> [f64; 2] {
     match row {
         X | Y => [value - 50., value + 50.],
         SLIDER_ANGLE => [-180., 180.],
+        FRICTION => [0., (value * 2.).max(100.)],
+        SLIDER_FRICTION => [0., (value * 2.).max(10.)],
         MOTOR_SPEED => {
             let most = value.abs().max(60.) * 2.;
             [-most, most]
@@ -235,6 +268,12 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
                 values.push(most(MOST_TORQUE, "Max. Torque", torque, " mN·m"));
             }
         }
+        if design.links_at(id).next().is_some() {
+            values.push(text(FRICTION, "Friction", "mN·m"));
+            if matches!(joint.ground, Ground::Slider { .. }) {
+                values.push(text(SLIDER_FRICTION, "Sliding Friction", "N"));
+            }
+        }
         values.push(Value {
             row: TRACE,
             name: "Draw Path".into(),
@@ -259,6 +298,23 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
         values.push(text(MASS, "Mass", "g"));
         return values;
     }
+    if let Some(gears) = design.gears(id) {
+        return gear_values(design, gears);
+    }
+    if let Some(cam) = design.cam(id) {
+        let fixed = |row: usize, title: &str, unit: &str| Value {
+            can_slide: false,
+            ..text(row, title, unit)
+        };
+        return vec![
+            name(&cam.name),
+            text(LIFT, "Lift", "mm"),
+            text(ROLLER, "Roller Radius", "mm"),
+            fixed(CAM_ANGLES[0], "Rises For", "°"),
+            fixed(CAM_ANGLES[1], "Rests For", "°"),
+            fixed(CAM_ANGLES[2], "Falls For", "°"),
+        ];
+    }
     let Some(spring) = design.spring(id) else {
         return Vec::new();
     };
@@ -268,6 +324,109 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
         text(REST_LENGTH, "Rest Length", "mm"),
         text(DAMPING, "Damping", "N·s/mm"),
     ]
+}
+
+/// The links at the middle of a wheel that it can turn with. The ground is
+/// missing.
+fn links_of_wheel(design: &Design, gears: &Gears, side: usize) -> Vec<Option<u32>> {
+    let joint = gears.joints[side];
+    let links = design.links_at(joint).map(|link| Some(link.id));
+    let is_fixed = design
+        .joint(joint)
+        .is_some_and(|joint| joint.ground == Ground::Fixed);
+    links.chain(is_fixed.then_some(None)).collect()
+}
+
+fn gear_values(design: &Design, gears: &Gears) -> Vec<Value> {
+    let mut values = vec![Value {
+        row: NAME,
+        name: "Name".into(),
+        kind: Row::Text {
+            text: gears.name.clone(),
+        },
+        can_slide: false,
+    }];
+    let names = gears.joints.map(|id| {
+        let joint = design.joint(id);
+        joint.map_or("", |joint| joint.name.as_str())
+    });
+    for side in [0, 1] {
+        values.push(Value {
+            row: TEETH[side],
+            name: format!("Teeth at {}", names[side]),
+            kind: Row::Text {
+                text: gears.teeth[side].to_string(),
+            },
+            can_slide: false,
+        });
+    }
+    for side in [0, 1] {
+        let links = links_of_wheel(design, gears, side);
+        let title = |id: &Option<u32>| {
+            let link = id.and_then(|id| design.link(id));
+            link.map_or("Ground".into(), |link| link.name.clone())
+        };
+        let chosen = links.iter().position(|link| *link == gears.links[side]);
+        values.push(Value {
+            row: WHEEL_LINKS[side],
+            name: format!("Wheel at {} Turns With", names[side]),
+            kind: Row::Choice {
+                choices: links.iter().map(title).collect(),
+                chosen: chosen.unwrap_or(0),
+            },
+            can_slide: false,
+        });
+    }
+    values.push(Value {
+        row: RING,
+        name: "Larger One Is a Ring".into(),
+        kind: Row::Switch {
+            is_on: gears.is_internal,
+        },
+        can_slide: false,
+    });
+    values
+}
+
+fn set_gears(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
+    let mut gears = design.gears(id).cloned().ok_or("The gears do not exist.")?;
+    if let Some(side) = TEETH.iter().position(|teeth| *teeth == row) {
+        gears.teeth[side] = parse(text)?.round().max(0.) as u32;
+    } else if let Some(side) = WHEEL_LINKS.iter().position(|links| *links == row) {
+        let index: usize = text.parse().map_err(|_| "There is no such choice.")?;
+        let links = links_of_wheel(design, &gears, side);
+        gears.links[side] = *links.get(index).ok_or("There is no such choice.")?;
+    } else if row == RING {
+        gears.is_internal = text == "1";
+        if gears.is_internal && gears.teeth[0] == gears.teeth[1] {
+            gears.teeth[1] *= 2;
+        }
+    } else {
+        return Err("The gears have no such value.".into());
+    }
+    design.check_gears(&gears)?;
+    if let Some(changed) = design.gears_mut(id) {
+        *changed = gears;
+    }
+    Ok(())
+}
+
+fn set_cam(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
+    let mut cam = design.cam(id).cloned().ok_or("The cam does not exist.")?;
+    let number = parse(text)?;
+    match row {
+        LIFT => cam.lift = above_zero(number, "lift")?,
+        ROLLER => cam.roller = above_zero(number, "roller")?,
+        _ => {
+            let part = CAM_ANGLES.iter().position(|angle| *angle == row);
+            cam.angles[part.ok_or("The cam has no such value.")?] = number;
+        }
+    }
+    design.check_cam(&cam)?;
+    if let Some(changed) = design.cam_mut(id) {
+        *changed = cam;
+    }
+    Ok(())
 }
 
 /// Reads a number that may have its unit behind it.
@@ -305,8 +464,18 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
             link.name = name;
         } else if let Some(spring) = design.spring_mut(id) {
             spring.name = name;
+        } else if let Some(gears) = design.gears_mut(id) {
+            gears.name = name;
+        } else if let Some(cam) = design.cam_mut(id) {
+            cam.name = name;
         }
         return Ok(());
+    }
+    if design.gears(id).is_some() {
+        return set_gears(design, id, row, text);
+    }
+    if design.cam(id).is_some() {
+        return set_cam(design, id, row, text);
     }
     if design.link(id).is_some() {
         let number = parse(text)?;
@@ -405,6 +574,17 @@ pub fn set(design: &mut Design, id: u32, row: usize, text: &str) -> Result<()> {
                 motion.most_acceleration = most;
             } else {
                 motion.most_torque = most;
+            }
+        }
+        FRICTION | SLIDER_FRICTION => {
+            let friction = parse(text)?;
+            if friction < 0. {
+                return Err("The friction cannot be less than zero.".into());
+            }
+            if row == FRICTION {
+                joint.friction = friction;
+            } else {
+                joint.slider_friction = friction;
             }
         }
         TRACE => joint.is_traced = text == "1",

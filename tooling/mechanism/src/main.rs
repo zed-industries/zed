@@ -7,6 +7,7 @@
 mod design;
 mod hinge;
 mod mechanism;
+mod mesh;
 mod motion;
 #[cfg(test)]
 mod physics_tests;

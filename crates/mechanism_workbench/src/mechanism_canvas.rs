@@ -61,6 +61,10 @@ actions!(
         Motor,
         /// Draws springs from joint to joint.
         Spring,
+        /// Connects joints with toothed wheels.
+        DrawGears,
+        /// Lifts a joint with a cam around another one.
+        DrawCam,
         /// Draws the paths of joints.
         DrawPath,
         /// Deletes the selected items.
@@ -348,6 +352,8 @@ impl MechanismCanvas {
             Some("slider") => "Click a joint to let it slide along a line, or to free it.",
             Some("motor") => "Click a fixed joint to turn a link there. Escape stops.",
             Some("spring") => "Drag from one joint to another. Escape stops.",
+            Some("gears") => "Drag from the middle of one wheel to the middle of the other.",
+            Some("cam") => "Drag from the middle of the cam to the joint that it lifts.",
             Some("trace") => "Click a joint to draw its path, or to stop that.",
             Some("hand") => "Drag a link to move it by hand. The design stays as it is.",
             Some(_) => return None,
@@ -449,6 +455,8 @@ impl WorkbenchCanvas for MechanismCanvas {
             Slider => "slider",
             Motor => "motor",
             Spring => "spring",
+            DrawGears => "gears",
+            DrawCam => "cam",
             DrawPath => "trace"
         )
         .on_action(window.listener_for(canvas, Self::toggle_running))
@@ -510,6 +518,8 @@ impl WorkbenchCanvas for MechanismCanvas {
             self.tool_button("slider", IconName::LinkageSlider, "Slider", Slider),
             self.tool_button("motor", IconName::Motor, "Motor", Motor),
             self.tool_button("spring", IconName::Spring, "Spring", Spring),
+            self.tool_button("gears", IconName::LinkageGear, "Gears", DrawGears),
+            self.tool_button("cam", IconName::LinkageCam, "Cam", DrawCam),
             self.tool_button("trace", IconName::JointPath, "Draw Path", DrawPath),
             Tool::Separator,
             Tool::Button(
@@ -1011,6 +1021,27 @@ mod tests {
         });
         mechanism.act(Undo);
         mechanism.wait_until("one undo takes the point away", has_points(4));
+    }
+
+    #[gpui::test]
+    async fn test_draws_gears_and_a_cam(cx: &mut TestAppContext) {
+        let Some(mut mechanism) = open_mechanism(cx).await else {
+            return;
+        };
+        mechanism.act(DrawGears);
+        mechanism.drag([-40., 0.], [20., 0.]);
+        mechanism.wait_until("two wheels are drawn", |frame| {
+            frame.wheels.len() == 2 && frame.links.len() == 2
+        });
+        mechanism.act(DrawCam);
+        mechanism.drag([20., 0.], [20., 40.]);
+        mechanism.wait_until("a cam lifts a rod", |frame| {
+            frame.wheels.len() == 4 && frame.links.len() == 3
+        });
+        mechanism.act(Undo);
+        mechanism.wait_until("the cam is gone", |frame| {
+            frame.wheels.len() == 2 && frame.links.len() == 2
+        });
     }
 
     #[gpui::test]

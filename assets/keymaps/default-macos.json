@@ -1768,6 +1768,8 @@
       "s": "mechanism_workbench::Slider",
       "m": "mechanism_workbench::Motor",
       "k": "mechanism_workbench::Spring",
+      "e": "mechanism_workbench::DrawGears",
+      "c": "mechanism_workbench::DrawCam",
       "t": "mechanism_workbench::DrawPath",
       "backspace": "mechanism_workbench::Delete",
       "delete": "mechanism_workbench::Delete",

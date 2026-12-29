@@ -6,6 +6,7 @@
 use crate::{
     design::{Design, Ground, Position, distance},
     hinge::{EXACT, Hinge},
+    mesh::{Mesh, Track, base_of_link, direction, turn_of},
 };
 
 const MOST_ROUNDS: usize = 60;
@@ -28,6 +29,11 @@ enum Rule {
     At(usize, Position),
     /// A joint stays on the line through a point across this direction.
     OnLine(usize, Position, [f64; 2]),
+    /// The teeth of two wheels stay together. The pairs of joints show how the
+    /// wheels turn; a wheel without one is on the ground.
+    Meshed(Mesh, [Option<[usize; 2]>; 2]),
+    /// A roller stays on a cam, which turns with the pair of joints.
+    Tracked(Track, [usize; 2]),
 }
 
 /// One equation: how far it is off, and how each joint changes that.
@@ -38,6 +44,8 @@ struct Equation {
 
 pub struct Rules {
     rules: Vec<Rule>,
+    /// The positions at which the teeth of all wheels fit.
+    start: Vec<Position>,
     count: usize,
     size: f64,
 }
@@ -105,8 +113,28 @@ pub fn size_of(positions: &[Position]) -> f64 {
 impl Rules {
     /// What holds the joints of a design together at any time.
     pub fn of(design: &Design) -> Self {
-        Self::without_link(design, None)
+        let mut rules = Self::without_link(design, None);
+        let base = |link: usize| base_of_link(design, link, &rules.start);
+        let mut added = Vec::new();
+        for gears in &design.gears {
+            let mesh = Mesh::of(design, gears);
+            added.extend(mesh.map(|mesh| {
+                let bases = mesh.links.map(|link| link.and_then(base));
+                Rule::Meshed(mesh, bases)
+            }));
+        }
+        for cam in &design.cams {
+            let track = Track::of(design, cam);
+            added.extend(track.and_then(|track| {
+                let base = base(track.link)?;
+                Some(Rule::Tracked(track, base))
+            }));
+        }
+        rules.rules.extend(added);
+        rules
     }
+
+    /// The rules of the links alone, whose teeth fit wherever they start.
 
     fn without_link(design: &Design, left_out: Option<u32>) -> Self {
         let positions = design.positions();
@@ -138,14 +166,17 @@ impl Rules {
             rules,
             count: positions.len(),
             size: size_of(&positions),
+            start: positions,
         }
     }
 
-    fn equations(&self, joints: &[Position]) -> Vec<Equation> {
+    /// The equations at these positions. The wheels got there from `before`,
+    /// where all rules held, so that no tooth is skipped.
+    fn equations(&self, joints: &[Position], before: &[Position]) -> Vec<Equation> {
         let mut equations = Vec::new();
         for rule in &self.rules {
-            match *rule {
-                Rule::Distance(one, other, length) => {
+            match rule {
+                &Rule::Distance(one, other, length) => {
                     let along = [0, 1].map(|axis| joints[other][axis] - joints[one][axis]);
                     let actual = along[0].hypot(along[1]).max(f64::MIN_POSITIVE);
                     let [x, y] = along.map(|side| side / actual);
@@ -154,7 +185,7 @@ impl Rules {
                         slopes: vec![(one, [-x, -y]), (other, [x, y])],
                     });
                 }
-                Rule::Carried(joint, base, place) => {
+                &Rule::Carried(joint, base, place) => {
                     let grip = Grip { base, place };
                     let at = grip.position(joints);
                     for (axis, slopes) in grip.slopes().into_iter().enumerate() {
@@ -168,7 +199,7 @@ impl Rules {
                         });
                     }
                 }
-                Rule::At(joint, at) => {
+                &Rule::At(joint, at) => {
                     for axis in [0, 1] {
                         let mut slope = [0.; 2];
                         slope[axis] = 1.;
@@ -178,11 +209,47 @@ impl Rules {
                         });
                     }
                 }
-                Rule::OnLine(joint, at, normal) => {
+                &Rule::OnLine(joint, at, normal) => {
                     let from = [0, 1].map(|axis| joints[joint][axis] - at[axis]);
                     equations.push(Equation {
                         error: from[0] * normal[0] + from[1] * normal[1],
                         slopes: vec![(joint, normal)],
+                    });
+                }
+                Rule::Meshed(mesh, bases) => {
+                    let apart = |from: &[Position], to: &[Position]| {
+                        let turn = |base: [usize; 2]| turn_of(base, from, to);
+                        mesh.apart(bases.map(|base| base.map_or(0., turn)), turn(mesh.centers))
+                    };
+                    let missing = mesh.to_nearest(apart(&self.start, before));
+                    let [first, second] = mesh.reaches;
+                    let mut slopes = turning(mesh.centers, joints, second - first);
+                    for (base, reach) in bases.iter().zip([first, -second]) {
+                        if let Some(base) = base {
+                            slopes.extend(turning(*base, joints, reach));
+                        }
+                    }
+                    equations.push(Equation {
+                        error: missing + apart(before, joints),
+                        slopes,
+                    });
+                }
+                Rule::Tracked(track, base) => {
+                    let ends = [track.center, track.follower];
+                    let [center, follower] = ends.map(|joint| joints[joint]);
+                    let toward = direction(center, follower);
+                    let turn = turn_of(*base, &self.start, joints);
+                    let [wanted, slope, _] = track.distance(track.place(toward, turn));
+                    let (sine, cosine) = toward.sin_cos();
+                    let mut slopes = vec![
+                        (track.center, [-cosine, -sine]),
+                        (track.follower, [cosine, sine]),
+                    ];
+                    slopes.extend(turning(ends, joints, slope));
+                    slopes.extend(turning(*base, joints, -slope));
+                    equations.push(Equation {
+                        error: distance(center, follower) - wanted,
+                        slopes,
                     });
                 }
             }
@@ -192,9 +259,14 @@ impl Rules {
 
     /// Moves joints as little as possible until all rules hold.
     pub fn solve(&self, start: &[Position]) -> Option<Vec<Position>> {
-        let mut joints = start.to_vec();
+        self.solve_from(start, start)
+    }
+
+    /// The same from a guess of where the joints go from `before`.
+    fn solve_from(&self, before: &[Position], guess: &[Position]) -> Option<Vec<Position>> {
+        let mut joints = guess.to_vec();
         for _ in 0..MOST_ROUNDS {
-            let equations = self.equations(&joints);
+            let equations = self.equations(&joints, before);
             let worst = equations
                 .iter()
                 .fold(0_f64, |worst, equation| worst.max(equation.error.abs()));
@@ -252,7 +324,7 @@ impl Rules {
             .map(|joint| is_used(joint.id))
             .collect();
         let mut directions: Vec<Vec<f64>> = Vec::new();
-        for equation in self.equations(joints) {
+        for equation in self.equations(joints, joints) {
             if !equation.slopes.iter().all(|(joint, _)| used[*joint]) {
                 continue;
             }
@@ -304,7 +376,7 @@ impl Rules {
             }
             let share = (longest / far).min(1.) / weight.max(1e-9);
             wish.iter_mut().for_each(|side| *side *= share);
-            let equations = self.equations(&joints);
+            let equations = self.equations(&joints, &joints);
             let changes = equations
                 .iter()
                 .map(|equation| {
@@ -324,7 +396,7 @@ impl Rules {
                     [0, 1].map(|side| at[side] + wish[joint * 2 + side] - held[joint][side])
                 })
                 .collect();
-            let Some(next) = self.solve(&guess) else {
+            let Some(next) = self.solve_from(&joints, &guess) else {
                 break;
             };
             let after = grip.position(&next);
@@ -335,6 +407,14 @@ impl Rules {
         }
         joints
     }
+}
+
+/// How two joints change the direction from one to the other, times a factor.
+fn turning([one, other]: [usize; 2], joints: &[Position], factor: f64) -> Vec<(usize, [f64; 2])> {
+    let along = [0, 1].map(|axis| joints[other][axis] - joints[one][axis]);
+    let square = (along[0] * along[0] + along[1] * along[1]).max(f64::MIN_POSITIVE);
+    let slope = [-along[1], along[0]].map(|side| side * factor / square);
+    vec![(one, slope.map(|side| -side)), (other, slope)]
 }
 
 /// Solves linear equations, with the largest numbers first.
@@ -461,7 +541,7 @@ impl<'a> Drive<'a> {
             .zip(&self.last)
             .map(|(now, last)| [0, 1].map(|axis| 2. * now[axis] - last[axis]))
             .collect();
-        let found = self.rules.solve(&onward);
+        let found = self.rules.solve_from(&self.joints, &onward);
         let Some(next) = found.or_else(|| self.rules.solve(&self.joints)) else {
             return false;
         };

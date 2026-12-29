@@ -8,7 +8,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::motion::Motion;
+use crate::{mesh, motion::Motion};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Position = [f64; 2];
@@ -17,6 +17,10 @@ const VERSION: u32 = 1;
 /// The mass of a link for each square millimetre of its side: aluminium, 14 mm
 /// wide.
 const GRAMS_PER_SQUARE_MILLIMETRE: f64 = 0.0378;
+/// The mass of a wheel or a cam for each cubic millimetre: aluminium.
+const GRAMS_PER_CUBIC_MILLIMETRE: f64 = 0.0027;
+/// The numbers of teeth that a wheel can have.
+const TEETH: std::ops::RangeInclusive<u32> = 6..=1000;
 /// How thick a link is unless a person says otherwise, in millimetres.
 const THICKNESS: f64 = 4.;
 
@@ -31,6 +35,10 @@ pub struct Design {
     pub links: Vec<Link>,
     #[serde(default)]
     pub springs: Vec<Spring>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gears: Vec<Gears>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cams: Vec<Cam>,
     #[serde(default)]
     pub plots: Vec<Plot>,
     #[serde(default)]
@@ -55,6 +63,12 @@ pub struct Joint {
     /// How the motor moves between the limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<Motion>,
+    /// The torque that it takes to turn the joint, in N·mm.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub friction: f64,
+    /// The force that it takes to move the joint on its slider, in N.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slider_friction: f64,
 }
 
 /// How a joint is held by the ground.
@@ -118,6 +132,39 @@ pub struct Spring {
     pub rest_length: f64,
     /// In N·s/mm.
     pub damping: f64,
+}
+
+/// Two toothed wheels that turn each other.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gears {
+    pub id: u32,
+    pub name: String,
+    /// The middles of the wheels, which keep their distance.
+    pub joints: [u32; 2],
+    /// The link that each wheel is fixed to, or none for the ground.
+    pub links: [Option<u32>; 2],
+    pub teeth: [u32; 2],
+    /// Whether the larger wheel is a ring around the smaller one.
+    #[serde(default)]
+    pub is_internal: bool,
+}
+
+/// A disc that turns with a link and lifts a roller.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cam {
+    pub id: u32,
+    pub name: String,
+    pub joint: u32,
+    pub link: u32,
+    /// The joint in the middle of the roller. It starts at the lowest place.
+    pub follower: u32,
+    /// The radius of the roller.
+    pub roller: f64,
+    pub lift: f64,
+    /// How far the cam turns for the rise, the rest at the top, and the fall.
+    pub angles: [f64; 3],
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -195,6 +242,8 @@ impl Default for Design {
             joints: Vec::new(),
             links: Vec::new(),
             springs: Vec::new(),
+            gears: Vec::new(),
+            cams: Vec::new(),
             plots: Vec::new(),
             sliders: Vec::new(),
         }
@@ -214,7 +263,7 @@ impl Design {
         Ok(text + "\n")
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         if self.version != VERSION {
             return Err(format!(
                 "The file has version {}, but this simulator reads version {VERSION}.",
@@ -236,6 +285,10 @@ impl Design {
                 .all(|number| number.is_finite())
             {
                 return Err(format!("Joint {} has a wrong number.", joint.name));
+            }
+            let frictions = [joint.friction, joint.slider_friction];
+            if !frictions.iter().all(|friction| is_size(*friction)) {
+                return Err(format!("The friction of joint {} is wrong.", joint.name));
             }
             if joint.limits.is_some_and(|limits| !are_limits(limits)) {
                 return Err(format!("The limits of joint {} are wrong.", joint.name));
@@ -273,12 +326,17 @@ impl Design {
             self.check_joints(&spring.name, &spring.joints)?;
             let is_right = spring.joints[0] != spring.joints[1]
                 && is_positive(spring.stiffness)
-                && [spring.rest_length, spring.damping]
-                    .iter()
-                    .all(|number| number.is_finite() && *number >= 0.);
+                && is_size(spring.rest_length)
+                && is_size(spring.damping);
             if !is_right {
                 return Err(format!("{} has a wrong value.", spring.name));
             }
+        }
+        for gears in &self.gears {
+            self.check_gears(gears)?;
+        }
+        for cam in &self.cams {
+            self.check_cam(cam)?;
         }
         for plot in &self.plots {
             if !ids.contains(&plot.item) || !is_positive(plot.seconds) {
@@ -296,6 +354,84 @@ impl Design {
         Ok(())
     }
 
+    /// Whether something keeps the distance between two joints.
+    pub fn are_held_apart(&self, joints: [u32; 2]) -> bool {
+        let is_fixed = |id: u32| {
+            self.joint(id)
+                .is_some_and(|joint| joint.ground == Ground::Fixed)
+        };
+        joints.into_iter().all(is_fixed)
+            || self
+                .links_at(joints[0])
+                .any(|link| link.joints.contains(&joints[1]))
+    }
+
+    pub fn check_gears(&self, gears: &Gears) -> Result<()> {
+        let name = &gears.name;
+        self.check_joints(name, &gears.joints)?;
+        if self.length_of(gears.joints) <= 0. {
+            return Err(format!("The wheels of {name} have the same middle."));
+        }
+        if !self.are_held_apart(gears.joints) {
+            return Err(format!(
+                "The middles of {name} have to be fixed to the ground, or connected by a link."
+            ));
+        }
+        if gears.links[0] == gears.links[1] {
+            return Err(format!("The wheels of {name} turn together."));
+        }
+        for (joint, link) in gears.joints.iter().zip(gears.links) {
+            let is_right = match link {
+                Some(link) => self
+                    .link(link)
+                    .is_some_and(|link| link.joints.contains(joint)),
+                None => self
+                    .joint(*joint)
+                    .is_some_and(|joint| joint.ground == Ground::Fixed),
+            };
+            if !is_right {
+                return Err(format!("A wheel of {name} is on nothing."));
+            }
+        }
+        if !gears.teeth.iter().all(|teeth| TEETH.contains(teeth)) {
+            let [least, most] = [TEETH.start(), TEETH.end()];
+            return Err(format!("A wheel needs between {least} and {most} teeth."));
+        }
+        if gears.is_internal && gears.teeth[0] == gears.teeth[1] {
+            return Err("A ring gear needs more teeth than the wheel inside it.".into());
+        }
+        Ok(())
+    }
+
+    pub fn check_cam(&self, cam: &Cam) -> Result<()> {
+        let name = &cam.name;
+        self.check_joints(name, &[cam.joint, cam.follower])?;
+        let is_on = |joint: u32| {
+            let link = self.link(cam.link);
+            link.is_some_and(|link| link.joints.contains(&joint))
+        };
+        if !is_on(cam.joint) || is_on(cam.follower) || self.links_at(cam.follower).count() == 0 {
+            return Err(format!(
+                "{name} needs a link to turn it and another to lift."
+            ));
+        }
+        if !is_positive(cam.roller) || !is_positive(cam.lift) {
+            return Err(format!("{name} has a wrong size."));
+        }
+        if self.length_of([cam.joint, cam.follower]) <= cam.roller {
+            return Err(format!("The roller of {name} is too large."));
+        }
+        let [rise, rest, fall] = cam.angles;
+        let is_round =
+            is_positive(rise) && is_size(rest) && is_positive(fall) && rise + rest + fall <= 360.;
+        if !is_round {
+            return Err(format!(
+                "The rise and the fall of {name} need some of its turn, and all of it is 360°."
+            ));
+        }
+        Ok(())
+    }
+
     fn check_joints(&self, name: &str, joints: &[u32]) -> Result<()> {
         if joints.iter().all(|id| self.joint(*id).is_some()) {
             return Ok(());
@@ -307,7 +443,9 @@ impl Design {
         let joints = self.joints.iter().map(|joint| joint.id);
         let links = self.links.iter().map(|link| link.id);
         let springs = self.springs.iter().map(|spring| spring.id);
-        joints.chain(links).chain(springs)
+        let gears = self.gears.iter().map(|gears| gears.id);
+        let cams = self.cams.iter().map(|cam| cam.id);
+        joints.chain(links).chain(springs).chain(gears).chain(cams)
     }
 
     /// Numbers are not used again while the item with the highest one exists.
@@ -359,6 +497,22 @@ impl Design {
         self.springs.iter_mut().find(|spring| spring.id == id)
     }
 
+    pub fn gears(&self, id: u32) -> Option<&Gears> {
+        self.gears.iter().find(|gears| gears.id == id)
+    }
+
+    pub fn gears_mut(&mut self, id: u32) -> Option<&mut Gears> {
+        self.gears.iter_mut().find(|gears| gears.id == id)
+    }
+
+    pub fn cam(&self, id: u32) -> Option<&Cam> {
+        self.cams.iter().find(|cam| cam.id == id)
+    }
+
+    pub fn cam_mut(&mut self, id: u32) -> Option<&mut Cam> {
+        self.cams.iter_mut().find(|cam| cam.id == id)
+    }
+
     pub fn links_at(&self, joint: u32) -> impl Iterator<Item = &Link> {
         self.links
             .iter()
@@ -401,13 +555,27 @@ impl Design {
     /// The mass in grams.
     pub fn mass(&self, link: &Link) -> f64 {
         link.mass.unwrap_or_else(|| {
-            let sides = self.sides(link);
-            let length: f64 = sides
-                .iter()
-                .map(|[one, other]| distance(*one, *other))
-                .sum();
-            length.max(1.) * link.thickness() * GRAMS_PER_SQUARE_MILLIMETRE
+            let discs = mesh::discs(self, link.id);
+            self.bar_mass(link)
+                + discs
+                    .iter()
+                    .map(|disc| Self::disc_mass(link, disc))
+                    .sum::<f64>()
         })
+    }
+
+    /// What the bars of a link would weigh, in grams.
+    pub fn bar_mass(&self, link: &Link) -> f64 {
+        let sides = self.sides(link);
+        let length: f64 = sides
+            .iter()
+            .map(|[one, other]| distance(*one, *other))
+            .sum();
+        length.max(1.) * link.thickness() * GRAMS_PER_SQUARE_MILLIMETRE
+    }
+
+    pub fn disc_mass(link: &Link, disc: &mesh::Disc) -> f64 {
+        disc.area() * link.thickness() * GRAMS_PER_CUBIC_MILLIMETRE
     }
 
     /// Removes items, and all that cannot be without them.
@@ -421,6 +589,8 @@ impl Design {
         let is_held = |id: &u32| !ids.contains(id);
         self.springs
             .retain(|spring| is_held(&spring.id) && spring.joints.iter().all(is_held));
+        self.gears.retain(|gears| is_held(&gears.id));
+        self.cams.retain(|cam| is_held(&cam.id));
         // A joint that was only there for what is removed goes with it.
         let used: HashSet<_> = self
             .links
@@ -433,8 +603,14 @@ impl Design {
         self.drop_loose();
     }
 
-    /// Removes motors, plots, and sliders without the item they belong to.
+    /// Removes gears, cams, motors, plots, and sliders without the item they belong to.
     pub fn drop_loose(&mut self) {
+        let mut gears = std::mem::take(&mut self.gears);
+        gears.retain(|gears| self.check_gears(gears).is_ok());
+        self.gears = gears;
+        let mut cams = std::mem::take(&mut self.cams);
+        cams.retain(|cam| self.check_cam(cam).is_ok());
+        self.cams = cams;
         let links = &self.links;
         for joint in &mut self.joints {
             let turns = |motor: &Motor| {
@@ -460,6 +636,15 @@ impl Design {
         });
         self.sliders.retain(|slider| ids.contains(&slider.item));
     }
+}
+
+fn is_zero(number: &f64) -> bool {
+    *number == 0.
+}
+
+/// Whether a number can be a size that may also be nothing.
+fn is_size(number: f64) -> bool {
+    number.is_finite() && number >= 0.
 }
 
 fn is_positive(number: f64) -> bool {

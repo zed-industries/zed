@@ -412,8 +412,8 @@ fn test_refuses_files_that_it_would_damage() {
     for (design, reason) in [
         (json!({ "version": 2, "has_gravity": true }), "version 2"),
         (
-            json!({ "version": 1, "has_gravity": true, "gears": [] }),
-            "gears",
+            json!({ "version": 1, "has_gravity": true, "belts": [] }),
+            "belts",
         ),
         (
             json!({ "version": 1, "has_gravity": true, "joints": [joint(1), joint(1)] }),
@@ -621,4 +621,74 @@ fn test_a_person_shapes_the_motion_of_a_limited_motor() {
     assert_eq!(test.frame(10, json!([]))["overload"], Value::Null);
     test.ask("save", json!({}));
     test.open();
+}
+
+#[test]
+fn test_draws_gears_and_a_cam_that_run() {
+    let mut test = Test::new(EMPTY);
+    test.take("gears");
+    let frame = test.drag([0., 0.], [60., 0.]);
+    // Both wheels get a link, so that a motor or another link can use them.
+    assert_eq!(frame["links"].as_array().unwrap().len(), 2, "{frame}");
+    assert_eq!(frame["wheels"].as_array().unwrap().len(), 2);
+    let gears = frame["part"]["index"].clone();
+    assert_eq!(frame["part"]["name"], "Gears 1");
+    let set = |test: &mut Test, item: &Value, row: usize, text: &str| {
+        test.try_to(
+            "set_value",
+            json!({ "part": item, "row": row, "text": text }),
+        )
+    };
+    set(&mut test, &gears, 24, "48").unwrap();
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["part"]["readings"][0], "Ratio = 2 : 1, opposite ways");
+    assert_eq!(
+        set(&mut test, &gears, 24, "3")
+            .unwrap_err()
+            .contains("teeth"),
+        true
+    );
+
+    // A third wheel gets teeth of the same size, and meshes with the second.
+    let frame = test.drag([60., 0.], [120., 0.]);
+    assert_eq!(frame["wheels"].as_array().unwrap().len(), 3, "{frame}");
+    test.take("motor");
+    test.click([0., 0.]);
+    test.put_back();
+    let start = test.frame(0, json!([]));
+    assert_eq!(start["advice"], Value::Null, "{start}");
+    test.ask("run", json!({ "is_on": true }));
+    for _ in 0..25 {
+        test.frame(20, json!([]));
+    }
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["stopped"], Value::Null, "{frame}");
+    assert_ne!(frame["wheels"][2], start["wheels"][2]);
+    let source = test.ask("solid_source", json!({}));
+    assert_eq!(source["wheels"].as_array().unwrap().len(), 3);
+    assert!(
+        number(&source["motor_range"][1]) >= 720.,
+        "{}",
+        source["motor_range"]
+    );
+
+    let mut test = Test::new(EMPTY);
+    test.take("cam");
+    let frame = test.drag([0., 0.], [0., 40.]);
+    assert_eq!(frame["part"]["name"], "Cam 1", "{frame}");
+    assert_eq!(frame["links"].as_array().unwrap().len(), 2);
+    let cam = frame["part"]["index"].clone();
+    assert!(set(&mut test, &cam, 30, "300").unwrap_err().contains("360"));
+    set(&mut test, &cam, 30, "10").unwrap();
+    let frame = test.frame(0, json!([]));
+    assert!(
+        frame["advice"].as_str().unwrap().contains("too sharp"),
+        "{frame}"
+    );
+    // The cam goes with the link that turns it.
+    let shaft = frame["links"][0]["id"].clone();
+    test.ask("select", json!([shaft]));
+    test.ask("delete", json!({}));
+    let frame = test.frame(0, json!([]));
+    assert_eq!(frame["wheels"], json!([]));
 }
