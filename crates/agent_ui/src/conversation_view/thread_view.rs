@@ -12061,11 +12061,10 @@ impl ThreadView {
             .get(entry_ix)?
             .location(location_ix)?;
 
-        let project_path = self
-            .project
-            .upgrade()?
-            .read(cx)
-            .find_project_path(&tool_call_location.path, cx);
+        let project = self.project.upgrade()?;
+        let project = project.read(cx);
+        let path = tool_call_location.path_for_project(project.path_style(cx));
+        let project_path = project.find_project_path(path, cx);
 
         let open_task = self
             .workspace
@@ -12074,7 +12073,7 @@ impl ThreadView {
                     workspace.open_path(project_path, None, true, window, cx)
                 } else {
                     workspace.open_abs_path(
-                        tool_call_location.path.clone(),
+                        path.to_path_buf(),
                         OpenOptions {
                             focus: Some(true),
                             ..Default::default()
@@ -16479,6 +16478,13 @@ mod tests {
                 Point::new(1, 0)
             );
         });
+
+        #[cfg(windows)]
+        {
+            let image_ix = send_read("read-url-path", "/C:/project/screenshot.png", None, cx);
+            let item = open_location(image_ix, cx);
+            cx.read(|cx| assert_eq!(item.tab_content_text(0, cx), "screenshot.png"));
+        }
     }
 }
 
