@@ -2,7 +2,7 @@
 description = "The fast, collaborative code editor."
 edition.workspace = true
 name = "zed"
-version = "1.35.0"
+version = "1.36.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "zed"
@@ -237,7 +237,7 @@ nix = { workspace = true, features = ["user"] }
 etw_tracing.workspace = true
 windows = { workspace = true, features = ["Win32_System_Console", "Win32_System_Pipes"] }
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[build-dependencies]
 windows_resources.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -537,6 +537,14 @@ pub fn language_model(model: &cloud_llm_client::LanguageModel) -> LanguageModel 
             OpenAi => true,
             Google | XAi => false,
         },
+        supports_tool_updates: model.supports_tools
+            && match model.provider {
+                Anthropic => anthropic::supports_mid_conversation_system_messages(&model.id.0),
+                OpenAi => open_ai::supports_additional_tools(&model.id.0),
+                Google | XAi => false,
+            },
+        supports_incremental_reasoning_effort: model.provider == Anthropic
+            && anthropic::supports_per_message_effort(&model.id.0),
         supports_server_side_compaction: model.supports_server_side_compaction,
         supports_explicit_compaction,
         supports_explicit_compaction_output_limit: model.provider == Anthropic
@@ -2295,6 +2303,17 @@ mod tests {
             ),
             "Expected DeserializeResponse, got: {deserialize:?}"
         );
+    }
+
+    #[test]
+    fn hosted_tool_updates_require_catalog_and_upstream_support() {
+        let mut config = cloud_anthropic_test_config();
+        assert!(!language_model(&config).supports_tool_updates);
+        config.id = cloud_llm_client::LanguageModelId("claude-sonnet-5-5".into());
+        assert!(language_model(&config).supports_tool_updates);
+        config.supports_tools = false;
+        assert!(!language_model(&config).supports_tool_updates);
+        assert!(language_model(&cloud_test_config()).supports_tool_updates);
     }
 
     #[test]
