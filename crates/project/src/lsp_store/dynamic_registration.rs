@@ -426,6 +426,59 @@ impl LspStore {
         Ok(Some(true))
     }
 
+    fn unregister_static_workspace_folder_changes(
+        &mut self,
+        server: &LanguageServer,
+        registration_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let server_id = server.server_id();
+        let Some(local) = self.as_local_mut() else {
+            return false;
+        };
+        let static_id = OneOf::Right(registration_id.to_owned());
+        let is_static_id = local
+            .initial_server_capabilities
+            .get(&server_id)
+            .and_then(|capabilities| capabilities.workspace.as_ref()?.workspace_folders.as_ref())
+            .and_then(|folders| folders.change_notifications.as_ref())
+            == Some(&static_id);
+        let registrations = local
+            .language_server_dynamic_registrations
+            .get_mut(&server_id)
+            .map(|registrations| &mut registrations.workspace_folders);
+        let is_dynamic_id = registrations.as_ref().is_some_and(|registrations| {
+            registrations
+                .iter()
+                .any(|(source, _)| source.registration_id() == Some(registration_id))
+        });
+        if !is_static_id || is_dynamic_id {
+            return false;
+        }
+        if let Some(registrations) = registrations.filter(|registrations| !registrations.is_empty())
+        {
+            for (source, options) in registrations.iter_mut() {
+                if matches!(source, RegistrationSource::Static) {
+                    options.change_notifications = None;
+                }
+            }
+            if !matches!(registrations.last(), Some((RegistrationSource::Static, _))) {
+                return true;
+            }
+        }
+        server.update_capabilities(|capabilities| {
+            if let Some(folders) = capabilities
+                .workspace
+                .as_mut()
+                .and_then(|workspace| workspace.workspace_folders.as_mut())
+            {
+                folders.change_notifications = None;
+            }
+        });
+        self.notify_server_capabilities_updated(server, cx);
+        true
+    }
+
     fn update_paths_watched_for_rename(&mut self, server: &LanguageServer) {
         let Some(local) = self.as_local_mut() else {
             return;
@@ -497,6 +550,7 @@ impl LspStore {
         let server = self
             .language_server_for_id(server_id)
             .with_context(|| format!("no server {server_id} found"))?;
+        let mut folder_registration_ids = Vec::new();
         let mut register_capability = |reg: lsp::Registration| -> Result<()> {
             match reg.method.as_str() {
                 "workspace/didChangeWatchedFiles" => {
@@ -519,24 +573,7 @@ impl LspStore {
                 }
                 "workspace/didChangeWorkspaceFolders" => {
                     // In this case register options is an empty object, we can ignore it
-                    let caps = lsp::WorkspaceFoldersServerCapabilities {
-                        supported: Some(true),
-                        change_notifications: Some(OneOf::Right(reg.id.clone())),
-                    };
-                    self.register_dynamic_capability(
-                        &server,
-                        &reg.method,
-                        reg.id,
-                        caps,
-                        cx,
-                        |registrations| &mut registrations.workspace_folders,
-                        |capabilities| {
-                            &mut capabilities
-                                .workspace
-                                .get_or_insert_default()
-                                .workspace_folders
-                        },
-                    )?;
+                    folder_registration_ids.push(reg.id);
                 }
                 "workspace/symbol" => {
                     let options = parse_register_capabilities(reg.register_options)?;
@@ -1056,6 +1093,36 @@ impl LspStore {
                 ));
             }
         }
+        if registration_errors.is_empty() && !folder_registration_ids.is_empty() {
+            for id in folder_registration_ids {
+                let caps = lsp::WorkspaceFoldersServerCapabilities {
+                    supported: Some(true),
+                    change_notifications: Some(OneOf::Right(id.clone())),
+                };
+                if let Err(error) = self.register_dynamic_capability(
+                    &server,
+                    "workspace/didChangeWorkspaceFolders",
+                    id.clone(),
+                    caps,
+                    cx,
+                    |registrations| &mut registrations.workspace_folders,
+                    |capabilities| {
+                        &mut capabilities
+                            .workspace
+                            .get_or_insert_default()
+                            .workspace_folders
+                    },
+                ) {
+                    registration_errors.push(format!(
+                        "server {server_id}, method workspace/didChangeWorkspaceFolders, registration {id:?}: {error:#}"
+                    ));
+                }
+            }
+            if registration_errors.is_empty() {
+                cx.spawn(async move |_, _| server.notify_workspace_folders_on_registration())
+                    .detach();
+            }
+        }
         if !registration_errors.is_empty() {
             anyhow::bail!(
                 "Failed to register server capabilities:\n{}",
@@ -1093,18 +1160,20 @@ impl LspStore {
                     // Ignore payload since we notify clients of setting changes unconditionally, relying on them pulling the latest settings.
                 }
                 "workspace/didChangeWorkspaceFolders" => {
-                    self.unregister_dynamic_capability(
-                        &server,
-                        unreg,
-                        cx,
-                        |registrations| &mut registrations.workspace_folders,
-                        |capabilities| {
-                            &mut capabilities
-                                .workspace
-                                .get_or_insert_default()
-                                .workspace_folders
-                        },
-                    )?;
+                    if !self.unregister_static_workspace_folder_changes(&server, &unreg.id, cx) {
+                        self.unregister_dynamic_capability(
+                            &server,
+                            unreg,
+                            cx,
+                            |registrations| &mut registrations.workspace_folders,
+                            |capabilities| {
+                                &mut capabilities
+                                    .workspace
+                                    .get_or_insert_default()
+                                    .workspace_folders
+                            },
+                        )?;
+                    }
                 }
                 "workspace/symbol" => {
                     self.unregister_dynamic_capability(
