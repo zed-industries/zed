@@ -113,6 +113,9 @@ impl State {
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
+        if cx.global::<SettingsStore>().is_previewing_profile() {
+            return crate::authenticate_after_preview(cx, Self::authenticate);
+        }
         let credentials_provider = self.credentials_provider.clone();
         let api_url = LlamaCppLanguageModelProvider::api_url(cx);
         let load_key_task = self.api_key_state.load_if_needed(
@@ -258,6 +261,9 @@ impl State {
     /// or the list changes, so capabilities stay current. Reconnects if the stream
     /// drops; on builds without `/models/sse` the refresh is simply skipped.
     fn start_model_event_stream(&mut self, cx: &mut Context<Self>) {
+        if self.stop_discovery_if_disabled(cx) {
+            return;
+        }
         let http_client = Arc::clone(&self.http_client);
         let api_url = LlamaCppLanguageModelProvider::api_url(cx);
         let api_key = self.api_key_state.key(&api_url);
@@ -268,7 +274,7 @@ impl State {
         self.model_event_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 if this
-                    .update(cx, |_, cx| crate::ai_disabled(cx))
+                    .update(cx, |this, cx| this.stop_discovery_if_disabled(cx))
                     .unwrap_or(true)
                 {
                     return;
@@ -337,10 +343,17 @@ impl State {
         }));
     }
 
+    fn stop_discovery_if_disabled(&mut self, cx: &App) -> bool {
+        if !crate::ai_disabled(cx) {
+            return false;
+        }
+        self.fetch_model_task = None;
+        self.model_event_task = None;
+        true
+    }
+
     fn start_fetch_models(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        if crate::ai_disabled(cx) {
-            self.fetch_model_task = None;
-            self.model_event_task = None;
+        if self.stop_discovery_if_disabled(cx) {
             return Task::ready(Ok(()));
         }
 
@@ -498,6 +511,9 @@ impl LlamaCppLanguageModelProvider {
                     let mut last_settings = LlamaCppLanguageModelProvider::settings(cx).clone();
                     let mut last_disable_ai = crate::ai_disabled(cx);
                     move |this: &mut State, cx| {
+                        if cx.global::<SettingsStore>().is_previewing_profile() {
+                            return;
+                        }
                         let current_settings = LlamaCppLanguageModelProvider::settings(cx);
                         let settings_changed = current_settings != &last_settings;
                         if settings_changed {
@@ -522,7 +538,10 @@ impl LlamaCppLanguageModelProvider {
                             cx.notify();
                         }
                         let disable_ai = crate::ai_disabled(cx);
-                        if disable_ai != last_disable_ai {
+                        // An event or reconnect during preview may have paused discovery.
+                        if disable_ai != last_disable_ai
+                            || (!disable_ai && this.fetch_model_task.is_none())
+                        {
                             last_disable_ai = disable_ai;
                             this.restart_fetch_models_task(cx);
                         }

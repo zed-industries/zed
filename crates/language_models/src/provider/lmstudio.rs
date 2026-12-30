@@ -154,6 +154,9 @@ impl State {
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
+        if cx.global::<SettingsStore>().is_previewing_profile() {
+            return crate::authenticate_after_preview(cx, Self::authenticate);
+        }
         let credentials_provider = self.credentials_provider.clone();
         let api_url = LmStudioLanguageModelProvider::api_url(cx).into();
         let load_key = self.api_key_state.load_if_needed(
@@ -209,9 +212,14 @@ impl LmStudioLanguageModelProvider {
                     let mut settings = AllLanguageModelSettings::get_global(cx).lmstudio.clone();
                     let mut old_disable_ai = crate::ai_disabled(cx);
                     move |this: &mut State, cx| {
+                        // Compare against the last committed settings when the preview ends.
+                        if cx.global::<SettingsStore>().is_previewing_profile() {
+                            return;
+                        }
                         let new_settings =
                             AllLanguageModelSettings::get_global(cx).lmstudio.clone();
-                        if settings != new_settings {
+                        let settings_changed = settings != new_settings;
+                        if settings_changed {
                             let credentials_provider = this.credentials_provider.clone();
                             let api_url = Self::api_url(cx).into();
                             this.api_key_state.handle_url_change(
@@ -221,11 +229,10 @@ impl LmStudioLanguageModelProvider {
                                 cx,
                             );
                             settings = new_settings;
-                            this.restart_fetch_models_task(cx);
                             cx.notify();
                         }
                         let new_disable_ai = crate::ai_disabled(cx);
-                        if new_disable_ai != old_disable_ai {
+                        if settings_changed || new_disable_ai != old_disable_ai {
                             old_disable_ai = new_disable_ai;
                             this.restart_fetch_models_task(cx);
                         }
@@ -945,7 +952,76 @@ mod tests {
     use gpui::TestAppContext;
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use parking_lot::Mutex;
+    use settings::{ActiveSettingsProfileName, LocalSettingsKind, LocalSettingsPath, WorktreeId};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[gpui::test]
+    async fn profile_preview_does_not_trigger_model_discovery(cx: &mut TestAppContext) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                assert_eq!(request.uri().path(), "/api/v0/models");
+                requests.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Response::new(AsyncBody::from(r#"{"data":[]}"#))) }
+            }
+        });
+        let (_provider, selector) = cx.update(|cx| {
+            let mut store = SettingsStore::test(cx);
+            store
+                .set_user_settings(
+                    r#"{"disable_ai":true,"profiles":{"W":{"base":"default"},"Work":{"settings":{}}}}"#,
+                    cx,
+                )
+                .unwrap();
+            cx.set_global(store);
+            let provider = LmStudioLanguageModelProvider::new(
+                client,
+                Arc::new(FakeCredentialsProvider::default()),
+                cx,
+            );
+            (provider, cx.new(|_| ()))
+        });
+        let preview = |name: &str, cx: &mut TestAppContext| {
+            let profile = Some(ActiveSettingsProfileName(name.into()));
+            cx.update(|cx| SettingsStore::preview_profile(selector.entity_id(), profile, cx));
+            cx.run_until_parked();
+        };
+        let set_project = |settings: &str, cx: &mut TestAppContext| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        WorktreeId::from_usize(1),
+                        LocalSettingsPath::InWorktree(util::rel_path::RelPath::empty_arc()),
+                        LocalSettingsKind::Settings,
+                        Some(settings),
+                        cx,
+                    )
+                    .expect("valid project settings");
+            });
+        };
+
+        preview("W", cx);
+        preview("Work", cx);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        set_project(r#"{"disable_ai":true}"#, cx);
+        preview("W", cx);
+        set_project(r#"{"disable_ai":false}"#, cx);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        cx.update(|cx| {
+            SettingsStore::confirm_profile(Some(ActiveSettingsProfileName("W".into())), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        preview("Work", cx);
+        cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
 
     #[gpui::test]
     async fn enabling_ai_discovers_models_with_stored_credentials(cx: &mut TestAppContext) {
@@ -1009,6 +1085,32 @@ mod tests {
             ["stored-model"]
         );
         credentials.assert_reads(&[LMSTUDIO_API_URL]);
+
+        let selector = cx.new(|_| ());
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"profiles":{"Work":{"settings":{
+                        "language_models":{"lmstudio":{"api_url":"http://localhost:9999/api/v0"}}
+                    }}}}"#,
+                    cx,
+                )
+                .unwrap();
+        });
+        let authentication = cx.update(|cx| {
+            let profile = Some(ActiveSettingsProfileName("Work".into()));
+            SettingsStore::preview_profile(selector.entity_id(), profile, cx);
+            provider.authenticate(cx)
+        });
+        cx.run_until_parked();
+        assert!(!authentication.is_ready());
+        cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
+        authentication.await.unwrap();
+        cx.run_until_parked();
+        credentials.assert_reads(&[LMSTUDIO_API_URL]);
+        provider.state.read_with(cx, |state, _| {
+            assert!(state.api_key_state.key(LMSTUDIO_API_URL).is_some());
+        });
     }
 
     #[gpui::test]
