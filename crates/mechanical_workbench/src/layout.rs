@@ -120,6 +120,8 @@ pub enum Target {
     Spot,
     /// A face or an edge that goes through the sketch.
     Crossing,
+    /// A point of a 3D scan.
+    Scanned,
     SketchPoint,
     /// A curve or a point.
     SketchEntity,
@@ -155,6 +157,9 @@ pub enum Source {
     Links,
     /// Exploded views.
     Views,
+    Pictures,
+    Scans,
+    Slicers,
     Materials,
     PlasticRules,
     /// The sizes of all steps.
@@ -245,10 +250,10 @@ impl Operation {
         self.fields().iter().any(|field| field.input == wanted)
     }
 
-    /// Whether the command only writes beside the design. Such a change shows
+    /// Whether the command does not change the design itself. Such a change shows
     /// no new part, and going back does not take it away.
     pub fn is_beside_design(&self) -> bool {
-        self.command.starts_with("markup.")
+        self.command.starts_with("markup.") || self.command == SEND_TO_SLICER
     }
 
     /// Whether the command belongs to the open sketch.
@@ -1603,6 +1608,9 @@ const JOINTS_MENU: Menu = Menu {
 const JOINT_A: Field = field("a", "First Joint", Input::Name(Source::Joints));
 const JOINT_B: Field = field("b", "Second Joint", Input::Name(Source::Joints));
 
+const IMAGE_FILE: Field = field("path", "File", Input::File(&["png", "jpg", "jpeg", "svg"]));
+const SCAN: Field = field("cloud", "Scan", Input::Name(Source::Scans));
+
 const INSERT: Menu = Menu {
     title: "Insert",
     operations: &[
@@ -1613,6 +1621,87 @@ const INSERT: Menu = Menu {
             "file.insert_mesh",
             "Mesh",
             &[field("path", "File", Input::File(&["stl", "obj", "3mf"]))],
+        ),
+        form(
+            "canvas.insert",
+            "Image",
+            &[
+                IMAGE_FILE,
+                field("plane", "On", Input::Plane).first("XY"),
+                value("width", "Width", "100"),
+                field("center", "Middle X, Y", Input::Vector).first("0, 0"),
+                field("angle", "Angle", Input::Degrees).first("0"),
+                value("opacity", "Opacity, 0 to 1", "0.5"),
+                option("flip", "Mirror"),
+            ],
+        ),
+        form(
+            "canvas.decal",
+            "Decal",
+            &[
+                IMAGE_FILE,
+                pick("face", "Flat Face", Target::Face),
+                value("width", "Width", "20"),
+                field("angle", "Angle", Input::Degrees).first("0"),
+                option("flip", "Mirror"),
+            ],
+        ),
+        form(
+            "canvas.edit",
+            "Edit Image",
+            &[
+                field("canvas", "Image", Input::Name(Source::Pictures)),
+                field("width", "Width", Input::Value).optional(),
+                field("center", "Middle X, Y", Input::Vector).optional(),
+                field("angle", "Angle", Input::Degrees).optional(),
+                field("opacity", "Opacity, 0 to 1", Input::Value).optional(),
+            ],
+        ),
+        form(
+            "pointcloud.insert",
+            "3D Scan",
+            &[
+                field(
+                    "path",
+                    "File",
+                    Input::File(&["ply", "pcd", "e57", "xyz", "pts", "asc"]),
+                ),
+                field(
+                    "units",
+                    "Made in",
+                    Input::Choice(&["mm", "cm", "m", "in", "ft"]),
+                )
+                .optional(),
+                field("up", "Up in the File", Input::Choice(&["z", "y"])).first("z"),
+                option("center", "Move to the Middle"),
+            ],
+        ),
+        form(
+            "pointcloud.edit",
+            "Edit 3D Scan",
+            &[
+                SCAN,
+                field(
+                    "color_by",
+                    "Colors",
+                    Input::Choice(&["file", "height", "single"]),
+                )
+                .optional(),
+                field("point_size", "Size of a Point", Input::Value).optional(),
+            ],
+        ),
+        form(
+            "scan.align",
+            "Lay 3D Scan Flat",
+            &[
+                SCAN,
+                field("plane.points", "Three Points on the Flat", {
+                    Input::PickSome(Target::Scanned, 3)
+                }),
+                pick("origin", "Point at the Middle", Target::Scanned),
+                pick("direction.from", "Line along X, Start", Target::Scanned),
+                pick("direction.to", "Line along X, End", Target::Scanned),
+            ],
         ),
         STANDARD_PART.without_icon(),
         form(
@@ -1642,6 +1731,7 @@ const INSERT: Menu = Menu {
     ],
 };
 
+pub const SEND_TO_SLICER: &str = "file.send_to_slicer";
 pub const BILL: &str = "assembly.bom";
 pub const STANDARD_PARTS: &str = "parts.fastener";
 /// Screws, nuts, bearings, and what else is made to a standard.
@@ -1759,6 +1849,14 @@ const INSPECT: Menu = Menu {
             "inspect.overhang.report",
             "Overhangs for 3D Printing",
             &[value("angle", "Steepest Angle from Vertical", "45")],
+        ),
+        form(
+            SEND_TO_SLICER,
+            "Send to Slicer",
+            &[
+                field("slicer", "Program", Input::Name(Source::Slicers)),
+                BODIES,
+            ],
         ),
         report(SURFACE_TYPES, "Kinds of Faces"),
         check(

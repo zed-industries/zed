@@ -1,17 +1,22 @@
-use std::{ops::Range, sync::Arc};
+use std::{mem, ops::Range, ptr::NonNull, sync::Arc};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use engineering_workbench::{
-    camera::{Camera, Placement, subtract},
-    depth_canvas::{DepthCanvas, Lines, Pipeline, View, draw_faces},
+    camera::{Camera, Placement, Vector, subtract},
+    depth_canvas::{DepthCanvas, Lines, Pipeline, View, draw_faces, set_color},
     native_canvas::{CanvasArea, CanvasRenderer, upload},
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLRenderCommandEncoder, MTLTexture,
+    MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLSize, MTLTexture,
+    MTLTextureDescriptor,
 };
 
-use crate::part::Part;
+use crate::{
+    part::Part,
+    pictures::{Pixels, Points},
+};
 
 /// Tells how the surface runs, in place of the colours of the bodies.
 const SHADERS: &str = r#"
@@ -71,6 +76,64 @@ fragment float4 surroundings_fragment(FaceVertex in [[stage_in]],
     float is_window = smoothstep(0.28, 0.24, abs(fract(around) - 0.5))
         * smoothstep(0.1, 0.14, mirrored.z) * smoothstep(0.7, 0.66, mirrored.z);
     return float4(mix(shade, float3(1.0), is_window * 0.85), 1.0);
+}
+"#;
+/// Images and the points of scans.
+const PICTURE_SHADERS: &str = r#"
+// Matches `ImageCorner`.
+struct ImageCorner {
+    packed_float3 position;
+    packed_float2 at;
+};
+
+struct ImageVertex {
+    float4 position [[position]];
+    float2 at;
+};
+
+vertex ImageVertex image_vertex(uint id [[vertex_id]],
+                                constant ImageCorner *corners [[buffer(0)]],
+                                constant View &view [[buffer(1)]]) {
+    ImageVertex out;
+    out.position = projected(float3(corners[id].position), view);
+    out.at = float2(corners[id].at);
+    return out;
+}
+
+fragment float4 image_fragment(ImageVertex in [[stage_in]],
+                               texture2d<float> image [[texture(0)]],
+                               constant float4 &color [[buffer(0)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float4 shade = image.sample(smooth, in.at);
+    float alpha = shade.a * color.a;
+    return float4(shade.rgb * alpha, alpha);
+}
+
+// Matches `CloudPoint` in `pictures.rs`.
+struct CloudPoint {
+    packed_float3 position;
+    packed_uchar4 color;
+};
+
+struct ScannedVertex {
+    float4 position [[position]];
+    float size [[point_size]];
+    float4 color;
+};
+
+vertex ScannedVertex scanned_vertex(uint id [[vertex_id]],
+                                    const device CloudPoint *points [[buffer(0)]],
+                                    constant View &view [[buffer(1)]],
+                                    constant float &size [[buffer(2)]]) {
+    ScannedVertex out;
+    out.position = projected(float3(points[id].position), view);
+    out.size = size;
+    out.color = float4(uchar4(points[id].color)) / 255.0;
+    return out;
+}
+
+fragment float4 scanned_fragment(ScannedVertex in [[stage_in]]) {
+    return in.color;
 }
 "#;
 /// The least slope with which a part leaves its mold, in degrees.
@@ -138,6 +201,7 @@ pub struct Frame {
     pub removal_color: [f32; 4],
     pub marks: Marks,
     pub shading: Shading,
+    pub shows_pictures: bool,
     /// The grid, the sketches and what is being drawn.
     pub lines: Vec<Lines>,
 }
@@ -156,10 +220,12 @@ impl PartialEq for Frame {
             && self.removal_color == other.removal_color
             && self.marks == other.marks
             && self.shading == other.shading
+            && self.shows_pictures == other.shows_pictures
             && self.lines == other.lines
     }
 }
 
+type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// Draws a [`Part`] with Metal.
@@ -169,8 +235,60 @@ pub struct PartRenderer {
     zebra: Pipeline,
     curvature: Pipeline,
     surroundings: Pipeline,
+    images: Pipeline,
+    scanned: Pipeline,
+    textures: Vec<(Arc<Pixels>, Texture)>,
+    clouds: Vec<(Arc<Points>, Option<Buffer>)>,
     uploaded: Option<UploadedPart>,
     removed: Option<UploadedPart>,
+}
+
+/// Matches `ImageCorner` in the shaders.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImageCorner {
+    position: Vector,
+    /// From the top left of the image.
+    at: [f32; 2],
+}
+
+fn texture_of(pixels: &Pixels, device: &ProtocolObject<dyn MTLDevice>) -> Result<Texture> {
+    let (width, height) = (pixels.width as usize, pixels.height as usize);
+    let row = width * 4;
+    ensure!(
+        width > 0 && pixels.colors.len() == row * height,
+        "an image has no pixels"
+    );
+    // SAFETY: The sides are those of an image, so they are not zero.
+    let descriptor = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm,
+            width,
+            height,
+            false,
+        )
+    };
+    let texture = device
+        .newTextureWithDescriptor(&descriptor)
+        .context("the graphics card has no room for this image")?;
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width,
+            height,
+            depth: 1,
+        },
+    };
+    // SAFETY: There are as many bytes as the region takes, as checked above.
+    unsafe {
+        texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            region,
+            0,
+            NonNull::from(pixels.colors.as_slice()).cast(),
+            row,
+        );
+    }
+    Ok(texture)
 }
 
 struct UploadedPart {
@@ -207,12 +325,16 @@ impl CanvasRenderer for PartRenderer {
     type Frame = Frame;
 
     fn new() -> Result<Self> {
-        let canvas = DepthCanvas::new(SHADERS)?;
+        let canvas = DepthCanvas::new(&[SHADERS, PICTURE_SHADERS].concat())?;
         Ok(Self {
             draft: canvas.pipeline("face_vertex", "draft_fragment")?,
             zebra: canvas.pipeline("face_vertex", "zebra_fragment")?,
             curvature: canvas.pipeline("face_vertex", "curvature_fragment")?,
             surroundings: canvas.pipeline("face_vertex", "surroundings_fragment")?,
+            images: canvas.pipeline("image_vertex", "image_fragment")?,
+            scanned: canvas.pipeline("scanned_vertex", "scanned_fragment")?,
+            textures: Vec::new(),
+            clouds: Vec::new(),
             canvas,
             uploaded: None,
             removed: None,
@@ -301,6 +423,96 @@ impl CanvasRenderer for PartRenderer {
                 draw_faces(&encoder, indices, face.indices.clone(), color);
             }
         }
+        let is_shown = frame.shows_pictures;
+        let clouds = frame.part.clouds.iter();
+        let clouds: Vec<_> = clouds
+            .filter(|cloud| is_shown && cloud.is_visible)
+            .collect();
+        self.clouds.retain(|(known, _)| {
+            let mut shown = clouds.iter().filter_map(|cloud| cloud.points.as_ref());
+            shown.any(|points| Arc::ptr_eq(points, known))
+        });
+        for cloud in clouds {
+            if let Some(points) = &cloud.points {
+                let is_known = |(known, _): &(Arc<Points>, _)| Arc::ptr_eq(known, points);
+                if !self.clouds.iter().any(is_known) {
+                    let uploaded = upload(&canvas.device, &points.points)?;
+                    self.clouds.push((points.clone(), uploaded));
+                }
+                let uploaded = self.clouds.iter().find(|known| is_known(known));
+                let Some(uploaded) = uploaded.and_then(|(_, uploaded)| uploaded.as_ref()) else {
+                    continue;
+                };
+                encoder.setRenderPipelineState(&self.scanned);
+                view.placed(&cloud.placement).show(&encoder);
+                let size = cloud.point_size * area.scale_factor;
+                // SAFETY: The buffer holds as many points as are drawn, and Metal
+                // copies the size.
+                unsafe {
+                    encoder.setVertexBuffer_offset_atIndex(Some(uploaded), 0, 0);
+                    encoder.setVertexBytes_length_atIndex(
+                        NonNull::from(&size).cast(),
+                        mem::size_of::<f32>(),
+                        2,
+                    );
+                    encoder.drawPrimitives_vertexStart_vertexCount(
+                        MTLPrimitiveType::Point,
+                        0,
+                        points.points.len(),
+                    );
+                }
+            }
+        }
+        view.show(&encoder);
+        let pictures = frame.part.pictures.iter();
+        let mut pictures: Vec<_> = pictures.filter(|it| is_shown && it.is_visible).collect();
+        // Images that hide what is behind them come first.
+        pictures.sort_by(|one, other| other.opacity.total_cmp(&one.opacity));
+        self.textures.retain(|(known, _)| {
+            let mut shown = pictures
+                .iter()
+                .filter_map(|picture| picture.pixels.as_ref());
+            shown.any(|pixels| Arc::ptr_eq(pixels, known))
+        });
+        for picture in pictures {
+            let (Some(pixels), Some(corners)) = (&picture.pixels, picture.corners) else {
+                continue;
+            };
+            let is_known = |(known, _): &(Arc<Pixels>, _)| Arc::ptr_eq(known, pixels);
+            if !self.textures.iter().any(is_known) {
+                let texture = texture_of(pixels, &canvas.device)?;
+                self.textures.push((pixels.clone(), texture));
+            }
+            let Some((_, texture)) = self.textures.iter().find(|known| is_known(known)) else {
+                continue;
+            };
+            let [bottom_left, bottom_right, top_right, top_left] = corners;
+            let strip = [
+                (bottom_left, [0., 1.]),
+                (bottom_right, [1., 1.]),
+                (top_left, [0., 0.]),
+                (top_right, [1., 0.]),
+            ];
+            let strip = strip.map(|(position, at)| ImageCorner { position, at });
+            canvas.begin_image(&encoder, picture.opacity >= 1.);
+            encoder.setRenderPipelineState(&self.images);
+            set_color(&encoder, [1., 1., 1., picture.opacity]);
+            // SAFETY: Metal copies the corners, of which the shader reads four.
+            unsafe {
+                encoder.setFragmentTexture_atIndex(Some(texture), 0);
+                encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&strip).cast(),
+                    mem::size_of_val(&strip),
+                    0,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    strip.len(),
+                );
+            }
+            canvas.end_image(&encoder);
+        }
         for lines in &frame.lines {
             canvas.draw_lines(&encoder, lines, area)?;
         }
@@ -373,6 +585,7 @@ pub mod tests {
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
             shading: Shading::Plain,
+            shows_pictures: true,
             lines: vec![line(0., false)],
         };
         let at = |pixels: &[[u8; 4]], x: usize, y: usize| pixels[y * 100 + x];
@@ -429,6 +642,7 @@ pub mod tests {
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
             shading: Shading::Draft,
+            shows_pictures: true,
             lines: Vec::new(),
         };
         let middle = |frame: &Frame| picture::<PartRenderer>(frame, 100, 100).unwrap()[5050];
@@ -469,6 +683,75 @@ pub mod tests {
     }
 
     #[test]
+    fn test_draws_images_and_scans() {
+        let mut part = crate::section::tests::cubes(&[20.]);
+        let image = Pixels {
+            width: 2,
+            height: 1,
+            colors: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        // On the top of the cube, 20 mm to each side.
+        part.pictures.push(crate::pictures::Picture {
+            id: 1,
+            name: "Decal1".into(),
+            is_visible: true,
+            opacity: 1.,
+            corners: Some([
+                [-20., -20., 20.],
+                [20., -20., 20.],
+                [20., 20., 20.],
+                [-20., 20., 20.],
+            ]),
+            pixels: Some(Arc::new(image)),
+        });
+        let green = crate::pictures::CloudPoint {
+            position: [0.; 3],
+            color: [0, 255, 0, 255],
+        };
+        part.clouds.push(crate::pictures::Cloud {
+            id: 2,
+            name: "scan".into(),
+            is_visible: true,
+            point_size: 6.,
+            placement: Placement {
+                origin: [40., 0., 0.],
+                ..Placement::NONE
+            },
+            points: Some(Arc::new(Points::of(vec![green]))),
+        });
+        let mut frame = Frame {
+            part: Arc::new(part),
+            camera: Camera::facing(Plane::GROUND, 1.),
+            background: [0., 0., 0., 1.],
+            edge_color: [0.; 4],
+            selected_faces: Vec::new(),
+            selection_color: [0., 1., 0., 1.],
+            outlined: vec![false],
+            placements: Vec::new(),
+            removed: None,
+            removal_color: [1., 0., 0., 0.5],
+            marks: Marks::default(),
+            shading: Shading::Plain,
+            shows_pictures: true,
+            lines: Vec::new(),
+        };
+        let colors = |frame: &Frame| {
+            let pixels = picture::<PartRenderer>(frame, 200, 200).unwrap();
+            [85, 115, 140].map(|column| pixels[100 * 200 + column])
+        };
+        let [left, right, point] = colors(&frame);
+        assert_eq!(left, [0, 0, 255, 255], "red is on the left");
+        assert_eq!(right, [255, 0, 0, 255]);
+        assert_eq!(point, [0, 255, 0, 255]);
+        frame.camera.look_from([0., 0., -1.]);
+        let [left, ..] = colors(&frame);
+        assert_ne!(left, [255, 0, 0, 255], "the cube hides the image");
+        frame.camera.look_from([0., 0., 1.]);
+        frame.shows_pictures = false;
+        assert_eq!(colors(&frame)[2], [0, 0, 0, 255]);
+    }
+
+    #[test]
     fn test_draws_bodies_where_a_motion_puts_them() {
         let part = Arc::new(crate::section::tests::cubes(&[20.]));
         let mut frame = Frame {
@@ -484,6 +767,7 @@ pub mod tests {
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
             shading: Shading::Plain,
+            shows_pictures: true,
             lines: Vec::new(),
         };
         let draw = |frame: &Frame| picture::<PartRenderer>(frame, 200, 200).unwrap();
@@ -527,6 +811,7 @@ pub mod tests {
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
             shading: Shading::Plain,
+            shows_pictures: true,
             lines: Vec::new(),
         };
         let pixels = picture::<PartRenderer>(&frame, 100, 100).unwrap();
@@ -559,6 +844,7 @@ pub mod tests {
             removal_color: [1., 0., 0., 0.5],
             marks: Marks::default(),
             shading: Shading::Plain,
+            shows_pictures: true,
             lines: Vec::new(),
         };
         let at = |pixels: &[[u8; 4]]| pixels[30 * 100 + 70];

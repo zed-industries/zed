@@ -204,6 +204,23 @@ impl DepthCanvas {
         encoder.setDepthBias_slopeScale_clamp(-200., -1., 0.);
     }
 
+    /// What follows lies on the faces that it touches. Only what hides other
+    /// shapes keeps its depth.
+    pub fn begin_image(&self, encoder: &Encoder, hides: bool) {
+        let state = if hides {
+            &self.nearest
+        } else {
+            &self.behind_nothing
+        };
+        encoder.setDepthStencilState(Some(state));
+        encoder.setDepthBias_slopeScale_clamp(-200., -1., 0.);
+    }
+
+    pub fn end_image(&self, encoder: &Encoder) {
+        encoder.setDepthStencilState(Some(&self.nearest));
+        encoder.setDepthBias_slopeScale_clamp(0., 0., 0.);
+    }
+
     pub fn draw_lines(&self, encoder: &Encoder, lines: &Lines, area: CanvasArea) -> Result<()> {
         let Some(segments) = upload(&self.device, &lines.segments)? else {
             return Ok(());

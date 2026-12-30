@@ -8,7 +8,10 @@ use engineering_workbench::camera::{
 use gpui::SharedString;
 use serde::Deserialize;
 
-use crate::drawing::{self, Position};
+use crate::{
+    drawing::{self, Position},
+    pictures::{Cloud, DesignCloud, DesignImage, Picture},
+};
 
 const GLB_MAGIC: &[u8] = b"glTF";
 const GLB_HEADER: usize = 12;
@@ -34,6 +37,9 @@ pub struct Part {
     pub active_sketch: Option<Sketch>,
     /// The planes that a person constructed.
     pub planes: Vec<NamedPlane>,
+    /// Images and scans to model from.
+    pub pictures: Vec<Picture>,
+    pub clouds: Vec<Cloud>,
     /// What closes the bodies where a section cuts them.
     pub caps: Vec<Cap>,
     /// The lines along which a section cuts the bodies.
@@ -126,6 +132,10 @@ struct Design {
     planes: Vec<NamedPlane>,
     #[serde(default)]
     beads: Vec<SharedString>,
+    #[serde(default)]
+    pictures: Vec<DesignImage>,
+    #[serde(default)]
+    clouds: Vec<DesignCloud>,
     #[serde(default)]
     sketches: Vec<DesignSketch>,
 }
@@ -430,6 +440,8 @@ impl Part {
     fn read_sketches(&mut self, design: Design) {
         self.planes = design.planes;
         self.beads = design.beads;
+        self.pictures = design.pictures.into_iter().map(DesignImage::read).collect();
+        self.clouds = design.clouds.into_iter().map(DesignCloud::read).collect();
         for sketch in design.sketches {
             let is_active = design.active_sketch == Some(sketch.id);
             let Some(plane) = sketch.world_plane.filter(|_| sketch.visible || is_active) else {
@@ -590,7 +602,17 @@ impl Part {
         let segments = sketches.flat_map(|sketch| sketch.segments());
         let ends = segments.flat_map(|segment| [segment.start, segment.end]);
         let corners = self.vertices.iter().map(|vertex| vertex.position);
-        Extent::around(corners.chain(ends))
+        Extent::around(corners.chain(ends).chain(self.picture_corners()))
+    }
+
+    /// The outermost points of the images and scans that show.
+    pub fn picture_corners(&self) -> impl Iterator<Item = Vector> {
+        let pictures = self.pictures.iter().filter(|picture| picture.is_visible);
+        let clouds = self.clouds.iter().filter(|cloud| cloud.is_visible);
+        pictures
+            .filter_map(|picture| picture.corners)
+            .flatten()
+            .chain(clouds.flat_map(|cloud| cloud.corners()))
     }
 
     /// The names of the bodies in a component, by the name of its place.

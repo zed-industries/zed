@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use async_zip::base::read::mem::ZipFileReader;
 use futures::{FutureExt as _, future::BoxFuture, lock::Mutex as TurnLock};
 use gpui::{BackgroundExecutor, SharedString};
 use parking_lot::Mutex;
@@ -34,7 +35,10 @@ const TOOLS: [&str; 6] = [
     "measure",
 ];
 /// Commands that read or write a file, which can be anywhere.
-const INSERTS: [&str; 4] = [
+const INSERTS: [&str; 7] = [
+    "canvas.insert",
+    "canvas.decal",
+    "pointcloud.insert",
     "file.insert_step",
     "file.insert_mesh",
     "sketch.insert_svg",
@@ -47,6 +51,9 @@ const INSERT_BOARD: &str = "file.insert_gerber";
 const INSERT_STEP: &str = "file.insert_step";
 const EXPORT: &str = "file.export";
 const SHEET_EXPORT: &str = "drawing.export";
+const MESH_EXPORT: &str = "file.save_mesh";
+/// Commands after which a design can have images or scans.
+const PICTURES: [&str; 3] = ["canvas.insert", "canvas.decal", "pointcloud.insert"];
 /// Commands that write a file only if they get a path.
 const MOTION_EXPORTS: [&str; 2] = ["motion.export", "motion.export_animation"];
 /// How far a file that comes into a design is from what is there already, in
@@ -64,6 +71,7 @@ const ANNOTATIONS: [&str; 2] = ["annotation.datum.add", "annotation.frame.add"];
 const OWN_COMPONENT: &str = "own_component";
 /// Marks the design that a preview or playback goes back to.
 const CHECKPOINT: &str = "zee";
+const FRAMING: &str = "zee-framing";
 
 /// SolidCraft models solid parts. See `tooling/solidcraft` for the pinned
 /// release.
@@ -80,6 +88,10 @@ pub struct SolidCraft {
     /// Going back to a checkpoint would undo a change made in the meantime, so
     /// only one request that takes several steps runs at a time.
     turn: Arc<TurnLock<()>>,
+    /// Whether the design may have images or scans, once that is known. Only a
+    /// packed copy of the design tells where they are, so it is not made for
+    /// designs without any.
+    has_pictures: Arc<Mutex<Option<bool>>>,
     /// The revision after a joint was driven, if that made a step to undo.
     last_drive: Arc<Mutex<Option<u64>>>,
     /// How many steps there were to undo when a STEP file was last read or saved.
@@ -184,6 +196,7 @@ impl SolidCraft {
             design,
             project_folder: None,
             exchange: OnceLock::new(),
+            has_pictures: Arc::default(),
             known_file: Mutex::default(),
             turn: Arc::default(),
             last_drive: Arc::default(),
@@ -256,6 +269,15 @@ impl SolidCraft {
     ) -> BoxFuture<'static, Result<String>> {
         let reply = mcp::call(connection.requests(), tool, arguments);
         async move { reply.await?.into_result() }.boxed()
+    }
+
+    fn expect_pictures(&self, command: &str) {
+        if PICTURES.contains(&command) {
+            *self.has_pictures.lock() = Some(true);
+        } else if insertion_commands().any(|insertion| insertion == command) {
+            // The other design can bring some along.
+            *self.has_pictures.lock() = None;
+        }
     }
 
     fn exchange(&self) -> Result<&Path> {
@@ -337,6 +359,18 @@ impl SolidCraft {
         let mut with_planes: Value = serde_json::from_str(&design)?;
         with_planes["planes"] = planes;
         with_planes["beads"] = json!(beads);
+        if *self.has_pictures.lock() != Some(false) {
+            match self.pictures(connection).await {
+                Ok(pictures) => {
+                    self.has_pictures
+                        .lock()
+                        .get_or_insert_with(|| !pictures.is_empty());
+                    with_planes["pictures"] = json!(pictures.images);
+                    with_planes["clouds"] = json!(pictures.clouds);
+                }
+                Err(error) => log::warn!("could not read the images of the design: {error:#}"),
+            }
+        }
         let design = with_planes.to_string();
         let mut scene = u32::try_from(design.len())?.to_le_bytes().to_vec();
         scene.extend_from_slice(design.as_bytes());
@@ -351,6 +385,123 @@ impl SolidCraft {
         Ok(scene)
     }
 
+    /// Reads the images and scans of the design, whose files go to the exchange
+    /// folder. The engine tells where they are only in the design file.
+    async fn pictures(&self, connection: &Connection) -> Result<Pictures> {
+        let folder = tempfile::tempdir_in(self.exchange()?)?;
+        let file = folder.path().join("design.sc");
+        self.execute(connection, "file.package", json!({ "path": file }))
+            .await?;
+        let archive = ZipFileReader::new(std::fs::read(&file)?).await?;
+        let mut entries = Vec::new();
+        for (index, entry) in archive.file().entries().iter().enumerate() {
+            entries.push((index, entry.filename().as_str()?.to_owned()));
+        }
+        let index_of = |name: &str| {
+            let entry = entries.iter().find(|(_, entry)| entry == name);
+            entry
+                .map(|(index, _)| *index)
+                .with_context(|| format!("the design lacks {name}"))
+        };
+        let mut document = Vec::new();
+        archive
+            .reader_with_entry(index_of("document.json")?)
+            .await?
+            .read_to_end_checked(&mut document)
+            .await?;
+        let document: Value = serde_json::from_slice(&document)?;
+        let blobs = self.exchange()?.join("blobs");
+        std::fs::create_dir_all(&blobs)?;
+        let mut pictures = Pictures::default();
+        for (list, blob, found) in [
+            ("canvases", "image_blob", &mut pictures.images),
+            ("point_clouds", "points_blob", &mut pictures.clouds),
+        ] {
+            for item in document[list].as_array().into_iter().flatten() {
+                let mut item = item.clone();
+                let name = item[blob].as_str().context("an image has no file")?;
+                let title = Path::new(name).file_name();
+                // The name tells the content, so a file never changes.
+                let file = blobs.join(title.context("an image has no file")?);
+                if !file.exists() {
+                    let mut content = Vec::new();
+                    archive
+                        .reader_with_entry(index_of(name)?)
+                        .await?
+                        .read_to_end_checked(&mut content)
+                        .await?;
+                    let written = tempfile::NamedTempFile::new_in(&blobs)?;
+                    std::fs::write(written.path(), content)?;
+                    written.persist(&file)?;
+                }
+                item["file"] = json!(file);
+                if list == "canvases" {
+                    item["plane"] = json!(fixed_plane(&item["plane"]));
+                }
+                found.push(item);
+            }
+        }
+        self.frame_images(connection, &mut pictures.images).await?;
+        Ok(pictures)
+    }
+
+    /// Finds the corners of images on faces and constructed planes, which move
+    /// with the part, by having the engine draw a frame around each.
+    async fn frame_images(&self, connection: &Connection, images: &mut [Value]) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Frame {
+            sketch: u64,
+            bottom_left: String,
+            bottom_right: String,
+            top_left: String,
+        }
+        let mut images: Vec<_> = images
+            .iter_mut()
+            .filter(|image| image["plane"].is_null())
+            .collect();
+        if images.is_empty() {
+            return Ok(());
+        }
+        let driven = *self.last_drive.lock();
+        let revision = self.design(connection).await?.revision;
+        self.visit_as(FRAMING, connection, async {
+            for image in &mut images {
+                let canvas = json!({ "canvas": image["id"] });
+                let framed = match self
+                    .execute(connection, "canvas.frame_sketch", canvas)
+                    .await
+                {
+                    Ok(reply) => serde_json::from_str::<Frame>(&reply)?,
+                    Err(error) => {
+                        log::info!("an image cannot be shown: {error:#}");
+                        continue;
+                    }
+                };
+                let arguments = json!({ "measure": false, "timeline": false, "bodies": false });
+                let reply = self.tool(connection, "inspect_design", arguments).await?;
+                let reply: Value = serde_json::from_str(&reply)?;
+                let mut sketches = reply["sketches"].as_array().into_iter().flatten();
+                let sketch = sketches.find(|sketch| sketch["id"] == framed.sketch);
+                let points = sketch.and_then(|sketch| sketch["points"].as_array());
+                let at = |name: &str| {
+                    let mut points = points.into_iter().flatten();
+                    let point = points.find(|point| point["id"] == name);
+                    point.map(|point| point["world"].clone())
+                };
+                let corners = [&framed.bottom_left, &framed.bottom_right, &framed.top_left];
+                image["frame"] = json!(corners.map(|name| at(name)));
+            }
+            Ok(())
+        })
+        .await?;
+        // As in `planes`.
+        if driven.is_some() && driven == Some(revision) {
+            let revision = self.design(connection).await?.revision;
+            *self.last_drive.lock() = Some(revision);
+        }
+        Ok(())
+    }
+
     /// The engine may only read and write in the folder of the design, so files
     /// from elsewhere go through the exchange folder. Returns where the engine
     /// writes and where that file belongs.
@@ -360,7 +511,7 @@ impl SolidCraft {
         parameters: &mut Value,
     ) -> Result<Option<(PathBuf, PathBuf)>> {
         let is_insert = INSERTS.contains(&command);
-        let writes = [EXPORT, SHEET_EXPORT].contains(&command)
+        let writes = [EXPORT, SHEET_EXPORT, MESH_EXPORT].contains(&command)
             || MOTION_EXPORTS.contains(&command) && !parameters["path"].is_null();
         if !is_insert && !writes {
             return Ok(None);
@@ -450,10 +601,20 @@ impl SolidCraft {
         connection: &Connection,
         visit: impl Future<Output = Result<T>>,
     ) -> Result<T> {
-        let checkpoint = json!({ "name": CHECKPOINT });
+        self.visit_as(CHECKPOINT, connection, visit).await
+    }
+
+    /// A visit during another one needs a name of its own.
+    async fn visit_as<T>(
+        &self,
+        name: &str,
+        connection: &Connection,
+        visit: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let checkpoint = json!({ "name": name });
         self.tool(connection, "checkpoint", checkpoint).await?;
         let visited = visit.await;
-        let restore = json!({ "name": CHECKPOINT, "keep": false });
+        let restore = json!({ "name": name, "keep": false });
         self.tool(connection, "restore_checkpoint", restore)
             .await
             .context("could not go back to the design")?;
@@ -502,6 +663,41 @@ pub fn insertion(file: &Path) -> Option<(&'static str, Value)> {
         extension if is_step_extension(extension) => Some((INSERT_STEP, json!({ "path": file }))),
         _ => None,
     }
+}
+
+/// What a design has to look at besides its bodies.
+#[derive(Default)]
+struct Pictures {
+    images: Vec<Value>,
+    clouds: Vec<Value>,
+}
+
+impl Pictures {
+    fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.clouds.is_empty()
+    }
+}
+
+/// Where one of the planes is that every design has, turned over or not. The
+/// file of a design tells of other planes only where they once were.
+fn fixed_plane(plane: &Value) -> Option<Value> {
+    if plane["type"] == "flipped" {
+        let mut turned = fixed_plane(&plane["base"])?;
+        for side in turned["y_dir"].as_array_mut()? {
+            *side = json!(-side.as_i64()?);
+        }
+        return Some(turned);
+    }
+    if plane["type"] != "origin" {
+        return None;
+    }
+    let (x, y) = match plane["name"].as_str()? {
+        "XY" => ([1, 0, 0], [0, 1, 0]),
+        "XZ" => ([1, 0, 0], [0, 0, -1]),
+        "YZ" => ([0, 1, 0], [0, 0, 1]),
+        _ => return None,
+    };
+    Some(json!({ "origin": [0, 0, 0], "x_dir": x, "y_dir": y }))
 }
 
 fn insertion_commands() -> impl Iterator<Item = &'static str> {
@@ -837,6 +1033,7 @@ impl EngineAdapter for SolidCraft {
             let _turn = self.turn.lock().await;
             self.check_link(command, &arguments)?;
             self.exchange_file(command, &mut arguments)?;
+            self.expect_pictures(command);
             self.visit(connection, async {
                 let requests = connection.requests();
                 execute_prepared(requests, command, arguments)
@@ -896,6 +1093,7 @@ impl EngineAdapter for SolidCraft {
         let exchanged = self
             .check_link(command, &arguments)
             .and_then(|()| self.exchange_file(command, &mut arguments));
+        self.expect_pictures(command);
         let turn = self.turn.clone();
         let requests = connection.requests().clone();
         let command = command.to_owned();

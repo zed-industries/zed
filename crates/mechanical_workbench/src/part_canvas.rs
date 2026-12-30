@@ -790,6 +790,7 @@ impl PartCanvas {
         Frame {
             marks,
             shading: self.shading,
+            shows_pictures: options.shows(Layer::Pictures),
             outlined,
             placements,
             part,
@@ -1205,6 +1206,7 @@ impl WorkbenchCanvas for PartCanvas {
             .children(self.render_joints(cx))
             .children(self.render_variants(cx))
             .children(self.render_remarks(cx))
+            .children(self.render_pictures(cx))
             .children(self.render_motion(cx))
             .into_any_element()
     }
@@ -1336,7 +1338,8 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 39] = [
+    const BUILT_IN: [&str; 40] = [
+        "file.save_mesh",
         // The view menu shows and hides the marks of a review.
         "view.review",
         "config.table",
@@ -1547,6 +1550,11 @@ mod tests {
         }
 
         /// Clicks what shows at a place in space, from wherever one looks.
+        fn choose_file(&mut self, file: PathBuf) {
+            self.cx.simulate_path_prompt_response(|_| Some(vec![file]));
+            self.cx.run_until_parked();
+        }
+
         fn click_place(&mut self, place: Vector) {
             let at = self.canvas.read_with(self.cx, |canvas, _| {
                 let camera = canvas.camera.unwrap();
@@ -2722,6 +2730,103 @@ mod tests {
         part.act(Undo);
         part.wait_until("only the datum is left", |canvas, _| {
             labels(canvas) == ["A"]
+        });
+    }
+
+    #[gpui::test]
+    async fn test_images_and_scans_lie_in_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let elsewhere = tempfile::tempdir().unwrap();
+        let image = elsewhere.path().join("photo.png");
+        std::fs::write(&image, crate::pictures::tests::two_pixels()).unwrap();
+        let sides = json!({ "length": 40, "width": 30, "height": 10, "corner": [0, 0, 0] });
+        part.change("solid.box", sides);
+        part.look_down();
+        let shown = |canvas: &PartCanvas| canvas.part.clone().unwrap();
+
+        part.run("canvas.decal");
+        part.wait_for_form();
+        part.choose_file(image.clone());
+        part.click_place([20., 15., 10.]);
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the decal shows", |canvas, _| {
+            let part = shown(canvas);
+            let corners = part.pictures.first().and_then(|picture| picture.corners);
+            corners
+                == Some([
+                    [10., 10., 10.],
+                    [30., 10., 10.],
+                    [30., 20., 10.],
+                    [10., 20., 10.],
+                ])
+        });
+        part.change(
+            "canvas.insert",
+            json!({ "path": image, "plane": "XZ", "width": 60 }),
+        );
+        part.wait_until("the image stands up", |canvas, _| {
+            let part = shown(canvas);
+            let corners = part.pictures.get(1).and_then(|picture| picture.corners);
+            corners.is_some_and(|corners| corners[2] == [30., 0., 15.])
+        });
+        part.click_on("picture-visible-1");
+        part.wait_until("the image is hidden", |canvas, _| {
+            !shown(canvas).pictures[1].is_visible
+        });
+        // The face moves, and the decal with it.
+        part.change(
+            "parameters.change",
+            json!({ "name": "d3", "expression": "25" }),
+        );
+        part.wait_until("the decal follows", |canvas, _| {
+            shown(canvas).pictures[0].corners.unwrap()[0][2] == 25.
+        });
+
+        let scan = elsewhere.path().join("scan.xyz");
+        std::fs::write(&scan, "50 0 40\n70 0 40\n50 20 40\n60 5 40\n").unwrap();
+        part.change("pointcloud.insert", json!({ "path": scan }));
+        part.wait_until("the scan shows", |canvas, _| {
+            shown(canvas).clouds.len() == 1
+        });
+        part.look_down();
+        part.run("scan.align");
+        part.wait_for_form();
+        part.choose("cloud", "scan");
+        for (name, places) in [
+            (
+                "plane.points",
+                &[[50., 0., 40.], [70., 0., 40.], [50., 20., 40.]][..],
+            ),
+            ("origin", &[[50., 0., 40.]]),
+            ("direction.from", &[[50., 0., 40.]]),
+            ("direction.to", &[[70., 0., 40.]]),
+        ] {
+            part.canvas.update(part.cx, |canvas, cx| {
+                let form = canvas.form().unwrap().clone();
+                form.update(cx, |form, _| form.pick_for(name));
+            });
+            for place in places {
+                part.click_place(*place);
+            }
+        }
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("the scan lies on the ground", |canvas, _| {
+            let part = shown(canvas);
+            let corners: Vec<_> = part.clouds[0].corners().collect();
+            let near = |one: Vector, other: Vector| {
+                one.iter()
+                    .zip(other)
+                    .all(|(one, other)| (one - other).abs() < 0.01)
+            };
+            near(corners[0], [0.; 3]) && near(corners[7], [20., 20., 0.])
+        });
+        part.change("canvas.delete", json!({ "canvas": "Canvas1" }));
+        part.wait_until("the image is gone", |canvas, _| {
+            shown(canvas).pictures.len() == 1
         });
     }
 

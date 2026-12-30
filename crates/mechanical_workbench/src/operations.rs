@@ -49,12 +49,16 @@ const MOST_LABELS: usize = 12;
 /// How far the mark of a found place reaches to each side, in pixels.
 const PLACE_MARK: f32 = 7.;
 const PREVIEW_DELAY: Duration = Duration::from_millis(150);
-const EXPORTS: [(&str, &str); 5] = [
-    ("STEP", "step"),
-    ("IGES", "iges"),
-    ("STL", "stl"),
-    ("3MF", "3mf"),
-    ("OBJ", "obj"),
+/// What a part can be written as, with the command for it and how closely the
+/// file follows round faces.
+const EXPORTS: [(&str, &str, &str, Option<&str>); 7] = [
+    ("STEP", "step", "file.export", None),
+    ("IGES", "iges", "file.export", None),
+    ("STL", "stl", "file.export", None),
+    ("STL, Fine", "stl", "file.save_mesh", Some("fine")),
+    ("3MF", "3mf", "file.export", None),
+    ("3MF, Fine", "3mf", "file.save_mesh", Some("fine")),
+    ("OBJ", "obj", "file.export", None),
 ];
 
 /// Starts a tool of the part, by the name of its command.
@@ -262,6 +266,17 @@ async fn read_catalog(
         });
         let rules = list.await?.rules.into_iter();
         catalog.plastic_rules = rules.map(|rule| rule.name).collect();
+    }
+    if operation.takes(Input::Name(Source::Slicers)) {
+        #[derive(Deserialize)]
+        struct Slicers {
+            slicers: Vec<Named>,
+        }
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Slicers>("file.slicers", json!({}), cx)
+        });
+        let slicers = list.await?.slicers.into_iter();
+        catalog.slicers = slicers.map(|slicer| slicer.name).collect();
     }
     Ok(catalog)
 }
@@ -947,6 +962,8 @@ impl PartCanvas {
             components: self.components.names(),
             links: self.components.linked_names(),
             views: self.components.view_names(),
+            pictures: self.picture_names(),
+            scans: self.scan_names(),
             joints: self.joints.names(),
             origins: self.joints.origins(),
             ..Names::default()
@@ -1963,12 +1980,16 @@ impl PartCanvas {
 
     pub(crate) fn export_menu(&self, cx: &Context<Self>) -> Tool {
         let has_bodies = self.has_bodies();
-        let choices = EXPORTS.into_iter().map(|(title, extension)| {
-            self.choice(title, cx, move |this, _, cx| {
-                this.export_with("file.export", json!({}), extension, cx)
-            })
-            .unavailable((!has_bodies).then_some("There is no body to export"))
-        });
+        let choices = EXPORTS
+            .into_iter()
+            .map(|(title, extension, command, quality)| {
+                self.choice(title, cx, move |this, _, cx| {
+                    let settings =
+                        quality.map_or(json!({}), |quality| json!({ "quality": quality }));
+                    this.export_with(command, settings, extension, cx)
+                })
+                .unavailable((!has_bodies).then_some("There is no body to export"))
+            });
         Tool::Menu {
             id: "export",
             label: "Export".into(),

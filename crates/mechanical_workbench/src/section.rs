@@ -103,6 +103,8 @@ impl Part {
             sketches: self.sketches.clone(),
             active_sketch: self.active_sketch.clone(),
             planes: self.planes.clone(),
+            pictures: self.pictures.clone(),
+            clouds: self.clouds.clone(),
             ..Part::default()
         };
         let mut faces = self.faces.iter().peekable();

@@ -42,6 +42,8 @@ pub struct Names {
     pub components: Vec<SharedString>,
     pub links: Vec<SharedString>,
     pub views: Vec<SharedString>,
+    pub pictures: Vec<SharedString>,
+    pub scans: Vec<SharedString>,
     pub planes: Vec<SharedString>,
     pub axes: Vec<SharedString>,
     pub catalog: Catalog,
@@ -54,6 +56,8 @@ pub struct Catalog {
     pub standard_parts: Arc<[StandardPart]>,
     pub profiles: Vec<SharedString>,
     pub plastic_rules: Vec<SharedString>,
+    /// Programs on this computer that prepare a 3D print.
+    pub slicers: Vec<SharedString>,
     pub sizes: Vec<NamedSize>,
 }
 
@@ -81,6 +85,9 @@ impl Names {
             Source::Components => &self.components,
             Source::Links => &self.links,
             Source::Views => &self.views,
+            Source::Pictures => &self.pictures,
+            Source::Scans => &self.scans,
+            Source::Slicers => &self.catalog.slicers,
             Source::Materials => &self.catalog.materials,
             Source::PlasticRules => &self.catalog.plastic_rules,
             // They have titles of their own.
@@ -411,6 +418,7 @@ impl Row {
                 }
                 (PickedItem::Region(at), _) => json!({ "point": at }),
                 (PickedItem::Spot(at), _) => json!(at),
+                (PickedItem::Scanned(point), _) => json!(point),
             });
         }
         let value = if self.input.takes_many() {
@@ -691,15 +699,15 @@ impl OperationForm {
 
     /// Opens the first value for typing, if there is nothing to pick first.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.picking.is_some() {
-            return;
-        }
         // A file is all that the first step can be, so ask for it right away.
         if let Some(row) = self.rows.first()
             && let Some(types) = file_types(row.input)
             && row.value.is_empty()
         {
             self.choose_file(0, types, cx);
+            return;
+        }
+        if self.picking.is_some() {
             return;
         }
         let first = self

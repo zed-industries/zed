@@ -20,6 +20,7 @@ engineering_engine.workspace = true
 engineering_workbench.workspace = true
 futures.workspace = true
 gpui.workspace = true
+image.workspace = true
 log.workspace = true
 menu.workspace = true
 project.workspace = true

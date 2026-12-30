@@ -16,6 +16,7 @@ mod part_canvas;
 #[cfg(target_os = "macos")]
 mod part_renderer;
 mod picking;
+mod pictures;
 mod remarks;
 mod section;
 mod sheet;

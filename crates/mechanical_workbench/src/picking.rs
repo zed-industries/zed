@@ -12,6 +12,7 @@ use crate::{
     drawing::{Position, distance, rounded},
     layout::{Input, Source, Target},
     part::{Part, Sketch, point_on, segments_along},
+    pictures::cross_around,
 };
 
 /// The engine finds an edge by a point near it, so points of neighbouring
@@ -31,6 +32,8 @@ pub enum Pickable {
     Region,
     Plane,
     Spot,
+    /// A point of a 3D scan.
+    Scanned,
 }
 
 impl Input {
@@ -56,6 +59,7 @@ impl Input {
                     Target::OtherCurve => &[OtherCurve],
                     Target::Meeting => &[OtherCurve, Face],
                     Target::Spot => &[Spot],
+                    Target::Scanned => &[Scanned],
                     Target::SketchPoint => &[SketchPoint],
                     Target::SketchEntity => &[SketchPoint, Curve],
                     Target::Region => &[Region],
@@ -145,6 +149,7 @@ pub enum PickedItem {
     Region(Position),
     Plane(SharedString),
     Spot(Position),
+    Scanned(Vector),
 }
 
 impl Pick {
@@ -184,6 +189,7 @@ impl Pick {
             PickedItem::Region(_) => Pickable::Region,
             PickedItem::Plane(_) => Pickable::Plane,
             PickedItem::Spot(_) => Pickable::Spot,
+            PickedItem::Scanned(_) => Pickable::Scanned,
             PickedItem::Place { .. } => return false,
         };
         accepted.contains(&kind)
@@ -210,6 +216,7 @@ impl Pick {
             PickedItem::Place { occurrence, .. } => occurrence.clone(),
             PickedItem::Curve { id, .. } | PickedItem::SketchPoint(id) => id.clone(),
             PickedItem::Region(_) => "Area".into(),
+            PickedItem::Scanned([x, y, z]) => format!("{x:.1}, {y:.1}, {z:.1}").into(),
             PickedItem::Spot([x, y]) => format!("{x}, {y}").into(),
         }
     }
@@ -317,6 +324,29 @@ impl Part {
             Pickable::Plane => self.pick_plane(ray),
             // The canvas makes it, because its grid depends on the zoom.
             Pickable::Spot => None,
+            Pickable::Scanned => self.pick_scanned(ray, reach),
+        })
+    }
+
+    /// The nearest point to the person among those close to a line of sight.
+    fn pick_scanned(&self, ray: Ray, reach: f32) -> Option<Pick> {
+        let mut nearest: Option<(f32, Vector)> = None;
+        for cloud in self.clouds.iter().filter(|cloud| cloud.is_visible) {
+            for scanned in cloud.points.iter().flat_map(|points| &points.points) {
+                let point = cloud.placement.point(scanned.position);
+                let offset = subtract(point, ray.origin);
+                let depth = dot(offset, ray.direction);
+                let aside = subtract(offset, scaled(ray.direction, depth));
+                let is_near = dot(aside, aside) <= reach * reach;
+                if is_near && nearest.is_none_or(|(best, _)| depth < best) {
+                    nearest = Some((depth, point));
+                }
+            }
+        }
+        let (_, point) = nearest?;
+        Some(Pick {
+            item: PickedItem::Scanned(point),
+            outline: cross_around(point, reach),
         })
     }
 

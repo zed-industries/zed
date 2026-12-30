@@ -19,6 +19,7 @@ test-support = ["dep:async-pipe", "gpui/test-support"]
 anyhow.workspace = true
 async-channel.workspace = true
 async-pipe = { workspace = true, optional = true }
+async_zip.workspace = true
 collections.workspace = true
 futures.workspace = true
 gpui.workspace = true
