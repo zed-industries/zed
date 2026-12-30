@@ -41,8 +41,10 @@ use crate::{
     section::Section,
     sheet_view::Sheets,
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
-    view_options::ViewOptions,
+    view_options::{Layer, ViewOptions},
 };
+#[cfg(target_os = "macos")]
+use crate::{remarks::Remarks, variants::Variants};
 
 const ZOOM_STEP: f32 = 1.25;
 /// How far a scroll has to go to zoom by a factor of e.
@@ -117,6 +119,8 @@ pub struct PartCanvas {
     pub(crate) is_over_handle: bool,
     inspector: Option<Result<Entity<StepInspector>, SharedString>>,
     pub(crate) joints: Joints,
+    pub(crate) variants: Variants,
+    pub(crate) remarks: Remarks,
     pub(crate) components: Components,
     pub(crate) motion: Studies,
     pub(crate) sheets: Sheets,
@@ -226,9 +230,21 @@ impl PartCanvas {
     }
 
     pub(crate) fn change(&mut self, command: &str, arguments: Value, cx: &mut Context<Self>) {
-        self.design
-            .update(cx, |design, cx| design.change(command, arguments, cx))
-            .detach();
+        let changed = self
+            .design
+            .update(cx, |design, cx| design.change(command, arguments, cx));
+        if !command.starts_with("markup.") {
+            changed.detach();
+            return;
+        }
+        // The design stays the same, so no new part brings the list along.
+        cx.spawn(async move |this, cx| {
+            changed.await;
+            if let Err(error) = this.update(cx, |this, cx| this.load_remarks(cx)) {
+                log::debug!("the design closed while a review changed: {error}");
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn start_sketch(&mut self, _: &Sketch, _: &mut Window, cx: &mut Context<Self>) {
@@ -855,7 +871,11 @@ impl PartCanvas {
         };
         let found = self.camera.into_iter().flat_map(|camera| {
             let size = self.bounds.size;
-            let labels = self.report_labels().into_iter();
+            let mut labels = self.report_labels();
+            if self.playback.is_none() && ViewOptions::of(cx).shows(Layer::Remarks) {
+                labels.extend(self.remark_labels());
+            }
+            let labels = labels.into_iter();
             labels.map(move |(text, at)| (text, camera.shown_at(at, size)))
         });
         let found: Vec<_> = found
@@ -1000,6 +1020,8 @@ impl WorkbenchCanvas for PartCanvas {
             is_over_handle: false,
             inspector: None,
             joints: Joints::default(),
+            variants: Variants::default(),
+            remarks: Remarks::default(),
             components: Components::default(),
             motion: Studies::default(),
             sheets: Sheets::default(),
@@ -1037,6 +1059,8 @@ impl WorkbenchCanvas for PartCanvas {
             .session(cx)
             .map_or(0, |session| session.read(cx).design_version());
         self.load_joints(cx);
+        self.load_variants(cx);
+        self.load_remarks(cx);
         self.refresh_tools(cx);
         self.load_motion(cx);
         match (previous, self.active_plane()) {
@@ -1179,6 +1203,8 @@ impl WorkbenchCanvas for PartCanvas {
             .children(self.render_dimensions(cx))
             .children(self.render_components(cx))
             .children(self.render_joints(cx))
+            .children(self.render_variants(cx))
+            .children(self.render_remarks(cx))
             .children(self.render_motion(cx))
             .into_any_element()
     }
@@ -1310,7 +1336,10 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 37] = [
+    const BUILT_IN: [&str; 39] = [
+        // The view menu shows and hides the marks of a review.
+        "view.review",
+        "config.table",
         "inspect.curvature_map",
         "inspect.environment_map",
         // The same as the tool `measure`.
@@ -2485,7 +2514,10 @@ mod tests {
                 }
             }
             for known in parameters.iter().filter(|known| known.is_required) {
-                if !given.contains(&known.name.as_ref()) && known.name != "sides" {
+                // The adapter makes the plane for these, and finds the place on it.
+                let is_filled_in = name.starts_with("annotation.")
+                    && ["plane", "at"].contains(&known.name.as_ref());
+                if !given.contains(&known.name.as_ref()) && known.name != "sides" && !is_filled_in {
                     problems.push(format!("{name} needs {}", known.name));
                 }
             }
@@ -2601,6 +2633,95 @@ mod tests {
         part.change("weld.delete", json!({ "id": welds["welds"][0]["id"] }));
         part.wait_until("the bead is gone", |canvas, _| {
             canvas.part.as_ref().unwrap().bodies.len() == 2
+        });
+    }
+
+    #[gpui::test]
+    async fn test_variants_have_their_own_sizes(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let sides = json!({ "length": 20, "width": 10, "height": 10, "corner": [0, 0, 0] });
+        part.change("solid.box", sides);
+        part.run("config.configure");
+        part.wait_for_form();
+        part.choose("params", "d1");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("there is a variant", |canvas, _| {
+            canvas.variant_names().1.as_deref() == Some("Default")
+        });
+
+        part.click_on("variant-add");
+        part.wait_until("there is a second variant", |canvas, _| {
+            canvas.variant_names().1.as_deref() == Some("Variant 2")
+        });
+        let length = |canvas: &PartCanvas| {
+            let extent = canvas.part.as_ref().unwrap().extent().unwrap();
+            extent.max[0] - extent.min[0]
+        };
+        part.canvas.update_in(part.cx, |canvas, window, cx| {
+            canvas.edit_cell(0, window, cx);
+        });
+        part.cx.simulate_input("35");
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the variant is longer", |canvas, _| length(canvas) == 35.);
+        part.click_on("variant-0");
+        part.wait_until("the first is as it was", |canvas, _| {
+            length(canvas) == 20. && canvas.variant_names().1.as_deref() == Some("Default")
+        });
+        part.act(Undo);
+        part.wait_until("undo goes back", |canvas, _| length(canvas) == 35.);
+        part.act(Undo);
+        part.wait_until("the size was one step", |canvas, _| length(canvas) == 20.);
+    }
+
+    #[gpui::test]
+    async fn test_notes_and_tolerances_stay_on_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let sides = json!({ "length": 20, "width": 20, "height": 10, "corner": [0, 0, 0] });
+        part.change("solid.box", sides);
+        part.look_down();
+        let labels = |canvas: &PartCanvas| -> Vec<String> {
+            let labels = canvas.remark_labels().into_iter();
+            labels.map(|(text, _)| text.to_string()).collect()
+        };
+        for (count, (command, field, typed)) in [
+            ("annotation.datum.add", "letters", "A"),
+            ("annotation.frame.add", "tolerance_mm", "0.05"),
+            ("note.add", "text", "Deburr"),
+            ("markup.add", "text", "Too thin?"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            part.run(command);
+            part.wait_for_form();
+            part.click_place([5., 5., 10.]);
+            part.canvas.update_in(part.cx, |canvas, window, cx| {
+                let form = canvas.form().unwrap().clone();
+                form.update(cx, |form, cx| form.edit_named(field, window, cx));
+            });
+            part.cx.simulate_input(typed);
+            if command != "markup.add" {
+                part.wait_for_preview();
+            }
+            part.confirm();
+            part.wait_until(command, |canvas, _| labels(canvas).len() == count + 1);
+        }
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let shown = labels(canvas);
+            assert_eq!(shown[0], "Deburr");
+            assert!(shown[2].ends_with("0.05"), "{shown:?}");
+        });
+        part.click_on("remark-review-3");
+        part.wait_until("the review is done", |canvas, _| labels(canvas).len() == 3);
+        // The face, its plane and the tolerance came in one step each.
+        part.act(Undo);
+        part.act(Undo);
+        part.wait_until("only the datum is left", |canvas, _| {
+            labels(canvas) == ["A"]
         });
     }
 

@@ -37,6 +37,7 @@ use crate::{
     sheet_view::{SheetTool, UseSheetTool},
     signature::{CommandDetails, title},
     step_inspector::row,
+    variants::Parameters,
 };
 
 /// How near a click has to be to an edge or a point, in pixels.
@@ -244,6 +245,12 @@ async fn read_catalog(
         });
         let series = list.await?.sizes.into_iter();
         catalog.profiles = series.flat_map(|series| series.names).collect();
+    }
+    if operation.takes(Input::Names(Source::Sizes)) {
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Parameters>("parameters.list", json!({}), cx)
+        });
+        catalog.sizes = list.await?.parameters;
     }
     if operation.takes(Input::Name(Source::PlasticRules)) {
         #[derive(Deserialize)]
@@ -1120,7 +1127,7 @@ impl PartCanvas {
             self.confirm_form(window, cx);
             return;
         }
-        if matches!(operation.kind, Kind::Check(_)) {
+        if matches!(operation.kind, Kind::Check(_)) || operation.is_beside_design() {
             return;
         }
         let Some(session) = self.session(cx) else {
@@ -1216,7 +1223,11 @@ impl PartCanvas {
                 let preview = this.tools.preview.take();
                 this.close_form(window, cx);
                 // It stays until the part itself has arrived.
-                this.tools.preview = preview.filter(|_| !this.has_new_scene(cx));
+                let waits = !operation.is_beside_design() && !this.has_new_scene(cx);
+                this.tools.preview = preview.filter(|_| waits);
+                if operation.is_beside_design() {
+                    this.load_remarks(cx);
+                }
                 if operation.command == layout::EXTRUDE {
                     this.sketch_on_body = None;
                 }
@@ -1863,6 +1874,7 @@ impl PartCanvas {
         let form = self.tools.form.as_ref();
         form.is_some_and(|open| open.form.read(cx).is_editing())
             || self.tools.dimension.is_some()
+            || self.variants.is_typing()
             || self.tools.search.is_some()
     }
 

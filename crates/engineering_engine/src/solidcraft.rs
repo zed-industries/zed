@@ -57,6 +57,8 @@ const ASSEMBLY_GAP: f64 = 10.;
 pub const GATHER_BODIES: &str = "zee.gather_bodies";
 /// The only command that takes edges by their names alone.
 const CORNER_JOIN: &str = "sheet.corner_join";
+/// They stand on a plane, which a person does not have to make first.
+const ANNOTATIONS: [&str; 2] = ["annotation.datum.add", "annotation.frame.add"];
 /// Where the reply to an insertion names the component that the bodies of the
 /// design became.
 const OWN_COMPONENT: &str = "own_component";
@@ -836,7 +838,10 @@ impl EngineAdapter for SolidCraft {
             self.check_link(command, &arguments)?;
             self.exchange_file(command, &mut arguments)?;
             self.visit(connection, async {
-                self.execute(connection, command, arguments).await?;
+                let requests = connection.requests();
+                execute_prepared(requests, command, arguments)
+                    .await?
+                    .into_result()?;
                 self.scene_with_beads(connection, json!([])).await
             })
             .await
@@ -905,11 +910,6 @@ impl EngineAdapter for SolidCraft {
             if insertion_commands().any(|insertion| insertion == command) {
                 return insert_beside(&requests, &command, arguments).await;
             }
-            if command == CORNER_JOIN {
-                for side in ["covering", "covered"] {
-                    name_edge(&requests, &mut arguments[side]).await?;
-                }
-            }
             if command == GATHER_BODIES {
                 let name = gather_own_bodies(&requests, false).await?;
                 return Ok(json!({ OWN_COMPONENT: name }).to_string());
@@ -918,7 +918,7 @@ impl EngineAdapter for SolidCraft {
             let reply = if is_batch || TOOLS.contains(&command.as_str()) {
                 mcp::call(&requests, &command, arguments)
             } else {
-                execute(&requests, &command, arguments)
+                execute_prepared(&requests, &command, arguments)
             };
             let reply = reply.await?.into_result();
             if let (Ok(_), Some((written, file))) = (&reply, export) {
@@ -947,6 +947,73 @@ impl EngineAdapter for SolidCraft {
         }
         .boxed()
     }
+}
+
+/// Runs a command after filling in what a person cannot pick or type.
+fn execute_prepared<'a>(
+    requests: &'a Requests,
+    command: &'a str,
+    mut arguments: Value,
+) -> BoxFuture<'a, Result<mcp::ToolReply>> {
+    async move {
+        if command == CORNER_JOIN {
+            for side in ["covering", "covered"] {
+                name_edge(requests, &mut arguments[side]).await?;
+            }
+        }
+        if !ANNOTATIONS.contains(&command) || !arguments["plane"].is_null() {
+            return execute(requests, command, arguments).await;
+        }
+        // In this mode, the plane and what stands on it are one step to undo.
+        let mode = |command: &'static str| async move {
+            execute(requests, command, json!({})).await?.into_result()
+        };
+        mode("annotation.begin").await?;
+        let reply = annotate(requests, command, arguments).await;
+        let is_made = reply.as_ref().is_ok_and(|reply| !reply.is_error);
+        mode(if is_made {
+            "annotation.finish"
+        } else {
+            "annotation.cancel"
+        })
+        .await?;
+        reply
+    }
+    .boxed()
+}
+
+/// Writes a datum or a tolerance on the plane of the face that it is about.
+async fn annotate(
+    requests: &Requests,
+    command: &str,
+    mut arguments: Value,
+) -> Result<mcp::ToolReply> {
+    #[derive(Deserialize)]
+    struct OnFace {
+        plane: u64,
+        on: Value,
+    }
+
+    let face = arguments["controls"]["face"].clone();
+    let point = <[f64; 3]>::deserialize(&face).context("Pick a face.")?;
+    if let Some(letters) = arguments["datums"].as_str() {
+        let letters = letters.split([',', ' ']).filter(|it| !it.is_empty());
+        let datums = letters.map(|letters| json!({ "letters": letters.to_uppercase() }));
+        arguments["datums"] = datums.collect();
+    }
+    let on = json!({ "on": { "face": face } });
+    let reply = execute(requests, "annotation.plane.add", on).await?;
+    let made: OnFace = serde_json::from_str(&reply.into_result()?)?;
+    let plane = &made.on["face"]["plane"];
+    let side = |name: &str| <[f64; 3]>::deserialize(&plane[name]);
+    let (origin, right, up) = (side("origin")?, side("x_dir")?, side("y_dir")?);
+    let along = |direction: [f64; 3]| -> f64 {
+        let sides = (0..3).map(|side| (point[side] - origin[side]) * direction[side]);
+        sides.sum()
+    };
+    arguments["plane"] = json!(made.plane);
+    arguments["at"] = json!([along(right), along(up)]);
+    execute(requests, command, arguments).await
 }
 
 /// Puts the engine's name for an edge in the place of a point on it.

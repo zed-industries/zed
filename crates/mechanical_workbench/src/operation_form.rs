@@ -20,6 +20,7 @@ use crate::{
     picking::{Pick, Pickable, PickedItem},
     signature::{CommandDetails, ValueKind, title},
     step_inspector::row,
+    variants::NamedSize,
 };
 
 /// More choices than this go into a menu.
@@ -53,6 +54,7 @@ pub struct Catalog {
     pub standard_parts: Arc<[StandardPart]>,
     pub profiles: Vec<SharedString>,
     pub plastic_rules: Vec<SharedString>,
+    pub sizes: Vec<NamedSize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,7 +84,7 @@ impl Names {
             Source::Materials => &self.catalog.materials,
             Source::PlasticRules => &self.catalog.plastic_rules,
             // They have titles of their own.
-            Source::StandardParts => &[],
+            Source::StandardParts | Source::Sizes => &[],
         }
     }
 }
@@ -858,6 +860,12 @@ impl OperationForm {
                         let title = format!("{} ({})", part.name, part.standard);
                         (part.family.clone(), title.into())
                     })
+                    .collect()
+            }
+            Input::Names(Source::Sizes) => {
+                let sizes = self.names.catalog.sizes.iter();
+                sizes
+                    .map(|size| (size.name.clone(), size.title()))
                     .collect()
             }
             Input::PartSize => {

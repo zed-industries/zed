@@ -157,6 +157,8 @@ pub enum Source {
     Views,
     Materials,
     PlasticRules,
+    /// The sizes of all steps.
+    Sizes,
     /// Families of standard parts, such as hexagon nuts.
     StandardParts,
 }
@@ -241,6 +243,12 @@ impl Operation {
 
     pub fn takes(&self, wanted: Input) -> bool {
         self.fields().iter().any(|field| field.input == wanted)
+    }
+
+    /// Whether the command only writes beside the design. Such a change shows
+    /// no new part, and going back does not take it away.
+    pub fn is_beside_design(&self) -> bool {
+        self.command.starts_with("markup.")
     }
 
     /// Whether the command belongs to the open sketch.
@@ -697,6 +705,19 @@ const MODIFY: Menu = Menu {
             &[field("features", "Steps", Input::Names(Source::Steps))],
         ),
         instant("timeline.compute_all", "Calculate All Steps Again", &[]),
+        form(
+            "config.configure",
+            "Make Variants",
+            &[
+                field("params", "Sizes That Differ", Input::Names(Source::Sizes)).optional(),
+                field(
+                    "features",
+                    "Steps to Leave Out",
+                    Input::Names(Source::Steps),
+                )
+                .optional(),
+            ],
+        ),
     ],
 };
 
@@ -1647,6 +1668,61 @@ const JOINTS: &[&str] = &[
     "ball",
 ];
 
+const CHARACTERISTICS: &[&str] = &[
+    "flatness",
+    "straightness",
+    "roundness",
+    "cylindricity",
+    "parallelism",
+    "perpendicularity",
+    "angularity",
+    "surface_profile",
+    "line_profile",
+    "circular_runout",
+    "total_runout",
+];
+
+const ANNOTATE: Menu = Menu {
+    title: "Annotate",
+    operations: &[
+        form(
+            "note.add",
+            "Note",
+            &[
+                pick("anchor", "Place", Target::Face),
+                field("text", "Text", Input::Value),
+            ],
+        ),
+        form(
+            "annotation.datum.add",
+            "Datum",
+            &[
+                pick("controls.face", "Face", Target::Face),
+                option("letters", "Letter"),
+            ],
+        ),
+        form(
+            "annotation.frame.add",
+            "Tolerance",
+            &[
+                pick("controls.face", "Face", Target::Face),
+                field("characteristic", "Of Its", Input::Choice(CHARACTERISTICS)).first("flatness"),
+                value("tolerance_mm", "Tolerance (mm)", "0.1"),
+                option("datums", "Measured from Datums"),
+            ],
+        ),
+        form(
+            "markup.add",
+            "Mark for Review",
+            &[
+                pick("at", "Place", Target::Face),
+                field("text", "What to Look At", Input::Value),
+                option("by", "From"),
+            ],
+        ),
+    ],
+};
+
 const INSPECT: Menu = Menu {
     title: "Inspect",
     operations: &[
@@ -1716,19 +1792,38 @@ const INSPECT: Menu = Menu {
 pub const GROUPS: &[Group] = &[
     Group {
         title: "Model",
-        menus: &[CREATE, MODIFY, PATTERN, CONSTRUCT, INSPECT, INSERT],
+        menus: &[
+            CREATE, MODIFY, PATTERN, CONSTRUCT, INSPECT, ANNOTATE, INSERT,
+        ],
     },
     Group {
         title: "Surface",
-        menus: &[SURFACE_CREATE, SURFACE_MODIFY, CONSTRUCT, INSPECT, INSERT],
+        menus: &[
+            SURFACE_CREATE,
+            SURFACE_MODIFY,
+            CONSTRUCT,
+            INSPECT,
+            ANNOTATE,
+            INSERT,
+        ],
     },
     Group {
         title: "Sheet, Plastic & Frame",
-        menus: &[SHEET, PLASTIC, FRAME, WELD, CONSTRUCT, INSPECT, INSERT],
+        menus: &[
+            SHEET, PLASTIC, FRAME, WELD, CONSTRUCT, INSPECT, ANNOTATE, INSERT,
+        ],
     },
     Group {
         title: "Assemble",
-        menus: &[COMPONENTS, JOINTS_MENU, PLACE, MOTION, EXPLODE, INSPECT],
+        menus: &[
+            COMPONENTS,
+            JOINTS_MENU,
+            PLACE,
+            MOTION,
+            EXPLODE,
+            INSPECT,
+            ANNOTATE,
+        ],
     },
 ];
 

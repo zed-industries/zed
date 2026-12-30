@@ -23,10 +23,13 @@ pub enum Layer {
     BoardOutlines,
     Copper,
     Lettering,
+    /// Notes, tolerances, and the marks of a review.
+    Remarks,
 }
 
 impl Layer {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::Remarks,
         Self::Outlines,
         Self::BoardOutlines,
         Self::Copper,
@@ -39,6 +42,7 @@ impl Layer {
             Self::BoardOutlines => "board-outlines",
             Self::Copper => "copper",
             Self::Lettering => "lettering",
+            Self::Remarks => "remarks",
         }
     }
 
@@ -48,6 +52,7 @@ impl Layer {
             Self::BoardOutlines => "Outlines of Copper and Lettering",
             Self::Copper => "Copper",
             Self::Lettering => "Lettering",
+            Self::Remarks => "Notes and Tolerances",
         }
     }
 }
@@ -134,7 +139,7 @@ impl PartCanvas {
         let has_board = layers.next().is_some();
         Layer::ALL
             .into_iter()
-            .filter(|layer| has_board || *layer == Layer::Outlines)
+            .filter(|layer| has_board || matches!(layer, Layer::Outlines | Layer::Remarks))
             .map(|layer| {
                 MenuChoice::new(layer.title(), move |_, cx| ViewOptions::toggle(layer, cx))
                     .on(options.shows(layer))

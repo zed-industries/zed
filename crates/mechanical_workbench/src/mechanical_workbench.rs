@@ -16,11 +16,13 @@ mod part_canvas;
 #[cfg(target_os = "macos")]
 mod part_renderer;
 mod picking;
+mod remarks;
 mod section;
 mod sheet;
 mod sheet_view;
 mod signature;
 mod step_inspector;
+mod variants;
 mod view_options;
 
 use engineering_engine::solidcraft::SolidCraft;

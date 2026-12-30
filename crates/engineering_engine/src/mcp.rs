@@ -13,7 +13,7 @@ pub struct ToolReply {
     content: Vec<ToolContent>,
     structured_content: Option<StructuredContent>,
     #[serde(default)]
-    is_error: bool,
+    pub is_error: bool,
 }
 
 #[derive(Deserialize)]
