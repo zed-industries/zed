@@ -104,6 +104,7 @@ impl SettingsProfileSelector {
     fn disable_preview(&mut self, cx: &mut App) {
         self.picker.update(cx, |picker, cx| {
             picker.cancel_pending_confirmation();
+            picker.delegate.dismiss_pending = false;
             picker.delegate.disable_preview(cx);
         });
     }
@@ -115,6 +116,7 @@ pub struct SettingsProfileSelectorDelegate {
     candidates: Vec<StringMatchCandidate>,
     selected_index: usize,
     preview_enabled: bool,
+    dismiss_pending: bool,
     selector: WeakEntity<SettingsProfileSelector>,
 }
 
@@ -150,6 +152,7 @@ impl SettingsProfileSelectorDelegate {
             candidates,
             selected_index,
             preview_enabled: false,
+            dismiss_pending: false,
             selector,
         }
     }
@@ -161,6 +164,9 @@ impl SettingsProfileSelectorDelegate {
 
     // A stashed picker can still receive queued actions and mouse events from its last frame.
     fn is_active(&self, window: &Window, cx: &App) -> bool {
+        if self.dismiss_pending {
+            return false;
+        }
         Workspace::for_window(window, cx)
             .and_then(|workspace| {
                 workspace
@@ -278,19 +284,19 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         };
         self.preview_enabled = false;
         SettingsStore::confirm_profile(profile_name.into_active_name(), cx);
-        self.selector
-            .update(cx, |_, cx| {
-                cx.emit(DismissEvent);
-            })
-            .ok();
+        self.dismissed(window, cx);
     }
 
     fn dismissed(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
-        self.selector.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+        if self.is_active(window, cx) {
+            // The modal stays active until the queued dismissal is processed.
+            self.dismiss_pending = true;
+            self.selector.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+        }
     }
 
     fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
@@ -833,6 +839,13 @@ mod tests {
             window.dispatch_action(Cancel.boxed_clone(), cx);
         });
         second.run_until_parked();
+        assert_profile(first, Some("Work"), true);
+
+        second.dispatch_action(workspace::ReopenLastPicker);
+        second.dispatch_action(settings::ActionSequence(vec![
+            Cancel.boxed_clone(),
+            Confirm.boxed_clone(),
+        ]));
         assert_profile(first, Some("Work"), true);
 
         second.dispatch_action(workspace::ReopenLastPicker);
