@@ -682,7 +682,7 @@ impl PartCanvas {
         if self.is_on_sheet() {
             self.show_notice("Switch back to the part to use this tool.", cx);
         }
-        self.is_on_sheet()
+        self.is_on_sheet() || self.refuses_while_sculpting(cx)
     }
 
     /// Reads the drawings again if the design has changed.

@@ -52,6 +52,8 @@ const INSERT_STEP: &str = "file.insert_step";
 const EXPORT: &str = "file.export";
 const SHEET_EXPORT: &str = "drawing.export";
 const MESH_EXPORT: &str = "file.save_mesh";
+const BLENDER_EXPORT: &str = "form.blend.export";
+const BLENDER_IMPORT: &str = "form.blend.import";
 /// Commands after which a design can have images or scans.
 const PICTURES: [&str; 3] = ["canvas.insert", "canvas.decal", "pointcloud.insert"];
 /// Commands that write a file only if they get a path.
@@ -64,6 +66,8 @@ const ASSEMBLY_GAP: f64 = 10.;
 pub const GATHER_BODIES: &str = "zee.gather_bodies";
 /// The only command that takes edges by their names alone.
 const CORNER_JOIN: &str = "sheet.corner_join";
+/// These know a sketch only by its number.
+const FORMS_ON_SKETCHES: [&str; 2] = ["form.pipe", "form.extrude"];
 /// They stand on a plane, which a person does not have to make first.
 const ANNOTATIONS: [&str; 2] = ["annotation.datum.add", "annotation.frame.add"];
 /// Where the reply to an insertion names the component that the bodies of the
@@ -510,8 +514,8 @@ impl SolidCraft {
         command: &str,
         parameters: &mut Value,
     ) -> Result<Option<(PathBuf, PathBuf)>> {
-        let is_insert = INSERTS.contains(&command);
-        let writes = [EXPORT, SHEET_EXPORT, MESH_EXPORT].contains(&command)
+        let is_insert = INSERTS.contains(&command) || command == BLENDER_IMPORT;
+        let writes = [EXPORT, SHEET_EXPORT, MESH_EXPORT, BLENDER_EXPORT].contains(&command)
             || MOTION_EXPORTS.contains(&command) && !parameters["path"].is_null();
         if !is_insert && !writes {
             return Ok(None);
@@ -1158,6 +1162,26 @@ fn execute_prepared<'a>(
             for side in ["covering", "covered"] {
                 name_edge(requests, &mut arguments[side]).await?;
             }
+        }
+        if command == "form.edit_face" && arguments["freeform"].is_null() {
+            // A flat face or a cylinder has no points before it is converted.
+            arguments["freeform"] = json!(true);
+        }
+        if FORMS_ON_SKETCHES.contains(&command)
+            && let Some(name) = arguments["sketch"].as_str()
+        {
+            let design = json!({ "measure": false });
+            let design = mcp::call(requests, "inspect_design", design).await?;
+            let design: Value = serde_json::from_str(&design.into_result()?)?;
+            let mut sketches = design["sketches"].as_array().into_iter().flatten();
+            let sketch = sketches.find(|sketch| sketch["name"] == name);
+            let sketch = sketch.with_context(|| format!("There is no sketch named {name}."))?;
+            arguments["sketch"] = sketch["id"].clone();
+        }
+        if command == "form.surface" && arguments["face"].is_object() {
+            let face = arguments["face"].take();
+            arguments["body"] = face["body"].clone();
+            arguments["face"] = face["index"].clone();
         }
         if !ANNOTATIONS.contains(&command) || !arguments["plane"].is_null() {
             return execute(requests, command, arguments).await;

@@ -13,6 +13,7 @@ use ui::prelude::*;
 use crate::{
     PartCanvas,
     drawing::rounded,
+    freeform,
     layout::Along,
     part::{Part, Sketch, point_on},
     picking::{Pick, PickedItem},
@@ -30,6 +31,8 @@ const SHORTEST: f32 = 0.2;
 enum Sized {
     Form,
     Section,
+    /// Points of a cage, along an axis.
+    Cage(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,7 +93,13 @@ impl Handle {
         let from = [position[0] - start[0], position[1] - start[1]];
         let length = along[0] * along[0] + along[1] * along[1];
         let share = (from[0] * along[0] + from[1] * along[1]) / length.max(1e-6);
-        let share = share.clamp(0., 1.);
+        // Where the arrows of a cage meet, a press takes the point itself.
+        let first = if matches!(self.sized, Sized::Cage(_)) {
+            0.3
+        } else {
+            0.
+        };
+        let share = share.clamp(first, 1.);
         (from[0] - share * along[0]).hypot(from[1] - share * along[1])
     }
 
@@ -276,6 +285,25 @@ impl PartCanvas {
         })
     }
 
+    fn cage_handles(&self) -> impl Iterator<Item = Handle> {
+        let anchor = self.cage_anchor().filter(|_| !self.tools.is_in_use());
+        anchor.into_iter().flat_map(|(anchor, offset)| {
+            // An arrow that is dragged keeps the others where they were.
+            (0..3).map(move |index| {
+                let direction = freeform::axis(index);
+                let value = dot(offset, direction);
+                let rest = subtract(offset, scaled(direction, value));
+                Handle {
+                    sized: Sized::Cage(index),
+                    anchor: add(anchor, rest),
+                    direction,
+                    value,
+                    along: None,
+                }
+            })
+        })
+    }
+
     pub(crate) fn handles(&self, cx: &App) -> Vec<Handle> {
         let Some(camera) = self.camera.filter(|_| !self.is_playing()) else {
             return Vec::new();
@@ -283,7 +311,8 @@ impl PartCanvas {
         let handles = self
             .form_handle(cx)
             .into_iter()
-            .chain(self.section_handle());
+            .chain(self.section_handle())
+            .chain(self.cage_handles());
         handles
             .filter(|handle| handle.is_in_sight(&camera))
             .collect()
@@ -318,6 +347,10 @@ impl PartCanvas {
             handle,
             start: position,
         });
+        let dragged = self.dragged.as_ref().map(|dragged| dragged.handle.sized);
+        if matches!(dragged, Some(Sized::Cage(_))) {
+            self.start_cage_arrow(position, cx);
+        }
         cx.notify();
         self.dragged.is_some()
     }
@@ -335,6 +368,7 @@ impl PartCanvas {
                     form.update(cx, |form, cx| form.set_size(value, cx));
                 }
             }
+            Sized::Cage(index) => self.move_cage(scaled(freeform::axis(index), value), cx),
             Sized::Section => {
                 let mut section = self.section.clone();
                 if let Some(section) = section.as_mut().filter(|it| it.distance != value) {
@@ -348,7 +382,13 @@ impl PartCanvas {
 
     pub(crate) fn release_handle(&mut self, cx: &mut Context<Self>) -> bool {
         cx.notify();
-        self.dragged.take().is_some()
+        let Some(dragged) = self.dragged.take() else {
+            return false;
+        };
+        if matches!(dragged.handle.sized, Sized::Cage(_)) {
+            self.release_cage(cx);
+        }
+        true
     }
 
     /// The size next to the arrow that is being dragged.

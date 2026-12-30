@@ -11,7 +11,9 @@ use serde_json::json;
 use ui::prelude::*;
 
 use crate::{
-    PartCanvas, layout,
+    PartCanvas,
+    freeform::FORM_STEP,
+    layout,
     part::point_on,
     part_canvas::Sketch as StartSketch,
     picking::{Pick, Pickable, PickedItem},
@@ -372,6 +374,12 @@ impl PartCanvas {
             let name = step.name.clone();
             change.push(self.choice("Extrude", cx, move |this, window, cx| {
                 this.start_named(layout::EXTRUDE, "sketch", &name, window, cx)
+            }));
+        }
+        if step.kind == FORM_STEP {
+            let id = step.id.clone();
+            change.push(self.choice("Edit Freeform Shape", cx, move |this, _, cx| {
+                this.edit_form(&id, cx)
             }));
         }
         let selected = step.clone();

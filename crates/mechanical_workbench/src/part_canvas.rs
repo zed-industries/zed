@@ -6,8 +6,8 @@ use engineering_engine::{
     solidcraft::{SolidCraft, is_step, is_step_extension},
 };
 use engineering_workbench::{
-    Design, DesignEvent, Discipline, FieldEditor, MenuChoice, PlacedMenu, Tool, ToolButton,
-    ViewCube, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
+    Design, DesignEvent, Discipline, FieldEditor, MenuChoice, PlacedMenu, Redo, Tool, ToolButton,
+    Undo, ViewCube, WorkbenchCanvas, ZoomIn, ZoomOut, ZoomToFit,
     camera::{Camera, Extent, Plane, Segment, add, scaled},
     canvas_error, grid_step, render_view_cube,
 };
@@ -31,6 +31,7 @@ use crate::part_renderer::{Frame, Marks, PartRenderer, Shading};
 use crate::{
     components::Components,
     drawing::{Drawing, Position, rounded},
+    freeform::{Freeform, Sculpt},
     handles::Dragged,
     joints::Joints,
     layout,
@@ -51,7 +52,7 @@ const ZOOM_STEP: f32 = 1.25;
 const SCROLL_PER_ZOOM: f32 = 300.;
 const WHEEL_LINE: Pixels = px(20.);
 /// How far the mouse moves before a press becomes a drag, in points.
-const DRAG_THRESHOLD: f32 = 3.;
+pub(crate) const DRAG_THRESHOLD: f32 = 3.;
 const GRID_LINES: i32 = 40;
 /// How far the mark of a point reaches to each side, in pixels.
 const POINT_MARK: f32 = 3.;
@@ -124,6 +125,7 @@ pub struct PartCanvas {
     pub(crate) components: Components,
     pub(crate) motion: Studies,
     pub(crate) sheets: Sheets,
+    pub(crate) freeform: Freeform,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
     pub(crate) _load_step: Task<()>,
@@ -208,7 +210,9 @@ impl PartCanvas {
 
     /// What to draw: the part, or the preview or the step in its place.
     fn shown_part(&mut self, cx: &App) -> Option<Arc<Part>> {
-        let other = self.playback.as_ref().or(self.tools.preview.as_ref());
+        let sculpted = self.sculpted_part();
+        let other = self.playback.as_ref().or(sculpted.as_ref());
+        let other = other.or(self.tools.preview.as_ref());
         let Some(other) = other.cloned() else {
             return self.seen_part();
         };
@@ -331,7 +335,15 @@ impl PartCanvas {
     }
 
     /// Reads the numbers of the selected step.
+    pub(crate) fn selected_history_step(&self, cx: &App) -> Option<HistoryStep> {
+        let session = self.session(cx)?;
+        let mut steps = session.read(cx).state().history.as_ref()?.steps.iter();
+        let step = steps.find(|step| Some(&step.id) == self.selected_step.as_ref())?;
+        Some(step.clone())
+    }
+
     fn load_step(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.load_cage(cx);
         let id = self.selected_step.clone();
         let step = self.session(cx).zip(id).and_then(|(session, id)| {
             let session = session.read(cx);
@@ -454,9 +466,12 @@ impl PartCanvas {
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_on_sheet() {
             self.cancel_on_sheet();
+        } else if self.clear_cage_selection() || self.is_sculpting() {
+            // Only the button drops a whole shape.
         } else if !self.cancel_tool(window, cx) && !self.hide_motion(cx) {
             self.selected_step = None;
             self.inspector = None;
+            self.load_cage(cx);
         }
         cx.notify();
     }
@@ -515,6 +530,13 @@ impl PartCanvas {
         if event.button == MouseButton::Left && self.press_handle(event.position, cx) {
             return;
         }
+        if event.button == MouseButton::Left
+            && !self.tools.is_in_use()
+            && self.playback.is_none()
+            && self.press_cage(event.position, event.modifiers.shift, cx)
+        {
+            return;
+        }
         let is_orbit = (event.button != MouseButton::Middle) != event.modifiers.shift;
         self.gesture = Some(Gesture {
             start: event.position,
@@ -540,6 +562,11 @@ impl PartCanvas {
             self.release_handle(cx);
         }
         if self.move_handle(event.position, cx) {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.release_cage(cx);
+        } else if self.drag_cage(event.position, cx) {
             return;
         }
         let Some(gesture) = &mut self.gesture else {
@@ -571,7 +598,7 @@ impl PartCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.button == MouseButton::Left && self.release_handle(cx) {
+        if event.button == MouseButton::Left && (self.release_handle(cx) || self.release_cage(cx)) {
             return;
         }
         self.release_drawing(event.position, cx);
@@ -579,6 +606,11 @@ impl PartCanvas {
             match gesture.button {
                 // The parts are not where they seem to be.
                 _ if self.motion.is_shown() => {}
+                // The part itself waits until the shape is finished.
+                MouseButton::Left if self.is_sculpting() => {
+                    self.clear_cage_selection();
+                }
+                _ if self.is_sculpting() => {}
                 MouseButton::Left => {
                     let is_selecting = !self.tools.is_in_use();
                     self.click_at(event.position, event.modifiers.shift, cx);
@@ -728,6 +760,19 @@ impl PartCanvas {
             if self.tools.preview.is_none() {
                 selected_faces = faces;
             }
+            let [cage, points, picked] = self.cage_marks(&camera);
+            let muted = color(colors.text_muted);
+            for (segments, color, width) in [
+                (cage, muted, 1.),
+                (points, color(colors.text), 1.5),
+                (picked, accent, 3.),
+            ] {
+                lines.push(Lines {
+                    color,
+                    width,
+                    ..sketch_lines(segments, true)
+                });
+            }
             let arrows = self.handles(cx).into_iter();
             let width = if self.is_on_handle() { 6. } else { 4. };
             lines.push(Lines {
@@ -813,6 +858,9 @@ impl PartCanvas {
         let part = self.part.as_ref().filter(|_| self.playback.is_none())?;
         if self.motion.is_shown() {
             return Some("The motion only shows here. Press Escape to put the parts back.");
+        }
+        if let Some(hint) = self.sculpt_hint() {
+            return Some(hint);
         }
         if let Some(hint) = self.shading_hint() {
             return Some(hint);
@@ -1026,6 +1074,7 @@ impl WorkbenchCanvas for PartCanvas {
             components: Components::default(),
             motion: Studies::default(),
             sheets: Sheets::default(),
+            freeform: Freeform::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             _load_step: Task::ready(()),
@@ -1092,6 +1141,19 @@ impl WorkbenchCanvas for PartCanvas {
             .on_action(window.listener_for(canvas, Self::extrude))
             .on_action(window.listener_for(canvas, Self::run_tool_action))
             .on_action(window.listener_for(canvas, Self::use_sheet_tool))
+            .on_action(window.listener_for(canvas, |this, action: &Sculpt, _, cx| {
+                this.sculpt(action, cx)
+            }))
+            .on_action(window.listener_for(canvas, |this, _: &Undo, _, cx| {
+                if !this.step_form_history(true, cx) {
+                    cx.propagate();
+                }
+            }))
+            .on_action(window.listener_for(canvas, |this, _: &Redo, _, cx| {
+                if !this.step_form_history(false, cx) {
+                    cx.propagate();
+                }
+            }))
             .on_action(window.listener_for(canvas, Self::confirm))
             .on_action(
                 window.listener_for(canvas, |this, _: &ToggleSection, _, cx| {
@@ -1122,13 +1184,16 @@ impl WorkbenchCanvas for PartCanvas {
         if self.is_on_sheet() {
             return self.sheet_toolbar(cx);
         }
+        if self.is_sculpting() {
+            return self.sculpt_toolbar(cx);
+        }
         self.toolbar(cx)
     }
 
     fn tabs(&self, cx: &Context<Self>) -> Option<Vec<Tool>> {
-        let on_sheet = self.is_on_sheet();
+        let has_groups = !self.is_on_sheet() && !self.is_sculpting();
         Some(
-            (!on_sheet)
+            has_groups
                 .then(|| self.tool_groups(cx))
                 .into_iter()
                 .collect(),
@@ -1136,6 +1201,9 @@ impl WorkbenchCanvas for PartCanvas {
     }
 
     fn end_tools(&self, cx: &Context<Self>) -> Vec<Tool> {
+        if self.is_sculpting() {
+            return vec![self.view_menu(cx)];
+        }
         let mut tools = self.drawing_tools(cx);
         if self.is_on_sheet() {
             return tools;
@@ -1178,18 +1246,16 @@ impl WorkbenchCanvas for PartCanvas {
                 .child(tool)
                 .into_any_element();
         }
-        let step = self.session(cx).and_then(|session| {
-            let history = session.read(cx).state().history.as_ref()?;
-            let step = history
-                .steps
-                .iter()
-                .find(|step| Some(&step.id) == self.selected_step.as_ref())?;
-            Some(step.name.clone())
-        });
+        let cage = self.render_cage(cx);
+        if self.is_sculpting() {
+            return v_flex().w_full().children(cage).into_any_element();
+        }
+        let step = self.selected_history_step(cx).map(|step| step.name);
         let panel = v_flex()
             .w_full()
             .gap_1()
             .children(section)
+            .children(cage)
             .children(step.map(Label::new));
         let panel = match &self.inspector {
             Some(Ok(inspector)) => panel.child(inspector.clone()),
@@ -1220,11 +1286,12 @@ impl WorkbenchCanvas for PartCanvas {
             || self.section_distance.is_some()
             || self.is_tool_typing(cx)
             || self.is_sheet_typing()
+            || self.is_cage_typing()
             || self.motion.is_typing()
     }
 
     fn needs_panel(&self) -> bool {
-        self.tools.needs_panel()
+        self.tools.needs_panel() || self.is_sculpting()
     }
 
     fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
@@ -1328,6 +1395,7 @@ mod tests {
     use workspace::{Item as _, MultiWorkspace, Workspace, item::SaveOptions};
 
     use super::*;
+    use crate::freeform::SculptEdit;
     use crate::{
         RunTool,
         layout::{Input, Kind},
@@ -1338,7 +1406,10 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 40] = [
+    const BUILT_IN: [&str; 42] = [
+        "form.blend.export",
+        // Zee plays the history itself.
+        "timeline.play",
         "file.save_mesh",
         // The view menu shows and hides the marks of a review.
         "view.review",
@@ -2524,7 +2595,8 @@ mod tests {
             for known in parameters.iter().filter(|known| known.is_required) {
                 // The adapter makes the plane for these, and finds the place on it.
                 let is_filled_in = name.starts_with("annotation.")
-                    && ["plane", "at"].contains(&known.name.as_ref());
+                    && ["plane", "at"].contains(&known.name.as_ref())
+                    || name == "form.surface" && known.name == "body";
                 if !given.contains(&known.name.as_ref()) && known.name != "sides" && !is_filled_in {
                     problems.push(format!("{name} needs {}", known.name));
                 }
@@ -2562,6 +2634,243 @@ mod tests {
             std::fs::write(&file, &report).unwrap();
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), report);
+    }
+
+    fn extent_of(vertices: &[engineering_workbench::camera::Vertex]) -> [Vector; 2] {
+        let places = vertices.iter().map(|vertex| vertex.position);
+        places.fold([[f32::MAX; 3], [f32::MIN; 3]], |[low, high], place| {
+            [
+                std::array::from_fn(|axis| low[axis].min(place[axis])),
+                std::array::from_fn(|axis| high[axis].max(place[axis])),
+            ]
+        })
+    }
+
+    fn is_near(one: [Vector; 2], other: [Vector; 2], most: f32) -> bool {
+        let pairs = one.iter().flatten().zip(other.iter().flatten());
+        pairs
+            .into_iter()
+            .all(|(one, other)| (one - other).abs() < most)
+    }
+
+    #[gpui::test]
+    async fn test_a_freeform_shape_follows_its_cage(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.run("form.prototype.create");
+        part.wait_for_form();
+        part.confirm();
+        part.wait_until("the cage shows", |canvas, _| {
+            canvas.cage_counts() == Some([26, 24, 0])
+        });
+        part.look_down();
+        // The point in the middle of the top.
+        part.click([0., 0.]);
+        assert_eq!(
+            part.canvas.read_with(part.cx, |it, _| it.cage_counts()),
+            Some([26, 24, 1])
+        );
+        let top = part.canvas.read_with(part.cx, |it, _| it.cage_point(2));
+        assert_eq!(top, [0., 0., 20.]);
+        let [from, to] = [[0., 0.], [6., -4.]].map(|place| part.on_screen(place));
+        let (left, none) = (MouseButton::Left, Modifiers::default());
+        part.cx.simulate_mouse_down(from, left, none);
+        part.cx.simulate_mouse_move(to, left, none);
+        part.cx.simulate_mouse_up(to, left, none);
+        part.wait_until("the engine has the new place", |canvas, _| {
+            canvas.form_history() == Some((true, false))
+        });
+        let moved = part.canvas.read_with(part.cx, |it, _| it.cage_point(2));
+        assert!(is_near([moved; 2], [[6., -4., 20.]; 2], 0.3), "{moved:?}");
+
+        // The face between the middle and a corner, away from both.
+        part.act(Undo);
+        part.wait_until("the point is back", |canvas, _| {
+            canvas.cage_point(2) == [0., 0., 20.] && canvas.form_history() == Some((false, true))
+        });
+        part.act(menu::Cancel);
+        part.click([-10., -10.]);
+        assert_eq!(
+            part.canvas.read_with(part.cx, |it, _| it.cage_counts()),
+            Some([26, 24, 4])
+        );
+        part.act(Sculpt {
+            edit: SculptEdit::Extrude,
+        });
+        part.wait_until("the face is pulled out", |canvas, _| {
+            canvas.cage_counts() == Some([30, 28, 4])
+        });
+        part.look_from([1., -1., 1.]);
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.start_cage_arrow(Point::default(), cx);
+            canvas.move_cage([0., 0., 8.], cx);
+            canvas.release_cage(cx);
+        });
+        part.wait_until("it is pulled further", |canvas, _| {
+            canvas.form_history() == Some((true, false)) && canvas.cage_point(26)[2] > 37.
+        });
+
+        part.run("solid.box");
+        assert!(part.canvas.read_with(part.cx, |it, _| it.form().is_none()));
+        let shown = part
+            .canvas
+            .update(part.cx, |canvas, _| canvas.sculpted_part());
+        let expected = extent_of(&shown.unwrap().vertices);
+        part.act(Sculpt {
+            edit: SculptEdit::Finish,
+        });
+        part.wait_until("the shape is a body", |canvas, _| {
+            !canvas.is_sculpting() && canvas.has_bodies()
+        });
+        let made = part.canvas.read_with(part.cx, |canvas, _| {
+            extent_of(&canvas.part.as_ref().unwrap().vertices)
+        });
+        assert!(is_near(made, expected, 0.3), "{made:?} and {expected:?}");
+
+        // It can be changed again, or left as it was.
+        let step = part.canvas.read_with(part.cx, |canvas, cx| {
+            assert!(canvas.has_forms(cx));
+            canvas.selected_step.clone().unwrap()
+        });
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.edit_form(&step, cx));
+        part.wait_until("the cage is back", |canvas, _| {
+            canvas.cage_counts() == Some([30, 28, 0])
+        });
+        part.act(Sculpt {
+            edit: SculptEdit::Discard,
+        });
+        part.wait_until("the cage is gone", |canvas, _| !canvas.is_sculpting());
+        assert_eq!(part.body_count(), 1);
+        part.act(Undo);
+        part.wait_until("the body is gone", |canvas, _| !canvas.has_bodies());
+    }
+
+    #[gpui::test]
+    async fn test_faces_and_curves_become_freeform(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let sides = json!({ "length": 20, "width": 20, "height": 10, "corner": [0, 0, 0] });
+        part.change("solid.box", sides);
+        part.look_down();
+        for (command, count) in [("form.surface", 9), ("form.edit_face", 4)] {
+            part.run(command);
+            part.wait_for_form();
+            part.click_place([13., 7., 10.]);
+            part.confirm();
+            part.wait_until(command, |canvas, _| {
+                canvas
+                    .cage_counts()
+                    .is_some_and(|[points, ..]| points == count)
+            });
+            if command == "form.surface" {
+                part.act(Sculpt {
+                    edit: SculptEdit::Discard,
+                });
+                part.wait_until("it is dropped", |canvas, _| !canvas.is_sculpting());
+            }
+        }
+        // One corner of the top goes up, and the box with it.
+        part.canvas.update(part.cx, |canvas, cx| {
+            canvas.select_cage_point(0);
+            canvas.start_cage_arrow(Point::default(), cx);
+            canvas.move_cage([0., 0., 4.], cx);
+            canvas.release_cage(cx);
+        });
+        part.act(Sculpt {
+            edit: SculptEdit::Finish,
+        });
+        part.wait_until("the face is changed", |canvas, _| {
+            let vertices = &canvas.part.as_ref().unwrap().vertices;
+            !canvas.is_sculpting() && (extent_of(vertices)[1][2] - 14.).abs() < 0.1
+        });
+
+        sketch_lines(
+            &mut part,
+            "XY",
+            &[&[[40, 0], [60, 0], [60, 20], [40, 20], [40, 0]]],
+        );
+        for command in ["form.extrude", "form.pipe"] {
+            part.run(command);
+            part.wait_for_form();
+            part.choose("sketch", "Sketch1");
+            part.confirm();
+            part.wait_until(command, |canvas, _| canvas.is_sculpting());
+            part.act(Sculpt {
+                edit: SculptEdit::Discard,
+            });
+            part.wait_until("it is dropped", |canvas, _| !canvas.is_sculpting());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_surface_follows_its_control_points(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.use_tool("surface.tspline", &[]);
+        part.wait_until("the points show", |canvas, _| {
+            canvas.cage_counts().is_some()
+        });
+        part.look_from([0., -1., 0.5]);
+        let index = part.canvas.update(part.cx, |canvas, cx| {
+            let index = canvas.select_cage_place([0.; 3]);
+            canvas.start_cage_arrow(Point::default(), cx);
+            canvas.move_cage([0., 0., 15.], cx);
+            canvas.release_cage(cx);
+            index
+        });
+        part.wait_until("the surface has risen", |canvas, _| {
+            extent_of(&canvas.part.as_ref().unwrap().vertices)[1][2] > 3.
+        });
+        part.wait_until("the points are read again", |canvas, _| {
+            canvas.cage_point(index)[2] == 15.
+        });
+        part.act(Undo);
+        part.wait_until("the surface is flat again", |canvas, _| {
+            extent_of(&canvas.part.as_ref().unwrap().vertices)[1][2] < 0.01
+        });
+    }
+
+    #[gpui::test]
+    async fn test_freeform_shapes_go_to_blender_and_back(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.run("form.prototype.create");
+        part.wait_for_form();
+        part.confirm();
+        part.wait_until("the cage shows", |canvas, _| canvas.is_sculpting());
+        part.act(Sculpt {
+            edit: SculptEdit::Finish,
+        });
+        part.wait_until("the shape is a body", |canvas, _| {
+            !canvas.is_sculpting() && canvas.has_bodies()
+        });
+        let folder = tempfile::tempdir().unwrap();
+        for is_mesh in [true, false] {
+            let file = folder.path().join(format!("shape-{is_mesh}.blend"));
+            part.canvas.update(part.cx, |canvas, cx| {
+                let settings = json!({ "surface": is_mesh });
+                canvas.export_with("form.blend.export", settings, "blend", cx)
+            });
+            let chosen = file.clone();
+            part.cx.simulate_new_path_selection(|_| Some(chosen));
+            part.wait_until("the file is written", |canvas, cx| {
+                let notice = canvas.design.read(cx).notice_text();
+                notice.is_some_and(|notice| notice.contains(&format!("shape-{is_mesh}")))
+            });
+            assert!(file.metadata().unwrap().len() > 1000);
+        }
+        part.run("form.blend.import");
+        part.wait_for_form();
+        part.choose_file(folder.path().join("shape-false.blend"));
+        part.confirm();
+        part.wait_until("the cage came back", |canvas, _| {
+            canvas.cage_counts() == Some([26, 24, 0])
+        });
     }
 
     #[gpui::test]

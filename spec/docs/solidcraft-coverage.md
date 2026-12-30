@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 303 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -27,27 +27,9 @@ Zee has 303 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `drawing.check.planned`
 - `drawing.replace_model`
 
-## CREATE
-
-- `surface.tspline`
-
 ## FILES
 
 - `file.send_to_app`
-
-## FORMS
-
-- `form.edit_face`
-- `form.blend.import`
-- `form.blend.export`
-- `form.pipe`
-- `form.extrude`
-- `form.surface`
-- `form.prototype.create`
-
-## HISTORY
-
-- `timeline.play`
 
 ## IMAGE
 

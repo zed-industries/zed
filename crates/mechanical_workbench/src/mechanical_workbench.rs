@@ -3,6 +3,7 @@
 mod assembly;
 mod components;
 mod drawing;
+mod freeform;
 mod handles;
 mod item_menu;
 mod joints;
@@ -22,6 +23,7 @@ mod section;
 mod sheet;
 mod sheet_view;
 mod signature;
+mod smooth_shape;
 mod step_inspector;
 mod variants;
 mod view_options;

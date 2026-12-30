@@ -5,7 +5,10 @@
 
 use ui::IconName;
 
-use crate::drawing::{Shape, Step};
+use crate::{
+    drawing::{Shape, Step},
+    freeform::OPENERS,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Operation {
@@ -253,7 +256,9 @@ impl Operation {
     /// Whether the command does not change the design itself. Such a change shows
     /// no new part, and going back does not take it away.
     pub fn is_beside_design(&self) -> bool {
-        self.command.starts_with("markup.") || self.command == SEND_TO_SLICER
+        self.command.starts_with("markup.")
+            || self.command == SEND_TO_SLICER
+            || OPENERS.contains(&self.command)
     }
 
     /// Whether the command belongs to the open sketch.
@@ -935,6 +940,62 @@ const CONSTRUCT: Menu = Menu {
             "construct.point.average",
             "Point Between Points",
             &[pick_many("points", "Corners", Target::Geometry)],
+        ),
+    ],
+};
+
+const SOURCE_SKETCH: Field = field("sketch", "Sketch", Input::Name(Source::Sketches));
+
+const FREEFORM: Menu = Menu {
+    title: "Freeform",
+    operations: &[
+        form(
+            "form.prototype.create",
+            "Freeform Shape",
+            &[
+                field(
+                    "primitive",
+                    "Start From",
+                    Input::Choice(&[
+                        "box", "cylinder", "sphere", "quadball", "torus", "pipe", "tube", "face",
+                    ]),
+                )
+                .first("box"),
+                value("size", "Size", "40"),
+            ],
+        )
+        .icon(IconName::Shell),
+        form(
+            "form.pipe",
+            "Freeform Pipe",
+            &[SOURCE_SKETCH, value("diameter", "Diameter", "10")],
+        ),
+        form(
+            "form.extrude",
+            "Freeform Extrude",
+            &[
+                SOURCE_SKETCH,
+                value("distance", "Distance", "20").along(Along::Sketch),
+            ],
+        ),
+        form(
+            "form.surface",
+            "Freeform Surface on Face",
+            &[pick("face", "Face", Target::NumberedFace)],
+        ),
+        form("form.edit_face", "Edit Face as Freeform", &[FACE]),
+        form(
+            "surface.tspline",
+            "Control Point Surface",
+            &[
+                field("size", "Width and Length", Input::Vector).first("40, 40"),
+                PLANE.optional(),
+            ],
+        ),
+        form(
+            "form.blend.import",
+            "Blender Shapes",
+            &[field("path", "File", Input::File(&["blend"]))],
         ),
     ],
 };
@@ -1899,6 +1960,7 @@ pub const GROUPS: &[Group] = &[
         menus: &[
             SURFACE_CREATE,
             SURFACE_MODIFY,
+            FREEFORM,
             CONSTRUCT,
             INSPECT,
             ANNOTATE,

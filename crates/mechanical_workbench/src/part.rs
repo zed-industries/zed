@@ -46,6 +46,8 @@ pub struct Part {
     pub cut_edges: Vec<Segment>,
 }
 
+/// Of a freeform shape that is not finished.
+const SHAPE_COLOR: [f32; 4] = [0.55, 0.65, 0.78, 1.];
 const BEAD_COLOR: [f32; 4] = [0.78, 0.6, 0.32, 1.];
 /// Triangles of one face that are tried, for a quick answer on large parts.
 const MOST_SAMPLES: usize = 24;
@@ -76,7 +78,7 @@ pub enum BoardLayer {
     Lettering,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Body {
     pub name: SharedString,
     /// The names of the placed components that it is in, from the outside.
@@ -85,7 +87,7 @@ pub struct Body {
     pub indices: Range<usize>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Face {
     pub body: usize,
     pub indices: Range<usize>,
@@ -651,6 +653,41 @@ impl Part {
             planes: self.planes.clone(),
             ..self.bodies_that(|body| !is_hidden(body))
         }
+    }
+
+    /// The part with one more body, or that body alone. Its name is empty, since
+    /// the engine does not know it.
+    pub fn with_shape(&self, keeps_bodies: bool, vertices: &[Vertex], indices: &[u32]) -> Self {
+        let mut part = if keeps_bodies {
+            Self {
+                vertices: self.vertices.clone(),
+                indices: self.indices.clone(),
+                bodies: self.bodies.clone(),
+                faces: self.faces.clone(),
+                edges: self.edges.clone(),
+                ..Self::default()
+            }
+        } else {
+            Self::default()
+        };
+        part.sketches = self.sketches.clone();
+        let (first, start) = (part.vertices.len() as u32, part.indices.len());
+        part.vertices.extend_from_slice(vertices);
+        part.indices
+            .extend(indices.iter().map(|corner| first + corner));
+        let edges = part.edges.len();
+        part.faces.push(Face {
+            body: part.bodies.len(),
+            indices: start..part.indices.len(),
+            edges: edges..edges,
+        });
+        part.bodies.push(Body {
+            name: SharedString::default(),
+            within: Vec::new(),
+            color: SHAPE_COLOR,
+            indices: start..part.indices.len(),
+        });
+        part
     }
 
     fn bodies_that(&self, mut is_kept: impl FnMut(&Body) -> bool) -> Self {

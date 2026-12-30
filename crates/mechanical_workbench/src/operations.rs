@@ -27,6 +27,7 @@ use crate::{
     PartCanvas,
     components::notice_for,
     drawing::{Drawing, Position},
+    freeform::{OPENERS, Sculpt, SculptEdit},
     layout::{self, Group, Input, Kind, Operation, Source},
     operation_form::{Catalog, FormEvent, Names, OperationForm, StandardPart},
     overlap::Fault,
@@ -1242,7 +1243,9 @@ impl PartCanvas {
                 // It stays until the part itself has arrived.
                 let waits = !operation.is_beside_design() && !this.has_new_scene(cx);
                 this.tools.preview = preview.filter(|_| waits);
-                if operation.is_beside_design() {
+                if OPENERS.contains(&operation.command) {
+                    this.open_cage(Some(operation.command), cx);
+                } else if operation.is_beside_design() {
                     this.load_remarks(cx);
                 }
                 if operation.command == layout::EXTRUDE {
@@ -1373,6 +1376,11 @@ impl PartCanvas {
             self.delete_from_sheet(cx);
             return;
         }
+        if self.is_sculpting() {
+            let edit = SculptEdit::Delete;
+            self.sculpt(&Sculpt { edit }, cx);
+            return;
+        }
         if self.active_plane().is_some() {
             let entities: Vec<_> = self
                 .tools
@@ -1389,13 +1397,7 @@ impl PartCanvas {
             }
             return;
         }
-        let step = self.session(cx).and_then(|session| {
-            let history = session.read(cx).state().history.as_ref()?;
-            let mut steps = history.steps.iter();
-            let step = steps.find(|step| Some(&step.id) == self.selected_step.as_ref())?;
-            Some(step.name.clone())
-        });
-        if let Some(step) = step {
+        if let Some(step) = self.selected_history_step(cx).map(|step| step.name) {
             let features = json!({ "features": [step.as_ref()] });
             self.change("timeline.delete", features, cx);
         }
@@ -1990,10 +1992,26 @@ impl PartCanvas {
                 })
                 .unavailable((!has_bodies).then_some("There is no body to export"))
             });
+        let blender = [
+            ("Blender", true, has_bodies, "There is no body to export"),
+            (
+                "Blender, Freeform Cages",
+                false,
+                self.has_forms(cx),
+                "There is no finished freeform shape",
+            ),
+        ];
+        let blender = blender.map(|(title, is_mesh, is_there, refusal)| {
+            self.choice(title, cx, move |this, _, cx| {
+                let settings = json!({ "surface": is_mesh });
+                this.export_with("form.blend.export", settings, "blend", cx)
+            })
+            .unavailable((!is_there).then_some(refusal))
+        });
         Tool::Menu {
             id: "export",
             label: "Export".into(),
-            choices: choices.collect(),
+            choices: choices.chain(blender).collect(),
         }
     }
 
