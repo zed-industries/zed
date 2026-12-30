@@ -1,7 +1,7 @@
 #![expect(clippy::result_large_err)]
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::{
@@ -19,7 +19,7 @@ use dap::{
 };
 use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
 use menu::{SelectFirst, SelectNext, SelectPrevious};
-use project::{FakeFs, Project};
+use project::{FakeFs, Project, debugger::session::SessionEvent};
 use serde_json::json;
 use ui::SharedString;
 use unindent::Unindent as _;
@@ -2331,6 +2331,9 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
             list.assert_visual_entries(vec!["v Scope 1", "    > variable1", "    > variable2"]);
         });
     });
+
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -2340,7 +2343,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     let fs = FakeFs::new(executor.clone());
 
     let test_file_content = r#"
-        const variable1 = "Value 1";
+        const amount = 42;
         const variable2 = "Value 2";
     "#
     .unindent();
@@ -2449,8 +2452,8 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
 
     let variables = vec![
         Variable {
-            name: "variable1".into(),
-            value: "value 1".into(),
+            name: "amount".into(),
+            value: "42".into(),
             type_: None,
             presentation_hint: None,
             evaluate_name: None,
@@ -2479,7 +2482,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     client.on_request::<Variables, _>({
         let variables = Arc::new(variables.clone());
         move |_, args| {
-            assert!(matches!(args.variables_reference, 2 | 3));
+            assert!(matches!(args.variables_reference, 2 | 3 | 7 | 9));
 
             Ok(dap::VariablesResponse {
                 variables: (*variables).clone(),
@@ -2487,24 +2490,33 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         }
     });
 
+    let hint = |kind| dap::VariablePresentationHint {
+        kind: Some(kind),
+        attributes: None,
+        visibility: None,
+        lazy: None,
+    };
     client.on_request::<Evaluate, _>({
+        let visited_caller = AtomicBool::new(false);
         move |_, args| {
-            assert_eq!("variable1", args.expression);
+            assert_eq!("amount", args.expression);
             if args.frame_id == Some(2) {
+                visited_caller.store(true, Ordering::SeqCst);
                 return Err(dap::ErrorResponse { error: None });
             }
             assert_eq!(Some(1), args.frame_id);
 
+            // A different result on return distinguishes a fresh evaluation from a cached watch.
+            let (value, reference, kind) = if visited_caller.load(Ordering::SeqCst) {
+                ("100", 9, dap::VariablePresentationHintKind::Property)
+            } else {
+                ("42", 7, dap::VariablePresentationHintKind::Data)
+            };
             Ok(dap::EvaluateResponse {
-                result: "value1".to_owned(),
+                result: value.to_owned(),
                 type_: None,
-                presentation_hint: Some(dap::VariablePresentationHint {
-                    kind: Some(dap::VariablePresentationHintKind::Data),
-                    attributes: None,
-                    visibility: None,
-                    lazy: None,
-                }),
-                variables_reference: 2,
+                presentation_hint: Some(hint(kind)),
+                variables_reference: reference,
                 named_variables: None,
                 indexed_variables: None,
                 memory_reference: None,
@@ -2544,7 +2556,6 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         });
     cx.run_until_parked();
 
-    // select variable 1 from first scope
     running_state.update(cx, |running_state, cx| {
         running_state.variable_list().update(cx, |_, cx| {
             cx.dispatch_action(&SelectFirst);
@@ -2560,15 +2571,15 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     });
     cx.run_until_parked();
 
-    session.update(cx, |session, _| {
-        let watcher = session
-            .watchers()
-            .get(&SharedString::from("variable1"))
-            .unwrap();
-
-        assert_eq!("value1", watcher.value.to_string());
-        assert_eq!("variable1", watcher.expression.to_string());
-        assert_eq!(2, watcher.variables_reference);
+    session.read_with(cx, |session, _| {
+        let watcher = session.watchers().get("amount").expect("watch added");
+        assert_eq!(watcher.expression.as_ref(), "amount");
+        assert_eq!(watcher.value.as_ref(), "42");
+        assert_eq!(watcher.variables_reference, 7);
+        assert_eq!(
+            watcher.presentation_hint,
+            Some(hint(dap::VariablePresentationHintKind::Data))
+        );
     });
 
     let (variable_list, frames) = running_state.read_with(cx, |state, _| {
@@ -2592,8 +2603,9 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     cx.run_until_parked();
 
     session.read_with(cx, |session, cx| {
-        let watcher = session.watchers().get("variable1").expect("watch retained");
-        assert_eq!(watcher.value.as_str(), "<not available>");
+        let watcher = session.watchers().get("amount").expect("watch retained");
+        assert_eq!(watcher.expression.as_ref(), "amount");
+        assert_eq!(watcher.value.as_ref(), "<not available>");
         assert_eq!(watcher.variables_reference, 0);
         assert!(watcher.presentation_hint.is_none());
         assert!(variable_list.read(cx).variables().is_empty());
@@ -2608,15 +2620,19 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     cx.run_until_parked();
 
     session.read_with(cx, |session, _| {
-        let watcher = session.watchers().get("variable1").expect("watch restored");
-        assert_eq!(watcher.value.as_str(), "value1");
-        assert_eq!(watcher.variables_reference, 2);
-        assert!(watcher.presentation_hint.is_some());
+        let watcher = session.watchers().get("amount").expect("watch restored");
+        assert_eq!(watcher.expression.as_ref(), "amount");
+        assert_eq!(watcher.value.as_ref(), "100");
+        assert_eq!(watcher.variables_reference, 9);
+        assert_eq!(
+            watcher.presentation_hint,
+            Some(hint(dap::VariablePresentationHintKind::Property))
+        );
     });
 
     client.on_request::<Evaluate, _>({
         move |_, args| {
-            assert_eq!("variable1", args.expression);
+            assert_eq!("amount", args.expression);
             assert_eq!(Some(1), args.frame_id);
 
             Ok(dap::EvaluateResponse {
@@ -2647,22 +2663,114 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     cx.run_until_parked();
 
     session.update(cx, |session, _| {
-        let watcher = session
-            .watchers()
-            .get(&SharedString::from("variable1"))
-            .unwrap();
+        let watcher = session.watchers().get("amount").expect("watch refreshed");
 
         assert_eq!("value updated", watcher.value.to_string());
-        assert_eq!("variable1", watcher.expression.to_string());
+        assert_eq!("amount", watcher.expression.to_string());
         assert_eq!(3, watcher.variables_reference);
     });
 
     session.update(cx, |session, cx| {
         session.refresh_watchers(1, cx);
-        session.remove_watcher("variable1".into());
+        session.remove_watcher("amount".into());
     });
     cx.run_until_parked();
     assert!(session.read_with(cx, |session, _| session.watchers().is_empty()));
+
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_watch_request_ids(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(executor);
+    fs.insert_tree(path!("/project"), json!({})).await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<Evaluate, _>(|_, args| {
+            let result = match (args.expression.as_str(), args.frame_id) {
+                ("amount", Some(1)) => "42",
+                ("amount", Some(2)) => "99",
+                ("name", Some(1)) => "Lin",
+                _ => return Err(dap::ErrorResponse { error: None }),
+            };
+            Ok(dap::EvaluateResponse {
+                result: result.to_owned(),
+                type_: None,
+                presentation_hint: None,
+                variables_reference: 0,
+                named_variables: None,
+                indexed_variables: None,
+                memory_reference: None,
+                value_location_reference: None,
+            })
+        });
+    })
+    .expect("start debug session");
+
+    // The final value alone would miss a stale response that briefly updated the UI.
+    let updates = Arc::new(AtomicUsize::new(0));
+    let _subscription = session.update(cx, |_, cx| {
+        let updates = updates.clone();
+        cx.subscribe(&session, move |_, _, event: &SessionEvent, _| {
+            if matches!(event, SessionEvent::Watchers) {
+                updates.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    });
+    session.update(cx, |session, cx| {
+        session.add_watcher("amount".into(), 1, cx).detach();
+        session.add_watcher("name".into(), 1, cx).detach();
+        session.add_watcher("amount".into(), 2, cx).detach();
+    });
+    cx.run_until_parked();
+    session.read_with(cx, |session, _| {
+        let watches = session.watchers();
+        assert_eq!(watches.get("amount").expect("amount").value.as_str(), "99");
+        assert_eq!(watches.get("name").expect("name").value.as_str(), "Lin");
+    });
+    assert_eq!(updates.load(Ordering::SeqCst), 2);
+
+    session.update(cx, |session, cx| {
+        session.add_watcher("amount".into(), 2, cx).detach();
+        session.remove_watcher("amount".into());
+        session.add_watcher("amount".into(), 1, cx).detach();
+    });
+    cx.run_until_parked();
+    session.read_with(cx, |session, _| {
+        let amount = session.watchers().get("amount").expect("re-added watch");
+        assert_eq!(amount.value.as_str(), "42");
+    });
+    assert_eq!(updates.load(Ordering::SeqCst), 3);
+
+    let result = session
+        .update(cx, |session, cx| {
+            session.add_watcher("missing".into(), 1, cx)
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(session.read_with(cx, |session, _| !session.watchers().contains_key("missing")));
+    assert_eq!(updates.load(Ordering::SeqCst), 3);
+
+    // Switch frames before the first evaluation of a newly added watch can finish.
+    session.update(cx, |session, cx| {
+        session.remove_watcher("amount".into());
+        session.add_watcher("amount".into(), 1, cx).detach();
+        session.refresh_watchers(2, cx);
+    });
+    cx.run_until_parked();
+    session.read_with(cx, |session, _| {
+        let watches = session.watchers();
+        assert_eq!(watches.get("amount").expect("amount").value.as_str(), "99");
+        let name = watches.get("name").expect("name");
+        assert_eq!(name.value.as_str(), "<not available>");
+    });
+    assert_eq!(updates.load(Ordering::SeqCst), 5);
+
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
 }
 
 #[gpui::test]
