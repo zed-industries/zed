@@ -354,6 +354,31 @@ impl Editor {
             Some(CompletionsMenuSource::SnippetsOnly)
         );
 
+        let load_provider_completions = provider.as_ref().is_some_and(|provider| {
+            trigger.as_ref().is_none_or(|trigger| {
+                provider.is_completion_trigger(
+                    &buffer,
+                    buffer_position,
+                    trigger,
+                    trigger_in_words,
+                    cx,
+                )
+            })
+        });
+
+        // The buffer's trigger characters can be stale, so ask the language servers instead.
+        // This only matters when the provider is going to be queried.
+        let is_lsp_trigger = load_provider_completions
+            && trigger.as_ref().is_some_and(|trigger| {
+                self.project().is_some_and(|project| {
+                    project
+                        .read(cx)
+                        .lsp_store()
+                        .read(cx)
+                        .is_completion_trigger_character(&buffer, buffer_position, trigger, cx)
+                })
+            });
+
         if let Some(CodeContextMenu::Completions(menu)) = self.context_menu.borrow_mut().as_mut() {
             if filter_completions {
                 menu.filter(
@@ -367,14 +392,7 @@ impl Editor {
             }
             // Trigger characters can also be part of the query (e.g. `.` in Ruby strings), where the
             // previous completions no longer apply. Re-query until a new menu replaces this one.
-            if let Some(trigger) = &trigger
-                && let Some(project) = self.project()
-                && project
-                    .read(cx)
-                    .lsp_store()
-                    .read(cx)
-                    .is_completion_trigger_character(&buffer, buffer_position, trigger, cx)
-            {
+            if is_lsp_trigger {
                 menu.is_incomplete = true;
             }
             // When `is_incomplete` is false, no need to re-query completions when the current query
@@ -443,28 +461,17 @@ impl Editor {
             .as_ref()
             .is_none_or(|query| !query.chars().any(|c| c.is_digit(10)));
 
-        let load_provider_completions = provider.as_ref().is_some_and(|provider| {
-            trigger.as_ref().is_none_or(|trigger| {
-                provider.is_completion_trigger(
-                    &buffer,
-                    buffer_position,
-                    trigger,
-                    trigger_in_words,
-                    cx,
-                )
-            })
-        });
-
         let provider_responses = if let Some(provider) = &provider
             && load_provider_completions
         {
             let trigger_character = trigger
                 .as_ref()
                 .filter(|trigger| {
-                    buffer
-                        .read(cx)
-                        .completion_triggers()
-                        .contains(trigger.as_str())
+                    is_lsp_trigger
+                        || buffer
+                            .read(cx)
+                            .completion_triggers()
+                            .contains(trigger.as_str())
                 })
                 .cloned();
             let completion_context = CompletionContext {

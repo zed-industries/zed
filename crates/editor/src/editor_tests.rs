@@ -25976,7 +25976,7 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
     let typescript_contexts = Arc::new(Mutex::new(Vec::new()));
     let [mut typescript_servers, _emmet_servers] = [
         ("typescript", vec![":"]),
-        ("emmet", vec![".", "c", "a", "f", "e"]),
+        ("emmet", vec!["c", "a", "f", "e"]),
     ]
     .map(|(name, trigger_characters)| {
         let typescript_contexts = typescript_contexts.clone();
@@ -26001,12 +26001,14 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
                                 typescript_contexts.lock().push(params.context);
                             }
                             async move {
-                                Ok(Some(lsp::CompletionResponse::Array(vec![
-                                    lsp::CompletionItem {
-                                        label: "cafe".into(),
-                                        ..Default::default()
-                                    },
-                                ])))
+                                Ok(Some(lsp::CompletionResponse::Array(
+                                    ["cafe", "c.current"]
+                                        .map(|label| lsp::CompletionItem {
+                                            label: label.into(),
+                                            ..Default::default()
+                                        })
+                                        .to_vec(),
+                                )))
                             }
                         },
                     );
@@ -26054,8 +26056,8 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
         );
     }
 
-    // A collaborator replaying old buffer state leaves the buffer with outdated triggers, where
-    // only Emmet has `.`, although TypeScript has registered it since.
+    // A collaborator replaying old buffer state leaves the buffer with outdated triggers that
+    // lack `.`, although TypeScript has registered it since.
     let stale_operations = buffer
         .read_with(cx, |buffer, cx| {
             buffer.serialize_ops(Some(buffer.version()), cx)
@@ -26099,6 +26101,79 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
             "typing {text:?}"
         );
     }
+
+    // Input that does not trigger completions in words relies on the outdated buffer triggers,
+    // so the provider is not queried and the existing completions are kept.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_text("", window, cx);
+        editor.handle_input("c", window, cx);
+    });
+    cx.run_until_parked();
+    typescript_contexts.lock().clear();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.insert(".", window, cx);
+        editor.trigger_completion_on_input(".", false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(typescript_contexts.lock().is_empty());
+    editor.update(cx, |editor, _| {
+        if let Some(CodeContextMenu::Completions(menu)) = editor.context_menu.borrow().as_ref() {
+            assert_eq!(completion_menu_entries(menu), &["c.current"]);
+        } else {
+            panic!("expected the completions menu to stay open");
+        }
+    });
+}
+
+#[gpui::test]
+async fn test_completion_ignores_lsp_triggers_when_lsp_completions_disabled(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |language_settings| {
+        language_settings.defaults.completions = Some(CompletionSettingsContent {
+            lsp: Some(false),
+            words: Some(WordsCompletionMode::Enabled),
+            words_min_length: Some(1),
+            ..Default::default()
+        });
+    });
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec!["a".into(), "f".into(), "e".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let request_count = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<lsp::request::Completion, _, _>({
+        let request_count = request_count.clone();
+        move |_, _, _| {
+            request_count.fetch_add(1, atomic::Ordering::Release);
+            async move { Ok(None) }
+        }
+    });
+
+    cx.set_state("ˇ\ncafeteria\n");
+    let mut menu_ids = Vec::new();
+    for character in ["c", "a", "f", "e"] {
+        cx.simulate_keystroke(character);
+        cx.run_until_parked();
+        check_displayed_completions(vec!["cafeteria"], &mut cx);
+        menu_ids.extend(cx.update_editor(
+            |editor, _, _| match editor.context_menu.borrow().as_ref() {
+                Some(CodeContextMenu::Completions(menu)) => Some(menu.id),
+                _ => None,
+            },
+        ));
+    }
+    menu_ids.dedup();
+    assert_eq!(menu_ids.len(), 1, "the word completions should be reused");
+    assert_eq!(request_count.load(atomic::Ordering::Acquire), 0);
 }
 
 #[gpui::test]

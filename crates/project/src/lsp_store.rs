@@ -6566,7 +6566,7 @@ impl LspStore {
     }
 
     /// Whether a language server that completes at `position` registered `trigger` as a
-    /// completion trigger character.
+    /// completion trigger character. Always `false` when LSP completions are disabled.
     pub fn is_completion_trigger_character(
         &self,
         buffer: &Entity<Buffer>,
@@ -6574,6 +6574,12 @@ impl LspStore {
         trigger: &str,
         cx: &App,
     ) -> bool {
+        if !LanguageSettings::for_buffer(buffer.read(cx), cx)
+            .completions
+            .lsp
+        {
+            return false;
+        }
         let scope = buffer.read(cx).snapshot().language_scope_at(position);
         self.check_if_any_relevant_text_document_server_matches(
             buffer,
