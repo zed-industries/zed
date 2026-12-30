@@ -2387,24 +2387,11 @@ impl Pane {
                     let answer_task = pane.update_in(cx, |pane, window, cx| {
                         if pane.save_modals_spawned.insert(item_id) {
                             pane.activate_item(item_ix, true, true, window, cx);
-                            // The cursor in a diff can be in a different file from the edit.
-                            let (prompt, detail) = if is_singleton {
-                                (dirty_message_for(item.project_path(cx), path_style), None)
-                            } else {
-                                let detail = Self::file_names_for_prompt(
-                                    &mut std::iter::once(&item.boxed_clone()),
-                                    cx,
-                                );
-                                (
-                                    "Do you want to save changes to the following files?"
-                                        .to_string(),
-                                    Some(detail),
-                                )
-                            };
+                            let prompt = dirty_message_for(item.project_path(cx), path_style);
                             Some(window.prompt(
                                 PromptLevel::Warning,
                                 &prompt,
-                                detail.as_deref(),
+                                None,
                                 &["Save", "Don't Save", "Cancel"],
                                 cx,
                             ))

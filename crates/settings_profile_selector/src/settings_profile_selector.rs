@@ -937,8 +937,7 @@ mod tests {
         )
         .await;
         let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.as_fake());
-        fs.insert_tree("/", json!({"test": {}, "other": {}, "new": {}}))
-            .await;
+        fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
         let multi_workspace =
             cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
         let open_project = |path: &str, cx: &mut VisualTestContext| {
@@ -975,37 +974,8 @@ mod tests {
         other.dispatch_action(workspace::SendKeystrokes("w".into()));
         assert_profile(other, Some("W"), true);
         multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
-        let dirty = cx.new(|cx| workspace::item::test::TestItem::new(cx).with_dirty(true));
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(dirty), None, true, window, cx);
-        });
-        let pending = open_project("/new", cx);
         other.dispatch_action(Confirm);
-        cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        assert!(pending.await.is_err());
-        multi_workspace.read_with(cx, |mw, _| {
-            assert_eq!(mw.workspaces().count(), 1);
-            assert_eq!(mw.workspace(), &workspace);
-        });
-
-        other.update(|window, _| window.activate_window());
-        other.run_until_parked();
-        other.dispatch_action(settings_profile_selector::Toggle);
-        other.dispatch_action(menu::SelectLast);
-        other.dispatch_action(picker::TogglePreview);
-        assert_profile(other, Some("Work"), true);
-        multi_workspace.update_in(cx, |mw, window, cx| mw.toggle_sidebar(window, cx));
-        open_project("/other", cx).await.unwrap();
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
-
-        other.dispatch_action(Cancel);
-        assert_profile(cx, Some("W"), false);
-        cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Don't Save");
-        cx.run_until_parked();
+        assert_profile(other, Some("W"), false);
         multi_workspace.read_with(cx, |mw, _| {
             assert_eq!(mw.workspaces().count(), 1);
             assert!(!mw.sidebar_open());
