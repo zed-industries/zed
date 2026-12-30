@@ -1,0 +1,22 @@
+on:
+  cli:
+    init:
+      commit-sha: ${{ event.git.sha }}
+
+base:
+  image: ubuntu:26.04
+  config: rwx/base 1.2.4
+
+tasks:
+  - key: code
+    call: git/clone 2.5.0
+    with:
+      preserve-git-dir: true
+      repository: https://github.com/elviskahoro/zed.git
+      ref: ${{ init.commit-sha }}
+      github-token: ${{ github.token }}
+
+  # Any other dependencies should be defined here and then `use`d by the sandbox task
+  - key: sandbox
+    use: code
+    run: rwx-sandbox
