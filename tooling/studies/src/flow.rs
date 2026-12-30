@@ -28,23 +28,23 @@ use crate::{
 /// Commands for the engine of Mechanical CAD that build a part, and what a
 /// person should know about it.
 #[derive(Serialize)]
-struct Solid {
-    commands: Vec<Value>,
+pub(crate) struct Solid {
+    pub commands: Vec<Value>,
     /// The one body that is left at the end.
-    body: &'static str,
-    notes: Vec<String>,
-    options: Vec<SolidOption>,
+    pub body: &'static str,
+    pub notes: Vec<String>,
+    pub options: Vec<SolidOption>,
 }
 
 #[derive(Serialize)]
-struct SolidOption {
+pub(crate) struct SolidOption {
     id: &'static str,
     name: &'static str,
     text: String,
 }
 
 impl SolidOption {
-    fn new(id: &'static str, name: &'static str, value: f64) -> Self {
+    pub fn new(id: &'static str, name: &'static str, value: f64) -> Self {
         Self {
             id,
             name,
@@ -53,7 +53,7 @@ impl SolidOption {
     }
 }
 
-fn command(name: &str, parameters: Value) -> Value {
+pub(crate) fn command(name: &str, parameters: Value) -> Value {
     json!({ "command": name, "params": parameters })
 }
 
@@ -84,7 +84,7 @@ fn sketch_section(
 }
 
 /// A typed option of an export, or what is suggested.
-fn option(params: &Value, id: &str, suggested: f64, allowed: [f64; 2]) -> Result<f64> {
+pub(crate) fn option(params: &Value, id: &str, suggested: f64, allowed: [f64; 2]) -> Result<f64> {
     let Some(text) = params["options"][id].as_str() else {
         return Ok(suggested);
     };
@@ -126,11 +126,11 @@ impl Transferred {
 }
 
 /// The value as a person would type it.
-fn tidy(value: f64) -> f64 {
+pub(crate) fn tidy(value: f64) -> f64 {
     rounded(value).parse().unwrap_or(value)
 }
 
 /// Refuses values from a file that a person could not type.
-fn check_fields(fields: Vec<Field<'_>>) -> Result<()> {
+pub(crate) fn check_fields(fields: Vec<Field<'_>>) -> Result<()> {
     fields.into_iter().try_for_each(Field::check)
 }

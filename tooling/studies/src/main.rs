@@ -1,5 +1,5 @@
-//! Calculates controllers, wings, and propellers for Zee, as a process without
-//! a window.
+//! Calculates controllers, wings, propellers, and heat for Zee, as a process
+//! without a window.
 //!
 //! It reads JSON-RPC requests from its input, one in each line, and answers
 //! them in order. The kind of study follows from the extension of its file.
@@ -9,6 +9,7 @@ mod control;
 mod document;
 mod fields;
 mod flow;
+mod heat;
 mod numbers;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,9 @@ struct Request {
 struct Open {
     path: PathBuf,
     recovery: PathBuf,
+    /// The file with the materials that a person defined.
+    #[serde(default)]
+    materials: Option<PathBuf>,
 }
 
 pub fn read<T: DeserializeOwned>(params: Value) -> Result<T> {
@@ -48,12 +52,18 @@ pub fn write(reply: impl serde::Serialize) -> Result<Value> {
 }
 
 fn open(params: Value) -> Result<Box<dyn Study>> {
-    let Open { path, recovery } = read(params)?;
+    let Open {
+        path,
+        recovery,
+        materials,
+    } = read(params)?;
+    heat::use_materials(materials);
     let extension = path.extension().and_then(|extension| extension.to_str());
     Ok(match extension.unwrap_or_default() {
         "control" => Box::new(Document::<control::Design>::open(path, &recovery)?),
         "wing" => Box::new(Document::<flow::Wing>::open(path, &recovery)?),
         "propeller" => Box::new(Document::<flow::Propeller>::open(path, &recovery)?),
+        "heat" => Box::new(Document::<heat::Design>::open(path, &recovery)?),
         _ => return Err(format!("{} is not a study.", path.display())),
     })
 }

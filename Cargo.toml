@@ -68,6 +68,7 @@ members = [
     "crates/electrical_workbench",
     "crates/encoding_selector",
     "crates/engineering_engine",
+    "crates/engineering_heat",
     "crates/engineering_materials",
     "crates/engineering_workbench",
     "crates/env_var",
@@ -344,6 +345,7 @@ editor = { path = "crates/editor" }
 electrical_workbench = { path = "crates/electrical_workbench" }
 encoding_selector = { path = "crates/encoding_selector" }
 engineering_engine = { path = "crates/engineering_engine" }
+engineering_heat = { path = "crates/engineering_heat" }
 engineering_materials = { path = "crates/engineering_materials" }
 engineering_workbench = { path = "crates/engineering_workbench" }
 env_var = { path = "crates/env_var" }
@@ -978,6 +980,7 @@ minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
 # Drawings of large boards hold millions of shapes
 electrical_workbench = { opt-level = 3 }
+engineering_heat = { opt-level = 3 }
 circuit_workbench = { opt-level = 3 }
 mechanical_workbench = { opt-level = 3 }
 mechanism_workbench = { opt-level = 3 }

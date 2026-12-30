@@ -42,6 +42,8 @@ pub enum Picture {
     Problem {
         problem: SharedString,
     },
+    /// A study that has only values and charts.
+    Nothing,
 }
 
 #[derive(Clone, Debug, Deserialize)]

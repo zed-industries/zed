@@ -23,6 +23,7 @@ const WORKBENCH_GROUPS: &[WorkbenchGroup] = &[
         kinds: &[
             WorkbenchKind::MechanicalCad,
             WorkbenchKind::MechanismSimulation,
+            WorkbenchKind::HeatTransfer,
         ],
         topics: &[WorkbenchGroup {
             title: "Aerodynamics",
@@ -105,6 +106,7 @@ pub enum WorkbenchKind {
     ControlDesign,
     WingDesign,
     PropellerDesign,
+    HeatTransfer,
     Picker,
 }
 
@@ -119,6 +121,7 @@ impl WorkbenchKind {
             Self::ControlDesign => "Control Design",
             Self::WingDesign => "Wing Design",
             Self::PropellerDesign => "Propeller Design",
+            Self::HeatTransfer => "Heat Transfer",
             Self::Picker => "New Tab",
         }
     }
@@ -133,6 +136,7 @@ impl WorkbenchKind {
             Self::ControlDesign => "control-design",
             Self::WingDesign => "wing-design",
             Self::PropellerDesign => "propeller-design",
+            Self::HeatTransfer => "heat-transfer",
             Self::Picker => "picker",
         }
     }
@@ -147,6 +151,7 @@ impl WorkbenchKind {
             "control-design" => Self::ControlDesign,
             "wing-design" => Self::WingDesign,
             "propeller-design" => Self::PropellerDesign,
+            "heat-transfer" => Self::HeatTransfer,
             _ => Self::Picker,
         }
     }
@@ -193,6 +198,7 @@ impl WorkbenchKind {
             Self::ControlDesign => &["control"],
             Self::WingDesign => &["wing"],
             Self::PropellerDesign => &["propeller"],
+            Self::HeatTransfer => &["heat"],
         }
     }
 
@@ -207,6 +213,7 @@ impl WorkbenchKind {
             Self::ControlDesign => "Controller",
             Self::WingDesign => "Wing",
             Self::PropellerDesign => "Propeller",
+            Self::HeatTransfer => "Heat Estimate",
         }
     }
 
@@ -435,6 +442,7 @@ pub(crate) fn render_empty(
                     WorkbenchKind::ControlDesign => "Open a controller, or start a new design.",
                     WorkbenchKind::WingDesign => "Open a wing, or start a new design.",
                     WorkbenchKind::PropellerDesign => "Open a propeller, or start a new design.",
+                    WorkbenchKind::HeatTransfer => "Open a heat estimate, or start a new design.",
                     _ => "Open a project file or start an untitled file.",
                 })
                 .color(Color::Muted),

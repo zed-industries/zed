@@ -5648,6 +5648,7 @@ dependencies = [
  "earcutr",
  "editor",
  "engineering_engine",
+ "engineering_heat",
  "engineering_workbench",
  "fs",
  "futures 0.3.34",
@@ -5793,6 +5794,14 @@ dependencies = [
  "smol",
  "tempfile",
  "util",
+]
+
+[[package]]
+name = "engineering_heat"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

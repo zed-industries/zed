@@ -31,6 +31,7 @@ use crate::{
 
 mod authoring;
 mod editing;
+mod heat;
 mod manufacturing;
 mod net_rules;
 mod routing;
@@ -38,6 +39,7 @@ mod routing;
 pub(crate) use authoring::ChooseFootprint;
 use authoring::{ActiveTool, OpenSearch};
 use editing::Drag;
+use heat::HeatView;
 use manufacturing::Manufacturing;
 use net_rules::NetRules;
 use routing::Routing;
@@ -105,6 +107,8 @@ pub struct DesignCanvas {
     manufacturing: Manufacturing,
     /// The widths and clearances of a board, which its panel edits.
     net_rules: Option<Entity<NetRules>>,
+    /// The temperatures of a board, while they are shown.
+    heat: Option<HeatView>,
     search: Option<OpenSearch>,
     /// Whether the next fitted view shows everything, not only the board.
     fits_content: bool,
@@ -174,7 +178,7 @@ fn layer_colors(layers: &[Layer]) -> Vec<(SharedString, [f32; 4])> {
         .collect()
 }
 
-fn layer_order(name: &str) -> (usize, usize) {
+pub(crate) fn layer_order(name: &str) -> (usize, usize) {
     if name == "F.Cu" {
         return (0, 0);
     }
@@ -213,6 +217,7 @@ impl DesignCanvas {
             return;
         }
         let extend = event.modifiers().shift;
+        self.probe_heat(event.position(), cx);
         self.find_items(event.position(), Purpose::Select { extend }, window, cx);
     }
 
@@ -244,13 +249,18 @@ impl DesignCanvas {
             "hidden_layers": *self.hidden_layers,
             "on_drag": purpose == Purpose::Drag,
         });
+        let parts = self.heat.as_ref().map(HeatView::part_ids);
         self._find_items = cx.spawn_in(window, async move |this, cx| {
             let found = async {
-                let found = session
+                let mut found = session
                     .update(cx, |session, cx| {
                         session.query_as::<ItemsAtPoint>("board_select_point", arguments, cx)
                     })
                     .await?;
+                if let Some(parts) = parts {
+                    // A selected copper area would cover the temperatures.
+                    found.ids.retain(|id| parts.contains(id));
+                }
                 if found.ids.len() < 2 || purpose == Purpose::Drag {
                     return anyhow::Ok((found.ids, Vec::new()));
                 }
@@ -556,10 +566,16 @@ impl DesignCanvas {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_moved = self.canvas_bounds != bounds || self.viewport.is_none();
         self.canvas_bounds = bounds;
         let Some(drawing) = self.drawing.clone() else {
             return;
         };
+        if is_moved && self.heat.is_some() {
+            // The labels over the drawing are placed before it is painted.
+            let this = cx.entity();
+            window.on_next_frame(move |_, cx| this.update(cx, |_, cx| cx.notify()));
+        }
         if self.viewport.is_none() {
             let extent = if std::mem::take(&mut self.fits_content) {
                 drawing.content
@@ -577,7 +593,8 @@ impl DesignCanvas {
         {
             let frame = Frame {
                 drawing,
-                connections: self.shown_connections(),
+                heat: self.heat.as_ref().and_then(HeatView::picture),
+                connections: self.shown_connections().filter(|_| self.heat.is_none()),
                 highlight: self.highlight.clone(),
                 highlight_offset: self.highlight_offset,
                 hidden_layers: self.hidden_layers.clone(),
@@ -615,8 +632,9 @@ impl DesignCanvas {
         )
     }
 
-    fn render_properties(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_properties(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut panel = v_flex().w_full().gap_1();
+        panel = panel.children(self.render_heat(cx));
         let title = match (self.selection.len(), &self.inspector) {
             (1, Some(Ok(inspector))) => inspector.read(cx).title(),
             (0 | 1, _) => "Properties".into(),
@@ -634,11 +652,13 @@ impl DesignCanvas {
             None => panel,
         };
         let layers = self.board_layers();
-        if self.selection.is_empty() {
-            panel = panel.children(self.net_rules.clone());
+        if self.heat.is_none() {
+            if self.selection.is_empty() {
+                panel = panel.children(self.net_rules.clone());
+            }
+            panel = panel.children(self.render_bill(cx));
+            panel = panel.children(self.render_manufacturing(cx));
         }
-        panel = panel.children(self.render_bill(cx));
-        panel = panel.children(self.render_manufacturing(cx));
         panel.when(!layers.is_empty(), |panel| {
             panel
                 .child(div().pt_3().child(Label::new("Layers")))
@@ -731,6 +751,7 @@ impl WorkbenchCanvas for DesignCanvas {
             routing: Routing::new(),
             manufacturing: Manufacturing::default(),
             net_rules: None,
+            heat: None,
             search: None,
             fits_content: false,
             problem_place: None,
@@ -768,6 +789,7 @@ impl WorkbenchCanvas for DesignCanvas {
         self.load_connections(cx);
         self.load_net_rules(cx);
         self.outdate_manufacturing();
+        self.load_heat(cx);
         cx.notify();
     }
 
@@ -778,6 +800,7 @@ impl WorkbenchCanvas for DesignCanvas {
             .on_action(window.listener_for(canvas, Self::zoom_in))
             .on_action(window.listener_for(canvas, Self::zoom_out))
             .on_action(window.listener_for(canvas, Self::zoom_to_fit))
+            .on_action(window.listener_for(canvas, Self::toggle_heat))
             .on_action(window.listener_for(canvas, Self::cancel))
     }
 
@@ -785,6 +808,7 @@ impl WorkbenchCanvas for DesignCanvas {
         let mut tools = self.authoring_tools(cx);
         if self.is_board(cx) {
             tools.extend(self.routing_tools(cx));
+            tools.push(self.heat_tool());
         }
         tools.push(self.manufacturing_menu(cx));
         tools.push(Tool::Separator);
@@ -816,6 +840,9 @@ impl WorkbenchCanvas for DesignCanvas {
 
     fn is_typing(&self, cx: &App) -> bool {
         let is_editing_rules = |rules: &Entity<NetRules>| rules.read(cx).is_editing();
+        if self.heat.as_ref().is_some_and(HeatView::is_editing) {
+            return true;
+        }
         if self.search.is_some() || self.net_rules.as_ref().is_some_and(is_editing_rules) {
             return true;
         }
@@ -877,6 +904,7 @@ impl Render for DesignCanvas {
                         .size_full(),
                     ),
             )
+            .children(self.render_heat_labels(cx))
             .children(self.render_hint(cx))
             .children(self.search.as_ref().map(|(search, _)| {
                 deferred(
@@ -982,6 +1010,7 @@ mod tests {
             name: Some(name.to_string().into()),
             is_names: false,
             is_text,
+            is_board_area: false,
             role: LayerRole::Usual,
             color: [color, 0., 0., 1.],
             shapes: 0..count,
@@ -1239,6 +1268,102 @@ mod tests {
             assert!(canvas.handle_drag(&step(to), window, cx));
             canvas.handle_release(cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_shows_how_warm_a_board_gets(cx: &mut TestAppContext) {
+        if std::env::var_os("ZEE_KELVIN").is_none() {
+            eprintln!("skipped: ZEE_KELVIN is not set");
+            return;
+        }
+        let part = r#"(at 15 12)
+		(property "Reference" "U1" (at 0 0) (layer "F.SilkS") (uuid "00000000-0000-4000-8000-000000000007"))"#;
+        let board = BOARD.replace("(at 15 12)\n", &format!("{part}\n"));
+        assert_ne!(board, BOARD);
+        let opened = open_untrusted(&[("a.kicad_pcb", &board)], cx).await;
+        let (folder, project, view, cx) = opened;
+        let canvas = view.read_with(cx, |view, _| view.canvas().clone());
+        trust(&project, &canvas, cx);
+        let focus = canvas.read_with(cx, |canvas, _| canvas.focus_handle.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.run_until_parked();
+        cx.dispatch_action(heat::ToggleHeat);
+        wait_until(&canvas, cx, |canvas, cx| {
+            canvas.heat.is_some()
+                && canvas.hint(cx)
+                    == Some("Add a part and its heat to see how warm the board gets.")
+        });
+        assert!(cx.debug_bounds("board-heat").is_some());
+
+        let pad = "00000000-0000-4000-8000-000000000004";
+        canvas.update(cx, |canvas, cx| canvas.select(vec![pad.into()], false, cx));
+        wait_until(&canvas, cx, |canvas, _| canvas.inspector.is_some());
+        canvas.update_in(cx, |canvas, window, cx| {
+            canvas.add_heated_part("U1".into(), window, cx);
+            assert!(canvas.is_typing(cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_input("50 mW");
+        cx.dispatch_action(menu::Confirm);
+        wait_until(&canvas, cx, |canvas, _| {
+            let warm = canvas.heat.as_ref().and_then(HeatView::warm_parts);
+            warm.is_some_and(|parts| parts.len() == 1 && parts[0].board[0] > 30.)
+        });
+        // Test windows cannot show what lies over the drawing.
+        canvas.update(cx, |canvas, cx| {
+            assert_eq!(canvas.render_heat_labels(cx).len(), 2);
+        });
+        let saved = std::fs::read_to_string(folder.path().join("a.board-heat")).unwrap();
+        assert!(saved.contains("0.05"), "{saved}");
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("a.kicad_pcb")).unwrap(),
+            board
+        );
+
+        let part = on_screen(&canvas, cx, [15., 12.]);
+        let corner = on_screen(&canvas, cx, [10.6, 6.6]);
+        let mut warmth = |position| {
+            canvas.update(cx, |canvas, cx| {
+                canvas.probe_heat(position, cx);
+                canvas.heat.as_ref().unwrap().probed().unwrap()
+            })
+        };
+        let (at_part, at_corner) = (warmth(part), warmth(corner));
+        assert!(
+            at_part > at_corner && at_corner > 25.,
+            "{at_part} {at_corner}"
+        );
+
+        // A click measures the copper, and selects only parts.
+        let track = on_screen(&canvas, cx, [12., 10.]);
+        click_at(&canvas, cx, track, Modifiers::default());
+        wait_until(&canvas, cx, |canvas, _| canvas.selection.is_empty());
+        canvas.read_with(cx, |canvas, _| {
+            assert!(canvas.heat.as_ref().unwrap().probed().is_some());
+        });
+
+        // An edit of the board leads to new temperatures.
+        let warmest = canvas.read_with(cx, |canvas, _| {
+            canvas.heat.as_ref().unwrap().warm_parts().unwrap()[0].board[0]
+        });
+        let models = |canvas: &DesignCanvas| canvas.heat.as_ref().unwrap().model_address();
+        let before = canvas.read_with(cx, |canvas, _| models(canvas));
+        let arguments = json!({
+            "id": "00000000-0000-4000-8000-000000000002",
+            "property": "Width",
+            "value": 1_000_000,
+        });
+        canvas.update(cx, |canvas, cx| canvas.change("item_set", arguments, cx));
+        wait_until(&canvas, cx, |canvas, _| {
+            let heat = canvas.heat.as_ref().unwrap();
+            models(canvas) != before
+                && heat
+                    .warm_parts()
+                    .is_some_and(|parts| parts[0].board[0] < warmest)
+        });
+
+        cx.dispatch_action(heat::ToggleHeat);
+        canvas.read_with(cx, |canvas, _| assert!(canvas.heat.is_none()));
     }
 
     #[gpui::test]

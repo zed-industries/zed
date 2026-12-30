@@ -102,8 +102,7 @@ static float turn_from(float start, float angle) {
     return fmod(angle - start + 2.0 * turn, turn);
 }
 
-fragment float4 shape_fragment(ShapeVertex shape [[stage_in]],
-                               constant float4 &color [[buffer(0)]]) {
+static float coverage(ShapeVertex shape) {
     float distance;
     if (shape.kind == LINE) {
         float past_end = max(abs(shape.offset.x) - shape.first.x, 0.0);
@@ -130,7 +129,12 @@ fragment float4 shape_fragment(ShapeVertex shape [[stage_in]],
             }
         }
     }
-    float alpha = saturate(0.5 - distance) * color.a;
+    return saturate(0.5 - distance);
+}
+
+fragment float4 shape_fragment(ShapeVertex shape [[stage_in]],
+                               constant float4 &color [[buffer(0)]]) {
+    float alpha = coverage(shape) * color.a;
     return float4(color.rgb * alpha, alpha);
 }
 
@@ -142,4 +146,44 @@ vertex float4 fill_vertex(uint vertex_id [[vertex_id]],
 
 fragment float4 fill_fragment(constant float4 &color [[buffer(0)]]) {
     return float4(color.rgb * color.a, color.a);
+}
+
+constant uint HEAT_COLORS = 7;
+
+// Matches `HeatPlace` in `canvas_renderer.rs`.
+struct HeatPlace {
+    float2 origin;
+    float2 size;
+    float brightness;
+};
+
+static float3 heat_color(float2 pixel,
+                         constant HeatPlace &place,
+                         constant Camera &camera,
+                         constant float4 *colors,
+                         texture2d<float> heat) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float2 position = camera.origin + pixel / camera.scale;
+    float share = heat.sample(smooth, (position - place.origin) / place.size).r;
+    float step = saturate(share) * float(HEAT_COLORS - 1);
+    uint first = min(uint(step), HEAT_COLORS - 2);
+    float3 color = mix(colors[first].rgb, colors[first + 1].rgb, step - float(first));
+    return color * place.brightness;
+}
+
+fragment float4 heat_fill_fragment(float4 position [[position]],
+                                   constant HeatPlace &place [[buffer(0)]],
+                                   constant Camera &camera [[buffer(1)]],
+                                   constant float4 *colors [[buffer(2)]],
+                                   texture2d<float> heat [[texture(0)]]) {
+    return float4(heat_color(position.xy, place, camera, colors, heat), 1.0);
+}
+
+fragment float4 heat_shape_fragment(ShapeVertex shape [[stage_in]],
+                                    constant HeatPlace &place [[buffer(0)]],
+                                    constant Camera &camera [[buffer(1)]],
+                                    constant float4 *colors [[buffer(2)]],
+                                    texture2d<float> heat [[texture(0)]]) {
+    float alpha = coverage(shape);
+    return float4(heat_color(shape.position.xy, place, camera, colors, heat) * alpha, alpha);
 }

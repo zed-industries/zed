@@ -12,6 +12,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 const LIBRARY: &str = include_str!("library.json");
+/// Where the settings folder keeps the materials of a person.
+pub const OWN_MATERIALS_FILE: &str = "materials.json";
 /// The source of a value that a person typed.
 pub const OWN_VALUE: &str = "Entered by hand";
 

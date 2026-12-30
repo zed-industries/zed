@@ -1,4 +1,5 @@
-//! Workbenches for studies: Control Design, Wing Design, and Propeller Design.
+//! Workbenches for studies: Control Design, Wing Design, Propeller Design, and
+//! Heat Transfer.
 //! A study is a list of values, and charts of what follows from them.
 
 mod export;
@@ -16,7 +17,7 @@ use std::{path::Path, sync::Arc};
 
 use engineering_engine::{
     EngineAdapter,
-    simulator::{CONTROLLERS, PROPELLERS, Program, Simulator, WINGS},
+    simulator::{CONTROLLERS, HEAT_ESTIMATES, PROPELLERS, Program, Simulator, WINGS},
 };
 use engineering_workbench::Discipline;
 use futures::FutureExt as _;
@@ -34,6 +35,8 @@ actions!(
         NewWing,
         /// Creates a new propeller.
         NewPropeller,
+        /// Creates a new heat estimate.
+        NewHeatEstimate,
         /// Lets the fluid in the wind tunnel flow, or holds it still.
         ToggleRunning,
         /// Shows what the study can become.
@@ -75,6 +78,7 @@ pub trait Study: 'static {
 pub struct Control;
 pub struct Wing;
 pub struct Propeller;
+pub struct Heat;
 
 fn engine(
     program: &'static Program,
@@ -149,6 +153,24 @@ impl Study for Propeller {
     const TUNINGS: &'static [(&'static str, &'static str)] = &[];
 }
 
+impl Study for Heat {
+    const DISCIPLINE: Discipline = Discipline {
+        kind: WorkbenchKind::HeatTransfer,
+        engine_for: |design, _| Ok(engine(&HEAT_ESTIMATES, design)),
+        reads_extension: |extension| extension == "heat",
+    };
+    const NAME: &'static str = "HeatView";
+    const PANEL_TITLE: &'static str = "Heat";
+    const EXPORT_LABEL: &'static str = "Apply to 3D";
+    const EXPORT_NOTE: &'static str = PART_NOTE;
+    const EXPORT_BUTTON: &'static str = "Create Part…";
+    const EXPORT_COMMAND: &'static str = "solid";
+    const TUNINGS: &'static [(&'static str, &'static str)] = &[
+        ("Smallest Heat Sink on This Base", "sink"),
+        ("Slowest Fan for This Heat Sink", "fan"),
+    ];
+}
+
 pub fn init(cx: &mut App) {
     macro_rules! register {
         ($($study:ident, $action:ident, $program:ident, $extension:literal;)*) => {
@@ -169,5 +191,6 @@ pub fn init(cx: &mut App) {
         Control, NewController, CONTROLLERS, "control";
         Wing, NewWing, WINGS, "wing";
         Propeller, NewPropeller, PROPELLERS, "propeller";
+        Heat, NewHeatEstimate, HEAT_ESTIMATES, "heat";
     }
 }

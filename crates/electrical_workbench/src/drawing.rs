@@ -78,6 +78,8 @@ pub struct Layer {
     pub is_names: bool,
     /// Whether it holds only text, which can have a color of its own.
     pub is_text: bool,
+    /// Whether it is the area of the board.
+    pub is_board_area: bool,
     pub color: [f32; 4],
     /// In the order in which they appear while zooming in.
     pub shapes: Range<usize>,
@@ -125,7 +127,7 @@ impl Shape {
 
     /// How far a point is from the shape, or zero inside it. `canvas.metal`
     /// draws the same outlines.
-    fn distance(&self, position: [f32; 2]) -> f32 {
+    pub fn distance(&self, position: [f32; 2]) -> f32 {
         let offset = minus(position, self.origin);
         let distance = match self.kind {
             Self::LINE => {
@@ -163,7 +165,7 @@ impl Shape {
         distance.max(0.)
     }
 
-    fn extent(&self) -> Extent {
+    pub fn extent(&self) -> Extent {
         let [x, y] = self.origin;
         match self.kind {
             Self::LINE => {
@@ -213,35 +215,44 @@ fn is_in_triangle(position: [f32; 2], [a, b, c]: &[[f32; 2]; 3]) -> bool {
 
 /// The reply to Kelvin's `scene` command, which describes the format.
 #[derive(Deserialize)]
-struct Scene {
-    units_per_mm: f64,
+pub(crate) struct Scene {
+    pub units_per_mm: f64,
     background: [f32; 4],
     page: Option<[f64; 2]>,
-    layers: Vec<SceneLayer>,
-    items: Vec<SceneItem>,
+    pub layers: Vec<SceneLayer>,
+    pub items: Vec<SceneItem>,
 }
 
+/// The view layer that holds the area of a board, without its cutouts.
+pub(crate) const BOARD_AREA: u32 = 305;
+
 #[derive(Deserialize)]
-struct SceneLayer {
-    board_layer: Option<String>,
+pub(crate) struct SceneLayer {
+    pub board_layer: Option<String>,
+    /// What KiCad calls a layer of its canvas.
     #[serde(default)]
-    class: String,
+    pub view_layer: u32,
+    #[serde(default)]
+    pub class: String,
     color: [f32; 4],
 }
 
 #[derive(Deserialize)]
-struct SceneItem {
-    id: Option<String>,
-    shapes: Vec<SceneShape>,
+pub(crate) struct SceneItem {
+    pub id: Option<String>,
+    /// The footprint that a pad belongs to.
+    #[serde(default)]
+    pub parent: Option<String>,
+    pub shapes: Vec<SceneShape>,
 }
 
-struct SceneShape {
-    layer: usize,
+pub(crate) struct SceneShape {
+    pub layer: usize,
     shown_from: f32,
-    geometry: Geometry,
+    pub geometry: Geometry,
 }
 
-enum Geometry {
+pub(crate) enum Geometry {
     Line([f64; 5]),
     Arc([f64; 8]),
     Disc([f64; 3]),
@@ -251,6 +262,71 @@ enum Geometry {
     Polyline(Vec<f64>, f64),
     Cross([f64; 2]),
     Unsupported,
+}
+
+/// Points in millimetres, from numbers in the units of a scene.
+pub(crate) fn points_of(numbers: &[f64], units: f64) -> Vec<[f32; 2]> {
+    let (pairs, _) = numbers.as_chunks::<2>();
+    let pairs = pairs.iter();
+    pairs
+        .map(|pair| pair.map(|side| (side / units) as f32))
+        .collect()
+}
+
+impl Geometry {
+    /// The shapes in millimetres. A polygon has none, and has to be filled.
+    pub fn each_shape(&self, units: f64, mut push: impl FnMut(Shape)) {
+        let millimetres = |length: f64| (length / units) as f32;
+        let point = |x: f64, y: f64| [millimetres(x), millimetres(y)];
+        match self {
+            &Geometry::Line([start_x, start_y, end_x, end_y, width]) => push(Shape::line(
+                point(start_x, start_y),
+                point(end_x, end_y),
+                millimetres(width),
+            )),
+            &Geometry::Arc([x, y, radius, start_x, start_y, end_x, end_y, width]) => push(Shape {
+                origin: point(x, y),
+                first: point(start_x - x, start_y - y),
+                second: point(end_x - x, end_y - y),
+                radius: millimetres(radius),
+                extra: millimetres(width),
+                kind: Shape::ARC,
+                ..Shape::default()
+            }),
+            &Geometry::Disc([x, y, radius]) => push(Shape {
+                origin: point(x, y),
+                radius: millimetres(radius),
+                kind: Shape::DISC,
+                ..Shape::default()
+            }),
+            &Geometry::Ring([x, y, radius, width]) => push(Shape {
+                origin: point(x, y),
+                radius: millimetres(radius),
+                extra: millimetres(width),
+                kind: Shape::RING,
+                ..Shape::default()
+            }),
+            &Geometry::Rectangle([x, y, width, height, radius, angle]) => push(Shape {
+                origin: point(x, y),
+                first: point(width, height),
+                radius: millimetres(radius),
+                extra: angle as f32,
+                kind: Shape::RECTANGLE,
+                ..Shape::default()
+            }),
+            Geometry::Polyline(numbers, width) => {
+                for &[start, end] in points_of(numbers, units).array_windows::<2>() {
+                    push(Shape::line(start, end, millimetres(*width)));
+                }
+            }
+            &Geometry::Cross([x, y]) => push(Shape {
+                origin: point(x, y),
+                kind: Shape::CROSS,
+                ..Shape::default()
+            }),
+            Geometry::Polygon(_) | Geometry::Unsupported => {}
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for SceneShape {
@@ -368,12 +444,7 @@ impl LayerShapes {
 
 impl From<Scene> for Drawing {
     fn from(scene: Scene) -> Self {
-        let millimetres = |units: f64| (units / scene.units_per_mm) as f32;
-        let point = |x: f64, y: f64| [millimetres(x), millimetres(y)];
-        let points = |numbers: &[f64]| -> Vec<[f32; 2]> {
-            let (pairs, _) = numbers.as_chunks::<2>();
-            pairs.iter().map(|&[x, y]| point(x, y)).collect()
-        };
+        let units = scene.units_per_mm;
 
         let mut layers: Vec<LayerShapes> = Vec::new();
         layers.resize_with(scene.layers.len(), LayerShapes::default);
@@ -393,52 +464,16 @@ impl From<Scene> for Drawing {
                 // The engine gives a zoom only to the names of nets and pads.
                 let is_text =
                     shape.shown_from > 0. || matches!(description.class.as_str(), "Text" | "Field");
-                let mut push = |geometry| {
+                let push = |geometry| {
                     let pushed = layer.push(geometry, shape.shown_from, is_text);
                     if is_on_sheet {
                         item_shapes.push(pushed);
                     }
                 };
                 match &shape.geometry {
-                    &Geometry::Line([start_x, start_y, end_x, end_y, width]) => push(Shape::line(
-                        point(start_x, start_y),
-                        point(end_x, end_y),
-                        millimetres(width),
-                    )),
-                    &Geometry::Arc([x, y, radius, start_x, start_y, end_x, end_y, width]) => {
-                        push(Shape {
-                            origin: point(x, y),
-                            first: point(start_x - x, start_y - y),
-                            second: point(end_x - x, end_y - y),
-                            radius: millimetres(radius),
-                            extra: millimetres(width),
-                            kind: Shape::ARC,
-                            ..Shape::default()
-                        })
-                    }
-                    &Geometry::Disc([x, y, radius]) => push(Shape {
-                        origin: point(x, y),
-                        radius: millimetres(radius),
-                        kind: Shape::DISC,
-                        ..Shape::default()
-                    }),
-                    &Geometry::Ring([x, y, radius, width]) => push(Shape {
-                        origin: point(x, y),
-                        radius: millimetres(radius),
-                        extra: millimetres(width),
-                        kind: Shape::RING,
-                        ..Shape::default()
-                    }),
-                    &Geometry::Rectangle([x, y, width, height, radius, angle]) => push(Shape {
-                        origin: point(x, y),
-                        first: point(width, height),
-                        radius: millimetres(radius),
-                        extra: angle as f32,
-                        kind: Shape::RECTANGLE,
-                        ..Shape::default()
-                    }),
                     Geometry::Polygon(rings) => {
-                        let rings: Vec<_> = rings.iter().map(|ring| points(ring)).collect();
+                        let rings: Vec<_> =
+                            rings.iter().map(|ring| points_of(ring, units)).collect();
                         let first_corner = layer.corners.len();
                         layer.fill(&rings);
                         if is_on_sheet {
@@ -447,17 +482,7 @@ impl From<Scene> for Drawing {
                             );
                         }
                     }
-                    Geometry::Polyline(numbers, width) => {
-                        for &[start, end] in points(numbers).array_windows::<2>() {
-                            push(Shape::line(start, end, millimetres(*width)));
-                        }
-                    }
-                    &Geometry::Cross([x, y]) => push(Shape {
-                        origin: point(x, y),
-                        kind: Shape::CROSS,
-                        ..Shape::default()
-                    }),
-                    Geometry::Unsupported => {}
+                    geometry => geometry.each_shape(units, push),
                 }
             }
             if let Some(id) = &item.id
@@ -489,7 +514,7 @@ impl From<Scene> for Drawing {
             .reduce(Extent::joined);
         let page = scene.page.map(|[width, height]| Extent {
             min: [0.; 2],
-            max: point(width, height),
+            max: [width, height].map(|side| (side / units) as f32),
         });
         let content = layers
             .iter()
@@ -520,6 +545,7 @@ impl From<Scene> for Drawing {
                 name: layer.board_layer.clone().map(Into::into),
                 is_names: !shapes.has_always_shown,
                 is_text: matches!(layer.class.as_str(), "Text" | "Field"),
+                is_board_area: layer.view_layer == BOARD_AREA,
                 color: layer.color,
                 shapes: first_shape..drawing.shapes.len(),
                 corners: first_corner..drawing.corners.len(),
@@ -541,6 +567,7 @@ impl Drawing {
                 name: None,
                 is_names: false,
                 is_text: false,
+                is_board_area: false,
                 color,
                 shapes: 0..shapes.len(),
                 corners: 0..0,

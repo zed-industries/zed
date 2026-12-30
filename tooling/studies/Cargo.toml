@@ -4,9 +4,11 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
-description = "Designs controllers, wings, and propellers for Zee, without a window"
+description = "Designs controllers, wings, propellers, and heat sinks for Zee, without a window"
 
 [dependencies]
+engineering_heat = { path = "../../crates/engineering_heat" }
+engineering_materials = { path = "../../crates/engineering_materials" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

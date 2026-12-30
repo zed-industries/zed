@@ -79,6 +79,16 @@ pub const PROPELLERS: Program = Program {
     empty_design: "{\n  \"version\": 1\n}\n",
 };
 
+pub const HEAT_ESTIMATES: Program = Program {
+    name: "Zee Heat",
+    variable: "ZEE_STUDIES",
+    executable: "zee-studies",
+    source: "studies",
+    recovery_folder: "heat_recovery",
+    document_kind: "heat",
+    empty_design: "{\n  \"version\": 1\n}\n",
+};
+
 impl Program {
     /// Writes an empty design to a file, which must not exist.
     pub fn create_design(&self, file: &Path) -> Result<()> {
@@ -199,7 +209,12 @@ impl EngineAdapter for Simulator {
         _project: &'a Path,
     ) -> BoxFuture<'a, Result<OpenedProject>> {
         async move {
-            let open = json!({ "path": self.design, "recovery": self.recovery_folder });
+            let materials = paths::config_dir().join(engineering_materials::OWN_MATERIALS_FILE);
+            let open = json!({
+                "path": self.design,
+                "recovery": self.recovery_folder,
+                "materials": materials,
+            });
             let state = Self::ask(connection, "open", open).await?;
             let entries: Vec<CatalogueEntry> =
                 Self::ask(connection, "catalogue", json!({})).await?;

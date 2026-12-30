@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use editor::{Editor, EditorEvent};
-use engineering_materials::{Category, Library, Material, Property};
+use engineering_materials::{Category, Library, Material, OWN_MATERIALS_FILE, Property};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, PromptLevel, Render,
     Subscription, Window, actions,
@@ -24,7 +24,6 @@ actions!(
     ]
 );
 
-const FILE: &str = "materials.json";
 const NAME: usize = 0;
 const NOTE: usize = 1;
 const FIRST_PROPERTY: usize = 2;
@@ -60,7 +59,7 @@ impl Materials {
             return materials.0.clone();
         }
         let is_test = cfg!(any(test, feature = "test-support"));
-        let file = (!is_test).then(|| paths::config_dir().join(FILE));
+        let file = (!is_test).then(|| paths::config_dir().join(OWN_MATERIALS_FILE));
         let materials = cx.new(|cx| {
             let mut this = Self {
                 library: Library::default(),

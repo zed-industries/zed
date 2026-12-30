@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Builds the program behind the control, wing, and propeller studies, outside
+# Builds the program behind the control, wing, propeller, and heat studies, outside
 # Zee's own target folder so that Zee builds never compile it. Does nothing when
 # the result is current.
 
@@ -8,7 +8,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="${ZEE_TOOLING_DIR:-$HOME/Library/Caches/zee-tooling}"
-sources="$(cd "$here" && cat Cargo.toml Cargo.lock src/*.rs src/*/*.rs src/*/*/* | shasum -a 256 | cut -c1-12)"
+sources="$(cd "$here" && cat Cargo.toml Cargo.lock src/*.rs src/*/*.rs src/*/*/* ../../crates/engineering_{heat,materials}/Cargo.toml ../../crates/engineering_{heat,materials}/src/* | shasum -a 256 | cut -c1-12)"
 output="$root/bin/zee-studies-$sources"
 
 if [[ "${1:-}" == "--path" ]]; then

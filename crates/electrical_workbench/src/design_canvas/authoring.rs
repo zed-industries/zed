@@ -640,6 +640,9 @@ impl DesignCanvas {
         if let Some(tool) = &self.tool {
             return Some(tool.kind.hint());
         }
+        if let Some(heat) = &self.heat {
+            return heat.hint();
+        }
         let is_empty = self.design.read(cx).document(cx)?.item_count == 0;
         (is_empty && self.search.is_none()).then(|| {
             if self.is_board(cx) {

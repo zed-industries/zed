@@ -574,7 +574,10 @@ mod tests {
     use collections::HashSet;
     use engineering_engine::{
         EngineAdapter as _,
-        simulator::{CIRCUITS, CONTROLLERS, MECHANISMS, PROPELLERS, Program, Simulator, WINGS},
+        simulator::{
+            CIRCUITS, CONTROLLERS, HEAT_ESTIMATES, MECHANISMS, PROPELLERS, Program, Simulator,
+            WINGS,
+        },
         solidcraft::SolidCraft,
     };
     use engineering_workbench::{PartValue, Undo, ValueKind, WorkbenchView};
@@ -586,7 +589,7 @@ mod tests {
     use workspace::{Item as _, MultiWorkspace, WorkbenchKind, item::SaveOptions};
 
     use super::*;
-    use crate::{Control, Propeller, Wing};
+    use crate::{Control, Heat, Propeller, Wing};
 
     struct TestStudy<'a, S: Study> {
         folder: tempfile::TempDir,
@@ -766,7 +769,7 @@ mod tests {
             canvas,
             cx,
         };
-        study.wait_until("the study is shown", |frame| frame.charts.len() == 4);
+        study.wait_until("the study is shown", |frame| !frame.charts.is_empty());
         Some(study)
     }
 
@@ -1208,6 +1211,41 @@ mod tests {
         study.cx.simulate_click(start, none);
         study.wait_until("the section is back", |frame| frame.flow().is_some());
         study.save().await;
+    }
+
+    #[gpui::test]
+    async fn test_a_heat_sink_is_chosen_and_becomes_a_part(cx: &mut TestAppContext) {
+        let app = cx.clone();
+        let opened = open_study::<Heat>(&HEAT_ESTIMATES, "chip.heat", cx).await;
+        let Some(mut study) = opened else {
+            return;
+        };
+        let cooling = |frame: &StudyFrame| {
+            let shown = frame.sections.iter().flat_map(|section| &section.values);
+            let shown = shown.filter_map(|value| match &value.kind {
+                ValueKind::Text { text } => Some(format!("{} {text}", value.name)),
+                _ => None,
+            });
+            shown.collect::<Vec<_>>().join(", ")
+        };
+        study.set(1, "Heat", "12");
+        study.wait_until("the chip gives off 12 W", |frame| {
+            has_text(frame, 1, "Heat", "12 W")
+        });
+        let before = study.canvas.read_with(study.cx, |canvas, _| {
+            cooling(canvas.live.frame.as_ref().unwrap())
+        });
+        study.change("tune", json!({ "style": "sink" }));
+        study.wait_until("the heat sink fits the heat", |frame| {
+            cooling(frame) != before
+        });
+        study.save().await;
+        if has("ZEE_SOLIDCRAFT") {
+            study.act(Export);
+            study.wait_for_export();
+            let files = study.create("heat_sink").await;
+            is_one_solid(&files[0], &app).await;
+        }
     }
 
     #[gpui::test]
