@@ -14,8 +14,8 @@ use language::CursorShape as EditorCursorShape;
 use settings::{IntoGpui, Settings};
 use std::time::Instant;
 use terminal::{
-    Cell, Color, Content, CursorShape, IndexedCell, Modes, MouseInputMode, NamedColor, Point,
-    Range, Terminal, TerminalBounds,
+    Cell, Color, ColorOverrides, Content, CursorShape, IndexedCell, Modes, MouseInputMode,
+    NamedColor, Point, Range, Terminal, TerminalBounds,
     is_app_chosen_exact_color as terminal_is_app_chosen_exact_color, is_default_background_color,
     terminal_settings::TerminalSettings,
 };
@@ -437,6 +437,7 @@ impl TerminalElement {
         start_line_offset: i32,
         text_style: &TextStyle,
         hyperlink: Option<(HighlightStyle, &Range)>,
+        color_overrides: &ColorOverrides,
         minimum_contrast: f32,
         cx: &App,
     ) -> (
@@ -486,7 +487,7 @@ impl TerminalElement {
 
                 // Collect background regions (skip default background)
                 if !is_default_background_color(bg) {
-                    let color = convert_color(&bg, theme);
+                    let color = convert_color_with_overrides(&bg, color_overrides, theme);
                     let col = point.column as i32;
 
                     // Try to extend the last region if it's on the same line with the same color
@@ -531,6 +532,7 @@ impl TerminalElement {
                             theme,
                             text_style,
                             hyperlink,
+                            color_overrides,
                             minimum_contrast,
                             &mut contrast_cache,
                         );
@@ -683,9 +685,10 @@ impl TerminalElement {
     /// specific entry in the 256-color palette (`\e[38;5;Nm`) where N >= 16 (the
     /// 6x6x6 cube at 16..=231 and the 24-step grayscale ramp at 232..=255).
     /// Indices 0..=15 still go through contrast adjustment since those map to
-    /// theme-defined ANSI colors that can clash with the theme background.
-    fn is_app_chosen_exact_color(fg: &Color) -> bool {
-        terminal_is_app_chosen_exact_color(*fg)
+    /// theme-defined ANSI colors that can clash with the theme background,
+    /// unless the application redefined that palette entry (OSC 4).
+    fn is_app_chosen_exact_color(fg: &Color, color_overrides: &ColorOverrides) -> bool {
+        terminal_is_app_chosen_exact_color(*fg) || color_overrides.get(*fg).is_some()
     }
 
     /// Returns the filled subcells of a sextant character as a bitmap, where
@@ -878,12 +881,13 @@ impl TerminalElement {
         colors: &Theme,
         text_style: &TextStyle,
         hyperlink: Option<(HighlightStyle, &Range)>,
+        color_overrides: &ColorOverrides,
         minimum_contrast: f32,
         contrast_cache: &mut HashMap<(Hsla, Hsla), Hsla>,
     ) -> TextRun {
-        let skip_contrast = Self::is_app_chosen_exact_color(&fg);
-        let mut fg = convert_color(&fg, colors);
-        let bg = convert_color(&bg, colors);
+        let skip_contrast = Self::is_app_chosen_exact_color(&fg, color_overrides);
+        let mut fg = convert_color_with_overrides(&fg, color_overrides, colors);
+        let bg = convert_color_with_overrides(&bg, color_overrides, colors);
 
         if minimum_contrast > 0.0
             && !skip_contrast
@@ -1346,6 +1350,7 @@ impl Element for TerminalElement {
                     cursor_char,
                     selection,
                     cursor,
+                    color_overrides,
                     ..
                 } = &self.terminal.read(cx).last_content;
                 let display_offset = *display_offset;
@@ -1395,6 +1400,7 @@ impl Element for TerminalElement {
                         hover_match
                             .as_ref()
                             .map(|hover_match| (link_style, hover_match)),
+                        color_overrides,
                         minimum_contrast,
                         cx,
                     )
@@ -1426,6 +1432,7 @@ impl Element for TerminalElement {
                         hover_match
                             .as_ref()
                             .map(|hover_match| (link_style, hover_match)),
+                        color_overrides,
                         minimum_contrast,
                         cx,
                     )
@@ -1936,6 +1943,17 @@ pub fn convert_color(fg: &Color, theme: &Theme) -> Hsla {
     }
 }
 
+fn convert_color_with_overrides(
+    color: &Color,
+    color_overrides: &ColorOverrides,
+    theme: &Theme,
+) -> Hsla {
+    match color_overrides.get(*color) {
+        Some(rgb) => terminal::rgba_color(rgb.r, rgb.g, rgb.b),
+        None => convert_color(color, theme),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2353,6 +2371,7 @@ mod tests {
                     theme,
                     &TextStyle::default(),
                     None,
+                    &ColorOverrides::default(),
                     minimum_contrast,
                     contrast_cache,
                 )
@@ -2381,51 +2400,79 @@ mod tests {
 
     #[test]
     fn test_is_app_chosen_exact_color() {
-        use terminal::{Color, NamedColor, Rgb};
+        use terminal::{Color, ColorOverrides, NamedColor, Rgb};
+
+        let no_overrides = ColorOverrides::default();
 
         // Indices 0..=15 are theme-overridable ANSI colors; contrast adjustment must still apply.
         assert!(!TerminalElement::is_app_chosen_exact_color(
-            &Color::Indexed(0)
+            &Color::Indexed(0),
+            &no_overrides
         ));
         assert!(!TerminalElement::is_app_chosen_exact_color(
-            &Color::Indexed(15)
+            &Color::Indexed(15),
+            &no_overrides
         ));
 
         // Boundary: index 16 is the first entry of the 6x6x6 cube — application-chosen.
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Indexed(
-            16
-        )));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(16),
+            &no_overrides
+        ));
         // Interior of the cube.
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Indexed(
-            17
-        )));
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Indexed(
-            231
-        )));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(17),
+            &no_overrides
+        ));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(231),
+            &no_overrides
+        ));
         // Grayscale ramp boundaries.
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Indexed(
-            232
-        )));
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Indexed(
-            255
-        )));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(232),
+            &no_overrides
+        ));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(255),
+            &no_overrides
+        ));
 
         // 24-bit true color is always application-chosen.
-        assert!(TerminalElement::is_app_chosen_exact_color(&Color::Spec(
-            Rgb {
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Spec(Rgb {
                 r: 10,
                 g: 20,
                 b: 30
-            }
-        )));
+            }),
+            &no_overrides
+        ));
 
         // Named colors are theme-defined and must go through contrast adjustment.
-        assert!(!TerminalElement::is_app_chosen_exact_color(&Color::Named(
-            NamedColor::Red
-        )));
-        assert!(!TerminalElement::is_app_chosen_exact_color(&Color::Named(
-            NamedColor::Foreground
-        )));
+        assert!(!TerminalElement::is_app_chosen_exact_color(
+            &Color::Named(NamedColor::Red),
+            &no_overrides
+        ));
+        assert!(!TerminalElement::is_app_chosen_exact_color(
+            &Color::Named(NamedColor::Foreground),
+            &no_overrides
+        ));
+
+        // Once the program redefines one of the first 16 palette entries (OSC 4), the color is
+        // no longer theme-defined, whether the cell names it or indexes it.
+        let red_overridden = ColorOverrides::from_iter([(1, Rgb { r: 1, g: 2, b: 3 })]);
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Indexed(1),
+            &red_overridden
+        ));
+        assert!(TerminalElement::is_app_chosen_exact_color(
+            &Color::Named(NamedColor::Red),
+            &red_overridden
+        ));
+        assert!(!TerminalElement::is_app_chosen_exact_color(
+            &Color::Named(NamedColor::Green),
+            &red_overridden
+        ));
     }
 
     #[test]
@@ -2939,10 +2986,112 @@ mod tests {
         cx.run_until_parked();
         let cells = terminal.read_with(&cx, |terminal, _| terminal.last_content().cells.clone());
         let (_, runs, _) = cx.update(|_, cx| {
-            TerminalElement::layout_grid(cells.iter(), 0, &TextStyle::default(), None, 0., cx)
+            TerminalElement::layout_grid(
+                cells.iter(),
+                0,
+                &TextStyle::default(),
+                None,
+                &ColorOverrides::default(),
+                0.,
+                cx,
+            )
         });
         let texts = runs.iter().map(|run| run.text.as_str()).collect::<Vec<_>>();
         assert_eq!(texts, ["ab", " ab"]);
+    }
+
+    #[gpui::test]
+    async fn test_layout_grid_uses_palette_colors_set_by_program(cx: &mut TestAppContext) {
+        let (project, _, window) = crate::tests::init_test_with_window(cx).await;
+        let (_, terminal, _) =
+            crate::tests::add_display_only_terminal(&project, window, true, true, cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.write_output(
+                b"\x1b]4;16;rgb:cb/c0/ff\x1b\\\x1b[38;5;16mfg\x1b[0m \x1b[48;5;16mbg\x1b[0m",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let (cells, color_overrides) = terminal.read_with(&cx, |terminal, _| {
+            let content = terminal.last_content();
+            (content.cells.clone(), content.color_overrides.clone())
+        });
+        let (rects, runs, _) = cx.update(|_, cx| {
+            TerminalElement::layout_grid(
+                cells.iter(),
+                0,
+                &TextStyle::default(),
+                None,
+                &color_overrides,
+                0.,
+                cx,
+            )
+        });
+
+        let lavender = terminal::rgba_color(0xcb, 0xc0, 0xff);
+        let foreground_run = runs
+            .iter()
+            .find(|run| run.text == "fg")
+            .expect("output should contain the foreground-colored text");
+        assert_eq!(foreground_run.style.color, lavender);
+        assert!(
+            rects.iter().any(|rect| rect.color == lavender),
+            "the background-colored text should paint the program's palette color"
+        );
+    }
+
+    #[gpui::test]
+    fn test_cell_style_skips_contrast_for_palette_colors_set_by_program(cx: &mut TestAppContext) {
+        use terminal::{Color, ColorOverrides, Rgb};
+
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        cx.update(|cx| {
+            let theme = cx.theme();
+            let color_overrides = ColorOverrides::from_iter([
+                (
+                    0,
+                    Rgb {
+                        r: 0x10,
+                        g: 0x10,
+                        b: 0x10,
+                    },
+                ),
+                (
+                    1,
+                    Rgb {
+                        r: 0x20,
+                        g: 0x20,
+                        b: 0x20,
+                    },
+                ),
+            ]);
+            let foreground = terminal::rgba_color(0x20, 0x20, 0x20);
+            let background = terminal::rgba_color(0x10, 0x10, 0x10);
+            assert_ne!(
+                ensure_minimum_contrast(foreground, background, 90.0),
+                foreground,
+                "the test colors should need a contrast adjustment"
+            );
+
+            let style = TerminalElement::cell_style(
+                Point::new(0, 0),
+                &Cell::default(),
+                Color::Indexed(1),
+                Color::Indexed(0),
+                theme,
+                &TextStyle::default(),
+                None,
+                &color_overrides,
+                90.0,
+                &mut HashMap::default(),
+            );
+            assert_eq!(style.color, foreground);
+        });
     }
 
     #[test]

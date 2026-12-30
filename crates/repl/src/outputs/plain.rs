@@ -18,7 +18,7 @@
 use gpui::{Bounds, ClipboardItem, Entity, FontStyle, Pixels, TextStyle, WhiteSpace, canvas, size};
 use language::Buffer;
 use settings::Settings as _;
-use terminal::{Terminal, TerminalBuilder, terminal_settings::TerminalSettings};
+use terminal::{ColorOverrides, Terminal, TerminalBuilder, terminal_settings::TerminalSettings};
 use terminal_view::terminal_element::TerminalElement;
 use theme_settings::ThemeSettings;
 use ui::{IntoElement, prelude::*};
@@ -364,7 +364,15 @@ impl Render for TerminalOutput {
         let minimum_contrast = TerminalSettings::get_global(cx).minimum_contrast;
         let (rects, batched_text_runs, block_element_rects) =
             terminal.read(cx).with_renderable_cells(|cells| {
-                TerminalElement::layout_grid(cells, 0, &text_style, None, minimum_contrast, cx)
+                TerminalElement::layout_grid(
+                    cells,
+                    0,
+                    &text_style,
+                    None,
+                    &ColorOverrides::default(),
+                    minimum_contrast,
+                    cx,
+                )
             });
 
         // lines are 0-indexed, so we must add 1 to get the number of lines

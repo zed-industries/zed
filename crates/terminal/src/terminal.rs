@@ -186,6 +186,42 @@ pub fn is_app_chosen_exact_color(color: Color) -> bool {
     matches!(color, Color::Spec(_) | Color::Indexed(16..=255))
 }
 
+const PALETTE_SIZE: usize = 256;
+
+/// Palette entries the running program redefined with OSC 4 (and has not reset with OSC 104).
+/// They take precedence over the theme and the built-in 256-color palette when rendering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColorOverrides(Option<Arc<[Option<Rgb>; PALETTE_SIZE]>>);
+
+impl ColorOverrides {
+    /// The program's color for `color`, if it redefined that palette entry. Named ANSI colors
+    /// share the first 16 palette entries.
+    pub fn get(&self, color: Color) -> Option<Rgb> {
+        let index = match color {
+            Color::Indexed(index) => index as usize,
+            Color::Named(named) if (named as usize) < 16 => named as usize,
+            Color::Named(_) | Color::Spec(_) => return None,
+        };
+        self.palette_entry(index)
+    }
+
+    fn palette_entry(&self, index: usize) -> Option<Rgb> {
+        self.0.as_ref()?.get(index).copied().flatten()
+    }
+}
+
+impl FromIterator<(u8, Rgb)> for ColorOverrides {
+    fn from_iter<T: IntoIterator<Item = (u8, Rgb)>>(entries: T) -> Self {
+        let mut palette = [None; PALETTE_SIZE];
+        let mut any_set = false;
+        for (index, rgb) in entries {
+            palette[index as usize] = Some(rgb);
+            any_set = true;
+        }
+        Self(any_set.then(|| Arc::new(palette)))
+    }
+}
+
 pub type AnsiSpans = Vec<(StdRange<usize>, Option<Color>)>;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -506,6 +542,7 @@ pub struct Content {
     pub scrolled_to_top: bool,
     pub scrolled_to_bottom: bool,
     pub bottom_row_occupied: bool,
+    pub color_overrides: ColorOverrides,
 }
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
@@ -544,6 +581,7 @@ impl Default for Content {
             scrolled_to_top: false,
             scrolled_to_bottom: false,
             bottom_row_occupied: false,
+            color_overrides: ColorOverrides::default(),
         }
     }
 }
@@ -5276,6 +5314,70 @@ mod tests {
         let bytewise = written_content(&byte_chunks, cx);
         assert_eq!(cells(&bytewise), whole_cells);
         assert_eq!(bytewise.cursor.point, whole_cursor);
+    }
+
+    #[gpui::test]
+    async fn test_content_includes_palette_colors_set_by_program(cx: &mut TestAppContext) {
+        let lavender = Rgb {
+            r: 0xcb,
+            g: 0xc0,
+            b: 0xff,
+        };
+        let teal = Rgb {
+            r: 0x00,
+            g: 0x80,
+            b: 0x80,
+        };
+        let content = written_content(
+            &[
+                b"\x1b]4;16;rgb:cb/c0/ff\x1b\\",
+                b"\x1b]4;1;rgb:00/80/80;255;rgb:cb/c0/ff\x07",
+            ],
+            cx,
+        );
+        let overrides = &content.color_overrides;
+        assert_eq!(overrides.get(Color::Indexed(16)), Some(lavender));
+        assert_eq!(overrides.get(Color::Indexed(255)), Some(lavender));
+        assert_eq!(overrides.get(Color::Indexed(1)), Some(teal));
+        assert_eq!(overrides.get(Color::Named(NamedColor::Red)), Some(teal));
+        assert_eq!(overrides.get(Color::Indexed(17)), None);
+        assert_eq!(overrides.get(Color::Named(NamedColor::Green)), None);
+        assert_eq!(overrides.get(Color::Spec(teal)), None);
+    }
+
+    #[gpui::test]
+    async fn test_content_drops_palette_colors_reset_by_program(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let write_and_sync = |bytes: &[u8], cx: &mut TestAppContext| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(bytes, cx);
+                let term = terminal.term.lock_unfair();
+                terminal.last_content = make_content(&term, &terminal.last_content);
+            });
+            terminal.read_with(cx, |terminal, _| {
+                terminal.last_content.color_overrides.clone()
+            })
+        };
+
+        let overrides = write_and_sync(b"\x1b]4;1;rgb:00/80/80;16;rgb:cb/c0/ff\x07", cx);
+        assert!(overrides.get(Color::Indexed(1)).is_some());
+        assert!(overrides.get(Color::Indexed(16)).is_some());
+
+        let overrides = write_and_sync(b"\x1b]104;16\x07", cx);
+        assert!(overrides.get(Color::Indexed(1)).is_some());
+        assert_eq!(overrides.get(Color::Indexed(16)), None);
+
+        let overrides = write_and_sync(b"\x1b]104\x07", cx);
+        assert_eq!(overrides, ColorOverrides::default());
+    }
+
+    #[gpui::test]
+    async fn test_content_excludes_default_colors_set_by_program(cx: &mut TestAppContext) {
+        let content = written_content(
+            &[b"\x1b]10;rgb:cb/c0/ff\x07\x1b]11;rgb:00/80/80\x07\x1b]12;rgb:00/80/80\x07"],
+            cx,
+        );
+        assert_eq!(content.color_overrides, ColorOverrides::default());
     }
 
     #[gpui::test]
