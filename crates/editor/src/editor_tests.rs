@@ -25905,26 +25905,36 @@ async fn test_completion_requeries_on_trigger_that_is_also_query_character(
 
     let (release_response, response_released) = oneshot::channel::<()>();
     let mut response_released = Some(response_released);
-    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, _, _| {
+    let (request_received, mut requests) = mpsc::unbounded();
+    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, params, _| {
+        let position = params.text_document_position.position;
+        request_received.unbounded_send(position).ok();
         let response_released = response_released.take();
         async move {
             if let Some(response_released) = response_released {
                 response_released.await.ok();
             }
+            let label = if position.character == 6 {
+                "repos.cafe_repo"
+            } else {
+                "repos.cart_repo"
+            };
             Ok(Some(lsp::CompletionResponse::Array(vec![
                 lsp::CompletionItem {
-                    label: "repos.cafe_repo".to_string(),
+                    label: label.to_string(),
                     ..lsp::CompletionItem::default()
                 },
             ])))
         }
     });
     cx.simulate_keystroke(".");
+    assert_eq!(requests.next().await, Some(lsp::Position::new(0, 6)));
     cx.simulate_keystroke("c");
     release_response.send(()).ok();
     cx.run_until_parked();
     cx.assert_editor_state("repos.cˇ");
-    check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
+    check_displayed_completions(vec!["repos.cart_repo"], &mut cx);
+    assert_eq!(requests.next().await, Some(lsp::Position::new(0, 7)));
 }
 
 #[gpui::test]
@@ -25954,6 +25964,7 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
                 )]
                 .into_iter()
                 .collect(),
+                completion_query_characters: ['.'].into_iter().collect(),
                 ..Default::default()
             },
             Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
@@ -25962,13 +25973,13 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
         .unwrap(),
     ));
 
-    let typescript_requests = Arc::new(AtomicUsize::new(0));
-    let _fake_servers = [
-        ("typescript", vec!["."]),
-        ("emmet", vec!["c", "a", "f", "e"]),
+    let typescript_contexts = Arc::new(Mutex::new(Vec::new()));
+    let [mut typescript_servers, _emmet_servers] = [
+        ("typescript", vec![":"]),
+        ("emmet", vec![".", "c", "a", "f", "e"]),
     ]
     .map(|(name, trigger_characters)| {
-        let typescript_requests = typescript_requests.clone();
+        let typescript_contexts = typescript_contexts.clone();
         language_registry.register_fake_lsp(
             "TSX",
             FakeLspAdapter {
@@ -25983,11 +25994,11 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
                     ..Default::default()
                 },
                 initializer: Some(Box::new(move |fake_server| {
-                    let typescript_requests = typescript_requests.clone();
+                    let typescript_contexts = typescript_contexts.clone();
                     fake_server.set_request_handler::<lsp::request::Completion, _, _>(
-                        move |_, _| {
+                        move |params, _| {
                             if name == "typescript" {
-                                typescript_requests.fetch_add(1, atomic::Ordering::Release);
+                                typescript_contexts.lock().push(params.context);
                             }
                             async move {
                                 Ok(Some(lsp::CompletionResponse::Array(vec![
@@ -26011,12 +26022,13 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
         })
         .await
         .unwrap();
-    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
     let (editor, cx) = cx
         .add_window_view(|window, cx| build_editor_with_project(project, multi_buffer, window, cx));
     editor.update_in(cx, |editor, window, cx| {
         window.focus(&editor.focus_handle(cx), cx)
     });
+    let typescript_server = typescript_servers.next().await.unwrap();
     cx.run_until_parked();
 
     for (text, cursor, expected_requests) in [("", 0, 1), ("<p></p>", 3, 4)] {
@@ -26027,7 +26039,7 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
             });
         });
         cx.run_until_parked();
-        typescript_requests.store(0, atomic::Ordering::Release);
+        typescript_contexts.lock().clear();
 
         for character in ["c", "a", "f", "e"] {
             editor.update_in(cx, |editor, window, cx| {
@@ -26036,9 +26048,55 @@ async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut 
             cx.run_until_parked();
         }
         assert_eq!(
-            typescript_requests.load(atomic::Ordering::Acquire),
+            typescript_contexts.lock().len(),
             expected_requests,
             "typing in {text:?}"
+        );
+    }
+
+    // A collaborator replaying old buffer state leaves the buffer with outdated triggers, where
+    // only Emmet has `.`, although TypeScript has registered it since.
+    let stale_operations = buffer
+        .read_with(cx, |buffer, cx| {
+            buffer.serialize_ops(Some(buffer.version()), cx)
+        })
+        .await
+        .into_iter()
+        .map(|operation| language::proto::deserialize_operation(operation).unwrap())
+        .collect::<Vec<_>>();
+    typescript_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "completion".into(),
+                    method: "textDocument/completion".into(),
+                    register_options: Some(json!({ "triggerCharacters": ["."] })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .unwrap();
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.apply_ops(stale_operations, cx));
+
+    for text in [".", "c."] {
+        editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        for character in text.chars() {
+            typescript_contexts.lock().clear();
+            editor.update_in(cx, |editor, window, cx| {
+                editor.handle_input(&character.to_string(), window, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            *typescript_contexts.lock(),
+            [Some(lsp::CompletionContext {
+                trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some(".".into()),
+            })],
+            "typing {text:?}"
         );
     }
 }

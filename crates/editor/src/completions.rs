@@ -354,28 +354,6 @@ impl Editor {
             Some(CompletionsMenuSource::SnippetsOnly)
         );
 
-        // Servers disabled at the cursor are not queried, so their triggers do not count.
-        let language_scope = buffer_snapshot.language_scope_at(buffer_position);
-        let trigger_character = trigger
-            .as_ref()
-            .filter(|trigger| {
-                self.project().is_some_and(|project| {
-                    project
-                        .read(cx)
-                        .language_server_statuses(cx)
-                        .any(|(server_id, status)| {
-                            buffer
-                                .read(cx)
-                                .completion_triggers_for_server(server_id)
-                                .is_some_and(|triggers| triggers.contains(trigger.as_str()))
-                                && language_scope
-                                    .as_ref()
-                                    .is_none_or(|scope| scope.language_allowed(&status.name))
-                        })
-                })
-            })
-            .cloned();
-
         if let Some(CodeContextMenu::Completions(menu)) = self.context_menu.borrow_mut().as_mut() {
             if filter_completions {
                 menu.filter(
@@ -389,7 +367,14 @@ impl Editor {
             }
             // Trigger characters can also be part of the query (e.g. `.` in Ruby strings), where the
             // previous completions no longer apply. Re-query until a new menu replaces this one.
-            if trigger_character.is_some() {
+            if let Some(trigger) = &trigger
+                && let Some(project) = self.project()
+                && project
+                    .read(cx)
+                    .lsp_store()
+                    .read(cx)
+                    .is_completion_trigger_character(&buffer, buffer_position, trigger, cx)
+            {
                 menu.is_incomplete = true;
             }
             // When `is_incomplete` is false, no need to re-query completions when the current query
@@ -473,6 +458,15 @@ impl Editor {
         let provider_responses = if let Some(provider) = &provider
             && load_provider_completions
         {
+            let trigger_character = trigger
+                .as_ref()
+                .filter(|trigger| {
+                    buffer
+                        .read(cx)
+                        .completion_triggers()
+                        .contains(trigger.as_str())
+                })
+                .cloned();
             let completion_context = CompletionContext {
                 trigger_kind: match &trigger_character {
                     Some(_) => CompletionTriggerKind::TRIGGER_CHARACTER,
