@@ -2130,6 +2130,41 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
 
     #[cfg(feature = "test-support")]
     #[gpui::test]
+    async fn registry_raw_binary_resolves_cmd_to_downloaded_file_name(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().expect("installation directory");
+        let installation_dir = temp_dir.path().join("agent");
+        let mut agent = make_registry_archive_agent(
+            cx,
+            installation_dir,
+            static_http_client(b"agent binary".to_vec()),
+            None,
+        );
+        for target in agent.targets.values_mut() {
+            target.archive =
+                "https://example.test/download/?channel=muse&file=muse-aarch64-macos".to_string();
+            target.cmd = "./muse".to_string();
+        }
+
+        let command = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect("cmd resolves to the downloaded raw binary")
+            .command;
+        cx.run_until_parked();
+        assert_eq!(
+            command.path.file_name().expect("installed file name"),
+            "muse-aarch64-macos"
+        );
+        assert_eq!(
+            std::fs::read(&command.path).expect("installed agent"),
+            b"agent binary"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
     async fn registry_archive_version_is_installed_once_by_concurrent_launches(
         cx: &mut TestAppContext,
     ) {
