@@ -1125,8 +1125,11 @@ impl MarkdownPreviewView {
             project = Some(project_entity);
         }
 
-        let markdown_style =
+        let mut markdown_style =
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
+        // Wide tables should scroll horizontally instead of squeezing every column.
+        markdown_style.table_columns_min_size = true;
+        markdown_style.table_min_column_width = Some(px(180.));
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())

@@ -133,6 +133,9 @@ pub struct MarkdownStyle {
     /// Show link destinations and image alt text in labels rather than interactive content.
     pub links_as_text: bool,
     pub table_columns_min_size: bool,
+    /// Minimum width per table column; combined with `table_columns_min_size`
+    /// this makes wide tables scroll horizontally instead of squeezing columns.
+    pub table_min_column_width: Option<Pixels>,
     pub soft_break_as_hard_break: bool,
     pub rounded_images: bool,
     /// Theme used for palette lookups during rendering. Falls back to the
@@ -167,6 +170,7 @@ impl Default for MarkdownStyle {
             prevent_mouse_interaction: false,
             links_as_text: false,
             table_columns_min_size: false,
+            table_min_column_width: None,
             soft_break_as_hard_break: false,
             rounded_images: true,
             theme: None,
@@ -3338,6 +3342,9 @@ impl Element for MarkdownElement {
                                 .border_color(colors.border)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
+                                .when_some(self.style.table_min_column_width, |this, width| {
+                                    this.min_w(width)
+                                })
                                 .when(is_header, |this| this.bg(colors.title_bar_background))
                                 .when(!is_header && row_index % 2 == 1, |this| {
                                     this.bg(colors.panel_background)
