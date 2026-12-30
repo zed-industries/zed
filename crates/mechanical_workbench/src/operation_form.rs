@@ -364,7 +364,10 @@ impl Row {
                     json!(subtract(*point, scaled(*normal, INSIDE)))
                 }
                 (PickedItem::Face { point, .. }, _)
-                    if matches!(target, Some(Target::Face | Target::Seat)) =>
+                    if matches!(
+                        target,
+                        Some(Target::Face | Target::Seat | Target::PlaceOnFace)
+                    ) =>
                 {
                     json!(point)
                 }
@@ -613,6 +616,11 @@ impl OperationForm {
     pub fn accepts(&self) -> &'static [Pickable] {
         let row = self.picking.and_then(|index| self.rows.get(index));
         row.map_or(&[], |row| row.input.accepts())
+    }
+
+    pub fn snaps(&self) -> bool {
+        let row = self.picking.and_then(|index| self.rows.get(index));
+        row.is_some_and(|row| row.input.snaps())
     }
 
     pub fn wants_place(&self) -> bool {
@@ -1221,7 +1229,13 @@ impl Render for OperationForm {
         } else {
             "More Options"
         };
-        shown
+        let help = self.operation.hint;
+        let help = help.map(|help| div().pb_1().child(note(help.into(), Color::Muted)));
+        v_flex()
+            .w_full()
+            .gap_0p5()
+            .children(help)
+            .child(shown)
             .children(hint)
             .when(self.offers_component && self.refusal.is_some(), |shown| {
                 shown.child(

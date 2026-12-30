@@ -343,6 +343,7 @@ impl PartCanvas {
                 index,
                 point,
                 is_flat: true,
+                snap: None,
                 ..
             } => part.plane_of(*index, *point),
             PickedItem::Plane(name) => {

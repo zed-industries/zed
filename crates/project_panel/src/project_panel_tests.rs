@@ -14315,12 +14315,34 @@ async fn test_a_project_file_lists_designs(cx: &mut gpui::TestAppContext) {
     };
     assert!(designs(cx).is_empty());
     assert!(cx.debug_bounds("designs").is_none());
+    let shows_files =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.shows_file_list(cx));
+    assert!(shows_files(cx));
+
+    // A person can do without a project, and is not asked again.
+    let refusal = cx.debug_bounds("refuse-offer").unwrap();
+    cx.simulate_click(refusal.center(), Modifiers::none());
+    cx.run_until_parked();
+    panel.update(cx, |panel, cx| panel.update_designs(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("project-offer").is_none());
 
     panel.update_in(cx, |panel, window, cx| {
         panel.create_zee_project(&NewZeeProject, window, cx)
     });
     cx.run_until_parked();
     assert_eq!(designs(cx), ["arm: arm.sc arm.stl", "hull: hull.sc"]);
+
+    // The designs take the place of the files, which are one click away.
+    assert!(!shows_files(cx));
+    let id = panel.read_with(cx, |panel, _| *panel.zee_projects.keys().next().unwrap());
+    let all_files: &'static str = Box::leak(format!("all-files-{id}").into_boxed_str());
+    for is_shown in [true, false] {
+        let row = cx.debug_bounds(all_files).unwrap();
+        cx.simulate_click(row.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(shows_files(cx), is_shown);
+    }
 
     // The first line is "Open With", and the second one "Move to Design".
     let row = cx.debug_bounds("design-file-hull.sc").unwrap();

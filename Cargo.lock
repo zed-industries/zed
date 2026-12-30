@@ -14916,6 +14916,7 @@ dependencies = [
  "client",
  "collections",
  "criterion",
+ "db",
  "editor",
  "engineering_workbench",
  "file_icons",

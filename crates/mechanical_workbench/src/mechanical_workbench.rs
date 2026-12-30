@@ -25,6 +25,7 @@ mod sheet;
 mod sheet_view;
 mod signature;
 mod smooth_shape;
+mod snapping;
 mod step_inspector;
 mod variants;
 mod view_options;

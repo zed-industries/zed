@@ -13,6 +13,7 @@ use crate::{
     layout::{Input, Source, Target},
     part::{Part, Sketch, point_on, segments_along},
     pictures::cross_around,
+    snapping::Snap,
 };
 
 /// The engine finds an edge by a point near it, so points of neighbouring
@@ -43,9 +44,11 @@ impl Input {
         match self {
             Input::Pick(target) | Input::PickMany(target) | Input::PickSome(target, _) => {
                 match target {
-                    Target::Face | Target::FaceOfBody | Target::NumberedFace | Target::Inside => {
-                        &[Face]
-                    }
+                    Target::Face
+                    | Target::FaceOfBody
+                    | Target::NumberedFace
+                    | Target::Inside
+                    | Target::PlaceOnFace => &[Face],
                     Target::Edge | Target::EdgesOfBody => &[Edge],
                     Target::Vertex => &[Corner],
                     Target::Body => &[Body],
@@ -71,6 +74,11 @@ impl Input {
             Input::Direction => &[Edge],
             _ => &[],
         }
+    }
+
+    /// Whether a click is drawn to exact places on the face.
+    pub fn snaps(&self) -> bool {
+        matches!(self, Input::Pick(Target::PlaceOnFace | Target::Seat))
     }
 
     /// Whether a pick has to say on which component it is.
@@ -125,6 +133,8 @@ pub enum PickedItem {
         body: SharedString,
         /// Its number among the faces of the body.
         number: usize,
+        /// What the exact place is that the click was drawn to.
+        snap: Option<&'static str>,
     },
     Edge {
         point: Vector,
@@ -158,6 +168,21 @@ impl Pick {
             item: PickedItem::Spot(at),
             outline: cross_at(plane, at, size),
         }
+    }
+
+    /// Moves a pick on a face to an exact place on it, and marks the place.
+    pub fn snapped_to(mut self, exact: Option<Snap>, plane: Option<Plane>, size: f64) -> Self {
+        if let PickedItem::Face { point, snap, .. } = &mut self.item {
+            if let Some(exact) = exact {
+                *point = exact.point;
+                *snap = Some(exact.title);
+            }
+            if let Some(plane) = plane {
+                let at = plane.position_of(*point).map(f64::from);
+                self.outline.extend(cross_at(plane, at, size));
+            }
+        }
+        self
     }
 
     pub fn is_same(&self, other: &Self) -> bool {
@@ -209,7 +234,7 @@ impl Pick {
     /// What it is, for a list with one or several picks.
     pub fn title(&self) -> SharedString {
         match &self.item {
-            PickedItem::Face { .. } => "Face".into(),
+            PickedItem::Face { snap, .. } => snap.unwrap_or("Face").into(),
             PickedItem::Edge { .. } => "Edge".into(),
             PickedItem::Corner(_) => "Corner".into(),
             PickedItem::Body(name) | PickedItem::Plane(name) => name.clone(),
@@ -368,7 +393,7 @@ impl Part {
             .to_vec()
     }
 
-    fn is_flat(&self, face: usize) -> bool {
+    pub fn is_flat(&self, face: usize) -> bool {
         let corners = self.faces.get(face).map(|face| face.indices.clone());
         let corners = corners.and_then(|corners| self.indices.get(corners));
         let mut normals = corners
@@ -403,6 +428,7 @@ impl Part {
                 point,
                 normal: normalized(nearest.normal),
                 is_flat: self.is_flat(index),
+                snap: None,
             },
             outline: self.outline_of(index),
         })

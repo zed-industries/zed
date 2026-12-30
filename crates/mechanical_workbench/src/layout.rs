@@ -19,6 +19,8 @@ pub struct Operation {
     pub kind: Kind,
     /// Runs as soon as nothing is missing, without a confirmation.
     pub is_instant: bool,
+    /// How to use it, where the names of the fields do not say enough.
+    pub hint: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,6 +148,8 @@ pub enum Target {
     EdgesOfBody,
     /// A face, for a point just inside of it.
     Inside,
+    /// An exact place on a face.
+    PlaceOnFace,
 }
 
 /// Lists of names to choose from.
@@ -188,6 +192,7 @@ const fn form(command: &'static str, title: &'static str, fields: &'static [Fiel
         icon: None,
         kind: Kind::Form(fields),
         is_instant: false,
+        hint: None,
     }
 }
 
@@ -233,6 +238,11 @@ const fn motion_study(command: &'static str, title: &'static str) -> Operation {
 impl Operation {
     const fn icon(mut self, icon: IconName) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    const fn hint(mut self, hint: &'static str) -> Self {
+        self.hint = Some(hint);
         self
     }
 
@@ -351,7 +361,7 @@ pub fn meaning(choice: &str) -> Option<&'static str> {
 const AXIS: Field = field("axis", "Axis", Input::Axis);
 const PLANE: Field = field("plane", "Plane", Input::Plane);
 const SECTIONS: Field = field("sections", "Sketches", Input::Sections);
-const POSITION: Field = pick("position", "Position", Target::Face);
+const POSITION: Field = pick("position", "Position", Target::PlaceOnFace);
 const FIRST: Field = pick("a", "First", Target::Geometry);
 const SECOND: Field = pick("b", "Second", Target::Geometry);
 const THIRD: Field = pick("c", "Third", Target::Geometry);
@@ -1216,8 +1226,12 @@ const SHEET: Menu = Menu {
                 )
                 .first("full_overlap"),
                 value("overlap", "Overlap", "1").only("kind", &["partial_overlap"]),
-                option("gap", "Gap"),
+                value("gap", "Gap", "0.1"),
             ],
+        )
+        .hint(
+            "Closes the corner between two bent walls. Click an edge of each wall. The walls never \
+             touch, because the flat sheet has to be cut between them.",
         ),
     ],
 };
@@ -1347,6 +1361,10 @@ const FRAME: Menu = Menu {
                 value("leg2", "Second Leg", "50"),
                 value("thickness", "Thickness", "5"),
             ],
+        )
+        .hint(
+            "A gusset is a triangular plate that stiffens a corner. Click the two faces that form \
+             the inside of the corner. The legs are how far the plate reaches along each face.",
         ),
         form(
             "frame.plate",

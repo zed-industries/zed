@@ -41,6 +41,7 @@ use crate::{
     picking::plane_outline,
     section::Section,
     sheet_view::Sheets,
+    snapping::Snap,
     step_inspector::{StepDetails, StepInspector, StepInspectorEvent},
     view_options::{Layer, ViewOptions},
 };
@@ -61,7 +62,7 @@ const POINT_MARK: f32 = 3.;
 const REMOVAL_ALPHA: f32 = 0.35;
 /// How near the pointer has to be to a point of the sketch to take it, in
 /// pixels.
-const SNAP: f32 = 8.;
+pub(crate) const SNAP: f32 = 8.;
 /// What an empty design shows, in millimetres.
 const EMPTY_EXTENT: Extent = Extent {
     min: [-50., -50., 0.],
@@ -511,12 +512,25 @@ impl PartCanvas {
         let camera = self.camera?;
         let sketch = self.active_sketch()?;
         let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
-        let position = sketch.plane.crossed_by(ray)?.map(f64::from);
-        let near = sketch.point_near(position, (SNAP / camera.scale).into());
-        Some(match near {
-            Some(point) => point.at,
-            None => snapped(position, grid_step(camera.scale)),
+        let at = sketch.plane.crossed_by(ray)?.map(f64::from);
+        if let Some(point) = sketch.point_near(at, (SNAP / camera.scale).into()) {
+            return Some(point.at);
+        }
+        Some(match self.sketch_snap(position) {
+            Some(snap) => {
+                let exact = sketch.plane.position_of(snap.point);
+                exact.map(|side| rounded(side.into()))
+            }
+            None => snapped(at, grid_step(camera.scale)),
         })
+    }
+
+    /// The exact place of the sketch or the part near a point of the window.
+    pub(crate) fn sketch_snap(&self, position: Point<Pixels>) -> Option<Snap> {
+        let camera = self.camera?;
+        let ray = camera.ray(position - self.bounds.origin, self.bounds.size);
+        let at = self.active_sketch()?.plane.crossed_by(ray)?.map(f64::from);
+        self.part.as_ref()?.snap_in_sketch(at, SNAP / camera.scale)
     }
 
     fn handle_press(
@@ -574,6 +588,7 @@ impl PartCanvas {
         }
         let Some(gesture) = &mut self.gesture else {
             self.hover_handle(event.position, cx);
+            self.hover_snap(event.position, cx);
             return;
         };
         if event.pressed_button != Some(gesture.button) {
@@ -692,8 +707,14 @@ impl PartCanvas {
             width: 2.,
             on_top,
         };
+        // A little nearer, or else a face hides parts of the lines on it.
+        let nearer = scaled(camera.back(), 2. / camera.scale);
+        let nearer = |line: Segment| Segment {
+            start: add(line.start, nearer),
+            end: add(line.end, nearer),
+        };
         for sketch in &part.sketches {
-            lines.push(sketch_lines(sketch.segments().collect(), false));
+            lines.push(sketch_lines(sketch.segments().map(nearer).collect(), false));
         }
         if let Some(sketch) = &part.active_sketch {
             let mark = f64::from(POINT_MARK / camera.scale);
@@ -783,14 +804,8 @@ impl PartCanvas {
                 ..sketch_lines(arrows.flat_map(|it| it.arrow(&camera)).collect(), true)
             });
         }
-        // A little nearer, or else the cut hides parts of its own outline.
-        let nearer = scaled(camera.back(), 2. / camera.scale);
-        let cut_edges = part.cut_edges.iter().map(|edge| Segment {
-            start: add(edge.start, nearer),
-            end: add(edge.end, nearer),
-        });
         lines.push(Lines {
-            segments: cut_edges.collect(),
+            segments: part.cut_edges.iter().copied().map(nearer).collect(),
             color: color(colors.text),
             width: 2.,
             on_top: false,
@@ -806,6 +821,10 @@ impl PartCanvas {
             width: 3.,
             on_top: true,
         };
+        let snap = Lines {
+            width: 2.,
+            ..sketch_lines(self.snap_mark(&camera), true)
+        };
         let trace = Lines {
             width: 2.,
             ..sketch_lines(self.motion_trace(), true)
@@ -815,7 +834,7 @@ impl PartCanvas {
             ..sketch_lines(self.report_curves(), true)
         };
         lines.extend(
-            [marks, trace, curves]
+            [marks, trace, curves, snap]
                 .into_iter()
                 .filter(|it| !it.segments.is_empty()),
         );
@@ -924,6 +943,8 @@ impl PartCanvas {
         let found = self.camera.into_iter().flat_map(|camera| {
             let size = self.bounds.size;
             let mut labels = self.report_labels();
+            let snap = self.shown_snap();
+            labels.extend(snap.map(|snap| (snap.title.into(), snap.point)));
             if self.playback.is_none() && ViewOptions::of(cx).shows(Layer::Remarks) {
                 labels.extend(self.remark_labels());
             }
@@ -3378,6 +3399,83 @@ mod tests {
             part.wait_until(command, |canvas, _| {
                 canvas.form().is_none() && !canvas.report_curves().is_empty()
             });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clicks_are_drawn_to_exact_places(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let size = json!({ "length": 60, "width": 40, "height": 20 });
+        let on_top = json!({ "plane": { "face": [5, 5, 20] }, "project_edges": false });
+        part.change("solid.box", size);
+        part.change("sketch.create", on_top.clone());
+        for points in [[[-10, 7], [25, 7]], [[13, -8], [13, 15]]] {
+            part.change("sketch.line", json!({ "points": points }));
+        }
+        part.change("sketch.finish", json!({}));
+        part.wait_until("there are two lines on the box", |canvas, _| {
+            let part = canvas.part.as_ref().unwrap();
+            part.sketches.first().is_some_and(|it| it.curves.len() == 2)
+        });
+        let (plane, max) = part.canvas.read_with(part.cx, |canvas, _| {
+            let part = canvas.part.as_ref().unwrap();
+            (part.sketches[0].plane, part.extent().unwrap().max)
+        });
+        let crossing = plane.point_at([13., 7.]);
+        part.look_down();
+        let near = |place: Vector| [place[0] - 0.4, place[1] - 0.3];
+
+        part.run("solid.hole");
+        part.wait_for_form();
+        let picked = |canvas: &PartCanvas, cx: &App| {
+            let form = canvas.form().unwrap().read(cx);
+            form.picks().next().map(|pick| match pick.item {
+                crate::picking::PickedItem::Face { point, snap, .. } => (point, snap),
+                _ => panic!("the hole is not on a face"),
+            })
+        };
+        for (place, title) in [
+            (max, Some("Corner")),
+            (crossing, Some("Intersection")),
+            ([max[0] - 5., max[1] - 5., max[2]], None),
+            (crossing, Some("Intersection")),
+        ] {
+            let at = part.on_screen(near(place));
+            part.cx.simulate_mouse_move(at, None, Modifiers::default());
+            part.cx.run_until_parked();
+            let shown = part
+                .canvas
+                .read_with(part.cx, |canvas, _| canvas.shown_snap());
+            assert_eq!(shown.map(|snap| snap.title), title);
+            part.click(near(place));
+            let (point, snap) = part.canvas.read_with(part.cx, picked).unwrap();
+            assert_eq!(snap, title);
+            let is_exact = (0..3).all(|side| (point[side] - place[side]).abs() < 1e-3);
+            assert_eq!(is_exact, title.is_some(), "{point:?}");
+        }
+        part.wait_for_preview();
+        part.confirm();
+        part.wait_until("there is a hole", |canvas, _| {
+            canvas.part.as_ref().unwrap().faces.len() > 6
+        });
+
+        // A line drawn on the same face can start at the corner of the box.
+        part.change("sketch.create", on_top);
+        part.wait_until("the sketch is open", |canvas, _| {
+            canvas.part.as_ref().unwrap().active_sketch.is_some()
+        });
+        for place in [max, crossing] {
+            let snap = part.canvas.read_with(part.cx, |canvas, _| {
+                let part = canvas.part.as_ref().unwrap();
+                let plane = part.active_sketch.as_ref().unwrap().plane;
+                let near = plane.position_of(place).map(|side| f64::from(side) - 0.3);
+                part.snap_in_sketch(near, 1.)
+            });
+            let point = snap.unwrap().point;
+            let is_exact = (0..3).all(|side| (point[side] - place[side]).abs() < 1e-3);
+            assert!(is_exact, "{point:?}");
         }
     }
 

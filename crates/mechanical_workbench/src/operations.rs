@@ -32,11 +32,12 @@ use crate::{
     operation_form::{Catalog, FormEvent, Names, OperationForm, StandardPart},
     overlap::Fault,
     part::{Part, Reach, Sketch, segments_along},
-    part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
+    part_canvas::{Extrude, FinishSketch, Rectangle, SNAP, Sketch as StartSketch},
     part_renderer::BODY_COLORS,
     picking::{Pick, Pickable, PickedItem},
     sheet_view::{SheetTool, UseSheetTool},
     signature::{CommandDetails, title},
+    snapping::Snap,
     step_inspector::row,
     variants::Parameters,
 };
@@ -49,6 +50,8 @@ const MOST_PLACES: u32 = 64;
 const MOST_LABELS: usize = 12;
 /// How far the mark of a found place reaches to each side, in pixels.
 const PLACE_MARK: f32 = 7.;
+/// Half of the side of the square around an exact place, in pixels.
+const SNAP_MARK: f32 = 5.;
 const PREVIEW_DELAY: Duration = Duration::from_millis(150);
 /// What a part can be written as, with the command for it and how closely the
 /// file follows round faces.
@@ -81,6 +84,8 @@ pub struct Tools {
     /// Where the press began that placed the last point.
     pressed: Option<Point<Pixels>>,
     pub pointer: Point<Pixels>,
+    /// The exact place that a click would be drawn to.
+    pub snap: Option<Snap>,
     /// The part as it would be with the values in the form.
     pub preview: Option<Arc<Part>>,
     /// What a cut would take away, with a body for each piece.
@@ -1491,7 +1496,11 @@ impl PartCanvas {
 
     /// Follows the mouse. Returns whether a drawing tool is on.
     pub(crate) fn move_drawing(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        if self.tools.drawing.is_none() {
+            return false;
+        }
         let at = self.sketch_position(position);
+        self.tools.snap = self.sketch_snap(position);
         let Some(drawing) = &mut self.tools.drawing else {
             return false;
         };
@@ -1535,9 +1544,9 @@ impl PartCanvas {
         cx.notify();
         if let Some(open) = self.tools.form.as_ref().filter(|open| !open.is_running) {
             let form = open.form.clone();
-            let (accepted, wants_place) = {
+            let (accepted, wants_place, snaps) = {
                 let form = form.read(cx);
-                (form.accepts(), form.wants_place())
+                (form.accepts(), form.wants_place(), form.snaps())
             };
             let pick = if accepted == [Pickable::Spot] {
                 let at = self.sketch_position(position);
@@ -1547,9 +1556,22 @@ impl PartCanvas {
             } else {
                 part.pick(ray, reach, accepted)
             };
-            let Some(pick) = pick else {
+            let Some(mut pick) = pick else {
                 return;
             };
+            if snaps
+                && let PickedItem::Face {
+                    index,
+                    point,
+                    is_flat: true,
+                    ..
+                } = pick.item
+            {
+                let exact = part.snap_on_face(ray, SNAP / REACH * reach);
+                let plane = part.plane_of(index, point);
+                self.tools.snap = exact;
+                pick = pick.snapped_to(exact, plane, reach.into());
+            }
             if wants_place {
                 let seen = part.face_at(ray).map(|(_, point)| point);
                 self.pick_place(form, pick, seen, cx);
@@ -1576,6 +1598,54 @@ impl PartCanvas {
                 None => selection.push(pick),
             }
         }
+    }
+
+    /// Shows where a click would go, before it.
+    pub(crate) fn hover_snap(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let open = self.tools.form.as_ref().filter(|open| !open.is_running);
+        let snap = open
+            .filter(|open| open.form.read(cx).snaps())
+            .and_then(|_| {
+                let ray = self
+                    .camera?
+                    .ray(position - self.bounds.origin, self.bounds.size);
+                let part = self.seen_part()?;
+                part.snap_on_face(ray, SNAP / REACH * self.reach())
+            });
+        if snap != self.tools.snap {
+            self.tools.snap = snap;
+            cx.notify();
+        }
+    }
+
+    /// The exact place under the mouse, while a tool can use it.
+    pub(crate) fn shown_snap(&self) -> Option<Snap> {
+        let is_placing = self.tools.form.is_some() || self.tools.drawing.is_some();
+        self.tools.snap.filter(|_| is_placing)
+    }
+
+    /// A small square around that place, as large at every zoom.
+    pub(crate) fn snap_mark(&self, camera: &Camera) -> Vec<Segment> {
+        let Some(snap) = self.shown_snap() else {
+            return Vec::new();
+        };
+        let size = SNAP_MARK / camera.scale;
+        let corner = |right: f32, up: f32| {
+            let aside = add(
+                scaled(camera.right, right * size),
+                scaled(camera.up, up * size),
+            );
+            add(snap.point, aside)
+        };
+        let corners = [
+            corner(-1., -1.),
+            corner(1., -1.),
+            corner(1., 1.),
+            corner(-1., 1.),
+        ];
+        let next = corners.into_iter().cycle().skip(1);
+        let sides = corners.into_iter().zip(next);
+        sides.map(|(start, end)| Segment { start, end }).collect()
     }
 
     /// A joint needs to know on which component a place is.

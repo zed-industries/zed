@@ -174,6 +174,9 @@ pub struct ProjectPanel {
     update_visible_entries_task: UpdateVisibleEntriesTask,
     undo_manager: UndoManager,
     zee_projects: HashMap<WorktreeId, ZeeProject>,
+    /// A folder that could have a project file, with the key of the answer.
+    offer: Option<(WorktreeId, String)>,
+    refused_offers: HashSet<String>,
     state: State,
 }
 
@@ -795,6 +798,7 @@ impl ProjectPanel {
                             .reveal_entry(project.clone(), *entry_id, false, window, cx)
                             .log_err()
                         {
+                            this.show_revealed(*entry_id, cx);
                             cx.emit(PanelEvent::Activate);
                         }
                     }
@@ -950,6 +954,8 @@ impl ProjectPanel {
                 sticky_items_count: 0,
                 last_reported_update: Instant::now(),
                 zee_projects: Default::default(),
+                offer: None,
+                refused_offers: Default::default(),
                 state: State {
                     max_width_item_index: None,
                     edit_state: None,
@@ -7944,6 +7950,8 @@ impl Render for ProjectPanel {
         let designs = self
             .render_designs(cx)
             .map(|designs| designs.into_any_element());
+        let offer = self.render_offer(cx).map(|offer| offer.into_any_element());
+        let shows_file_list = self.shows_file_list(cx);
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
         let indent_size = panel_settings.indent_size;
@@ -8145,8 +8153,9 @@ impl Render for ProjectPanel {
                 .track_focus(&self.focus_handle(cx))
                 .child(
                     v_flex()
+                        .children(offer)
                         .children(designs)
-                        .child(
+                        .children(shows_file_list.then(|| {
                             uniform_list("entries", item_count, {
                                 cx.processor(|this, range: Range<usize>, window, cx| {
                                     this.rendered_entries_len = range.end - range.start;
@@ -8372,8 +8381,8 @@ impl Render for ProjectPanel {
                             .when(horizontal_scroll, |list| {
                                 list.with_width_from_item(self.state.max_width_item_index)
                             })
-                            .track_scroll(&self.scroll_handle),
-                        )
+                            .track_scroll(&self.scroll_handle)
+                        }))
                         .child(
                             div()
                                 .id("project-panel-blank-area")

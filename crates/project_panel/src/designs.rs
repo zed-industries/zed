@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use db::kvp::KeyValueStore;
 use engineering_workbench::{BillSource, BuiltDesign, open_project_bill};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TomlError, value};
 use ui::Disclosure;
@@ -14,6 +15,10 @@ const PROJECT_HEADER: &str = "\
 # The parts list counts each design once, or as often as its quantity says.
 ";
 const QUANTITY: &str = "quantity";
+/// Remembers, with the path of a folder, that a person wants no project there.
+const OFFER_KEY: &str = "zee-project-offer-";
+/// Folders with a lot of code change often, and designs lie near the top.
+const OFFER_SEARCH: usize = 2000;
 /// What the engines write beside a design, for other programs.
 const EXPORT_EXTENSIONS: [&str; 14] = [
     "stl", "3mf", "obj", "iges", "igs", "pdf", "dxf", "svg", "png", "gif", "csv", "zip", "c", "py",
@@ -41,6 +46,8 @@ pub(super) struct ZeeProject {
     designs: Vec<DesignFiles>,
     is_closed: bool,
     closed_designs: HashSet<String>,
+    /// Whether the plain list of files shows below the designs.
+    shows_files: bool,
     _load: Task<()>,
 }
 
@@ -341,8 +348,128 @@ impl ProjectPanel {
         self.zee_projects.get(&worktree)
     }
 
+    /// The plain list of files gives way to the designs, unless a person wants
+    /// it, or a folder has no project file.
+    pub(super) fn shows_file_list(&self, cx: &App) -> bool {
+        let is_naming = self.state.edit_state.is_some();
+        let mut worktrees = self.project.read(cx).visible_worktrees(cx);
+        is_naming
+            || worktrees.any(|worktree| {
+                let project = self.zee_project(worktree.read(cx).id());
+                project.is_none_or(|project| project.shows_files || project.listed.is_err())
+            })
+    }
+
+    /// Opens the list of files for a file that no design may have.
+    pub(super) fn show_revealed(&mut self, entry: ProjectEntryId, cx: &mut Context<Self>) {
+        let Some(path) = self.project.read(cx).path_for_entry(entry, cx) else {
+            return;
+        };
+        if let Some(project) = self.zee_projects.get_mut(&path.worktree_id) {
+            let mut files = project.designs.iter().flat_map(|design| &design.files);
+            project.shows_files |= !files.any(|file| *file == path.path);
+            cx.notify();
+        }
+    }
+
+    /// The first folder that holds designs but has no project file.
+    fn folder_to_offer(&self, cx: &App) -> Option<(WorktreeId, String)> {
+        let project = self.project.read(cx);
+        if project.is_read_only(cx) || !project.is_local() {
+            return None;
+        }
+        project.visible_worktrees(cx).find_map(|worktree| {
+            let worktree = worktree.read(cx);
+            worktree.root_dir()?;
+            let key = format!("{OFFER_KEY}{}", worktree.abs_path().display());
+            if self.zee_project(worktree.id()).is_some() || self.refused_offers.contains(&key) {
+                return None;
+            }
+            let mut files = worktree.files(false, 0).take(OFFER_SEARCH);
+            let has_design = files.any(|file| design_workbench(&file.path, cx).is_some());
+            has_design.then(|| (worktree.id(), key))
+        })
+    }
+
+    fn update_offer(&mut self, cx: &mut Context<Self>) {
+        let store = KeyValueStore::global(cx);
+        while let Some((id, key)) = self.folder_to_offer(cx) {
+            let is_shown = self.offer.as_ref().is_some_and(|(_, shown)| *shown == key);
+            if is_shown {
+                return;
+            }
+            match store.read_kvp(&key) {
+                Ok(None) => {
+                    self.offer = Some((id, key));
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(error) => log::error!("could not read whether to offer a project: {error:#}"),
+            }
+            self.refused_offers.insert(key);
+        }
+        self.offer = None;
+    }
+
+    pub(super) fn render_offer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (id, key) = self.offer.clone()?;
+        Some(
+            h_flex()
+                .debug_selector(|| "project-offer".into())
+                .flex_none()
+                .w_full()
+                .p_1()
+                .pl_2()
+                .gap_1()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Label::new("Group these files by design?")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+                )
+                .child(
+                    Button::new("create-project", "Create Project")
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Filled)
+                        .tooltip(Tooltip::text(
+                            "Adds a small .zee file. No file is moved or changed.",
+                        ))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.create_project_in(id, cx)),
+                        ),
+                )
+                .child(
+                    div().debug_selector(|| "refuse-offer".into()).child(
+                        IconButton::new("refuse-offer", IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("Don't Ask Again for This Folder"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.refused_offers.insert(key.clone());
+                                let store = KeyValueStore::global(cx);
+                                let key = key.clone();
+                                cx.background_spawn(async move {
+                                    store.write_kvp(key, "refused".into()).await
+                                })
+                                .detach_and_log_err(cx);
+                                this.update_offer(cx);
+                                cx.notify();
+                            })),
+                    ),
+                ),
+        )
+    }
+
     /// Reads the project files again, and sorts the files anew.
     pub(super) fn update_designs(&mut self, cx: &mut Context<Self>) {
+        self.read_projects(cx);
+        self.update_offer(cx);
+    }
+
+    fn read_projects(&mut self, cx: &mut Context<Self>) {
         let worktrees: Vec<_> = self.project.read(cx).visible_worktrees(cx).collect();
         let mut projects = std::mem::take(&mut self.zee_projects);
         for worktree in worktrees {
@@ -369,6 +496,7 @@ impl ProjectPanel {
                 designs: Vec::new(),
                 is_closed: false,
                 closed_designs: HashSet::default(),
+                shows_files: false,
                 _load: Task::ready(()),
             });
             let content = worktree.update(cx, |worktree, cx| worktree.load_file(&path, cx));
@@ -496,9 +624,14 @@ impl ProjectPanel {
             return;
         };
         let id = worktree.read(cx).id();
-        if self.zee_project(id).is_some() {
+        self.create_project_in(id, cx);
+    }
+
+    fn create_project_in(&mut self, id: WorktreeId, cx: &mut Context<Self>) {
+        let worktree = self.project.read(cx).worktree_for_id(id, cx);
+        let Some(worktree) = worktree.filter(|_| self.zee_project(id).is_none()) else {
             return;
-        }
+        };
         let name = worktree.read(cx).root_name_str().to_owned();
         let mut document = DocumentMut::new();
         document.insert("name", value(name.as_str()));
@@ -680,13 +813,20 @@ impl ProjectPanel {
             v_flex()
                 .id("designs")
                 .debug_selector(|| "designs".into())
-                .flex_none()
                 .w_full()
-                .max_h(relative(0.5))
                 .overflow_y_scroll()
                 .pb_1()
-                .border_b_1()
-                .border_color(cx.theme().colors().border_variant)
+                .map(|designs| {
+                    if self.shows_file_list(cx) {
+                        designs
+                            .flex_none()
+                            .max_h(relative(0.5))
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border_variant)
+                    } else {
+                        designs.max_h_full()
+                    }
+                })
                 .children(rows),
         )
     }
@@ -824,6 +964,20 @@ impl ProjectPanel {
                 );
             }
         }
+        let key = format!("all-files-{id}");
+        rows.push(
+            row(key.clone(), 0.)
+                .mt_1()
+                .child(Disclosure::new(key, project.shows_files))
+                .child(Label::new("All Files").color(Color::Muted).single_line())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(project) = this.zee_projects.get_mut(&id) {
+                        project.shows_files = !project.shows_files;
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        );
     }
 }
 

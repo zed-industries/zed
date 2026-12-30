@@ -355,7 +355,7 @@ pub fn of(design: &Design, id: u32) -> Vec<Value> {
 
 fn friction_values(joint: &Joint, text: impl Fn(usize, &str, &str) -> Value) -> Vec<Value> {
     let is_slider = matches!(joint.ground, Ground::Slider { .. });
-    let mut values = vec![text(FRICTION, "Friction", "mN·m")];
+    let mut values = vec![text(FRICTION, "Constant Friction", "mN·m")];
     if is_slider {
         values.push(text(SLIDER_FRICTION, "Sliding Friction", "N"));
     }
@@ -363,9 +363,9 @@ fn friction_values(joint: &Joint, text: impl Fn(usize, &str, &str) -> Value) -> 
     if joint.coefficient > 0. {
         values.push(text(PIN_DIAMETER, "Pin Diameter", "mm"));
     }
-    values.push(text(DRAG, "Drag", "mN·m·s"));
+    values.push(text(DRAG, "Viscous Friction", "mN·m·s"));
     if is_slider {
-        values.push(text(SLIDER_DRAG, "Sliding Drag", "N·s/m"));
+        values.push(text(SLIDER_DRAG, "Viscous Sliding", "N·s/m"));
     }
     values
 }

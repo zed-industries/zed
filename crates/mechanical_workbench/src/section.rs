@@ -329,6 +329,7 @@ impl PartCanvas {
             index,
             point,
             is_flat: true,
+            snap: None,
             ..
         } = &self.tools.selection.last()?.item
         else {
