@@ -122,7 +122,7 @@ fn translate_lhs_selections_to_rhs(
             continue;
         };
 
-        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let diff_snapshot = diff.read(cx).display_snapshot(cx);
         let rhs_buffer_snapshot = rhs_buffer.read(cx).snapshot();
         let base_text_buffer = diff.read(cx).base_text_buffer();
         let base_text_snapshot = base_text_buffer.read(cx).snapshot();
@@ -1352,7 +1352,7 @@ impl SplittableEditor {
                 let main_buffer_snapshot = main_buffer.read(cx).snapshot();
 
                 let base_text_buffer = diff.read(cx).base_text_buffer().clone();
-                let diff_snapshot = diff.read(cx).snapshot(cx);
+                let diff_snapshot = diff.read(cx).display_snapshot(cx);
                 let base_text_buffer_snapshot = base_text_buffer.read(cx).snapshot();
 
                 let mut paired_ranges: Vec<(Range<Point>, ExcerptRange<text::Anchor>)> = Vec::new();
@@ -1952,7 +1952,7 @@ impl SplittableEditor {
             );
 
             if quiesced {
-                let diff_snapshot = diff.read(cx).snapshot(cx);
+                let diff_snapshot = diff.read(cx).display_snapshot(cx);
                 let lhs_buffer_snapshot = lhs_snapshot
                     .buffer_for_id(lhs_excerpt.context.start.buffer_id)
                     .unwrap();
@@ -2900,6 +2900,132 @@ mod tests {
                 lhs_diff.base_text_point_to_buffer_point(Point::new(0, 7), &buffer_snapshot);
             assert_eq!(point, buffer_snapshot.clip_point(point, text::Bias::Left));
         });
+    }
+
+    #[gpui::test]
+    async fn test_toggling_ignore_whitespace_realigns_split(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+
+        let (buffer, diff) = buffer_with_diff(
+            " one\n two\n three\n four\n",
+            "one\nnew\ntwo\nTHREE\nfour\n",
+            &mut cx,
+        );
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let rhs = "
+            § <no file>
+            § -----
+            one
+            new
+            two
+            THREE
+            four";
+        let exact_lhs = "
+            § <no file>
+            § -----
+             one
+             two
+             three
+             four
+            § spacer";
+        let aligned_lhs = "
+            § <no file>
+            § -----
+             one
+            § spacer
+             two
+             three
+             four";
+        for (ignore_whitespace, lhs) in
+            [(false, exact_lhs), (true, aligned_lhs), (false, exact_lhs)]
+        {
+            cx.update(|_, cx| cx.set_global(buffer_diff::DiffIgnoreWhitespace(ignore_whitespace)));
+            cx.run_until_parked();
+            assert_split_content(&editor, rhs.unindent(), lhs.unindent(), &mut cx);
+            editor.update(cx, |editor, cx| editor.check_invariants(true, cx));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_staging_from_lhs_with_ignore_whitespace(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use text::OffsetRangeExt as _;
+
+        struct RecordingOperations(Arc<std::sync::Mutex<Vec<std::ops::Range<text::Anchor>>>>);
+
+        impl buffer_diff::DiffOperations for RecordingOperations {
+            fn supports_staging(&self) -> bool {
+                true
+            }
+            fn supports_unstaging(&self) -> bool {
+                false
+            }
+            fn supports_restore(&self) -> bool {
+                false
+            }
+            fn stage(
+                &self,
+                _: Entity<BufferDiff>,
+                _: Option<Entity<Buffer>>,
+                ranges: Vec<std::ops::Range<text::Anchor>>,
+                _: &mut gpui::App,
+            ) {
+                self.0.lock().unwrap().extend(ranges);
+            }
+        }
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| cx.set_global(buffer_diff::DiffIgnoreWhitespace(true)));
+
+        let (buffer, diff) = buffer_with_diff(" one\n two\n three\n", "one\nTWO\nthree\n", &mut cx);
+        let staged_ranges = Arc::default();
+        diff.update(cx, |diff, _| {
+            diff.set_operations(Arc::new(RecordingOperations(Arc::clone(&staged_ranges))));
+        });
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let lhs_editor = editor.read_with(cx, |editor, _| {
+            let lhs = editor.lhs.as_ref().expect("should have lhs editor");
+            lhs.editor.clone()
+        });
+        lhs_editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let hunks = snapshot.diff_hunks().collect();
+            editor.apply_stage_or_unstage(true, hunks, window, cx);
+        });
+
+        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        let staged_ranges = staged_ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|range| range.to_point(&buffer_snapshot))
+            .collect::<Vec<_>>();
+        assert_eq!(staged_ranges, [Point::new(1, 0)..Point::new(2, 0)]);
     }
 
     #[gpui::test]
