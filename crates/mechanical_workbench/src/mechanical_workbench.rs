@@ -19,6 +19,7 @@ mod part_renderer;
 mod picking;
 mod pictures;
 mod remarks;
+mod renders;
 mod section;
 mod sheet;
 mod sheet_view;

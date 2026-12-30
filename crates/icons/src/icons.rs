@@ -57,6 +57,7 @@ pub enum IconName {
     Book,
     Box,
     BoxOpen,
+    BreakView,
     Capacitor,
     CaseSensitive,
     CenterLine,

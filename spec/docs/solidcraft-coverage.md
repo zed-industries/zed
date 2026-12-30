@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 321 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -17,10 +17,6 @@ Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `drawing.balloon.auto`
 
-## BATCH
-
-- `render.batch`
-
 ## CHANGES
 
 - `drawing.update.planned`
@@ -31,20 +27,11 @@ Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `file.send_to_app`
 
-## IMAGE
-
-- `render.start`
-
 ## INSERT
 
 - `drawing.image`
 - `drawing.sheet_sketch`
 - `drawing.hatch`
-
-## LIGHTS
-
-- `render.lights.solo`
-- `render.lights.mute`
 
 ## MEASURE
 
@@ -56,23 +43,10 @@ Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `drawing.note.chamfer`
 
-## OUTPUT
-
-- `drawing.print`
-
-## RESULT
-
-- `render.compare`
-
 ## REVISION
 
 - `drawing.revise.planned`
 - `drawing.revision.tag.add.planned`
-
-## SCENE
-
-- `view.render_dock`
-- `render.scene`
 
 ## SYMBOLS
 
@@ -85,7 +59,6 @@ Zee has 312 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## VIEWS
 
-- `drawing.view.break`
 - `drawing.view.auxiliary.planned`
 - `drawing.view.pictorial`
 - `drawing.view.draft`

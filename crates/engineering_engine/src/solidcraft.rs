@@ -54,6 +54,9 @@ const SHEET_EXPORT: &str = "drawing.export";
 const MESH_EXPORT: &str = "file.save_mesh";
 const BLENDER_EXPORT: &str = "form.blend.export";
 const BLENDER_IMPORT: &str = "form.blend.import";
+/// The other commands that write a file which they are given a path for.
+const PICTURE_EXPORTS: [&str; 2] = ["render.export", "drawing.print"];
+const SHOT_REMOVAL: &str = "render.shot.remove";
 /// Commands after which a design can have images or scans.
 const PICTURES: [&str; 3] = ["canvas.insert", "canvas.decal", "pointcloud.insert"];
 /// Commands that write a file only if they get a path.
@@ -516,6 +519,7 @@ impl SolidCraft {
     ) -> Result<Option<(PathBuf, PathBuf)>> {
         let is_insert = INSERTS.contains(&command) || command == BLENDER_IMPORT;
         let writes = [EXPORT, SHEET_EXPORT, MESH_EXPORT, BLENDER_EXPORT].contains(&command)
+            || PICTURE_EXPORTS.contains(&command)
             || MOTION_EXPORTS.contains(&command) && !parameters["path"].is_null();
         if !is_insert && !writes {
             return Ok(None);
@@ -1162,6 +1166,12 @@ fn execute_prepared<'a>(
             for side in ["covering", "covered"] {
                 name_edge(requests, &mut arguments[side]).await?;
             }
+        }
+        if command == SHOT_REMOVAL && arguments["expected_revision"].is_null() {
+            let design = json!({ "measure": false });
+            let design = mcp::call(requests, "inspect_design", design).await?;
+            let design: Value = serde_json::from_str(&design.into_result()?)?;
+            arguments["expected_revision"] = design["revision"].clone();
         }
         if command == "form.edit_face" && arguments["freeform"].is_null() {
             // A flat face or a cylinder has no points before it is converted.

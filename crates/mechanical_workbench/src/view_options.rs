@@ -170,6 +170,9 @@ impl PartCanvas {
         });
         let mut choices = self.layer_choices(cx);
         choices.extend(shadings);
+        if !self.is_sculpting() {
+            choices.push(self.render_choice(cx));
+        }
         Tool::Menu {
             id: "View",
             label: "View".into(),

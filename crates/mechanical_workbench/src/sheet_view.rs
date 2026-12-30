@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, ensure};
 use engineering_engine::EngineSession;
 use engineering_workbench::{
     FieldEditor, MenuChoice, PlacedMenu, Tool, ToolButton, Viewport, ZoomToFit, editable_value,
@@ -19,6 +19,7 @@ use ui::prelude::*;
 
 use crate::{
     PartCanvas,
+    drawing::{Position, rounded},
     sheet::{Form, Ink, Object, Place, Shape, Sheet, SheetReply},
     step_inspector::row,
 };
@@ -30,6 +31,8 @@ const DRAG_THRESHOLD: f32 = 3.;
 const WHEEL_LINE: Pixels = px(20.);
 /// How far a scroll has to go to zoom by a factor of e.
 const SCROLL_PER_ZOOM: f32 = 300.;
+/// What stays between the two sides of a break on the paper, in millimetres.
+const BREAK_GAP: f64 = 5.;
 /// How far a center mark reaches past the round edge, in millimetres.
 const OVERSHOOT: f32 = 3.;
 /// A cut that is this near to upright or level becomes so.
@@ -81,6 +84,8 @@ pub enum SheetTool {
     ProjectedView,
     SectionView,
     DetailView,
+    /// Leaves out the middle of something long.
+    BreakView,
     Dimension,
     CenterMark,
     CenterLine,
@@ -420,6 +425,97 @@ fn straightened(start: Place, [x, y]: Place) -> Place {
     }
 }
 
+/// The part of SolidCraft's `drawing.view.inspect` that tells where on the part
+/// a point of the sheet is. It counts from the bottom of the sheet up.
+#[derive(Deserialize)]
+struct BreakableView {
+    kind: SharedString,
+    #[serde(default)]
+    rotation: f64,
+    boundary_mm: Corners,
+    extents: Corners,
+    breaks: Option<Breaks>,
+    settings: BreakableSettings,
+}
+
+#[derive(Deserialize)]
+struct BreakableSettings {
+    scale: ScaleSetting,
+}
+
+#[derive(Deserialize)]
+struct ScaleSetting {
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct Corners {
+    min: Position,
+    max: Position,
+}
+
+#[derive(Deserialize)]
+struct Breaks {
+    shortening_axis: Position,
+    breaks: Vec<Break>,
+}
+
+/// Along the view in millimetres of the part, with the gap on the paper.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+struct Break {
+    start: f64,
+    end: f64,
+    gap_mm: f64,
+}
+
+impl BreakableView {
+    /// The breaks of the view with one more between two points of the sheet.
+    fn with_break(&self, [from, to]: [Position; 2]) -> Result<Value> {
+        ensure!(
+            self.kind == "base" && self.rotation == 0.,
+            "Only a view that was not made from another view, such as the front view, can be broken."
+        );
+        let scale = self.settings.scale.value.split_once(':');
+        let scale = scale.and_then(|(paper, part)| {
+            Some(paper.trim().parse::<f64>().ok()? / part.trim().parse::<f64>().ok()?)
+        });
+        let scale = scale.context("The scale of this view is not known.")?;
+        let along = usize::from((to[1] - from[1]).abs() > (to[0] - from[0]).abs());
+        let axis = [[1., 0.], [0., 1.]][along];
+        let mut breaks = match &self.breaks {
+            Some(known) if !known.breaks.is_empty() => {
+                ensure!(
+                    (known.shortening_axis[along].abs() - 1.).abs() < 1e-6,
+                    "A view can be broken in one direction only."
+                );
+                known.breaks.clone()
+            }
+            _ => Vec::new(),
+        };
+        breaks.sort_by(|one, other| one.start.total_cmp(&other.start));
+        let place = |at: Position| {
+            let mut place =
+                self.extents.min[along] + (at[along] - self.boundary_mm.min[along]) / scale;
+            for known in &breaks {
+                if place <= known.start {
+                    break;
+                }
+                place = (place + known.end - known.start - known.gap_mm / scale).max(known.end);
+            }
+            place.min(self.extents.max[along])
+        };
+        let (one, other) = (place(from), place(to));
+        breaks.push(Break {
+            start: rounded(one.min(other)),
+            end: rounded(one.max(other)),
+            gap_mm: BREAK_GAP,
+        });
+        // The angle is that of the lines where the view is broken.
+        let angle = [-std::f64::consts::FRAC_PI_2, 0.][along];
+        Ok(json!({ "angle_rad": angle, "shortening_axis": axis, "breaks": breaks }))
+    }
+}
+
 async fn read_sheets(
     session: &Entity<EngineSession>,
     open: Option<(SharedString, Option<SharedString>)>,
@@ -570,6 +666,10 @@ impl OpenDrawing {
                 "Click the middle of the detail in a view."
             }
             SheetTool::DetailView => "Click how far the detail reaches.",
+            SheetTool::BreakView if in_use.points.is_empty() => {
+                "Click where the part to leave out starts in a view."
+            }
+            SheetTool::BreakView => "Click where it ends.",
         })
     }
 
@@ -970,6 +1070,21 @@ impl PartCanvas {
                         "boundary_mm": { "circle": circle },
                     });
                     self.change_with_tool("drawing.view.detail", arguments, cx);
+                }
+            },
+            SheetTool::BreakView => match in_use.points.as_slice() {
+                [] if contents.view_at(at).is_none() => {
+                    self.show_notice("Click inside a view.", cx);
+                }
+                [] => in_use.points.push(at),
+                [start, ..] => {
+                    let start = *start;
+                    let Some(view) = contents.view_at(start) else {
+                        return;
+                    };
+                    let (view, ends) = (view.id.clone(), [start, at].map(paper));
+                    self.restart_sheet_tool();
+                    self.break_view(view, ends, cx);
                 }
             },
             SheetTool::Dimension if in_use.lines.len() == 2 => self.place_dimension(at, cx),
@@ -1609,8 +1724,12 @@ impl PartCanvas {
         let shows_hidden = details.is_some_and(|(_, details)| {
             details["settings"]["visual_style"]["value"] == "visible_hidden"
         });
-        let (styled, measured) = (view.clone(), view);
-        vec![
+        let is_broken = details.is_some_and(|(_, details)| {
+            let breaks = details["breaks"]["breaks"].as_array();
+            breaks.is_some_and(|breaks| !breaks.is_empty())
+        });
+        let (styled, measured, joined) = (view.clone(), view.clone(), view);
+        let mut choices = vec![
             self.choice("Projected View", cx, |this, window, cx| {
                 let tool = SheetTool::ProjectedView;
                 this.use_sheet_tool(&UseSheetTool { tool }, window, cx)
@@ -1629,7 +1748,80 @@ impl PartCanvas {
             self.choice("Add Dimensions from the Part", cx, move |this, _, cx| {
                 this.add_model_dimensions(measured.clone(), cx)
             }),
-        ]
+        ];
+        if is_broken {
+            choices.push(self.choice("Remove Breaks", cx, move |this, _, cx| {
+                let arguments = json!({ "view": joined.as_ref(), "angle_rad": 0, "breaks": [] });
+                this.change("drawing.view.break", arguments, cx);
+            }));
+        }
+        choices
+    }
+
+    /// Leaves out what is between two points of the sheet. The engine wants to
+    /// know where that is on the part.
+    fn break_view(&mut self, view: SharedString, ends: [Position; 2], cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let arguments = json!({ "view": view.as_ref() });
+        let details = session.update(cx, |session, cx| {
+            session.query_as::<BreakableView>("drawing.view.inspect", arguments, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let details = details.await;
+            let shown = this.update(cx, |this, cx| {
+                let broken = details.and_then(|details| details.with_break(ends));
+                match broken {
+                    Ok(mut arguments) => {
+                        arguments["view"] = json!(view.as_ref());
+                        this.change("drawing.view.break", arguments, cx);
+                    }
+                    Err(error) => this
+                        .design
+                        .update(cx, |design, cx| design.show_error(&error, cx)),
+                }
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its view was broken: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Opens all sheets at their real size in the program for PDF files, which
+    /// prints them.
+    pub(crate) fn print_drawing(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session(cx) else {
+            return;
+        };
+        let name = session.read(cx).project().with_extension("pdf");
+        let name = name.file_name().unwrap_or_default().to_owned();
+        cx.spawn(async move |this, cx| {
+            let printed: Result<_> = async {
+                // The other program reads it later, so it has to stay.
+                let folder = tempfile::Builder::new().prefix("zee-print-").tempdir()?;
+                let file = folder.keep().join(name);
+                let arguments = json!({ "path": file });
+                session
+                    .update(cx, |session, cx| {
+                        session.query("drawing.print", arguments, cx)
+                    })
+                    .await?;
+                Ok(file)
+            }
+            .await;
+            let shown = this.update(cx, |this, cx| match printed {
+                Ok(file) => cx.open_with_system(&file),
+                Err(error) => this
+                    .design
+                    .update(cx, |design, cx| design.show_error(&error, cx)),
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before it was printed: {error}");
+            }
+        })
+        .detach();
     }
 
     fn add_model_dimensions(&mut self, view: SharedString, cx: &mut Context<Self>) {
@@ -1789,6 +1981,12 @@ impl PartCanvas {
                 "Detail View",
                 SheetTool::DetailView,
             ),
+            button(
+                "break-view",
+                IconName::BreakView,
+                "Break View",
+                SheetTool::BreakView,
+            ),
             Tool::Separator,
             button(
                 "sheet-dimension",
@@ -1838,7 +2036,9 @@ impl PartCanvas {
                     .map(|(title, format)| {
                         self.choice(title, cx, move |this, _, cx| this.export_sheet(format, cx))
                     })
-                    .into(),
+                    .into_iter()
+                    .chain([self.choice("Print…", cx, |this, _, cx| this.print_drawing(cx))])
+                    .collect(),
             },
         ]
     }
@@ -2041,6 +2241,10 @@ impl PartCanvas {
                 let end = end.unwrap_or_else(|| straightened(*start, open.pointer));
                 line.move_to(painter.at(*start));
                 line.line_to(painter.at(end));
+            }
+            (SheetTool::BreakView, [start, ..]) => {
+                line.move_to(painter.at(*start));
+                line.line_to(painter.at(open.pointer));
             }
             (SheetTool::DetailView, [middle, ..]) => {
                 let reach = [open.pointer[0] - middle[0], open.pointer[1] - middle[1]];

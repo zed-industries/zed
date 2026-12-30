@@ -45,7 +45,7 @@ use crate::{
     view_options::{Layer, ViewOptions},
 };
 #[cfg(target_os = "macos")]
-use crate::{remarks::Remarks, variants::Variants};
+use crate::{remarks::Remarks, renders::Renders, variants::Variants};
 
 const ZOOM_STEP: f32 = 1.25;
 /// How far a scroll has to go to zoom by a factor of e.
@@ -126,6 +126,7 @@ pub struct PartCanvas {
     pub(crate) motion: Studies,
     pub(crate) sheets: Sheets,
     pub(crate) freeform: Freeform,
+    pub(crate) renders: Renders,
     #[cfg(target_os = "macos")]
     canvas: NativeCanvas<PartRenderer>,
     pub(crate) _load_step: Task<()>,
@@ -468,6 +469,8 @@ impl PartCanvas {
             self.cancel_on_sheet();
         } else if self.clear_cage_selection() || self.is_sculpting() {
             // Only the button drops a whole shape.
+        } else if self.close_picture() {
+            // The part is behind it.
         } else if !self.cancel_tool(window, cx) && !self.hide_motion(cx) {
             self.selected_step = None;
             self.inspector = None;
@@ -1075,6 +1078,7 @@ impl WorkbenchCanvas for PartCanvas {
             motion: Studies::default(),
             sheets: Sheets::default(),
             freeform: Freeform::default(),
+            renders: Renders::default(),
             #[cfg(target_os = "macos")]
             canvas: NativeCanvas::default(),
             _load_step: Task::ready(()),
@@ -1111,6 +1115,7 @@ impl WorkbenchCanvas for PartCanvas {
         self.load_joints(cx);
         self.load_variants(cx);
         self.load_remarks(cx);
+        self.load_shots(cx);
         self.refresh_tools(cx);
         self.load_motion(cx);
         match (previous, self.active_plane()) {
@@ -1238,7 +1243,8 @@ impl WorkbenchCanvas for PartCanvas {
         if let Some(panel) = self.render_sheet_panel(cx) {
             return panel;
         }
-        let section = self.render_section(cx);
+        let section = self.render_section(cx).into_iter();
+        let section: Vec<_> = section.chain(self.render_renders(cx)).collect();
         if let Some(tool) = self.render_tool(cx) {
             return v_flex()
                 .w_full()
@@ -1291,7 +1297,7 @@ impl WorkbenchCanvas for PartCanvas {
     }
 
     fn needs_panel(&self) -> bool {
-        self.tools.needs_panel() || self.is_sculpting()
+        self.tools.needs_panel() || self.is_sculpting() || self.renders.is_open()
     }
 
     fn select_step(&mut self, step: &HistoryStep, cx: &mut Context<Self>) {
@@ -1364,6 +1370,7 @@ impl Render for PartCanvas {
                 |this: &mut Self| (&mut this.view_cube, &mut this.camera),
                 cx,
             )))
+            .children(self.render_picture(cx))
             .children(self.item_menu.as_ref().map(PlacedMenu::render))
             .children(self.tools.search.as_ref().map(|(search, _)| {
                 gpui::deferred(
@@ -1406,7 +1413,18 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 42] = [
+    const BUILT_IN: [&str; 51] = [
+        "drawing.print",
+        "drawing.view.break",
+        // The panel for images starts these, and takes the shots one by one.
+        "render.start",
+        "render.batch",
+        "render.compare",
+        "render.lights.mute",
+        "render.lights.solo",
+        "view.render_dock",
+        // Zee has no unfinished drag that the engine would have to settle first.
+        "render.scene",
         "form.blend.export",
         // Zee plays the history itself.
         "timeline.play",
@@ -1721,6 +1739,19 @@ mod tests {
             self.cx.run_until_parked();
         }
 
+        fn wait_for_picture(&mut self) {
+            for _ in 0..500 {
+                self.cx.executor().advance_clock(crate::renders::POLL_DELAY);
+                self.cx.run_until_parked();
+                let is_there = |canvas: &PartCanvas, _: &App| canvas.picture().is_some();
+                if self.canvas.read_with(self.cx, is_there) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.wait_until("there is an image", |canvas, _| canvas.picture().is_some());
+        }
+
         fn wait_for_form(&mut self) {
             self.wait_until("the form is open", |canvas, _| canvas.form().is_some());
             self.cx.run_until_parked();
@@ -2022,6 +2053,167 @@ mod tests {
             let views = canvas.sheet_objects("view").into_iter();
             let mut ratios = views.map(|(_, extent)| extent.size()[0] / extent.size()[1]);
             ratios.any(|ratio| (ratio - 60. / 24.).abs() < 0.01)
+        });
+    }
+
+    #[gpui::test]
+    async fn test_a_long_view_is_broken_and_printed(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let size = json!({ "length": 300, "width": 20, "height": 20 });
+        part.change("solid.box", size);
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.create_drawing(cx));
+        wait_for_objects(&mut part, "view", 4);
+        let long = |canvas: &PartCanvas| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let views = views.map(|(_, extent)| extent);
+            views
+                .filter(|extent| (extent.size()[0] / extent.size()[1] - 15.).abs() < 0.1)
+                .max_by(|one, other| one.min[1].total_cmp(&other.min[1]))
+        };
+        let view = part.canvas.read_with(part.cx, |canvas, _| long(canvas));
+        let view = view.unwrap();
+        let (left, length) = (view.min[0], view.size()[0]);
+        let y = view.middle()[1];
+        let width_there = move |canvas: &PartCanvas| {
+            let views = canvas.sheet_objects("view").into_iter();
+            let mut views = views.map(|(_, extent)| extent);
+            views
+                .find(|extent| (extent.middle()[1] - y).abs() < 1. && extent.min[0] < left + 1.)
+                .map(|extent| extent.size()[0])
+        };
+
+        let tool = crate::SheetTool::BreakView;
+        part.act(crate::UseSheetTool { tool });
+        click_sheet(&mut part, [left + length * 0.2, y]);
+        click_sheet(&mut part, [left + length * 0.5, y]);
+        let once = length * 0.7 + 5.;
+        part.wait_until("the view is shorter", |canvas, _| {
+            width_there(canvas).is_some_and(|width| (width - once).abs() < 0.1)
+        });
+        // Beyond the first break, a place on the paper is further along the part.
+        click_sheet(&mut part, [left + length * 0.4 + 5., y]);
+        click_sheet(&mut part, [left + length * 0.6 + 5., y]);
+        let twice = length * 0.5 + 10.;
+        part.wait_until("the view is shorter still", |canvas, _| {
+            width_there(canvas).is_some_and(|width| (width - twice).abs() < 0.1)
+        });
+        part.act(menu::Cancel);
+
+        part.canvas
+            .update(part.cx, |canvas, cx| canvas.print_drawing(cx));
+        for _ in 0..500 {
+            part.cx.run_until_parked();
+            if part.cx.opened_path().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let printed = part.cx.opened_path().unwrap();
+        assert!(std::fs::read(&printed).unwrap().starts_with(b"%PDF"));
+    }
+
+    #[gpui::test]
+    async fn test_renders_images_of_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let size = json!({ "length": 60, "width": 30, "height": 20 });
+        part.change("solid.box", size);
+        part.wait_until("there is a body", |canvas, _| canvas.has_bodies());
+        part.click_on("View");
+        part.click_on("MENU_ITEM-Render an Image");
+        part.click_on("render-start");
+        part.wait_for_picture();
+        let pixels = |part: &mut TestPart| {
+            let (title, image) = part
+                .canvas
+                .read_with(part.cx, |canvas, _| canvas.picture())
+                .unwrap();
+            let pixels = image::load_from_memory(&image.bytes).unwrap().into_rgba8();
+            (title, pixels)
+        };
+        let (title, image) = pixels(&mut part);
+        assert_eq!(title, "This View");
+        // The part is in the same place as on the canvas.
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let (camera, canvas) = (canvas.camera.unwrap(), canvas.bounds.size);
+            let factor = image.width() as f32 / canvas.width.as_f32();
+            let extent = Extent {
+                min: [0.; 3],
+                max: [60., 30., 20.],
+            };
+            let shown = extent.corners().map(|corner| {
+                let shown = camera.shown_at(corner, canvas);
+                [shown.x.as_f32() * factor, shown.y.as_f32() * factor]
+            });
+            let background = *image.get_pixel(0, 0);
+            let covered = image.enumerate_pixels();
+            let covered: Vec<_> = covered
+                .filter(|(_, _, pixel)| **pixel != background)
+                .map(|(x, y, _)| [x as f32, y as f32])
+                .collect();
+            for side in [0, 1] {
+                let low = |places: &[[f32; 2]]| {
+                    places
+                        .iter()
+                        .map(|place| place[side])
+                        .fold(f32::MAX, f32::min)
+                };
+                let high =
+                    |places: &[[f32; 2]]| places.iter().map(|place| place[side]).fold(0., f32::max);
+                assert!((low(&shown) - low(&covered)).abs() < 3.);
+                assert!((high(&shown) - high(&covered)).abs() < 3.);
+            }
+        });
+        let folder = part.file.parent().unwrap().to_owned();
+        let file = folder.join("picture.png");
+        part.click_on("picture-save");
+        let chosen = file.clone();
+        part.cx.simulate_new_path_selection(|_| Some(chosen));
+        part.wait_until("the image is saved", |_, _| file.exists());
+        part.act(menu::Cancel);
+        part.canvas
+            .read_with(part.cx, |canvas, _| assert!(canvas.picture().is_none()));
+
+        // A saved shot stays in the design, and the light changes the image.
+        part.click_on("render-save-shot");
+        part.wait_until("the shot is saved", |canvas, _| {
+            canvas.shot_names() == ["Shot 1"]
+        });
+        let mut images = Vec::new();
+        for light in 0..3 {
+            part.canvas
+                .update(part.cx, |canvas, _| canvas.keep_only_light(light));
+            part.click_on("render-shot-0");
+            part.wait_for_picture();
+            let (title, image) = pixels(&mut part);
+            assert_eq!(title, "Shot 1");
+            images.push(image);
+            part.act(menu::Cancel);
+        }
+        assert!(images[0] != images[1] && images[1] != images[2] && images[0] != images[2]);
+
+        let shots = folder.join("shots");
+        std::fs::create_dir(&shots).unwrap();
+        part.click_on("render-all");
+        part.choose_file(shots.clone());
+        let saved = shots.join("Shot 1.png");
+        for _ in 0..500 {
+            part.cx.executor().advance_clock(crate::renders::POLL_DELAY);
+            part.cx.run_until_parked();
+            if saved.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saved.exists());
+        part.click_on("render-shot-remove-0");
+        part.wait_until("the shot is gone", |canvas, _| {
+            canvas.shot_names().is_empty()
         });
     }
 
