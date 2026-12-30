@@ -10,7 +10,7 @@ use gpui::{
     ParentElement, Point, Rems, Render, Styled, StyledText, Task, WeakEntity, Window, div, rems,
 };
 use language::{OffsetRangeExt, Outline, OutlineItem, OutlineSearchEntry};
-use picker::{MatchLocation, Picker, PickerDelegate, PreviewUpdate};
+use picker::{MatchLocation, Picker, PickerDelegate, PreviewLayout, PreviewUpdate};
 use settings::Settings;
 use theme::ActiveTheme;
 use ui::{ListItem, ListItemSpacing, prelude::*, utils::buffer_text_style};
@@ -218,7 +218,7 @@ struct OutlineViewDelegate {
     selected_match_index: usize,
     prev_scroll_position: Option<Point<ScrollOffset>>,
     matches: Vec<OutlineSearchEntry>,
-    preview_visible: Option<bool>,
+    preview_layout: Option<PreviewLayout>,
     follow_selection_with_preview: bool,
 }
 
@@ -239,7 +239,7 @@ impl OutlineViewDelegate {
             prev_scroll_position: Some(editor.update(cx, |editor, cx| editor.scroll_position(cx))),
             active_editor: editor,
             outline: Arc::new(outline),
-            preview_visible: None,
+            preview_layout: None,
             follow_selection_with_preview: OutlineSettings::get_global(cx)
                 .follow_selection_with_preview,
         }
@@ -267,7 +267,10 @@ impl OutlineViewDelegate {
 
         self.selected_match_index = ix;
 
-        if navigate && (self.preview_visible != Some(true) || self.follow_selection_with_preview) {
+        if navigate
+            && (matches!(self.preview_layout, None | Some(PreviewLayout::Hidden))
+                || self.follow_selection_with_preview)
+        {
             self.reveal_selected_match(cx);
         }
     }
@@ -320,17 +323,25 @@ impl PickerDelegate for OutlineViewDelegate {
         false
     }
 
-    fn preview_visibility_changed(
+    fn preview_layout_changed(
         &mut self,
-        visible: bool,
+        layout: PreviewLayout,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        if visible && self.preview_visible == Some(false) && !self.follow_selection_with_preview {
-            self.restore_active_editor(window, cx);
+        if !self.follow_selection_with_preview {
+            match (self.preview_layout, layout) {
+                (Some(PreviewLayout::Right | PreviewLayout::Below), PreviewLayout::Hidden) => {
+                    self.reveal_selected_match(cx);
+                }
+                (Some(PreviewLayout::Hidden), PreviewLayout::Right | PreviewLayout::Below) => {
+                    self.restore_active_editor(window, cx);
+                }
+                _ => {}
+            }
         }
 
-        self.preview_visible = Some(visible);
+        self.preview_layout = Some(layout);
     }
 
     fn set_selected_index(
@@ -1162,6 +1173,34 @@ mod tests {
             initial_scroll
         );
         assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewBelow);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        assert_ne!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+
+        cx.dispatch_action(picker::SetPreviewRight);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+        assert_single_caret_at_row(&editor, 0, cx);
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
 
         cx.dispatch_action(menu::Confirm);
 

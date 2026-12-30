@@ -370,16 +370,10 @@ pub trait PickerDelegate: Sized + 'static {
         None
     }
 
-    /// Called on the delegate when opening a preview to the side. Delegates can
-    /// then change how much space they use for rendering the match
-    fn preview_layout_changed(&mut self, _layout_is_horizontal: bool) {}
-
     /// Called when the picker is created and whenever the preview layout changes.
-    /// Delegates can use the visibility state to avoid navigating an external
-    /// editor while the preview displays the selected match.
-    fn preview_visibility_changed(
+    fn preview_layout_changed(
         &mut self,
-        _visible: bool,
+        _layout: PreviewLayout,
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) {
@@ -657,12 +651,7 @@ impl<D: PickerDelegate> Picker<D> {
         };
         // give delegate the initial preview layout
         this.delegate
-            .preview_layout_changed(matches!(initial_layout, preview::Layout::Right));
-        this.delegate.preview_visibility_changed(
-            initial_layout != preview::Layout::Hidden,
-            window,
-            cx,
-        );
+            .preview_layout_changed(initial_layout, window, cx);
 
         if this.reopenable {
             let focus_handle = this.focus_handle(cx);
@@ -1649,10 +1638,7 @@ impl<D: PickerDelegate> Picker<D> {
                     layout,
                 ))
             });
-        self.delegate
-            .preview_layout_changed(matches!(layout, preview::Layout::Right));
-        self.delegate
-            .preview_visibility_changed(layout != preview::Layout::Hidden, window, cx);
+        self.delegate.preview_layout_changed(layout, window, cx);
         cx.notify();
     }
 }
