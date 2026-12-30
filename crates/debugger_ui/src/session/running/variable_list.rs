@@ -365,7 +365,7 @@ impl VariableList {
                 path: path.clone(),
             });
 
-            if var_state.is_expanded {
+            if var_state.is_expanded && var_state.has_children {
                 let children = self
                     .session
                     .update(cx, |session, cx| session.variables(variables_reference, cx));

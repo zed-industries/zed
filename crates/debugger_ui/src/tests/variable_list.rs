@@ -2375,7 +2375,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         })
     });
 
-    let stack_frames = vec![StackFrame {
+    let frame = StackFrame {
         id: 1,
         name: "Stack Frame 1".into(),
         source: Some(dap::Source {
@@ -2396,7 +2396,16 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         instruction_pointer_reference: None,
         module_id: None,
         presentation_hint: None,
-    }];
+    };
+    let stack_frames = vec![
+        frame.clone(),
+        StackFrame {
+            id: 2,
+            name: "Caller".into(),
+            line: 2,
+            ..frame
+        },
+    ];
 
     client.on_request::<StackTrace, _>({
         let stack_frames = Arc::new(stack_frames.clone());
@@ -2427,6 +2436,9 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     client.on_request::<Scopes, _>({
         let scopes = Arc::new(scopes.clone());
         move |_, args| {
+            if args.frame_id == 2 {
+                return Ok(dap::ScopesResponse { scopes: Vec::new() });
+            }
             assert_eq!(1, args.frame_id);
 
             Ok(dap::ScopesResponse {
@@ -2467,7 +2479,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     client.on_request::<Variables, _>({
         let variables = Arc::new(variables.clone());
         move |_, args| {
-            assert_eq!(2, args.variables_reference);
+            assert!(matches!(args.variables_reference, 2 | 3));
 
             Ok(dap::VariablesResponse {
                 variables: (*variables).clone(),
@@ -2478,11 +2490,20 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
     client.on_request::<Evaluate, _>({
         move |_, args| {
             assert_eq!("variable1", args.expression);
+            if args.frame_id == Some(2) {
+                return Err(dap::ErrorResponse { error: None });
+            }
+            assert_eq!(Some(1), args.frame_id);
 
             Ok(dap::EvaluateResponse {
                 result: "value1".to_owned(),
                 type_: None,
-                presentation_hint: None,
+                presentation_hint: Some(dap::VariablePresentationHint {
+                    kind: Some(dap::VariablePresentationHintKind::Data),
+                    attributes: None,
+                    visibility: None,
+                    lazy: None,
+                }),
                 variables_reference: 2,
                 named_variables: None,
                 indexed_variables: None,
@@ -2550,9 +2571,53 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         assert_eq!(2, watcher.variables_reference);
     });
 
+    let (variable_list, frames) = running_state.read_with(cx, |state, _| {
+        (
+            state.variable_list().clone(),
+            state.stack_frame_list().clone(),
+        )
+    });
+    variable_list.update(cx, |_, cx| {
+        cx.dispatch_action(&SelectFirst);
+        cx.dispatch_action(&ExpandSelectedEntry);
+    });
+    cx.run_until_parked();
+
+    frames
+        .update_in(cx, |frames, window, cx| {
+            frames.go_to_stack_frame(2, window, cx)
+        })
+        .await
+        .expect("select caller");
+    cx.run_until_parked();
+
+    session.read_with(cx, |session, cx| {
+        let watcher = session.watchers().get("variable1").expect("watch retained");
+        assert_eq!(watcher.value.as_str(), "<not available>");
+        assert_eq!(watcher.variables_reference, 0);
+        assert!(watcher.presentation_hint.is_none());
+        assert!(variable_list.read(cx).variables().is_empty());
+    });
+
+    frames
+        .update_in(cx, |frames, window, cx| {
+            frames.go_to_stack_frame(1, window, cx)
+        })
+        .await
+        .expect("select original frame");
+    cx.run_until_parked();
+
+    session.read_with(cx, |session, _| {
+        let watcher = session.watchers().get("variable1").expect("watch restored");
+        assert_eq!(watcher.value.as_str(), "value1");
+        assert_eq!(watcher.variables_reference, 2);
+        assert!(watcher.presentation_hint.is_some());
+    });
+
     client.on_request::<Evaluate, _>({
         move |_, args| {
             assert_eq!("variable1", args.expression);
+            assert_eq!(Some(1), args.frame_id);
 
             Ok(dap::EvaluateResponse {
                 result: "value updated".to_owned(),
@@ -2591,6 +2656,13 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         assert_eq!("variable1", watcher.expression.to_string());
         assert_eq!(3, watcher.variables_reference);
     });
+
+    session.update(cx, |session, cx| {
+        session.refresh_watchers(1, cx);
+        session.remove_watcher("variable1".into());
+    });
+    cx.run_until_parked();
+    assert!(session.read_with(cx, |session, _| session.watchers().is_empty()));
 }
 
 #[gpui::test]

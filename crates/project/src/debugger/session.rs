@@ -703,6 +703,7 @@ pub struct Session {
     output_token: OutputToken,
     output: VecDeque<dap::OutputEvent>,
     watchers: HashMap<SharedString, Watcher>,
+    watcher_refresh_tasks: HashMap<SharedString, Task<Result<()>>>,
     is_session_terminated: bool,
     requests: TypeIdHashMap<HashMap<RequestSlot, Shared<Task<Option<()>>>>>,
     pub(crate) breakpoint_store: Entity<BreakpointStore>,
@@ -880,6 +881,7 @@ impl Session {
                 parent_session,
                 capabilities: Capabilities::default(),
                 watchers: HashMap::default(),
+                watcher_refresh_tasks: HashMap::default(),
                 output_token: OutputToken(0),
                 output: VecDeque::with_capacity(MAX_TRACKED_OUTPUT_EVENTS),
                 requests: Default::default(),
@@ -2659,7 +2661,7 @@ impl Session {
     }
 
     pub fn add_watcher(
-        &mut self,
+        &self,
         expression: SharedString,
         frame_id: u64,
         cx: &mut Context<Self>,
@@ -2672,20 +2674,28 @@ impl Session {
         });
 
         cx.spawn(async move |this, cx| {
-            let response = request.await?;
-
+            let response = request.await;
             this.update(cx, |session, cx| {
-                session.watchers.insert(
-                    expression.clone(),
-                    Watcher {
+                let watcher = match response {
+                    Ok(response) => Watcher {
                         expression,
                         value: response.result.into(),
                         variables_reference: response.variables_reference,
                         presentation_hint: response.presentation_hint,
                     },
-                );
+                    Err(_) if session.watchers.contains_key(&expression) => Watcher {
+                        expression,
+                        value: "<not available>".into(),
+                        variables_reference: 0,
+                        presentation_hint: None,
+                    },
+                    Err(error) => return Err(error),
+                };
+
+                session.watchers.insert(watcher.expression.clone(), watcher);
                 cx.emit(SessionEvent::Watchers);
-            })
+                Ok(())
+            })?
         })
     }
 
@@ -2801,13 +2811,15 @@ impl Session {
     }
 
     pub fn refresh_watchers(&mut self, frame_id: u64, cx: &mut Context<Self>) {
-        let watches = self.watchers.clone();
-        for (_, watch) in watches.into_iter() {
-            self.add_watcher(watch.expression, frame_id, cx).detach();
+        for expression in self.watchers.keys() {
+            let task = self.add_watcher(expression.clone(), frame_id, cx);
+            // Drop the previous task so a late response can't overwrite the current frame.
+            self.watcher_refresh_tasks.insert(expression.clone(), task);
         }
     }
 
     pub fn remove_watcher(&mut self, expression: SharedString) {
+        self.watcher_refresh_tasks.remove(&expression);
         self.watchers.remove(&expression);
     }
 
