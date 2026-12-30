@@ -253,7 +253,7 @@ impl AnthropicLanguageModelProvider {
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
 
-        let beta_headers = config.beta_headers();
+        let beta_headers = config.beta_headers(&request.messages);
 
         async move {
             let Some(api_key) = api_key else {
@@ -408,7 +408,7 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
                 .thinking_types
                 .as_ref()
                 .filter(|_| request_id == config.id),
-            anthropic::supports_per_message_effort(&config.id),
+            anthropic::supports_per_message_effort(request_id),
             AnthropicPromptCacheMode::Automatic,
             &PROVIDER_ID,
         ) {
@@ -453,7 +453,7 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
                 .thinking_types
                 .as_ref()
                 .filter(|_| request_id == config.id),
-            anthropic::supports_per_message_effort(&config.id),
+            anthropic::supports_per_message_effort(request_id),
             AnthropicPromptCacheMode::Automatic,
             &PROVIDER_ID,
         );
@@ -465,10 +465,10 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
                 .clone();
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
-        let beta_headers = config.beta_headers();
         request_limiter
             .run(async move {
                 let request = request?.into_count_tokens_request();
+                let beta_headers = config.beta_headers(&request.messages);
                 let api_key = api_key.ok_or(LanguageModelCompletionError::NoApiKey {
                     provider: PROVIDER_NAME,
                 })?;
@@ -1025,7 +1025,14 @@ mod tests {
 
 fn language_model(model: &anthropic::Model) -> LanguageModel {
     let supports_explicit_compaction = model.supports_compaction;
+    // A tool override can route this request to a different model after projection.
+    let system_updates = anthropic::supports_mid_conversation_system_messages(&model.id)
+        && anthropic::supports_mid_conversation_system_messages(model.request_id(true));
     LanguageModel {
+        supports_system_prompt_updates: system_updates,
+        supports_tool_updates: system_updates && model.tool_override.is_none(),
+        supports_incremental_reasoning_effort: anthropic::supports_per_message_effort(&model.id)
+            && anthropic::supports_per_message_effort(model.request_id(true)),
         supports_tools: true,
         supports_images: model.supports_images,
         supports_streaming_tools: true,
