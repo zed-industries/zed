@@ -349,6 +349,49 @@ async fn test_joins_the_corner_of_two_bends(cx: &mut TestAppContext) {
     });
     part.run("sheet.corner_join", corner, cx).await;
     assert!(part.volume(cx).await > before + 1.);
+    part.run("edit.undo", json!({}), cx).await;
+
+    let edges = part.session.update(cx, |session, cx| {
+        session.query("model.edges", json!({ "body": "Body1" }), cx)
+    });
+    let edges = edges.await.unwrap();
+    let edges = edges["edges"].as_array().unwrap();
+    let of_wall = |side: &str| -> Vec<[f64; 3]> {
+        let of_wall = edges.iter().filter(|edge| {
+            let faces = edge["name"].as_str().unwrap().split('|');
+            let mut faces = faces.filter(|face| face.starts_with("F3:")).peekable();
+            faces.peek().is_some() && faces.all(|face| face.ends_with(side))
+        });
+        of_wall
+            .map(|edge| serde_json::from_value(edge["mid"].clone()).unwrap())
+            .collect()
+    };
+    let (covering, covered) = (of_wall(":l1"), of_wall(":l4"));
+    assert!(covering.len() > 8 && covering.len() == covered.len());
+    let kinds = [
+        json!({ "kind": "butt", "gap": 0.2 }),
+        json!({ "kind": "partial_overlap", "overlap": 1 }),
+        json!({ "kind": "full_overlap" }),
+    ];
+    for (index, (covering, covered)) in covering.into_iter().zip(covered).enumerate() {
+        let mut corner = kinds[index % kinds.len()].clone();
+        corner["covering"] = edge(covering);
+        corner["covered"] = edge(covered);
+        part.run("sheet.corner_join", corner.clone(), cx).await;
+        assert!(part.volume(cx).await > before + 1., "{corner}");
+        part.run("edit.undo", json!({}), cx).await;
+    }
+
+    let shared = json!({
+        "covering": edge([5., 5., 1.25]),
+        "covered": edge([0., 4.27, 10.]),
+        "kind": "full_overlap",
+    });
+    let refused = part.session.update(cx, |session, cx| {
+        session.run("sheet.corner_join", shared, cx)
+    });
+    let refused = refused.await.unwrap_err().to_string();
+    assert!(refused.contains("belongs to both bends"), "{refused}");
 }
 
 #[gpui::test]

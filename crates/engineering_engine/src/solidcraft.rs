@@ -1285,14 +1285,20 @@ async fn name_edge(requests: &Requests, edge: &mut Value) -> Result<()> {
         .min_by(|one, other| away(one).total_cmp(&away(other)))
         .context("The body has no edges.")?;
     let names: Vec<_> = known.iter().map(|edge| edge.name.as_str()).collect();
-    *edge = json!(inside_of_bend(&nearest.name, &names).unwrap_or(&nearest.name));
+    let insides = insides_of_bends(&nearest.name, &names);
+    anyhow::ensure!(
+        insides.len() < 2,
+        "This edge belongs to both bends. Pick one that belongs to a single wall."
+    );
+    *edge = json!(insides.first().unwrap_or(&nearest.name.as_str()));
     Ok(())
 }
 
 /// A corner is joined at the lines where the inside of a bend meets the wall.
-/// Finds that line from any other edge of the bend.
-fn inside_of_bend<'a>(edge: &str, names: &[&'a str]) -> Option<&'a str> {
-    names.iter().copied().find(|name| {
+/// Finds that line from any other edge of the bend or of its wall. An edge that
+/// two bends share has two.
+fn insides_of_bends<'a>(edge: &str, names: &[&'a str]) -> Vec<&'a str> {
+    let insides = names.iter().copied().filter(|name| {
         let Some((one, other)) = name.split_once('|') else {
             return false;
         };
@@ -1303,13 +1309,17 @@ fn inside_of_bend<'a>(edge: &str, names: &[&'a str]) -> Option<&'a str> {
             let is_wall = ["top", "bottom"]
                 .iter()
                 .any(|face| *wall == format!("{step}:{face}:{side}"));
-            let is_of_bend = edge.split('|').any(|face| {
+            let is_of_flange = edge.split('|').any(|face| {
                 let part = face.strip_prefix(step);
-                part.is_some_and(|part| part.starts_with(":bend.") && part.ends_with(side))
+                let part = part.and_then(|part| part.strip_suffix(side));
+                part.is_some_and(|part| {
+                    part.len() > 2 && part.starts_with(':') && part.ends_with(':')
+                })
             });
-            is_wall && is_of_bend
+            is_wall && is_of_flange
         })
-    })
+    });
+    insides.collect()
 }
 
 fn distance_to_line(point: [f64; 3], from: [f64; 3], to: [f64; 3]) -> f64 {

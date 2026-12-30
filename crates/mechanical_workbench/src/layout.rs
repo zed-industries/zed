@@ -1201,12 +1201,12 @@ const SHEET: Menu = Menu {
             &[
                 field(
                     "covering",
-                    "Bend Edge That Covers",
+                    "Edge of the Covering Wall",
                     Input::PickSome(Target::EdgesOfBody, 1),
                 ),
                 field(
                     "covered",
-                    "Bend Edge That Is Covered",
+                    "Edge of the Covered Wall",
                     Input::PickSome(Target::EdgesOfBody, 1),
                 ),
                 field(
@@ -1214,7 +1214,7 @@ const SHEET: Menu = Menu {
                     "Corner",
                     Input::Choice(&["butt", "partial_overlap", "full_overlap"]),
                 )
-                .first("butt"),
+                .first("full_overlap"),
                 value("overlap", "Overlap", "1").only("kind", &["partial_overlap"]),
                 option("gap", "Gap"),
             ],
