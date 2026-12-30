@@ -535,11 +535,19 @@ impl PartCanvas {
                 .gap_1()
                 .items_center()
                 .child(
-                    div().flex_1().min_h_0().w_full().child(
-                        img(picture.image.clone())
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    ),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            // By itself, it would claim its own height.
+                            img(picture.image.clone())
+                                .absolute()
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
                 .child(Label::new(picture.title.clone()).size(LabelSize::Small))
         });

@@ -964,7 +964,7 @@ const FREEFORM: Menu = Menu {
                 value("size", "Size", "40"),
             ],
         )
-        .icon(IconName::Shell),
+        .icon(IconName::Freeform),
         form(
             "form.pipe",
             "Freeform Pipe",

@@ -1279,13 +1279,37 @@ async fn name_edge(requests: &Requests, edge: &mut Value) -> Result<()> {
         let away = halves.map(|(from, to)| distance_to_line(point, from, to));
         away[0].min(away[1])
     };
+    let known = known.edges;
     let nearest = known
-        .edges
-        .into_iter()
+        .iter()
         .min_by(|one, other| away(one).total_cmp(&away(other)))
         .context("The body has no edges.")?;
-    *edge = json!(nearest.name);
+    let names: Vec<_> = known.iter().map(|edge| edge.name.as_str()).collect();
+    *edge = json!(inside_of_bend(&nearest.name, &names).unwrap_or(&nearest.name));
     Ok(())
+}
+
+/// A corner is joined at the lines where the inside of a bend meets the wall.
+/// Finds that line from any other edge of the bend.
+fn inside_of_bend<'a>(edge: &str, names: &[&'a str]) -> Option<&'a str> {
+    names.iter().copied().find(|name| {
+        let Some((one, other)) = name.split_once('|') else {
+            return false;
+        };
+        [(one, other), (other, one)].iter().any(|(bend, wall)| {
+            let Some((step, side)) = bend.split_once(":bend.inner:") else {
+                return false;
+            };
+            let is_wall = ["top", "bottom"]
+                .iter()
+                .any(|face| *wall == format!("{step}:{face}:{side}"));
+            let is_of_bend = edge.split('|').any(|face| {
+                let part = face.strip_prefix(step);
+                part.is_some_and(|part| part.starts_with(":bend.") && part.ends_with(side))
+            });
+            is_wall && is_of_bend
+        })
+    })
 }
 
 fn distance_to_line(point: [f64; 3], from: [f64; 3], to: [f64; 3]) -> f64 {

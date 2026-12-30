@@ -325,3 +325,68 @@ async fn test_puts_two_files_beside_each_other(cx: &mut TestAppContext) {
     let gap = sides[1].0 - sides[0].1;
     assert_eq!((sides[0], gap), ((0., 40.), 10.));
 }
+
+#[gpui::test]
+async fn test_joins_the_corner_of_two_bends(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    part.run("sketch.create", json!({ "plane": "XY" }), cx)
+        .await;
+    let corners = json!({ "p0": [0, 0], "p1": [60, 40] });
+    part.run("sketch.rectangle.two_point", corners, cx).await;
+    part.run("sketch.finish", json!({}), cx).await;
+    part.run("sheet.flange", json!({}), cx).await;
+    let walls = json!({ "edges": [[30, 0, 2], [0, 20, 2]], "height": 15, "distance": 15 });
+    part.run("sheet.flange", walls, cx).await;
+    let before = part.volume(cx).await;
+    // The first edge is on the outside of its bend, and the second one inside.
+    let edge = |point: [f64; 3]| json!({ "body": "Body1", "edges": [point] });
+    let corner = json!({
+        "covering": edge([32.5, 0., 5.]),
+        "covered": edge([5., 22.5, 2.5]),
+        "kind": "full_overlap",
+    });
+    part.run("sheet.corner_join", corner, cx).await;
+    assert!(part.volume(cx).await > before + 1.);
+}
+
+#[gpui::test]
+async fn test_moves_a_body_from_one_surface_to_another(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    for (sketch, height) in [("Sketch1", 0), ("Sketch2", 10)] {
+        part.run("sketch.create", json!({ "plane": "XZ" }), cx)
+            .await;
+        let line = json!({ "points": [[-20, height], [20, height]] });
+        part.run("sketch.line", line, cx).await;
+        part.run("sketch.finish", json!({}), cx).await;
+        let surface = json!({ "sketch": sketch, "curves": ["l1"], "distance": 40 });
+        part.run("surface.extrude", surface, cx).await;
+    }
+    let size = json!({
+        "length": 20, "width": 10, "height": 4, "corner": [-10, -25, 1], "operation": "new",
+    });
+    part.run("solid.box", size, cx).await;
+    let morph = json!({ "body": "Body3", "base": "Body1", "control": "Body2" });
+    part.run("surface.morph", morph, cx).await;
+    let scene = part.session.update(cx, |session, cx| {
+        session.query("render.scene", json!({}), cx)
+    });
+    let scene = scene.await.unwrap();
+    let lowest_and_highest = |name: &str| {
+        let mut bodies = scene["bodies"].as_array().unwrap().iter();
+        let bounds = &bodies.find(|body| body["name"] == name).unwrap()["bounds"];
+        ["min", "max"].map(|end| bounds[end][2].as_f64().unwrap())
+    };
+    let [surface, _] = lowest_and_highest("Body2");
+    assert!((surface.abs() - 10.).abs() < 1e-3, "{surface}");
+    let reached = lowest_and_highest("Body3");
+    for (reached, above) in reached.into_iter().zip([1., 5.]) {
+        assert!(
+            (reached - surface - above).abs() < 0.05,
+            "{reached} at {surface}"
+        );
+    }
+}
