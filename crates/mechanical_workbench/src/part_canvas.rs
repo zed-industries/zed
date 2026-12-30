@@ -2626,10 +2626,13 @@ mod tests {
         part.drag_rectangle([[-20., -10.], [20., 10.]]);
 
         part.act(Extrude);
+        // The part without its open sketch starts the preview anew.
+        part.wait_until("the sketch is closed", |canvas, _| {
+            canvas.active_plane().is_none()
+        });
         part.wait_for_preview();
         part.canvas.read_with(part.cx, |canvas, cx| {
             assert!(canvas.is_typing(cx));
-            assert!(canvas.active_plane().is_none());
             assert!(canvas.tools.drawing.is_none());
             assert_eq!(canvas.camera, start);
             let preview = canvas.tools.preview.as_ref().unwrap();
