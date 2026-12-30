@@ -597,10 +597,8 @@ impl SettingsStore {
         if profile_changed || was_previewing != store.is_previewing_profile() {
             // A store notification may already be queued. Publish the flag and values together.
             Self::update(cx, |store, cx| {
-                if profile_changed {
-                    store.applied_profile = profile;
-                    store.recompute_values(None, cx);
-                }
+                store.applied_profile = profile;
+                store.recompute_values(None, cx);
             });
         }
     }
@@ -1519,6 +1517,27 @@ impl SettingsStore {
             .to_value()
     }
 
+    fn global_settings_sources<'a>(
+        &'a self,
+        profile: Option<&'a crate::SettingsProfile>,
+    ) -> impl Iterator<Item = &'a SettingsContent> {
+        let user = self
+            .user_settings
+            .as_ref()
+            .filter(|_| profile.is_none_or(|p| p.base == ProfileBase::User));
+        [
+            self.extension_settings.as_deref(),
+            self.global_settings.as_deref(),
+            user.map(|settings| settings.content.as_ref()),
+            user.and_then(|settings| settings.for_release_channel()),
+            user.and_then(|settings| settings.for_os()),
+            profile.map(|profile| profile.settings.as_ref()),
+            self.server_settings.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn recompute_values(
         &mut self,
         changed_local_path: Option<(WorktreeId, &RelPath)>,
@@ -1530,23 +1549,12 @@ impl SettingsStore {
 
         let user = self.user_settings.as_ref();
         let profile = user.and_then(|settings| settings.for_profile(cx));
-        let user = user.filter(|_| profile.is_none_or(|p| p.base == ProfileBase::User));
-        let sources = [
-            self.extension_settings.as_deref(),
-            self.global_settings.as_deref(),
-            user.map(|settings| settings.content.as_ref()),
-            user.and_then(|settings| settings.for_release_channel()),
-            user.and_then(|settings| settings.for_os()),
-            profile.map(|profile| profile.settings.as_ref()),
-            self.server_settings.as_deref(),
-        ];
-
         let mut merged = if changed_local_path.is_some() {
             // When only a local path changed, we still need to recompute the global
             // `disable_ai` value since it depends on all local settings.
             let mut merged = self.merged_settings.as_ref().clone();
             merged.project.disable_ai = self.default_settings.project.disable_ai;
-            for source in sources.into_iter().flatten() {
+            for source in self.global_settings_sources(profile) {
                 merged
                     .project
                     .disable_ai
@@ -1555,8 +1563,24 @@ impl SettingsStore {
             merged
         } else {
             let mut merged = self.default_settings.as_ref().clone();
-            for source in sources.into_iter().flatten() {
+            for source in self.global_settings_sources(profile) {
                 merged.merge_from(source);
+            }
+            // A preview must not rescan the worktree and drop local settings.
+            // Use the committed profile, including any edits made while previewing.
+            if let Some((_, committed)) = self.profile_previews.borrow().first() {
+                let profile = committed
+                    .as_ref()
+                    .and_then(|name| user?.profiles.get(&name.0));
+                let mut scan = self.default_settings.project.worktree.clone();
+                for source in self.global_settings_sources(profile) {
+                    scan.merge_from(&source.project.worktree);
+                }
+                let worktree = &mut merged.project.worktree;
+                worktree.file_scan_exclusions = scan.file_scan_exclusions;
+                worktree.file_scan_inclusions = scan.file_scan_inclusions;
+                worktree.file_scan_depth = scan.file_scan_depth;
+                worktree.scan_symlinks = scan.scan_symlinks;
             }
             merged
         };

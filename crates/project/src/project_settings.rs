@@ -29,7 +29,7 @@ use settings::{
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
 use util::{ResultExt, rel_path::RelPath, serde::default_true};
-use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId};
+use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings};
 
 use crate::{
     task_store::{TaskSettingsLocation, TaskStore},
@@ -923,6 +923,7 @@ pub struct SettingsObserver {
         PathTrust,
         BTreeMap<(WorktreeId, Arc<RelPath>), HashMap<LocalSettingsKind, Option<String>>>,
     >,
+    excluded_settings_watchers: HashMap<WorktreeId, (Task<()>, Subscription)>,
     _trusted_worktrees_watcher: Option<Subscription>,
     _user_settings_watcher: Option<Subscription>,
     _editorconfig_watcher: Option<Subscription>,
@@ -1032,6 +1033,7 @@ impl SettingsObserver {
             downstream_client: None,
             _trusted_worktrees_watcher,
             pending_local_settings: HashMap::default(),
+            excluded_settings_watchers: HashMap::default(),
             _user_settings_watcher: None,
             _editorconfig_watcher: Some(_editorconfig_watcher),
             project_id: REMOTE_SERVER_PROJECT_ID,
@@ -1096,6 +1098,7 @@ impl SettingsObserver {
             project_id: REMOTE_SERVER_PROJECT_ID,
             _trusted_worktrees_watcher: None,
             pending_local_settings: HashMap::default(),
+            excluded_settings_watchers: HashMap::default(),
             _user_settings_watcher: user_settings_watcher,
             _editorconfig_watcher: None,
             _global_task_config_watcher: Self::subscribe_to_global_task_file_changes(
@@ -1231,13 +1234,22 @@ impl SettingsObserver {
     ) {
         match event {
             WorktreeStoreEvent::WorktreeAdded(worktree) => cx
-                .subscribe(worktree, |this, worktree, event, cx| {
-                    if let worktree::Event::UpdatedEntries(changes) = event {
+                .subscribe(worktree, |this, worktree, event, cx| match event {
+                    worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_settings(&worktree, changes, cx)
                     }
+                    worktree::Event::UpdatedRootAbsPath { .. }
+                        if this
+                            .excluded_settings_watchers
+                            .contains_key(&worktree.read(cx).id()) =>
+                    {
+                        this.watch_excluded_settings(&worktree, cx);
+                    }
+                    _ => {}
                 })
                 .detach(),
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                self.excluded_settings_watchers.remove(worktree_id);
                 if cx
                     .global::<SettingsStore>()
                     .has_local_settings(*worktree_id, cx)
@@ -1251,6 +1263,80 @@ impl SettingsObserver {
         }
     }
 
+    // A root settings file can exclude itself from the scanner. Watch its
+    // directory so replacing the file atomically does not lose the watch.
+    fn watch_excluded_settings(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
+        let SettingsObserverMode::Local(fs) = &self.mode else {
+            return;
+        };
+        let fs = fs.clone();
+        let id = worktree.read(cx).id();
+        let path = worktree
+            .read(cx)
+            .absolutize(local_settings_file_relative_path());
+        // If the global exclusion changes, the file is already absent from the
+        // snapshot and the scanner won't report a second removal.
+        let subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
+            if WorktreeSettings::get_global(cx)
+                .is_path_excluded(local_settings_file_relative_path())
+            {
+                this.update_excluded_settings(id, None, cx);
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let Some(dir) = path.parent() else { return };
+            let (events, _watcher) = fs.watch(dir, worktree::FS_WATCH_LATENCY).await;
+            let mut events = events.filter(|batch| {
+                futures::future::ready(batch.iter().any(|event| path.starts_with(&event.path)))
+            });
+            loop {
+                let content = match fs.metadata(&path).await {
+                    Ok(None) => Ok(None),
+                    Ok(Some(metadata)) if !metadata.is_dir && !metadata.is_fifo => {
+                        fs.load(&path).await.map(Some)
+                    }
+                    Ok(Some(_)) => Err(anyhow::anyhow!("{path:?} is not a file")),
+                    Err(error) => Err(error),
+                };
+                if let Some(content) = content.log_err() {
+                    let deleted = content.is_none();
+                    this.update(cx, |this, cx| {
+                        this.update_excluded_settings(id, content, cx)
+                    })
+                    .ok();
+                    if deleted {
+                        break;
+                    }
+                }
+                if events.next().await.is_none() {
+                    break;
+                }
+            }
+        });
+        self.excluded_settings_watchers
+            .insert(id, (task, subscription));
+    }
+
+    fn update_excluded_settings(
+        &mut self,
+        id: WorktreeId,
+        content: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if content.is_none() && self.excluded_settings_watchers.remove(&id).is_none() {
+            return;
+        }
+        if let Some(worktree) = self.worktree_store.read(cx).worktree_for_id(id, cx) {
+            let root = LocalSettingsPath::InWorktree(RelPath::empty_arc());
+            self.update_settings(
+                worktree,
+                [(root, LocalSettingsKind::Settings, content)],
+                false,
+                cx,
+            );
+        }
+    }
+
     fn update_local_worktree_settings(
         &mut self,
         worktree: &Entity<Worktree>,
@@ -1261,6 +1347,7 @@ impl SettingsObserver {
             return;
         };
 
+        let fs = fs.clone();
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
             let (settings_dir, kind) = if path.ends_with(local_settings_file_relative_path()) {
@@ -1345,6 +1432,23 @@ impl SettingsObserver {
             };
 
             let removed = change == &PathChange::Removed;
+            // Replacing a file can remove its old entry and add a new one at the same path.
+            if removed && worktree.read(cx).entry_for_path(path).is_some() {
+                continue;
+            }
+            if path.as_ref() == local_settings_file_relative_path() {
+                let tree = worktree.read(cx);
+                if removed
+                    && tree
+                        .as_local()
+                        .is_some_and(|tree| tree.settings().is_path_excluded(path))
+                    && !WorktreeSettings::get_global(cx).is_path_excluded(path)
+                {
+                    self.watch_excluded_settings(worktree, cx);
+                    continue;
+                }
+                self.excluded_settings_watchers.remove(&tree.id());
+            }
             let fs = fs.clone();
             let abs_path = worktree.read(cx).absolutize(path);
             settings_contents.push(async move {
@@ -1418,13 +1522,13 @@ impl SettingsObserver {
                 this.update(cx, |this, cx| {
                     this.update_settings(
                         worktree,
-                        settings_contents.into_iter().map(|(path, kind, content)| {
-                            (
-                                LocalSettingsPath::InWorktree(path),
-                                kind,
-                                content.and_then(|c| c.log_err()),
-                            )
-                        }),
+                        settings_contents
+                            .into_iter()
+                            .filter_map(|(path, kind, content)| {
+                                // Failed reads should leave the last valid settings in place.
+                                let content = content.transpose().log_err()?;
+                                Some((LocalSettingsPath::InWorktree(path), kind, content))
+                            }),
                         false,
                         cx,
                     )

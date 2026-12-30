@@ -1156,6 +1156,176 @@ async fn test_git_provider_project_setting(cx: &mut gpui::TestAppContext) {
     });
 }
 
+fn scan_depth(worktree: &Entity<Worktree>, cx: &mut TestAppContext) -> Option<u32> {
+    cx.run_until_parked();
+    worktree.read_with(cx, |tree, _| {
+        tree.as_local().unwrap().settings().file_scan_depth
+    })
+}
+
+#[gpui::test]
+async fn test_local_settings_reload_after_self_exclusion(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ ".zed": {} })).await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let path = Path::new(path!("/dir/.zed/settings.json"));
+    let relative_path = rel_path(".zed/settings.json");
+
+    // Fail promptly if dropping the entry causes the scanner to rediscover it forever.
+    let subscription = cx.update(|cx| {
+        let mut removed = false;
+        cx.subscribe(&worktree, move |_, event, _| {
+            if let worktree::Event::UpdatedEntries(changes) = event
+                && changes.iter().any(|(path, _, change)| {
+                    path.as_ref() == relative_path && *change == PathChange::Removed
+                })
+            {
+                assert!(!removed, "settings file repeatedly removed by the scanner");
+                removed = true;
+            }
+        })
+    });
+    fs.write(path, br#"{"file_scan_exclusions":[".zed/settings.json"]}"#)
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    drop(subscription);
+    worktree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(relative_path).is_none());
+        assert!(
+            tree.as_local()
+                .unwrap()
+                .settings()
+                .is_path_excluded(relative_path)
+        );
+    });
+
+    fs.atomic_write(
+        path.to_path_buf(),
+        r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":123}"#.into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(123));
+    fs.write(
+        path,
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+
+    fs.rename(
+        Path::new(path!("/dir")),
+        Path::new(path!("/new")),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.run_until_parked();
+    let path = Path::new(path!("/new/.zed/settings.json"));
+    fs.write(
+        path,
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":125}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(125));
+    fs.remove_file(path, Default::default()).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+}
+
+#[gpui::test]
+async fn test_profile_preview_keeps_project_scan_settings(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(
+                r#"{"profiles":{"Work":{"settings":{
+                    "file_scan_exclusions":[".zed/settings.json"]
+                }}}}"#,
+                cx,
+            )
+            .unwrap();
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({".zed":{"settings.json": r#"{"disable_ai":true}"#}}),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let selector = cx.new(|_| ());
+    let profile = Some(settings::ActiveSettingsProfileName("Work".into()));
+    cx.run_until_parked();
+
+    // A single notification with AI enabled can start model discovery.
+    let subscription = cx.update(|cx| {
+        cx.observe_global::<SettingsStore>(|cx| {
+            assert!(DisableAiSettings::get_global(cx).disable_ai);
+        })
+    });
+    cx.update(|cx| SettingsStore::preview_profile(selector.entity_id(), profile.clone(), cx));
+    cx.run_until_parked();
+    cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
+    cx.run_until_parked();
+    drop(subscription);
+
+    cx.update(|cx| SettingsStore::confirm_profile(profile.clone(), cx));
+    cx.run_until_parked();
+    fs.write(
+        Path::new(path!("/dir/.zed/settings.json")),
+        br#"{"file_scan_exclusions":[".zed/settings.json"],"file_scan_depth":123}"#,
+    )
+    .await
+    .unwrap();
+    cx.update(|cx| SettingsStore::preview_profile(selector.entity_id(), None, cx));
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+    cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+
+    cx.update(|cx| SettingsStore::preview_profile(selector.entity_id(), None, cx));
+    cx.update(|cx| SettingsStore::confirm_profile(None, cx));
+    assert_eq!(scan_depth(&worktree, cx), Some(123));
+    cx.update(|cx| SettingsStore::confirm_profile(profile, cx));
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+}
+
+#[gpui::test]
+async fn test_local_settings_reload_keeps_last_valid_values(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({ ".zed": { "settings.json": r#"{"file_scan_depth":124}"# } }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let path = Path::new(path!("/dir/.zed/settings.json"));
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+
+    fs.atomic_write(path.to_path_buf(), "{".into())
+        .await
+        .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+
+    fs.write(path, &[0xff]).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+
+    fs.write(path, br#"{"file_scan_depth":125}"#).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(125));
+    fs.remove_file(path, Default::default()).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+}
+
 #[gpui::test]
 async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) {
     init_test(cx);
