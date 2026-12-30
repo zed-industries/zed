@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context as _, Result, bail, ensure};
 use engineering_workbench::{
     FieldEditor,
-    camera::{scaled, subtract},
+    camera::{Vector, add, cross, dot, normalized, scaled, subtract},
     choose_file, editable_value,
 };
 use gpui::{EventEmitter, SharedString, Window};
@@ -16,9 +16,11 @@ use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
 
 use crate::{
-    layout::{Along, Field, Input, Kind, Operation, Source, Target, meaning},
+    drawing::rounded,
+    layout::{Along, Field, Input, Operation, Source, Target, meaning},
     picking::{Pick, Pickable, PickedItem},
     signature::{CommandDetails, ValueKind, title},
+    standards::{SCREWS, Standards, THREADS},
     step_inspector::row,
     variants::NamedSize,
 };
@@ -28,6 +30,19 @@ const MOST_CHOICES_IN_SIGHT: usize = 5;
 
 /// How deep inside a body a point is that stands for the space there.
 const INSIDE: f32 = 0.01;
+
+/// A place this near to an edge is on neither side of it.
+const ON_EDGE: f32 = 1e-3;
+
+/// The first distance for a place on the edge itself. The engine measures to
+/// the side where the place is, so it has to be on one.
+const OFF_EDGE: f32 = 1.;
+
+/// The rows for an edge that a place is measured from, and for the distance.
+const MEASURED: [(&str, &str); 2] = [
+    ("references.0.edge", "references.0.distance"),
+    ("references.1.edge", "references.1.distance"),
+];
 
 /// The names that a design offers to choose from.
 #[derive(Clone, Debug, Default)]
@@ -47,6 +62,7 @@ pub struct Names {
     pub planes: Vec<SharedString>,
     pub axes: Vec<SharedString>,
     pub catalog: Catalog,
+    pub standards: Standards,
 }
 
 /// What the engine keeps for all designs.
@@ -106,6 +122,8 @@ struct Row {
     is_extra: bool,
     along: Option<Along>,
     only: Option<(&'static str, &'static [&'static str])>,
+    beside: Option<&'static str>,
+    otherwise: &'static str,
     value: RowValue,
 }
 
@@ -139,6 +157,8 @@ pub struct OperationForm {
     /// The row that takes what is clicked on the canvas.
     picking: Option<usize>,
     editing: Option<FieldEditor>,
+    /// A row to open for typing as soon as there is a window for it.
+    to_edit: Option<usize>,
     shows_extras: bool,
     /// Why the engine refuses the present values.
     pub refusal: Option<SharedString>,
@@ -205,6 +225,8 @@ impl Row {
             is_extra: false,
             along: field.along,
             only: field.only,
+            beside: field.beside,
+            otherwise: field.otherwise,
             value,
         }
     }
@@ -219,6 +241,9 @@ impl Row {
 
     /// Adds the parameters of this row. `text` is what is being typed.
     fn write(&self, text: Option<String>, parameters: &mut Map<String, Value>) -> Result<()> {
+        if matches!(self.input, Input::Mode(_)) {
+            return Ok(());
+        }
         let typed = text.map(RowValue::Text);
         let value = typed.as_ref().unwrap_or(&self.value);
         if value.is_empty() {
@@ -444,10 +469,7 @@ impl OperationForm {
         selection: &[Pick],
     ) -> Self {
         let parameters = details.parameters();
-        let fields = match operation.kind {
-            Kind::Form(fields) | Kind::Check(fields) => fields,
-            _ => &[],
-        };
+        let fields = operation.fields_for(&names.standards);
         let mut rows: Vec<_> = fields
             .iter()
             .map(|field| Row::of(field, &parameters))
@@ -477,6 +499,8 @@ impl OperationForm {
                     is_extra: true,
                     along: None,
                     only: None,
+                    beside: None,
+                    otherwise: "Automatic",
                     value: RowValue::Nothing,
                 });
             }
@@ -487,6 +511,7 @@ impl OperationForm {
             names,
             picking: None,
             editing: None,
+            to_edit: None,
             shows_extras: false,
             refusal: None,
             offers_component: false,
@@ -533,10 +558,125 @@ impl OperationForm {
 
     /// Whether the choices in other rows leave a meaning for this one.
     fn counts(&self, row: &Row) -> bool {
-        row.only.is_none_or(|(field, choices)| {
+        let is_chosen = row.only.is_none_or(|(field, choices)| {
             let chosen = self.chosen(field);
             chosen.is_some_and(|chosen| choices.contains(&chosen))
-        })
+        });
+        let has_other = row.beside.is_none_or(|field| {
+            let mut rows = self.rows.iter();
+            rows.any(|row| row.name == field && !row.value.is_empty())
+        });
+        is_chosen && has_other
+    }
+
+    fn row_named(&self, name: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.name == name)
+    }
+
+    fn pick_in(&self, name: &str) -> Option<&Pick> {
+        match &self.rows.get(self.row_named(name)?)?.value {
+            RowValue::Picks(picks) => picks.first(),
+            _ => None,
+        }
+    }
+
+    /// The edges that the place is measured from: the row of each distance, the
+    /// way from the edge into the face, and how far along it the place is.
+    fn measured(&self) -> Vec<(usize, Vector, f32)> {
+        let Some(position) = self.pick_in("position") else {
+            return Vec::new();
+        };
+        let PickedItem::Face {
+            point: place,
+            normal,
+            is_flat: true,
+            ..
+        } = &position.item
+        else {
+            return Vec::new();
+        };
+        let measured = MEASURED.iter().filter_map(|(edge, distance)| {
+            let PickedItem::Edge {
+                point, direction, ..
+            } = &self.pick_in(edge)?.item
+            else {
+                return None;
+            };
+            let across = normalized(cross(*normal, *direction));
+            let offset = dot(subtract(*place, *point), across);
+            let side = if offset.abs() > ON_EDGE {
+                offset
+            } else {
+                let outline = position.outline.iter();
+                outline
+                    .map(|line| dot(subtract(line.start, *point), across))
+                    .sum()
+            };
+            let side = 1_f32.copysign(side);
+            Some((
+                self.row_named(distance)?,
+                scaled(across, side),
+                offset * side,
+            ))
+        });
+        measured.collect()
+    }
+
+    /// Reads the distances from where the place is now.
+    fn measure(&mut self, cx: &App) {
+        for (index, _, offset) in self.measured() {
+            if let Some(row) = self.rows.get_mut(index) {
+                let distance = if offset > ON_EDGE { offset } else { OFF_EDGE };
+                row.value = RowValue::Text(rounded(distance.into()).to_string());
+            }
+        }
+        self.follow_distances(cx);
+    }
+
+    /// Moves the place to where the typed distances put it, as the engine will,
+    /// so that the arrow and the mark go along.
+    pub fn follow_distances(&mut self, cx: &App) {
+        let mut ways = Vec::new();
+        for (index, across, offset) in self.measured() {
+            let distance = self
+                .text_of(index, cx)
+                .and_then(|text| text.trim().parse::<f32>().ok());
+            let Some(distance) = distance.filter(|distance| *distance > ON_EDGE) else {
+                return;
+            };
+            ways.push((across, distance - offset));
+        }
+        let moved = match ways.as_slice() {
+            [(across, way)] => scaled(*across, *way),
+            [(first, one), (second, two)] => {
+                let shared = dot(*first, *second);
+                let apart = 1. - shared * shared;
+                if apart < 1e-6 {
+                    return;
+                }
+                add(
+                    scaled(*first, (one - shared * two) / apart),
+                    scaled(*second, (two - shared * one) / apart),
+                )
+            }
+            _ => return,
+        };
+        let row = self.row_named("position");
+        if dot(moved, moved) > ON_EDGE * ON_EDGE
+            && let Some(row) = row.and_then(|index| self.rows.get_mut(index))
+            && let RowValue::Picks(picks) = &mut row.value
+        {
+            for pick in picks {
+                pick.move_by(moved);
+            }
+        }
+    }
+
+    /// Opens the value that a click on the canvas asks for next.
+    pub fn edit_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.to_edit.take() {
+            self.edit(index, window, cx);
+        }
     }
 
     fn next_to_pick(&self, from: usize) -> Option<usize> {
@@ -584,18 +724,23 @@ impl OperationForm {
         self.rows.iter().position(|row| row.along.is_some())
     }
 
+    /// What is typed in a row, even while it is being typed.
+    fn text_of(&self, index: usize, cx: &App) -> Option<String> {
+        let editing = self.editing.as_ref();
+        if let Some(editing) = editing.filter(|editing| editing.index == index) {
+            return Some(editing.text(cx));
+        }
+        match &self.rows.get(index)?.value {
+            RowValue::Text(text) => Some(text.clone()),
+            _ => None,
+        }
+    }
+
     /// The size that an arrow on the canvas sets. An expression has none.
     pub fn sized(&self, cx: &App) -> Option<(Along, f32)> {
         let index = self.sized_row()?;
         let row = self.rows.get(index)?;
-        let editing = self.editing.as_ref();
-        let text = match editing.filter(|editing| editing.index == index) {
-            Some(editing) => editing.text(cx),
-            None => match &row.value {
-                RowValue::Text(text) => text.clone(),
-                _ => return None,
-            },
-        };
+        let text = self.text_of(index, cx)?;
         let size = text.trim().parse::<f32>().ok()?;
         Some((row.along?, Some(size).filter(|size| size.is_finite())?))
     }
@@ -666,9 +811,31 @@ impl OperationForm {
         };
         if is_complete {
             self.picking = self.next_to_pick(index + 1).or(Some(index));
+            self.measure_from_pick(index, cx);
         }
         self.refusal = None;
         cx.notify();
+    }
+
+    fn measure_from_pick(&mut self, picked: usize, cx: &App) {
+        let Some(name) = self.rows.get(picked).map(|row| row.name.clone()) else {
+            return;
+        };
+        let edge = MEASURED.iter().position(|(edge, _)| name == *edge);
+        if edge.is_none() && name != "position" {
+            return;
+        }
+        // What was being typed would come back over the new distance.
+        self.editing = None;
+        self.measure(cx);
+        if let Some(edge) = edge {
+            let distance = MEASURED.get(edge).map(|(_, distance)| *distance);
+            self.to_edit = distance.and_then(|name| self.row_named(name));
+            let next = MEASURED.get(edge + 1).map(|(edge, _)| *edge);
+            if let Some(next) = next.and_then(|name| self.row_named(name)) {
+                self.picking = Some(next);
+            }
+        }
     }
 
     /// The lines around everything that is picked.
@@ -691,6 +858,11 @@ impl OperationForm {
                 .filter(|editing| editing.index == index)
                 .map(|editing| editing.text(cx));
             row.write(text, &mut parameters)?;
+        }
+        // They are numbered here only to tell them apart.
+        if let Some(Value::Object(references)) = parameters.remove("references") {
+            let references = references.into_iter().map(|(_, reference)| reference);
+            parameters.insert("references".into(), references.collect());
         }
         ensure!(
             self.seat().is_none()
@@ -762,6 +934,7 @@ impl OperationForm {
         {
             row.value = RowValue::Text(text);
         }
+        self.follow_distances(cx);
         cx.notify();
     }
 
@@ -861,6 +1034,10 @@ impl OperationForm {
                 .map(|name| {
                     let title = match *name {
                         "new" => "New Body".into(),
+                        "ISO 4762" => "Socket Head (ISO 4762)".into(),
+                        "ISO 7380-1" => "Button Head (ISO 7380-1)".into(),
+                        "ISO 10642" => "Countersunk (ISO 10642)".into(),
+                        size if SCREWS.contains(&size) || THREADS.contains(&size) => size.into(),
                         name => title(name),
                     };
                     ((*name).into(), title.into())
@@ -868,7 +1045,7 @@ impl OperationForm {
                 .collect()
         };
         match row.input {
-            Input::Choice(choices) => words(choices),
+            Input::Choice(choices) | Input::Mode(choices) => words(choices),
             Input::Name(Source::StandardParts) => {
                 let parts = self.names.catalog.standard_parts.iter();
                 parts
@@ -958,7 +1135,7 @@ impl OperationForm {
                     .join(", ")
                     .into()
             }
-            _ if row.input.accepts().is_empty() || !row.is_required => "Automatic".into(),
+            _ if row.input.accepts().is_empty() || !row.is_required => row.otherwise.into(),
             _ => "Click to pick…".into(),
         }
     }
@@ -966,7 +1143,7 @@ impl OperationForm {
     fn render_menu(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
         let offered = self.offered(row);
         let (value, input) = (row.value.clone(), row.input);
-        let is_required = row.is_required;
+        let (is_required, otherwise) = (row.is_required, row.otherwise);
         let this = cx.weak_entity();
         PopoverMenu::new(("form-menu", index))
             .trigger(
@@ -995,7 +1172,7 @@ impl OperationForm {
                     };
                     if !is_required && !input.takes_many() {
                         let clear = set(Box::new(|value| *value = RowValue::Nothing));
-                        menu = menu.entry("Automatic", None, clear);
+                        menu = menu.entry(otherwise, None, clear);
                     }
                     for (name, title) in offered {
                         let is_on = match &value {
@@ -1016,7 +1193,7 @@ impl OperationForm {
 
     /// The few choices that a person has to know of, all in sight.
     fn render_choices(&self, index: usize, row: &Row, cx: &Context<Self>) -> Option<AnyElement> {
-        let Input::Choice(choices) = row.input else {
+        let (Input::Choice(choices) | Input::Mode(choices)) = row.input else {
             return None;
         };
         if !row.is_required || choices.len() > MOST_CHOICES_IN_SIGHT {
@@ -1067,7 +1244,7 @@ impl OperationForm {
         if row.is_typed() {
             let (text, color) = match &row.value {
                 RowValue::Text(text) if !text.is_empty() => (text.clone(), Color::Default),
-                _ => ("Automatic".into(), Color::Muted),
+                _ => (row.otherwise.into(), Color::Muted),
             };
             let label = Label::new(text).size(LabelSize::Small).color(color);
             return editable_value(("form-value", index), label, cx)

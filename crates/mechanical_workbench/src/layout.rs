@@ -8,6 +8,7 @@ use ui::IconName;
 use crate::{
     drawing::{Shape, Step},
     freeform::OPENERS,
+    standards::{HOLE_CLASSES, SCREWS, Standards, THREAD_CLASSES, THREADS},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +22,8 @@ pub struct Operation {
     pub is_instant: bool,
     /// How to use it, where the names of the fields do not say enough.
     pub hint: Option<&'static str>,
+    /// What the form asks instead while a person wants sizes of a standard.
+    pub standard: Option<(fn(&Standards) -> bool, &'static [Field])>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +50,10 @@ pub struct Field {
     pub along: Option<Along>,
     /// Another field, and the choices there for which this one counts.
     pub only: Option<(&'static str, &'static [&'static str])>,
+    /// Another field that has to hold something before this one counts.
+    pub beside: Option<&'static str>,
+    /// What it means to leave it open.
+    pub otherwise: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +82,8 @@ pub enum Input {
     /// Typed or chosen, as the engine describes it.
     Value,
     Choice(&'static [&'static str]),
+    /// Which of the other fields count. The engine does not hear of it.
+    Mode(&'static [&'static str]),
     /// Three lengths with commas between them.
     Vector,
     /// An angle, for commands that would take a bare number as radians.
@@ -193,6 +202,7 @@ const fn form(command: &'static str, title: &'static str, fields: &'static [Fiel
         kind: Kind::Form(fields),
         is_instant: false,
         hint: None,
+        standard: None,
     }
 }
 
@@ -246,6 +256,23 @@ impl Operation {
         self
     }
 
+    const fn standard(
+        mut self,
+        is_wanted: fn(&Standards) -> bool,
+        fields: &'static [Field],
+    ) -> Self {
+        self.standard = Some((is_wanted, fields));
+        self
+    }
+
+    /// What the form asks a person who wants these standards.
+    pub fn fields_for(&self, standards: &Standards) -> &'static [Field] {
+        match self.standard {
+            Some((is_wanted, fields)) if is_wanted(standards) => fields,
+            _ => self.fields(),
+        }
+    }
+
     /// For a second place, where the tool is only in the list.
     const fn without_icon(mut self) -> Self {
         self.icon = None;
@@ -286,6 +313,8 @@ const fn field(name: &'static str, label: &'static str, input: Input) -> Field {
         is_required: true,
         along: None,
         only: None,
+        beside: None,
+        otherwise: "Automatic",
     }
 }
 
@@ -309,6 +338,16 @@ impl Field {
 
     const fn only(mut self, field: &'static str, choices: &'static [&'static str]) -> Self {
         self.only = Some((field, choices));
+        self
+    }
+
+    const fn beside(mut self, field: &'static str) -> Self {
+        self.beside = Some(field);
+        self
+    }
+
+    const fn otherwise(mut self, meaning: &'static str) -> Self {
+        self.otherwise = meaning;
         self
     }
 
@@ -355,6 +394,9 @@ pub fn meaning(choice: &str) -> Option<&'static str> {
         "cut" => "Is taken away from the bodies it goes through.",
         "intersect" => "Keeps only what it shares with a body.",
         "new_component" => "Becomes a part of its own, which joints can move.",
+        "clearance" => "A screw of this size passes through (ISO 273).",
+        "tapped" => "A screw of this size turns into it. Drilled as in ISO 2306.",
+        "plain" => "Has any diameter that you type.",
         _ => return None,
     })
 }
@@ -362,6 +404,21 @@ const AXIS: Field = field("axis", "Axis", Input::Axis);
 const PLANE: Field = field("plane", "Plane", Input::Plane);
 const SECTIONS: Field = field("sections", "Sketches", Input::Sections);
 const POSITION: Field = pick("position", "Position", Target::PlaceOnFace);
+const FIRST_EDGE: Field = pick("references.0.edge", "From Edge", Target::Edge)
+    .optional()
+    .otherwise("None");
+const FIRST_DISTANCE: Field =
+    value("references.0.distance", "Distance", "10").beside("references.0.edge");
+const SECOND_EDGE: Field = pick("references.1.edge", "From Second Edge", Target::Edge)
+    .optional()
+    .otherwise("None")
+    .beside("references.0.edge");
+const SECOND_DISTANCE: Field =
+    value("references.1.distance", "Second Distance", "10").beside("references.1.edge");
+const HOLE_DEPTH: Field = value("depth", "Depth", "10")
+    .along(Along::Inward)
+    .optional()
+    .otherwise("Through All");
 const FIRST: Field = pick("a", "First", Target::Geometry);
 const SECOND: Field = pick("b", "Second", Target::Geometry);
 const THIRD: Field = pick("c", "Third", Target::Geometry);
@@ -413,9 +470,59 @@ const CREATE: Menu = Menu {
             "Hole",
             &[
                 POSITION,
+                FIRST_EDGE,
+                FIRST_DISTANCE,
+                SECOND_EDGE,
+                SECOND_DISTANCE,
                 value("diameter", "Diameter", "5"),
-                value("depth", "Depth", "10").along(Along::Inward),
+                HOLE_DEPTH,
             ],
+        )
+        .standard(
+            |standards| standards.iso_holes,
+            &[
+                POSITION,
+                FIRST_EDGE,
+                FIRST_DISTANCE,
+                SECOND_EDGE,
+                SECOND_DISTANCE,
+                field(
+                    "hole",
+                    "Hole For",
+                    Input::Mode(&["clearance", "tapped", "plain"]),
+                )
+                .first("clearance"),
+                field("clearance", "Screw", Input::Choice(SCREWS))
+                    .first("M6")
+                    .only("hole", &["clearance"]),
+                field("fit", "Fit", Input::Choice(&["close", "normal", "loose"]))
+                    .first("normal")
+                    .only("hole", &["clearance"]),
+                field(
+                    "head",
+                    "Sunk Head",
+                    Input::Choice(&["ISO 4762", "ISO 7380-1", "ISO 10642"]),
+                )
+                .optional()
+                .otherwise("None")
+                .only("hole", &["clearance"]),
+                field("thread", "Thread", Input::Choice(THREADS))
+                    .first("M6")
+                    .only("hole", &["tapped"]),
+                field("thread_class", "Tolerance", Input::Choice(HOLE_CLASSES))
+                    .first("6H")
+                    .only("hole", &["tapped"]),
+                option("thread_depth", "Thread Depth")
+                    .otherwise("Full Depth")
+                    .only("hole", &["tapped"]),
+                option("modeled", "Modeled").only("hole", &["tapped"]),
+                value("diameter", "Diameter", "5").only("hole", &["plain"]),
+                HOLE_DEPTH,
+            ],
+        )
+        .hint(
+            "Click where it goes. For exact distances, click From Edge, then an edge, and type. \
+             Clear the depth to go all the way through.",
         )
         .icon(IconName::Hole),
         form(
@@ -424,6 +531,20 @@ const CREATE: Menu = Menu {
             &[
                 FACE,
                 option("designation", "Size"),
+                option("modeled", "Modeled"),
+            ],
+        )
+        .standard(
+            |standards| standards.iso_threads,
+            &[
+                FACE,
+                field("designation", "Size", Input::Choice(THREADS))
+                    .optional()
+                    .otherwise("As the Face"),
+                field("class", "Tolerance", Input::Choice(THREAD_CLASSES))
+                    .optional()
+                    .otherwise("6g or 6H")
+                    .beside("designation"),
                 option("modeled", "Modeled"),
             ],
         ),

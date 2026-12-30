@@ -38,9 +38,11 @@ use crate::{
     sheet_view::{SheetTool, UseSheetTool},
     signature::{CommandDetails, title},
     snapping::Snap,
+    standards::Standards,
     step_inspector::row,
     variants::Parameters,
 };
+use settings::Settings as _;
 
 /// How near a click has to be to an edge or a point, in pixels.
 const REACH: f32 = 6.;
@@ -1049,6 +1051,7 @@ impl PartCanvas {
                     let selection = std::mem::take(&mut this.tools.selection);
                     let mut names = this.names(cx);
                     names.catalog = catalog;
+                    names.standards = *Standards::get_global(cx);
                     let mut form = OperationForm::new(operation, &details, names, &selection);
                     if let Some(sketch) = sketch {
                         form.choose("sketch", sketch);
@@ -1122,6 +1125,10 @@ impl PartCanvas {
         cx: &mut Context<Self>,
     ) {
         cx.notify();
+        form.update(cx, |form, cx| {
+            form.edit_next(window, cx);
+            form.follow_distances(cx);
+        });
         let (operation, arguments) = {
             let form = form.read(cx);
             (form.operation, form.arguments(cx).ok())
@@ -1559,6 +1566,7 @@ impl PartCanvas {
             let Some(mut pick) = pick else {
                 return;
             };
+            self.tools.snap = None;
             if snaps
                 && let PickedItem::Face {
                     index,

@@ -72,6 +72,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         search_and_files_page(),
         window_and_layout_page(),
         panels_page(),
+        engineering_page(),
         debugger_page(),
         terminal_page(),
         version_control_page(),
@@ -7243,6 +7244,61 @@ fn panels_page() -> SettingsPage {
             collaboration_panel_section(),
             agent_panel_section(),
         ],
+    }
+}
+
+fn engineering_page() -> SettingsPage {
+    fn mechanical_cad_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader("Mechanical CAD"),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ISO Metric Holes (SI)",
+                description: "Offer screw clearance holes and tapped holes in the metric sizes of the ISO standards.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("mechanical_cad.iso_holes"),
+                    pick: |settings_content| {
+                        settings_content.mechanical_cad.as_ref()?.iso_holes.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .mechanical_cad
+                            .get_or_insert_default()
+                            .iso_holes = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "ISO Metric Threads (SI)",
+                description: "Offer only ISO metric threads, with their tolerance classes. When off, you can also type others, such as 1/4-20 UNC.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("mechanical_cad.iso_threads"),
+                    pick: |settings_content| {
+                        settings_content
+                            .mechanical_cad
+                            .as_ref()?
+                            .iso_threads
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .mechanical_cad
+                            .get_or_insert_default()
+                            .iso_threads = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    SettingsPage {
+        title: "Engineering",
+        items: Box::new(mechanical_cad_section()),
     }
 }
 

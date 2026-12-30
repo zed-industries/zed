@@ -408,6 +408,9 @@ pub struct SettingsContent {
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
+    /// The settings for Mechanical CAD.
+    pub mechanical_cad: Option<MechanicalCadSettingsContent>,
+
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
@@ -577,7 +580,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
+        global_lsp_settings, image_viewer, markdown_preview, mechanical_cad, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
         title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
@@ -1560,6 +1563,22 @@ pub struct ImageViewerSettingsContent {
     ///
     /// Default: "binary"
     pub unit: Option<ImageFileSizeUnit>,
+}
+
+/// The settings for Mechanical CAD.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct MechanicalCadSettingsContent {
+    /// Whether the Hole tool offers the metric sizes of the ISO standards:
+    /// clearance holes (ISO 273) and tapped holes (ISO 261 and ISO 2306).
+    ///
+    /// Default: true
+    pub iso_holes: Option<bool>,
+    /// Whether the Thread tool offers only ISO metric threads (ISO 261), with
+    /// the tolerance classes of ISO 965.
+    ///
+    /// Default: true
+    pub iso_threads: Option<bool>,
 }
 
 #[with_fallible_options]

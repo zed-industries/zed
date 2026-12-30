@@ -20,6 +20,9 @@ use crate::{
 /// faces that are this close, in millimetres, are the same.
 const SAME_POINT: f32 = 1e-3;
 
+/// The lines at the end of an outline that mark the place of a pick.
+const CROSS_LINES: usize = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pickable {
     Face,
@@ -167,6 +170,18 @@ impl Pick {
         Self {
             item: PickedItem::Spot(at),
             outline: cross_at(plane, at, size),
+        }
+    }
+
+    /// Moves a pick on a face, and the cross that marks it.
+    pub fn move_by(&mut self, way: Vector) {
+        if let PickedItem::Face { point, snap, .. } = &mut self.item {
+            *point = add(*point, way);
+            *snap = None;
+            for line in self.outline.iter_mut().rev().take(CROSS_LINES) {
+                line.start = add(line.start, way);
+                line.end = add(line.end, way);
+            }
         }
     }
 

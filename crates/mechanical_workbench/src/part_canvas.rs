@@ -3479,6 +3479,179 @@ mod tests {
         }
     }
 
+    /// Opens the Hole tool on a plate of 60 by 40 and clicks a place on it.
+    async fn start_hole(part: &mut TestPart<'_>, place: [f32; 2]) {
+        part.change(
+            "solid.box",
+            json!({ "length": 60, "width": 40, "height": 20, "corner": [0, 0, 0] }),
+        );
+        part.look_down();
+        part.run("solid.hole");
+        part.wait_for_form();
+        part.click(place);
+    }
+
+    fn hole_arguments(part: &mut TestPart<'_>) -> Value {
+        part.canvas.read_with(part.cx, |canvas, cx| {
+            canvas.form().unwrap().read(cx).arguments(cx).unwrap()
+        })
+    }
+
+    async fn holes(part: &mut TestPart<'_>) -> Value {
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx).unwrap());
+        let holes = session.update(part.cx, |session, cx| {
+            session.query_as::<Value>("inspect.holes", json!({}), cx)
+        });
+        holes.await.unwrap()["holes"].take()
+    }
+
+    #[gpui::test]
+    async fn test_measures_a_hole_from_edges(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        start_hole(&mut part, [31., 22.]).await;
+
+        let pick_for = |part: &mut TestPart<'_>, name: &str| {
+            part.canvas.update(part.cx, |canvas, cx| {
+                let form = canvas.form().unwrap().clone();
+                form.update(cx, |form, _| form.pick_for(name));
+            });
+        };
+        pick_for(&mut part, "references.0.edge");
+        part.click([59.7, 12.]);
+        let distance = |part: &mut TestPart<'_>, index: usize| {
+            let arguments = hole_arguments(part);
+            arguments["references"][index]["distance"].as_f64().unwrap()
+        };
+        assert!((distance(&mut part, 0) - 29.).abs() < 0.3);
+
+        // The distance is open for typing, and the next click takes an edge.
+        part.cx.simulate_input("12.5");
+        part.click([20., 39.7]);
+        part.cx.simulate_input("8");
+        assert_eq!(distance(&mut part, 0), 12.5);
+        assert_eq!(distance(&mut part, 1), 8.);
+        part.wait_for_preview();
+        part.confirm();
+        let made = holes(&mut part).await;
+        assert_eq!(made[0]["center"], json!([47.5, 32.0, 20.0]));
+
+        // From a corner, the distances go into the face and not off it.
+        part.run("solid.hole");
+        part.wait_for_form();
+        part.click([0.3, 0.3]);
+        pick_for(&mut part, "references.0.edge");
+        part.click([0.3, 20.]);
+        part.cx.simulate_input("6");
+        part.click([30., 0.3]);
+        part.cx.simulate_input("7");
+        part.wait_for_preview();
+        let place = part.canvas.read_with(part.cx, |canvas, cx| {
+            let form = canvas.form().unwrap().read(cx);
+            form.picks().next().unwrap().item.clone()
+        });
+        let crate::picking::PickedItem::Face { point, .. } = place else {
+            panic!("the hole is not on a face");
+        };
+        assert!((point[0] - 6.).abs() < 1e-3, "{point:?}");
+        part.confirm();
+        let made = holes(&mut part).await;
+        let centers: Vec<_> = made.as_array().unwrap().iter().collect();
+        assert!(
+            centers
+                .iter()
+                .any(|hole| hole["center"] == json!([6.0, 7.0, 20.0])),
+            "{made}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_makes_holes_and_threads_of_standard_sizes(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        start_hole(&mut part, [15., 20.]).await;
+        part.choose("clearance", "M8");
+        part.choose("fit", "close");
+        part.choose("head", "ISO 4762");
+        part.wait_for_preview();
+        part.confirm();
+        let made = holes(&mut part).await;
+        assert_eq!(made[0]["diameter"], 8.4);
+        assert_eq!(made[0]["counterbore"]["diameter"], 14.0);
+
+        part.run("solid.hole");
+        part.wait_for_form();
+        part.click([45., 20.]);
+        part.choose("hole", "tapped");
+        part.choose("thread", "M8x1");
+        assert!(hole_arguments(&mut part).get("clearance").is_none());
+        part.wait_for_preview();
+        part.confirm();
+        let made = holes(&mut part).await;
+        let tapped = made.as_array().unwrap().iter();
+        let tapped: Vec<_> = tapped.filter(|hole| !hole["thread"].is_null()).collect();
+        assert_eq!(tapped.len(), 1, "{made}");
+        assert_eq!(tapped[0]["diameter"], 7.0);
+        assert_eq!(tapped[0]["thread"]["designation"], "M8x1");
+        assert_eq!(tapped[0]["thread"]["class"], "6H");
+
+        // Without the standards, the tools take what a person types.
+        part.cx.update(|_, cx| {
+            <settings::SettingsStore as gpui::UpdateGlobal>::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |content| {
+                    let content = content.mechanical_cad.get_or_insert_default();
+                    content.iso_holes = Some(false);
+                });
+            });
+        });
+        part.run("solid.hole");
+        part.wait_for_form();
+        part.click([30., 10.]);
+        let arguments = hole_arguments(&mut part);
+        assert_eq!(arguments["diameter"], 5);
+        assert!(arguments.get("clearance").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_every_standard_size_exists(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let size = json!({ "length": 200, "width": 200, "height": 80, "corner": [0, 0, 0] });
+        part.change("solid.box", size);
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx).unwrap());
+        let screws = crate::standards::SCREWS.iter();
+        let screws = screws.map(|size| json!({ "clearance": size, "fit": "normal" }));
+        let classes = crate::standards::HOLE_CLASSES.iter().cycle();
+        let threads = crate::standards::THREADS.iter().zip(classes);
+        let threads = threads.map(|(size, class)| json!({ "thread": size, "thread_class": class }));
+        for mut hole in screws.chain(threads) {
+            hole["position"] = json!([100, 100, 80]);
+            let made = session.update(part.cx, |session, cx| {
+                session.preview("solid.hole", hole.clone(), crate::part::Part::read, cx)
+            });
+            if let Err(error) = made.await {
+                panic!("{hole}: {error}");
+            }
+        }
+
+        let shaft = json!({ "diameter": 8, "height": 30, "base": [300, 0, 0] });
+        part.change("solid.cylinder", shaft);
+        for (class, fits) in [("6g", true), ("6H", false)] {
+            let thread = json!({ "face": [304, 0, 12], "designation": "M8", "class": class });
+            let made = session.update(part.cx, |session, cx| {
+                session.preview("solid.thread", thread, crate::part::Part::read, cx)
+            });
+            assert_eq!(made.await.is_ok(), fits, "{class}");
+        }
+    }
+
     #[gpui::test]
     async fn test_picks_what_a_tool_needs_on_the_part(cx: &mut TestAppContext) {
         let Some(mut part) = open_part(cx).await else {

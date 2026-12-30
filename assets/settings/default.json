@@ -120,6 +120,15 @@
     // The unit for image file sizes: "binary" (KiB, MiB) or decimal (KB, MB)
     "unit": "binary",
   },
+  // Mechanical CAD settings
+  "mechanical_cad": {
+    // Whether the Hole tool offers the metric sizes of the ISO standards:
+    // clearance holes (ISO 273) and tapped holes (ISO 261 and ISO 2306).
+    "iso_holes": true,
+    // Whether the Thread tool offers only ISO metric threads (ISO 261), with
+    // the tolerance classes of ISO 965.
+    "iso_threads": true,
+  },
   // Markdown preview settings
   "markdown_preview": {
     // The default font size for the markdown preview. Falls back to the UI font size if unset.
