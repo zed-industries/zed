@@ -120,13 +120,25 @@ impl HostUserMapping {
                 ..
             } if host == container => vec!["--userns=keep-id".to_string()],
             Self::Map {
+                host,
                 container: UserIds { uid, gid },
                 keep_id_behavior,
-                ..
             } if *keep_id_behavior == KeepIdBehavior::Supported
                 || (*keep_id_behavior == KeepIdBehavior::NonRootOnly && *uid != 0 && *gid != 0) =>
             {
-                vec![format!("--userns=keep-id:uid={uid},gid={gid}")]
+                let mut flags = vec![format!("--userns=keep-id:uid={uid},gid={gid}")];
+
+                // Unlike plain keep-id, explicit IDs don't add the host user to /etc/passwd. If the
+                // image has no such user either, HOME becomes the working directory even if the
+                // host user's home is mounted. Add the host user explicitly to avoid this, with the
+                // mapped GID since it is the primary group when remoteUser doesn't specify one.
+                if host.is_some_and(|host| host.uid == *uid) {
+                    flags.push(format!("--hostuser={uid}"));
+                    flags.push(format!(
+                        "--passwd-entry=$USERNAME:*:{uid}:{gid}:$NAME:$HOME:/bin/sh"
+                    ));
+                }
+                flags
             }
             // For legacy Podman, assume the host user is mapped to root by default
             Self::Map {
@@ -7948,6 +7960,10 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             gid: 1000,
         };
         const USER_IN_ROOT_GROUP: UserIds = UserIds { uid: 1000, gid: 0 };
+        const USER_IN_OTHER_GROUP: UserIds = UserIds {
+            uid: 1000,
+            gid: 1001,
+        };
         const OTHER: UserIds = UserIds {
             uid: 2000,
             gid: 2000,
@@ -8064,6 +8080,58 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
                 },
                 vec![],
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_ROOT_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                vec![
+                    "--userns=keep-id:uid=1000,gid=0",
+                    "--hostuser=1000",
+                    "--passwd-entry=$USERNAME:*:1000:0:$NAME:$HOME:/bin/sh",
+                ],
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_OTHER_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                vec![
+                    "--userns=keep-id:uid=1000,gid=1001",
+                    "--hostuser=1000",
+                    "--passwd-entry=$USERNAME:*:1000:1001:$NAME:$HOME:/bin/sh",
+                ],
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_OTHER_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                vec![
+                    "--userns=keep-id:uid=1000,gid=1001",
+                    "--hostuser=1000",
+                    "--passwd-entry=$USERNAME:*:1000:1001:$NAME:$HOME:/bin/sh",
+                ],
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(USER),
+                    container: USER_IN_ROOT_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::NonRootOnly,
+                },
+                vec!["--userns=keep-id"],
+            ),
+            (
+                super::HostUserMapping::Map {
+                    host: Some(OTHER),
+                    container: USER_IN_ROOT_GROUP,
+                    keep_id_behavior: super::KeepIdBehavior::Supported,
+                },
+                vec!["--userns=keep-id:uid=1000,gid=0"],
             ),
         ] {
             assert_eq!(mapping.userns_flags(), expected, "{mapping:?}");
