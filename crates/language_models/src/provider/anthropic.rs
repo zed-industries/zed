@@ -1,5 +1,3 @@
-pub mod telemetry;
-
 use anthropic::{ANTHROPIC_API_URL, AnthropicError, AnthropicModelMode};
 use anyhow::Result;
 use collections::BTreeMap;
@@ -255,7 +253,7 @@ impl AnthropicLanguageModelProvider {
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
 
-        let beta_headers = config.beta_headers();
+        let beta_headers = config.beta_headers(&request.messages);
 
         async move {
             let Some(api_key) = api_key else {
@@ -399,13 +397,18 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
         let has_tools = !request.tools.is_empty();
-        let request_id = config.request_id(has_tools).to_string();
+        let request_id = config.request_id(has_tools);
         let mut request = match into_anthropic(
             request,
-            request_id,
+            request_id.to_string(),
             config.default_temperature,
             config.max_output_tokens,
             config.mode.clone(),
+            config
+                .thinking_types
+                .as_ref()
+                .filter(|_| request_id == config.id),
+            anthropic::supports_per_message_effort(request_id),
             AnthropicPromptCacheMode::Automatic,
             &PROVIDER_ID,
         ) {
@@ -439,13 +442,18 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        let request_id = config.request_id(!request.tools.is_empty()).to_string();
+        let request_id = config.request_id(!request.tools.is_empty());
         let request = into_anthropic(
             request,
-            request_id,
+            request_id.to_string(),
             config.default_temperature,
             config.max_output_tokens,
             config.mode.clone(),
+            config
+                .thinking_types
+                .as_ref()
+                .filter(|_| request_id == config.id),
+            anthropic::supports_per_message_effort(request_id),
             AnthropicPromptCacheMode::Automatic,
             &PROVIDER_ID,
         );
@@ -457,10 +465,10 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
                 .clone();
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
-        let beta_headers = config.beta_headers();
         request_limiter
             .run(async move {
                 let request = request?.into_count_tokens_request();
+                let beta_headers = config.beta_headers(&request.messages);
                 let api_key = api_key.ok_or(LanguageModelCompletionError::NoApiKey {
                     provider: PROVIDER_NAME,
                 })?;
@@ -505,6 +513,8 @@ impl LanguageModelClient for AnthropicLanguageModelProvider {
             config.default_temperature,
             config.max_output_tokens,
             config.mode.clone(),
+            config.thinking_types.as_ref(),
+            anthropic::supports_per_message_effort(&config.id),
             AnthropicPromptCacheMode::Automatic,
             &PROVIDER_ID,
         ) {
@@ -597,6 +607,7 @@ fn available_model_to_anthropic_model(available: &AvailableModel) -> anthropic::
         max_output_tokens: available.max_output_tokens.unwrap_or(4_096),
         default_temperature: available.default_temperature.unwrap_or(1.0),
         mode,
+        thinking_types: None,
         supports_thinking,
         supports_adaptive_thinking,
         supports_images: true,
@@ -965,7 +976,13 @@ mod tests {
             display_name: "Claude Opus 4.6".to_string(),
             max_input_tokens: 1_000_000,
             max_tokens: 128_000,
-            capabilities: None,
+            capabilities: Some(anthropic::ModelCapabilities {
+                context_management: Some(anthropic::ContextManagementCapability {
+                    supported: true,
+                    compact_20260112: Some(anthropic::SupportedCapability { supported: true }),
+                }),
+                ..Default::default()
+            }),
         });
         provider
             .state
@@ -1008,7 +1025,14 @@ mod tests {
 
 fn language_model(model: &anthropic::Model) -> LanguageModel {
     let supports_explicit_compaction = model.supports_compaction;
+    // A tool override can route this request to a different model after projection.
+    let system_updates = anthropic::supports_mid_conversation_system_messages(&model.id)
+        && anthropic::supports_mid_conversation_system_messages(model.request_id(true));
     LanguageModel {
+        supports_system_prompt_updates: system_updates,
+        supports_tool_updates: system_updates && model.tool_override.is_none(),
+        supports_incremental_reasoning_effort: anthropic::supports_per_message_effort(&model.id)
+            && anthropic::supports_per_message_effort(model.request_id(true)),
         supports_tools: true,
         supports_images: model.supports_images,
         supports_streaming_tools: true,
@@ -1019,6 +1043,7 @@ fn language_model(model: &anthropic::Model) -> LanguageModel {
         },
         supports_thinking: model.supports_thinking,
         supports_fast_mode: model.supports_speed,
+        supports_ultrafast_mode: false,
         refusal_fallback_model_id: model
             .id
             .starts_with(anthropic::FABLE_MODEL_ID_PREFIX)

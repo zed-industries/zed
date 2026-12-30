@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::role::Role;
@@ -73,6 +75,18 @@ pub struct LanguageModelToolResult {
     pub content: Vec<LanguageModelToolResultContent>,
     /// The raw tool output, if available, often for debugging or extra state for replay
     pub output: Option<serde_json::Value>,
+    /// Deferred tools this result loads for the rest of the conversation. Only
+    /// results of a [`LanguageModelToolLoading::Search`] tool set it.
+    ///
+    /// Providers with native tool search load the named tools that are
+    /// deferred in the current request (see
+    /// [`LanguageModelRequest::deferred_tool_names`]) and skip the others. They
+    /// may not show `content` to the model at all: Anthropic only sends it when
+    /// no named tool is deferred, and OpenAI Responses never does. Other
+    /// providers send `content` and ignore this, so `content` should describe
+    /// the tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded_tools: Vec<Arc<str>>,
 }
 
 impl LanguageModelToolResult {
@@ -260,6 +274,16 @@ impl From<LanguageModelImage> for LanguageModelToolResultContent {
     }
 }
 
+/// The upstream vendor, independent of the route used to reach it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguageModelVendor {
+    Anthropic,
+    OpenAi,
+    Google,
+    XAi,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
 pub enum MessageContent {
     Text(String),
@@ -271,7 +295,15 @@ pub enum MessageContent {
     Image(LanguageModelImage),
     ToolUse(LanguageModelToolUse),
     ToolResult(LanguageModelToolResult),
+    /// Complete definitions in effect for subsequent assistant messages.
+    /// Historical context only; `LanguageModelRequest::tools` governs the next reply.
+    ToolSet(Vec<LanguageModelRequestTool>),
     Compaction(CompactedContext),
+    /// Captured reasoning selection at this system-message boundary.
+    ReasoningEffort {
+        model_vendor: LanguageModelVendor,
+        effort: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
@@ -329,8 +361,11 @@ impl MessageContent {
     pub fn is_empty(&self) -> bool {
         match self {
             MessageContent::Text(text) => text.chars().all(|c| c.is_whitespace()),
-            MessageContent::Thinking { text, .. } => text.chars().all(|c| c.is_whitespace()),
+            MessageContent::Thinking { text, signature } => {
+                signature.is_none() && text.chars().all(|c| c.is_whitespace())
+            }
             MessageContent::ToolResult(tool_result) => tool_result.is_content_empty(),
+            MessageContent::ReasoningEffort { .. } | MessageContent::ToolSet(_) => true,
             MessageContent::RedactedThinking(_)
             | MessageContent::ToolUse(_)
             | MessageContent::Image(_)
@@ -353,6 +388,10 @@ impl From<&str> for MessageContent {
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Hash)]
 pub struct LanguageModelRequestMessage {
+    /// Leading system messages form the initial prompt; later ones update the conversation.
+    ///
+    /// Supporting providers preserve later system messages at their position.
+    /// Other providers may flatten them into the initial instructions.
     pub role: Role,
     pub content: Vec<MessageContent>,
     pub cache: bool,
@@ -381,6 +420,8 @@ impl LanguageModelRequestMessage {
                 MessageContent::RedactedThinking(_)
                 | MessageContent::ToolUse(_)
                 | MessageContent::Image(_)
+                | MessageContent::ToolSet(_)
+                | MessageContent::ReasoningEffort { .. }
                 | MessageContent::Compaction(_) => {}
             }
         }
@@ -392,11 +433,35 @@ impl LanguageModelRequestMessage {
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub struct LanguageModelRequestTool {
     pub name: String,
     pub description: String,
     pub input: LanguageModelRequestToolInput,
+    #[serde(default)]
+    pub loading: LanguageModelToolLoading,
+}
+
+/// When a tool's definition reaches the model.
+///
+/// Converters with native tool search act on this without checking the model,
+/// so callers should use [`Self::Deferred`] and [`Self::Search`] only for
+/// models whose `supports_tool_search` is set. Other converters send every tool
+/// up front, with a [`Self::Search`] tool as an ordinary function.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageModelToolLoading {
+    /// The definition is part of every request.
+    #[default]
+    Eager,
+    /// The definition stays out of the prompt until a search result lists the
+    /// tool in [`LanguageModelToolResult::loaded_tools`]. Without a
+    /// [`Self::Search`] tool in the request, nothing could load it, so it is
+    /// sent up front like [`Self::Eager`].
+    Deferred,
+    /// The function the model calls to find and load deferred tools. A
+    /// request has at most one.
+    Search,
 }
 
 impl LanguageModelRequestTool {
@@ -413,11 +478,12 @@ impl LanguageModelRequestTool {
                 input_schema,
                 use_input_streaming,
             },
+            loading: LanguageModelToolLoading::Eager,
         }
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Clone, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub enum LanguageModelRequestToolInput {
     Function {
         input_schema: serde_json::Value,
@@ -456,11 +522,11 @@ pub enum LanguageModelToolChoice {
 pub enum CompletionIntent {
     UserPrompt,
     Subagent,
+    #[serde(alias = "create_file", alias = "edit_file")]
     ToolResults,
     ThreadSummarization,
     ThreadContextSummarization,
-    CreateFile,
-    EditFile,
+    // Older serialized requests can still contain the two inline assistant intents.
     InlineAssist,
     TerminalInlineAssist,
     GenerateGitCommitMessage,
@@ -477,6 +543,7 @@ pub struct LanguageModelRequest {
     pub prompt_id: Option<String>,
     pub intent: Option<CompletionIntent>,
     pub messages: Vec<LanguageModelRequestMessage>,
+    /// Complete set available for the next reply, independent of historical snapshots.
     pub tools: Vec<LanguageModelRequestTool>,
     pub tool_choice: Option<LanguageModelToolChoice>,
     pub stop: Vec<String>,
@@ -494,6 +561,90 @@ pub struct LanguageModelRequest {
     pub max_output_tokens: Option<u64>,
 }
 
+/// A complete set at a reply boundary, in declaration order.
+pub struct ToolSnapshot<'a> {
+    pub before_message: usize,
+    pub tools: &'a [LanguageModelRequestTool],
+    pub by_name: HashMap<&'a str, &'a LanguageModelRequestTool>,
+}
+
+impl<'a> ToolSnapshot<'a> {
+    /// Newly active or redefined tools, including tools returning after a gap.
+    pub fn additions_since(
+        &self,
+        previous: &Self,
+    ) -> impl Iterator<Item = &'a LanguageModelRequestTool> {
+        self.tools
+            .iter()
+            .filter(|tool| previous.by_name.get(tool.name.as_str()) != Some(tool))
+    }
+}
+
+/// The latest run of tool sets compatible with the live search catalog.
+///
+/// The index is the message before which the set takes effect (`messages.len()`
+/// for the next reply). A retry can leave several captures with no intervening
+/// answer. Only the last one before an answer matters, and a trailing capture
+/// never overrides the live set. Returns an empty list when no update is needed
+/// or the changes cannot be replayed.
+pub fn tool_snapshots(request: &LanguageModelRequest) -> Vec<ToolSnapshot<'_>> {
+    let non_eager =
+        |tool: &&LanguageModelRequestTool| tool.loading != LanguageModelToolLoading::Eager;
+    let mut snapshots = Vec::new();
+    let mut pending = None;
+    let mut after_user = false;
+    for (index, message) in request.messages.iter().enumerate() {
+        match message.role {
+            Role::System => {
+                for content in &message.content {
+                    if let MessageContent::ToolSet(tools) = content {
+                        pending = Some(tools.as_slice());
+                    }
+                }
+            }
+            Role::User => after_user = !message.contents_empty(),
+            Role::Assistant => {
+                if let Some(tools) = pending.take() {
+                    // Search results refer to deferred definitions by name. A catalog
+                    // change resets the prefix, but later eager changes can still replay.
+                    if tools
+                        .iter()
+                        .filter(non_eager)
+                        .eq(request.tools.iter().filter(non_eager))
+                    {
+                        snapshots.push((index, tools, after_user));
+                    } else {
+                        snapshots.clear();
+                    }
+                }
+                after_user = false;
+            }
+        }
+    }
+    snapshots.push((request.messages.len(), request.tools.as_slice(), after_user));
+    snapshots.dedup_by(|left, right| left.1 == right.1);
+    if snapshots.len() < 2 {
+        return Vec::new();
+    }
+    let mut history = Vec::with_capacity(snapshots.len());
+    for (before_message, tools, after_user) in snapshots {
+        // Neither API accepts an update between partial assistant replies.
+        let by_name: HashMap<_, _> = tools
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool))
+            .collect();
+        if !after_user || by_name.len() != tools.len() {
+            return Vec::new();
+        }
+        history.push(ToolSnapshot {
+            before_message,
+            tools,
+            by_name,
+        });
+    }
+    history
+}
+
 impl LanguageModelRequest {
     /// Combines the request's output limit with the model's output limit.
     pub fn effective_max_output_tokens(&self, model_maximum: Option<u64>) -> Option<u64> {
@@ -501,6 +652,27 @@ impl LanguageModelRequest {
             (Some(request), Some(model)) => Some(request.min(model)),
             (request, model) => request.or(model),
         }
+    }
+
+    /// The name of the request's [`LanguageModelToolLoading::Search`] tool, if any.
+    pub fn tool_search_tool_name(&self) -> Option<&str> {
+        self.tools
+            .iter()
+            .find(|tool| tool.loading == LanguageModelToolLoading::Search)
+            .map(|tool| tool.name.as_str())
+    }
+
+    /// The tools a tool search can load: the [`LanguageModelToolLoading::Deferred`]
+    /// tools, or none when the request has no [`LanguageModelToolLoading::Search`] tool.
+    pub fn deferred_tool_names(&self) -> HashSet<String> {
+        if self.tool_search_tool_name().is_none() {
+            return HashSet::default();
+        }
+        self.tools
+            .iter()
+            .filter(|tool| tool.loading == LanguageModelToolLoading::Deferred)
+            .map(|tool| tool.name.clone())
+            .collect()
     }
 
     pub fn contains_custom_tool_input(&self) -> bool {
@@ -529,26 +701,87 @@ pub enum Speed {
     #[default]
     Standard,
     Fast,
+    Ultrafast,
 }
 
 impl Speed {
     pub fn toggle(self) -> Self {
         match self {
             Speed::Standard => Speed::Fast,
-            Speed::Fast => Speed::Standard,
+            Speed::Fast | Speed::Ultrafast => Speed::Standard,
         }
     }
-}
-
-#[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
-pub struct LanguageModelResponseMessage {
-    pub role: Option<Role>,
-    pub content: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_snapshots_restart_after_the_last_search_catalog_change() {
+        use LanguageModelToolLoading::{Deferred, Eager, Search};
+
+        let tool = |name: &str, loading| LanguageModelRequestTool {
+            loading,
+            ..LanguageModelRequestTool::function(
+                name.into(),
+                name.into(),
+                serde_json::json!({"type": "object"}),
+                false,
+            )
+        };
+        let message = |role, content| LanguageModelRequestMessage {
+            role,
+            content: vec![content],
+            cache: false,
+            reasoning_details: None,
+        };
+        let catalog = vec![tool("tool_search", Search), tool("fetch", Deferred)];
+        for changed in [Search, Deferred] {
+            let mut other = catalog.clone();
+            for tool in &mut other {
+                if tool.loading == changed {
+                    tool.description = "Updated".into();
+                }
+            }
+            let mut request = LanguageModelRequest {
+                tools: catalog.clone(),
+                ..Default::default()
+            };
+            // Returning to the original catalog must not join two separate runs.
+            for tools in [catalog.clone(), other, catalog.clone()] {
+                request.messages.extend([
+                    message(Role::User, "Continue".into()),
+                    message(Role::System, MessageContent::ToolSet(tools)),
+                    message(Role::Assistant, "Done".into()),
+                ]);
+            }
+            request.messages.push(message(Role::User, "Read".into()));
+            assert!(tool_snapshots(&request).is_empty());
+
+            request.tools.push(tool("read", Eager));
+            let history = tool_snapshots(&request);
+            assert_eq!(
+                history
+                    .iter()
+                    .map(|snapshot| (snapshot.before_message, snapshot.tools))
+                    .collect::<Vec<_>>(),
+                [(8, catalog.as_slice()), (10, request.tools.as_slice())]
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_file_tool_intents_deserialize_as_tool_results() -> serde_json::Result<()> {
+        let mut serialized = serde_json::to_value(LanguageModelRequest::default())?;
+        for intent in ["create_file", "edit_file"] {
+            serialized["intent"] = intent.into();
+            let request: LanguageModelRequest = serde_json::from_value(serialized.clone())?;
+            assert_eq!(request.intent, Some(CompletionIntent::ToolResults));
+            assert_eq!(serde_json::to_value(request)?["intent"], "tool_results");
+        }
+        Ok(())
+    }
 
     #[test]
     fn request_prompt_cache_key_serialization() -> serde_json::Result<()> {
@@ -757,6 +990,7 @@ mod tests {
                 LanguageModelToolResultContent::Text(Arc::from("second")),
             ],
             output: None,
+            loaded_tools: Vec::new(),
         };
         let message = LanguageModelRequestMessage {
             role: Role::User,

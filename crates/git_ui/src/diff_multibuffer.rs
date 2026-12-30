@@ -224,30 +224,6 @@ impl DiffMultibuffer {
         self.move_to_path(path_key, window, cx)
     }
 
-    pub(crate) fn move_to_project_path(
-        &mut self,
-        project_path: &ProjectPath,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(git_repo) = self.branch_diff.read(cx).repo() else {
-            return;
-        };
-        let Some(repo_path) = git_repo
-            .read(cx)
-            .project_path_to_repo_path(project_path, cx)
-        else {
-            return;
-        };
-        let status = git_repo
-            .read(cx)
-            .status_for_path(&repo_path)
-            .map(|entry| entry.status)
-            .unwrap_or(FileStatus::Untracked);
-        let path_key = project_diff_path_key(&git_repo.read(cx), &repo_path, status, cx);
-        self.move_to_path(path_key, window, cx)
-    }
-
     pub(crate) fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
             editor.rhs_editor().update(cx, |editor, cx| {
@@ -934,16 +910,18 @@ impl Render for DiffMultibuffer {
                 )
             })
             .when(is_empty && !is_loading, |el| {
+                let keybinding_focus_handle = self.focus_handle(cx);
                 let remote_button = if let Some(panel) = self
                     .workspace
                     .upgrade()
                     .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
                 {
-                    panel.update(cx, |panel, cx| panel.render_remote_button(cx))
+                    panel.update(cx, |panel, cx| {
+                        panel.render_remote_button(keybinding_focus_handle.clone(), None, cx)
+                    })
                 } else {
                     None
                 };
-                let keybinding_focus_handle = self.focus_handle(cx);
                 el.child(
                     v_flex()
                         .gap_1()

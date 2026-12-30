@@ -1,3 +1,4 @@
+use super::auth_status::ConnectionAuthStatus;
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions,
     ContextServerConfiguration, ForegroundWork, PendingSessionUpdates, ReadOnlyConfigOptions,
@@ -8,8 +9,8 @@ use super::{
 };
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
-    AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
-    ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
+    AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ExistingSession,
+    ProtocolErrorInfo, ReceiptSessionSubmissions, ReceiptSubmission, SubmissionDisconnected,
 };
 use action_log::ActionLog;
 use agent_client_protocol::{
@@ -20,6 +21,7 @@ use agent_client_protocol::{
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::HashMap;
+use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 use futures::{
     FutureExt as _,
     channel::mpsc,
@@ -28,9 +30,9 @@ use futures::{
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, SharedString, Task, WeakEntity};
 use project::{
     AgentId, AgentServerStore, Project,
-    agent_server_store::{AgentServerCommand, AllAgentServersSettings},
+    agent_server_store::{AllAgentServersSettings, ResolvedAgentServerCommand},
 };
-use settings::SettingsStore;
+use settings::{AgentConfigOptionValue, SettingsStore};
 use std::{any::Any, cell::RefCell, rc::Rc, sync::Arc};
 use task::SpawnInTerminal;
 use util::ResultExt as _;
@@ -197,13 +199,16 @@ pub struct AcpV2Connection {
     connection: V2ConnectionTo<Agent>,
     initialize_request: acp::InitializeRequest,
     initialize_response: acp::InitializeResponse,
+    auth_status: Option<Rc<ConnectionAuthStatus>>,
     agent_server_store: WeakEntity<AgentServerStore>,
     request_elicitations: Entity<ElicitationStore>,
     debug_log: AcpDebugLog,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
+    active_sessions: Rc<RefCell<super::ActiveSessions>>,
     pending_session_updates: Rc<RefCell<PendingSessionUpdates>>,
     session_owners: Rc<RefCell<HashMap<acp::SessionId, SessionOwner>>>,
+    listed_config_options: super::ListedConfigOptions,
     runtime: Rc<RefCell<Option<ConnectionRuntime>>>,
 }
 
@@ -226,10 +231,14 @@ impl AcpV2Connection {
     pub async fn stdio(
         agent_id: AgentId,
         project: Entity<Project>,
-        command: AgentServerCommand,
+        command: ResolvedAgentServerCommand,
         agent_server_store: WeakEntity<AgentServerStore>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        let ResolvedAgentServerCommand {
+            command,
+            installation_lease,
+        } = command;
         let transport::StdioProcess {
             child,
             incoming,
@@ -238,13 +247,7 @@ impl AcpV2Connection {
             debug_log,
         } = transport::spawn_stdio(&project, command, cx)?;
         let mut child = transport::OwnedChild(child);
-        let status = child
-            .0
-            .status()
-            .map(|result| {
-                result.map_err(|error| anyhow!("failed to wait for agent server exit: {error}"))
-            })
-            .boxed_local();
+        let status = child.exit_status(installation_lease);
         let stderr_task = cx
             .background_spawn(async move {
                 stderr.await.log_err();
@@ -339,8 +342,12 @@ impl AcpV2Connection {
         let request_elicitations = cx.new(|_| ElicitationStore::default());
         let sessions = Rc::new(RefCell::new(HashMap::default()));
         let pending_session_updates = Rc::new(RefCell::new(PendingSessionUpdates::default()));
+        let active_sessions = Rc::new(RefCell::new(super::ActiveSessions::default()));
+        let auth_status = ConnectionAuthStatus::new();
         let context = ClientContext {
+            auth_status: Rc::downgrade(&auth_status),
             sessions: sessions.clone(),
+            active_sessions: active_sessions.clone(),
             pending_session_updates: Some(pending_session_updates.clone()),
             session_list: Rc::new(RefCell::new(None)),
             request_elicitations: request_elicitations.clone(),
@@ -412,6 +419,11 @@ impl AcpV2Connection {
                 .form(acp::ElicitationFormCapabilities::new())
                 .url(acp::ElicitationUrlCapabilities::new()),
         );
+        if cx.update(|cx| cx.has_flag::<AcpBetaFeatureFlag>()) {
+            capabilities = capabilities.session(
+                acp::ClientSessionCapabilities::new().rewind(acp::SessionRewindCapabilities::new()),
+            );
+        }
         if supports_terminal_auth {
             capabilities = capabilities.auth(
                 acp::ClientAuthCapabilities::new().terminal(acp::TerminalAuthCapabilities::new()),
@@ -424,7 +436,7 @@ impl AcpV2Connection {
             .block_task()
             .await
         {
-            Ok(InitializeOutcome::Initialized(response)) => response,
+            Ok(InitializeOutcome::Initialized(response)) => *response,
             Ok(InitializeOutcome::LowerVersion(mismatch)) => {
                 return Err(anyhow!(mismatch).context(UnsupportedVersion));
             }
@@ -442,20 +454,31 @@ impl AcpV2Connection {
             runtime.borrow().is_some(),
             "Agent connection shut down during startup"
         );
-        Ok(Self {
+        let auth_status = initialize_response
+            .capabilities
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.status.is_some())
+            .then_some(auth_status);
+        let result = Self {
             id,
             connection,
             initialize_request,
             initialize_response,
+            auth_status,
             agent_server_store,
             request_elicitations,
             debug_log,
             dispatch_tx,
             sessions,
+            active_sessions,
             pending_session_updates,
             session_owners: Rc::new(RefCell::new(HashMap::default())),
+            listed_config_options: Default::default(),
             runtime,
-        })
+        };
+        cx.update(|cx| result.refresh_auth_status(cx));
+        Ok(result)
     }
 
     pub fn initialize_request(&self) -> &acp::InitializeRequest {
@@ -562,6 +585,9 @@ impl AcpV2Connection {
     ) -> Task<Result<acp::PromptResponse>> {
         if self.initialize_response.capabilities.session.is_none() {
             return Task::ready(Err(anyhow!("Sessions are not advertised by this agent")));
+        }
+        if self.is_subagent_session(&request.session_id) {
+            return Task::ready(Err(anyhow!("Cannot prompt a subagent session")));
         }
         if let Err(error) = self.validate_prompt_content(&request.prompt) {
             return Task::ready(Err(error));
@@ -696,7 +722,9 @@ impl AcpV2Connection {
             .get(session_id)
             .is_some_and(|session| session.thread.entity_id() == thread_id);
         if matches {
-            self.sessions.borrow_mut().remove(session_id);
+            self.sessions.borrow_mut().retain(|id, session| {
+                id != session_id && session.subagent_root.as_ref() != Some(session_id)
+            });
         }
         let matches = self
             .session_owners
@@ -778,7 +806,8 @@ impl AcpV2Connection {
             session_id.clone(),
             AcpSession {
                 thread: thread.downgrade(),
-                is_subagent: false,
+                subagent_root: None,
+                replay: None,
                 suppress_abort_err: false,
                 session_modes: None,
                 config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
@@ -807,6 +836,7 @@ impl AcpV2Connection {
         available_commands: Vec<acp::AvailableCommand>,
         cx: &mut App,
     ) -> Result<()> {
+        self.listed_config_options.record(&config_options);
         let options = self
             .sessions
             .borrow()
@@ -816,6 +846,16 @@ impl AcpV2Connection {
             .context("Session was released before initialization completed")?;
         *options.config_options.borrow_mut() = config_options.clone();
         options.tx.borrow_mut().send(()).log_err();
+        let interrupted = self
+            .active_sessions
+            .borrow_mut()
+            .insert(thread.read(cx).session_id().clone(), None)
+            .flatten();
+        for request in interrupted.into_iter().flat_map(|session| session.waiting) {
+            if request.send(self.dispatch_tx.clone()).is_err() {
+                log::debug!("ACP request was cancelled before its session resumed");
+            }
+        }
         thread.update(cx, |thread, cx| {
             thread.update_available_commands(available_commands, cx);
             cx.emit(acp_thread::AcpThreadEvent::ConfigOptionsUpdated(
@@ -823,6 +863,33 @@ impl AcpV2Connection {
             ));
         });
         Ok(())
+    }
+
+    fn initial_config_options(&self, cx: &App) -> Vec<acp::InitialSessionConfigOption> {
+        let Some(settings_store) = cx.try_global::<SettingsStore>() else {
+            return Vec::new();
+        };
+        let Some(defaults) = settings_store
+            .get::<AllAgentServersSettings>(None)
+            .get(self.id.as_ref())
+        else {
+            return Vec::new();
+        };
+        self.listed_config_options
+            .sort(defaults.default_config_options())
+            .into_iter()
+            .map(|(config_id, value)| {
+                let value = match value {
+                    AgentConfigOptionValue::ValueId(value_id) => {
+                        acp::SessionConfigOptionValue::id(value_id.clone())
+                    }
+                    AgentConfigOptionValue::Boolean(value) => {
+                        acp::SessionConfigOptionValue::boolean(*value)
+                    }
+                };
+                acp::InitialSessionConfigOption::new(config_id.clone(), value)
+            })
+            .collect()
     }
 
     async fn apply_new_session_defaults(
@@ -925,13 +992,29 @@ impl AcpV2Connection {
         })
     }
 
-    /// The subagents RFD allows no Client-initiated mutation of a subagent session except
-    /// the `cancel` its parent advertises, which `AcpThread::cancel` checks.
     fn is_subagent_session(&self, session_id: &acp::SessionId) -> bool {
         self.sessions
             .borrow()
             .get(session_id)
-            .is_some_and(|session| session.is_subagent && session.thread.upgrade().is_some())
+            .is_some_and(|session| {
+                session.subagent_root.is_some() && session.thread.upgrade().is_some()
+            })
+    }
+
+    fn ensure_session_active(&self, session_id: &acp::SessionId) -> Result<()> {
+        anyhow::ensure!(
+            !is_connection_closed(&self.connection),
+            "Agent connection is closed"
+        );
+        let sessions = self.sessions.borrow();
+        let session = sessions
+            .get(session_id)
+            .filter(|session| session.thread.upgrade().is_some())
+            .context("Session has been released")?;
+        let root_id = session.subagent_root.as_ref().unwrap_or(session_id);
+        let owners = self.session_owners.borrow();
+        let owner = owners.get(root_id).context("Session has been released")?;
+        owner.ensure_ready(owner.thread.entity_id(), sessions.get(root_id))
     }
 
     fn open_session(
@@ -1023,6 +1106,15 @@ impl AcpV2Connection {
                 Err(error) => return Task::ready(Err(error)),
             };
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
+        let replay = if replay_history {
+            let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
+            if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+                session.replay = Some(replay.clone());
+            }
+            Some(replay)
+        } else {
+            None
+        };
         let request = self.connection.prepare_request(request);
         let request_id = request.id().clone();
         let cancellation = request.cancellation_handle();
@@ -1033,6 +1125,33 @@ impl AcpV2Connection {
             || Ok(()),
             |_| None,
         );
+        let response = {
+            let sessions = self.sessions.clone();
+            let active_sessions = self.active_sessions.clone();
+            let session_id = session_id.clone();
+            let dispatch_tx = self.dispatch_tx.clone();
+            async move {
+                let response = response.await;
+                if response.is_err() {
+                    drain_foreground_queue(&dispatch_tx).await.log_err();
+                    // Before the messages that follow the error, because the agent then sends
+                    // what it held back.
+                    if let Some(session) = active_sessions.borrow_mut().get_mut(&session_id) {
+                        session.get_or_insert_default().subagents.extend(
+                            sessions
+                                .borrow()
+                                .iter()
+                                .filter(|(_, session)| {
+                                    session.subagent_root.as_ref() == Some(&session_id)
+                                })
+                                .map(|(id, _)| id.clone()),
+                        );
+                    }
+                }
+                response
+            }
+            .boxed_local()
+        };
         let response = Self::apply_ordered_response(
             response,
             applied,
@@ -1044,12 +1163,13 @@ impl AcpV2Connection {
                     let this = this.upgrade().context("Connection was released")?;
                     let thread = thread.upgrade().context("Session was released")?;
                     cx.update(|cx| {
-                        // Ordered responses apply after the replay and before any update sent
-                        // after the response, so this is the RFD's freshness boundary.
-                        if replay_history {
-                            thread.update(cx, |thread, cx| {
-                                thread.invalidate_replayed_subagent_state(cx)
-                            });
+                        if let Some(replay) = replay {
+                            let mut replay = replay.borrow_mut();
+                            // For older agents that omit a marker, the response still
+                            // certifies their replay. Don't clear current child state that
+                            // arrived after a marker but before the response.
+                            replay.finished = true;
+                            replay.completed.clear();
                         }
                         if !thread.read(cx).has_received_session_state() {
                             log::warn!(
@@ -1075,7 +1195,7 @@ impl AcpV2Connection {
                 let thread = thread.downgrade();
                 let session_id = session_id.clone();
                 let dispatch_tx = self.dispatch_tx.clone();
-                async move |_cx| {
+                async move |cx| {
                     if thread.upgrade().is_none() {
                         if let Some(this) = this.upgrade() {
                             this.remove_session(&session_id, thread.entity_id());
@@ -1085,6 +1205,11 @@ impl AcpV2Connection {
                     let response = response.await;
                     if response.is_err() {
                         drain_foreground_queue(&dispatch_tx).await.log_err();
+                        if let Some(thread) = thread.upgrade() {
+                            thread.update(cx, |thread, cx| {
+                                thread.invalidate_replayed_subagent_state(cx)
+                            });
+                        }
                     }
                     if let Some(this) = this.upgrade() {
                         if response.is_ok() && thread.upgrade().is_some() {
@@ -1269,6 +1394,20 @@ impl AgentConnection for AcpV2Connection {
         self.id.clone()
     }
 
+    fn agent_display_name(&self) -> Option<&str> {
+        let info = &self.initialize_response.info;
+        let name = info
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .unwrap_or(&info.name);
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn protocol_version(&self) -> Option<ProtocolVersion> {
+        Some(self.initialize_response.protocol_version)
+    }
+
     fn telemetry_id(&self) -> SharedString {
         self.initialize_response.info.name.clone().into()
     }
@@ -1276,6 +1415,10 @@ impl AgentConnection for AcpV2Connection {
     fn agent_version(&self) -> Option<SharedString> {
         let version = &self.initialize_response.info.version;
         (!version.is_empty()).then(|| version.clone().into())
+    }
+
+    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+        acp_thread::AgentDescriptionFormat::Markdown
     }
 
     fn new_session(
@@ -1293,9 +1436,20 @@ impl AgentConnection for AcpV2Connection {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
-        let request = acp::NewSessionRequest::new(context.cwd.clone())
+        let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        if self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.options.is_some())
+        {
+            // `apply_new_session_defaults` still runs after creation, so defaults the agent
+            // ignored here (for example, ones that depend on another option) get another chance.
+            request = request.config_options(self.initial_config_options(cx));
+        }
         let request = self.connection.prepare_request(request);
         let request_id = request.id().clone();
         let (response, applied) = Self::ordered_prepared_response(
@@ -1453,6 +1607,63 @@ impl AgentConnection for AcpV2Connection {
         self.open_session(session_id, project, work_dirs, title, false, cx)
     }
 
+    fn supports_fork_session(&self) -> bool {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fork.is_some())
+    }
+
+    fn fork_session(
+        self: Rc<Self>,
+        source: &Entity<AcpThread>,
+        cursor_id: Option<acp::CursorId>,
+        work_dirs: PathList,
+        cx: &mut App,
+    ) -> Task<Result<ExistingSession>> {
+        let source = source.read(cx);
+        let project = source.project();
+        let path_style = project.read(cx).path_style(cx);
+        let context = match self.session_context(
+            mcp_configurations_for_project(project, cx),
+            &work_dirs,
+            |path| path_style.is_absolute(path),
+        ) {
+            Ok(context) => context,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        // Updates for the new session are dropped until Zed opens it. Opening resumes it
+        // with a replay, which sends its history and current state again.
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::ForkSessionRequest::new(source.session_id().clone(), context.cwd)
+                .cursor_id(cursor_id)
+                .additional_directories(context.additional_directories)
+                .mcp_servers(context.mcp_servers),
+        );
+        cx.foreground_executor()
+            .spawn(async move { Ok(ExistingSession::ById(response.await?.session_id)) })
+    }
+
+    fn rewind_session(
+        &self,
+        session_id: &acp::SessionId,
+        cursor_id: acp::CursorId,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::RewindSessionRequest::new(session_id.clone(), cursor_id),
+        );
+        cx.foreground_executor().spawn(async move {
+            response.await?;
+            Ok(())
+        })
+    }
+
     fn supports_close_session(&self) -> bool {
         self.initialize_response.capabilities.session.is_some()
     }
@@ -1553,6 +1764,7 @@ impl AgentConnection for AcpV2Connection {
                             if let Some(thread) = thread.upgrade() {
                                 thread.update(cx, |thread, cx| thread.handle_session_closed(cx));
                             }
+                            this.active_sessions.borrow_mut().remove(&session_id);
                             this.remove_session(&session_id, thread_id);
                         } else {
                             let released = {
@@ -1613,6 +1825,11 @@ impl AgentConnection for AcpV2Connection {
         false
     }
 
+    fn is_session_interrupted(&self, session_id: &acp::SessionId) -> bool {
+        !is_connection_closed(&self.connection)
+            && matches!(self.active_sessions.borrow().get(session_id), Some(Some(_)))
+    }
+
     fn should_close_sessions_on_release(&self) -> bool {
         // V2 close cancels agent-owned work; disposing a view must only detach.
         false
@@ -1628,6 +1845,20 @@ impl AgentConnection for AcpV2Connection {
 
     fn auth_methods(&self) -> &[acp::AuthMethod] {
         &self.initialize_response.auth_methods
+    }
+
+    fn auth_status(&self) -> Option<watch::Receiver<Option<acp::AuthStatusResponse>>> {
+        Some(self.auth_status.as_ref()?.receiver())
+    }
+
+    fn refresh_auth_status(&self, cx: &App) {
+        if let Some(status) = &self.auth_status {
+            let request = self
+                .connection
+                .send_request(acp::AuthStatusRequest::new())
+                .block_task();
+            status.query(async move { request.await.ok() }, cx);
+        }
     }
 
     fn terminal_auth_task(
@@ -1659,17 +1890,7 @@ impl AgentConnection for AcpV2Connection {
     }
 
     fn cancel(&self, session_id: &acp::SessionId, _cx: &mut App) -> Result<()> {
-        anyhow::ensure!(
-            self.sessions
-                .borrow()
-                .get(session_id)
-                .is_some_and(|session| session.thread.upgrade().is_some()),
-            "Session has been released"
-        );
-        anyhow::ensure!(
-            !is_connection_closed(&self.connection),
-            "Agent connection is closed"
-        );
+        self.ensure_session_active(session_id)?;
         self.connection
             .send_notification(acp::CancelSessionNotification::new(session_id.clone()))
             .map_err(map_acp_error)
@@ -1681,6 +1902,9 @@ impl AgentConnection for AcpV2Connection {
         tool_call_id: &acp::ToolCallId,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        if let Err(error) = self.ensure_session_active(session_id) {
+            return Task::ready(Err(error));
+        }
         let response = Self::scoped_request(
             &self.connection,
             &self.dispatch_tx,
@@ -1698,6 +1922,9 @@ impl AgentConnection for AcpV2Connection {
         terminal_id: &acp::TerminalId,
         cx: &mut App,
     ) -> Task<Result<()>> {
+        if let Err(error) = self.ensure_session_active(session_id) {
+            return Task::ready(Err(error));
+        }
         let response = Self::scoped_request(
             &self.connection,
             &self.dispatch_tx,
@@ -1722,6 +1949,7 @@ impl AgentConnection for AcpV2Connection {
             let sessions = self.sessions.borrow();
             return Some(Rc::new(ReadOnlyConfigOptions(
                 sessions.get(session_id)?.config_options.clone()?,
+                self.description_format(),
             )));
         }
         let sessions = self.sessions.borrow();
@@ -1737,11 +1965,35 @@ impl AgentConnection for AcpV2Connection {
         }))
     }
 
+    fn set_title(
+        &self,
+        session_id: &acp::SessionId,
+        title: SharedString,
+        cx: &mut App,
+    ) -> Option<Task<Result<SharedString>>> {
+        self.initialize_response
+            .capabilities
+            .session
+            .as_ref()?
+            .title
+            .as_ref()?;
+        let response = Self::scoped_request(
+            &self.connection,
+            &self.dispatch_tx,
+            acp::SetSessionTitleRequest::new(session_id.clone(), title.to_string()),
+        );
+        Some(
+            cx.foreground_executor()
+                .spawn(async move { Ok(response.await?.title.into()) }),
+        )
+    }
+
     fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
         let capabilities = self.initialize_response.capabilities.session.as_ref()?;
         Some(Rc::new(V2SessionList {
             connection: self.connection.clone(),
             dispatch_tx: self.dispatch_tx.clone(),
+            sessions: self.sessions.clone(),
             supports_delete: capabilities.delete.is_some(),
         }))
     }
@@ -1754,6 +2006,7 @@ impl AgentConnection for AcpV2Connection {
 struct V2SessionList {
     connection: V2ConnectionTo<Agent>,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
+    sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
     supports_delete: bool,
 }
 
@@ -1810,6 +2063,14 @@ impl AgentSessionList for V2SessionList {
     fn delete_session(&self, session_id: &acp::SessionId, cx: &mut App) -> Task<Result<()>> {
         if !self.supports_delete() {
             return Task::ready(Err(anyhow!("Deleting sessions is not supported")));
+        }
+        if self
+            .sessions
+            .borrow()
+            .get(session_id)
+            .is_some_and(|session| session.subagent_root.is_some())
+        {
+            return Task::ready(Err(anyhow!("Cannot delete a subagent session")));
         }
         let response = AcpV2Connection::scoped_request(
             &self.connection,
@@ -1868,6 +2129,10 @@ impl V2SessionConfigOptions {
 }
 
 impl AgentSessionConfigOptions for V2SessionConfigOptions {
+    fn description_format(&self) -> acp_thread::AgentDescriptionFormat {
+        acp_thread::AgentDescriptionFormat::Markdown
+    }
+
     fn config_options(&self) -> Vec<acp::SessionConfigOption> {
         self.options.config_options.borrow().clone()
     }
@@ -2000,6 +2265,8 @@ mod tests {
         v2::Responder,
     };
     use gpui::TestAppContext;
+    #[cfg(unix)]
+    use project::agent_server_store::AgentServerCommand;
     use serde_json::json;
     use std::{
         sync::{Arc, Mutex},
@@ -2050,6 +2317,10 @@ mod tests {
             acp::DeleteSessionRequest,
             Responder<acp::DeleteSessionResponse>,
         )>,
+        title_requests: async_channel::Receiver<(
+            acp::SetSessionTitleRequest,
+            Responder<acp::SetSessionTitleResponse>,
+        )>,
         closes: async_channel::Receiver<acp::SessionId>,
         close_requests: async_channel::Receiver<(
             acp::CloseSessionRequest,
@@ -2059,6 +2330,12 @@ mod tests {
         resume_requests: async_channel::Receiver<(
             acp::ResumeSessionRequest,
             Responder<acp::ResumeSessionResponse>,
+        )>,
+        fork_requests:
+            async_channel::Receiver<(acp::ForkSessionRequest, Responder<acp::ForkSessionResponse>)>,
+        rewind_requests: async_channel::Receiver<(
+            acp::RewindSessionRequest,
+            Responder<acp::RewindSessionResponse>,
         )>,
         agent: V2ConnectionTo<Client>,
         _agent_task: Task<Result<(), agent_client_protocol::Error>>,
@@ -2089,6 +2366,7 @@ mod tests {
             let deferred_new = hold_new_responses.clone();
             let (list_sender, list_requests) = async_channel::unbounded();
             let (delete_sender, delete_requests) = async_channel::unbounded();
+            let (title_sender, title_requests) = async_channel::unbounded();
             let (config_sender, config_requests) = async_channel::unbounded();
             let (config_responses, config_received) = async_channel::unbounded::<
                 Result<acp::SetSessionConfigOptionResponse, agent_client_protocol::Error>,
@@ -2101,6 +2379,8 @@ mod tests {
             let hold_closes = Arc::new(Mutex::new(false));
             let deferred_closes = hold_closes.clone();
             let (resume_sender, resume_requests) = async_channel::unbounded();
+            let (fork_sender, fork_requests) = async_channel::unbounded();
+            let (rewind_sender, rewind_requests) = async_channel::unbounded();
             let (prompt_sender, prompts) = async_channel::unbounded();
             let (cancel_sender, cancellations) = async_channel::unbounded();
             let (sender, received) = futures::channel::oneshot::channel();
@@ -2127,6 +2407,15 @@ mod tests {
                             list_sender
                                 .try_send((request, responder))
                                 .expect("list receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::SetSessionTitleRequest, responder, _| {
+                            title_sender
+                                .try_send((request, responder))
+                                .expect("title receiver");
                             Ok(())
                         },
                         agent_client_protocol::on_receive_request!(),
@@ -2230,6 +2519,24 @@ mod tests {
                         agent_client_protocol::on_receive_request!(),
                     )
                     .on_receive_request(
+                        async move |request: acp::ForkSessionRequest, responder, _| {
+                            fork_sender
+                                .try_send((request, responder))
+                                .expect("fork receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
+                        async move |request: acp::RewindSessionRequest, responder, _| {
+                            rewind_sender
+                                .try_send((request, responder))
+                                .expect("rewind receiver");
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .on_receive_request(
                         async move |request: acp::PromptRequest, responder, _| {
                             prompt_sender
                                 .try_send((request, responder))
@@ -2281,10 +2588,13 @@ mod tests {
                 hold_config,
                 list_requests,
                 delete_requests,
+                title_requests,
                 closes,
                 close_requests,
                 hold_closes,
                 resume_requests,
+                fork_requests,
+                rewind_requests,
                 agent: received.await.expect("agent"),
                 _agent_task: agent_task,
             }
@@ -2468,6 +2778,123 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn v2_fork_sends_the_cursor_after_the_last_entity(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new()
+                .session(acp::SessionCapabilities::new().fork(acp::SessionForkCapabilities::new())),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        let thread = harness.thread(cx).await;
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::AgentMessage(
+                acp::AgentMessage::new("reply").content(vec!["Done".into()]),
+            ),
+        );
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::CursorUpdate(
+                acp::CursorUpdate::new("end")
+                    .capabilities(
+                        acp::CursorCapabilities::new().fork(acp::CursorForkCapabilities::new()),
+                    )
+                    .anchor(acp::CursorAnchor::AgentMessage(
+                        acp::CursorMessageAnchor::new("reply", acp::CursorAnchorPosition::After),
+                    )),
+            ),
+        );
+        harness.drain_updates(cx).await;
+
+        let fork = cx.update(|cx| {
+            harness.client.clone().fork_session(
+                &thread,
+                thread.read(cx).fork_cursor_at_end(),
+                PathList::new(&[session_path("a")]),
+                cx,
+            )
+        });
+        let (request, responder) = bounded(harness.fork_requests.recv(), cx)
+            .await
+            .expect("fork request");
+        assert_eq!(request.session_id, "session".into());
+        assert_eq!(request.cursor_id, Some("end".into()));
+        responder
+            .respond(acp::ForkSessionResponse::new("fork"))
+            .expect("fork response");
+        assert!(matches!(
+            bounded(fork, cx).await.expect("fork"),
+            ExistingSession::ById(id) if id == "fork".into()
+        ));
+    }
+
+    #[gpui::test]
+    async fn v2_rewind_requires_the_announced_cursor_and_matching_update(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.update_flags(false, vec!["acp-beta".into()]));
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        assert!(
+            harness
+                .client
+                .initialize_request()
+                .capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.rewind.is_some())
+        );
+        let thread = harness.thread(cx).await;
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::UserMessage(
+                acp::UserMessage::new("prompt").content(vec!["Original".into()]),
+            ),
+        );
+        let cursor = acp::CursorUpdate::new("before")
+            .capabilities(
+                acp::CursorCapabilities::new().rewind(acp::CursorRewindCapabilities::new()),
+            )
+            .anchor(acp::CursorAnchor::UserMessage(
+                acp::CursorMessageAnchor::new("prompt", acp::CursorAnchorPosition::Before),
+            ));
+        harness.send_update("session", acp::SessionUpdate::CursorUpdate(cursor));
+        harness.drain_updates(cx).await;
+        let rewind = |cx: &mut TestAppContext| {
+            thread.update(cx, |thread, cx| {
+                thread.rewind_to_cursor(0, "before".into(), cx)
+            })
+        };
+
+        let unconfirmed = rewind(cx);
+        let (request, responder) = bounded(harness.rewind_requests.recv(), cx)
+            .await
+            .expect("request");
+        assert_eq!(request.session_id, "session".into());
+        assert_eq!(request.cursor_id, "before".into());
+        responder
+            .respond(acp::RewindSessionResponse::new())
+            .expect("response");
+        bounded(unconfirmed, cx)
+            .await
+            .expect_err("missing session_rewound");
+        assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), 1);
+
+        let confirmed = rewind(cx);
+        let (_, responder) = bounded(harness.rewind_requests.recv(), cx)
+            .await
+            .expect("request");
+        harness.send_update(
+            "session",
+            acp::SessionUpdate::SessionRewound(acp::SessionRewound::new("before")),
+        );
+        responder
+            .respond(acp::RewindSessionResponse::new())
+            .expect("response");
+        bounded(confirmed, cx).await.expect("confirmed rewind");
+        assert!(thread.read_with(cx, |thread, _| thread.entries().is_empty()));
+    }
+
+    #[gpui::test]
     async fn v2_session_messages_reach_both_transcripts(cx: &mut TestAppContext) {
         let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
         let parent = harness.thread(cx).await;
@@ -2529,6 +2956,10 @@ mod tests {
             .read(|cx| harness.client.session_config_options(&"child".into(), cx))
             .expect("the provider exists before the first config update");
         assert!(options.is_read_only());
+        assert_eq!(
+            options.description_format(),
+            harness.client.description_format()
+        );
         assert!(options.config_options().is_empty(), "no inherited values");
         let mut updates = cx
             .update(|cx| options.watch(cx))
@@ -2579,6 +3010,10 @@ mod tests {
                 .session_config_options(parent.session_id(), cx)
                 .expect("parent config");
             assert!(!options.is_read_only());
+            assert_eq!(
+                options.description_format(),
+                harness.client.description_format()
+            );
         });
     }
 
@@ -2732,6 +3167,131 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn v2_resume_uses_each_parents_replay_complete_for_child_state(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        let loading = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume");
+        let complete = |session_id| {
+            harness.send_update(
+                session_id,
+                acp::SessionUpdate::ReplayComplete(acp::ReplayComplete::new()),
+            );
+        };
+        let can_cancel = || {
+            acp::SubagentSessionCapabilities::new().cancel(acp::SessionCancelCapabilities::new())
+        };
+        let running = acp::StateUpdate::Running(acp::RunningStateUpdate::new());
+        let idle = acp::StateUpdate::Idle(acp::IdleStateUpdate::new());
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(
+                acp::SubagentUpdate::new("child")
+                    .capabilities(can_cancel())
+                    .state(idle.clone()),
+            ),
+        );
+        harness.send_update(
+            "child",
+            acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("worker")),
+        );
+        complete("saved");
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(
+                acp::SubagentUpdate::new("child").state(running.clone()),
+            ),
+        );
+        // The root's marker does not make the child's stream current.
+        harness.send_update(
+            "child",
+            acp::SessionUpdate::SubagentUpdate(
+                acp::SubagentUpdate::new("worker")
+                    .capabilities(can_cancel())
+                    .state(idle.clone()),
+            ),
+        );
+        harness.drain_updates(cx).await;
+        let thread = |session_id: &str| {
+            harness
+                .client
+                .sessions
+                .borrow()
+                .get(&acp::SessionId::new(session_id))
+                .and_then(|session| session.thread.upgrade())
+                .expect("announced session")
+        };
+        let child = thread("child");
+        let worker = thread("worker");
+        child.read_with(cx, |child, _| {
+            let association = child.subagent_association().expect("association");
+            assert_eq!(child.foreground_state(), Some(&running));
+            assert!(!association.can_cancel);
+        });
+        worker.read_with(cx, |worker, _| {
+            let association = worker.subagent_association().expect("association");
+            assert_eq!(worker.foreground_state(), None);
+            assert!(!association.can_cancel);
+        });
+
+        complete("child");
+        complete("worker");
+        harness.send_update(
+            "child",
+            acp::SessionUpdate::SubagentUpdate(
+                acp::SubagentUpdate::new("worker")
+                    .capabilities(can_cancel())
+                    .state(running.clone()),
+            ),
+        );
+        harness.send_update("worker", acp::SessionUpdate::StateUpdate(running.clone()));
+        harness.resume_state(idle);
+        harness.drain_updates(cx).await;
+        let early = worker.update(cx, |worker, cx| worker.cancel(cx));
+        assert!(
+            bounded(early, cx)
+                .await
+                .expect_err("cancel cannot be sent before resume succeeds")
+                .to_string()
+                .contains("still initializing")
+        );
+        assert!(harness.cancellations.is_empty());
+
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resume response");
+        let _root = bounded(loading, cx).await.expect("resumed root");
+        worker.read_with(cx, |worker, _| {
+            let association = worker.subagent_association().expect("association");
+            assert_eq!(worker.foreground_state(), Some(&running));
+            assert_eq!(
+                worker.activity_generation(),
+                1,
+                "the mirror is not a second turn"
+            );
+            assert!(association.can_cancel);
+        });
+        let _cancellation = worker.update(cx, |worker, cx| worker.cancel(cx));
+        assert_eq!(
+            bounded(harness.cancellations.recv(), cx)
+                .await
+                .expect("worker cancel")
+                .session_id,
+            acp::SessionId::new("worker"),
+        );
+
+        bounded(harness.close(cx), cx).await.expect("closed root");
+        worker.read_with(cx, |worker, _| {
+            let association = worker.subagent_association().expect("association");
+            assert!(worker.is_observation_closed());
+            assert!(!association.can_cancel);
+            assert_eq!(worker.foreground_state(), None, "close did not report idle");
+        });
+        assert!(harness.client.sessions.borrow().is_empty());
+    }
+
+    #[gpui::test]
     async fn v2_subagent_directories_inherit_through_nested_subagents(cx: &mut TestAppContext) {
         use agent_client_protocol::schema::MaybeUndefined;
 
@@ -2855,9 +3415,9 @@ mod tests {
             );
             assert_eq!(child.entries().len(), 1, "child traffic reaches the child");
             assert_eq!(
-                child.status(),
-                ThreadStatus::Unconfirmed,
-                "the parent's mirrored state does not report the child's activity"
+                child.foreground_activity(),
+                acp_thread::ForegroundActivity::Running,
+                "a current mirror also reports the child's activity"
             );
         });
 
@@ -2985,6 +3545,67 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn v2_new_session_sends_defaults_as_initial_config_options(cx: &mut TestAppContext) {
+        use settings::AgentConfigOptionValue::{Boolean, ValueId};
+
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new().session(
+                acp::SessionCapabilities::new().options(acp::SessionOptionsCapabilities::new()),
+            ),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        set_startup_defaults(
+            HashMap::from_iter([
+                ("model".into(), ValueId("large".into())),
+                ("enabled".into(), Boolean(true)),
+            ]),
+            cx,
+        );
+        let enabled = acp::InitialSessionConfigOption::new(
+            "enabled",
+            acp::SessionConfigOptionValue::boolean(true),
+        );
+        let model = acp::InitialSessionConfigOption::new(
+            "model",
+            acp::SessionConfigOptionValue::id("large"),
+        );
+        for (session_id, expected) in [
+            // The agent hasn't listed its options yet.
+            ("first", vec![enabled.clone(), model.clone()]),
+            ("second", vec![model, enabled]),
+        ] {
+            let mut creation = harness.create(cx);
+            let (request, _) = harness.new_request(&mut creation, cx).await;
+            assert_eq!(request.config_options, expected);
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new(session_id).config_options(
+                    vec![
+                        acp::SessionConfigOption::select(
+                            "model",
+                            "Model",
+                            "large",
+                            vec![
+                                acp::SessionConfigSelectOption::new("small", "Small"),
+                                acp::SessionConfigSelectOption::new("large", "Large"),
+                            ],
+                        ),
+                        acp::SessionConfigOption::boolean("enabled", "Enabled", true),
+                    ],
+                )))
+                .expect("new response");
+            bounded(creation, cx).await.expect("initialized");
+            assert!(
+                harness.config_requests.is_empty(),
+                "defaults the agent applied are not sent again"
+            );
+        }
+    }
+
+    #[gpui::test]
     async fn v2_new_session_applies_defaults_before_delivery(cx: &mut TestAppContext) {
         use settings::AgentConfigOptionValue::{Boolean, ValueId};
 
@@ -3020,7 +3641,11 @@ mod tests {
             ),
         ];
         let mut creation = harness.create(cx);
-        harness.new_request(&mut creation, cx).await;
+        let (request, _) = harness.new_request(&mut creation, cx).await;
+        assert!(
+            request.config_options.is_empty(),
+            "initial config options require the options capability"
+        );
         harness
             .new_responses
             .try_send(Ok(initial_response().config_options(offered.clone())))
@@ -3293,12 +3918,12 @@ mod tests {
             "only the agent knows whether the request belongs to the cancelled work"
         );
         permission_cancellation.cancel().expect("cancel request");
-        let error = bounded(permission, cx)
+        let response = bounded(permission, cx)
             .await
-            .expect_err("cancelled by the agent");
+            .expect("typed cancellation response");
         assert_eq!(
-            error.code,
-            agent_client_protocol::ErrorCode::REQUEST_CANCELLED
+            response.outcome,
+            acp::RequestPermissionOutcome::Cancelled(Default::default())
         );
         cx.run_until_parked();
         assert_eq!(
@@ -3368,31 +3993,65 @@ mod tests {
             );
         });
 
-        // The agent has no handler for these methods, so the SDK answers -32602 once a
-        // request reaches it. A local refusal never sends one.
-        let sent_code = |result: Result<()>| {
+        // Only requests that reach the agent receive a protocol error. The test doesn't
+        // depend on which error the SDK uses for unhandled methods.
+        let rejected_by_agent = |result: Result<()>| {
             result
                 .expect_err("the harness agent rejects cancellation")
-                .downcast_ref::<agent_client_protocol::Error>()
-                .map(|error| error.code)
+                .is::<agent_client_protocol::Error>()
         };
-        let invalid_params = Some(agent_client_protocol::ErrorCode::INVALID_PARAMS);
         let stop_watcher = thread.update(cx, |thread, cx| {
             thread.cancel_tool_call(&"watcher".into(), cx)
         });
-        assert_eq!(sent_code(bounded(stop_watcher, cx).await), invalid_params);
+        assert!(rejected_by_agent(bounded(stop_watcher, cx).await));
         let stop_fixed = thread.update(cx, |thread, cx| {
             thread.cancel_tool_call(&"fixed".into(), cx)
         });
-        assert_eq!(
-            sent_code(bounded(stop_fixed, cx).await),
-            None,
+        assert!(
+            !rejected_by_agent(bounded(stop_fixed, cx).await),
             "an unadvertised tool call is never sent tool_call/cancel"
         );
         let stop_server = thread.update(cx, |thread, cx| {
             thread.cancel_terminal(&"server".into(), cx)
         });
-        assert_eq!(sent_code(bounded(stop_server, cx).await), invalid_params);
+        assert!(rejected_by_agent(bounded(stop_server, cx).await));
+
+        let background = thread.read_with(cx, |thread, _| {
+            thread.background_work().expect("background list").to_vec()
+        });
+        harness.send_update(
+            &session_id.0,
+            acp::SessionUpdate::StateUpdate(acp::StateUpdate::Running(
+                acp::RunningStateUpdate::new().background(background),
+            )),
+        );
+        for (id, content) in [
+            ("foreground", vec![]),
+            (
+                "server-tool",
+                vec![acp::ToolCallContent::Terminal(acp::Terminal::new("server"))],
+            ),
+        ] {
+            harness.send_update(
+                &session_id.0,
+                acp::SessionUpdate::ToolCallUpdate(
+                    acp::ToolCallUpdate::new(id)
+                        .status(acp::ToolCallStatus::InProgress)
+                        .content(content),
+                ),
+            );
+        }
+        harness.drain_updates(cx).await;
+        let cancellation = thread.update(cx, |thread, cx| thread.cancel(cx));
+        bounded(harness.cancellations.recv(), cx)
+            .await
+            .expect("session/cancel");
+        thread.read_with(cx, |thread, _| {
+            let status = |id: &str| thread.tool_call(&id.into()).expect("tool call").1.status();
+            assert_eq!(status("foreground"), ToolCallStatus::Canceled);
+            assert_eq!(status("watcher"), ToolCallStatus::Paused);
+            assert_eq!(status("server-tool"), ToolCallStatus::InProgress);
+        });
 
         harness.send_update(
             &session_id.0,
@@ -3408,10 +4067,19 @@ mod tests {
         );
         harness.send_update(
             &session_id.0,
+            acp::SessionUpdate::ToolCallUpdate(
+                acp::ToolCallUpdate::new("foreground").status(acp::ToolCallStatus::Completed),
+            ),
+        );
+        harness.send_update(
+            &session_id.0,
             acp::SessionUpdate::StateUpdate(acp::StateUpdate::Idle(acp::IdleStateUpdate::new())),
         );
         harness.drain_updates(cx).await;
+        bounded(cancellation, cx).await.expect("observed idle");
         thread.read_with(cx, |thread, cx| {
+            let (_, foreground) = thread.tool_call(&"foreground".into()).expect("foreground");
+            assert_eq!(foreground.status(), ToolCallStatus::Completed);
             assert_eq!(
                 thread.background_work(),
                 None,
@@ -3461,7 +4129,7 @@ mod tests {
             .expect_err("new observers must not wait on a disconnected session");
         assert_eq!(
             thread.read_with(cx, |thread, _| thread.foreground_activity()),
-            ForegroundActivity::Running
+            ForegroundActivity::Unconfirmed
         );
     }
 
@@ -3495,10 +4163,11 @@ mod tests {
             let (request, responder) = bounded(harness.prompts.recv(), cx).await.expect("prompt");
             assert_eq!(request.prompt, content);
             assert_eq!(request.session_id, session_id);
+            let recorded_content = vec![acp::ContentBlock::from("question recorded by agent")];
             let echo = acp::UpdateSessionNotification::new(
                 session_id.clone(),
                 acp::SessionUpdate::UserMessage(
-                    acp::UserMessage::new("message").content(content.clone()),
+                    acp::UserMessage::new("message").content(recorded_content.clone()),
                 ),
             );
             if echo_first {
@@ -3525,7 +4194,7 @@ mod tests {
                 let [AgentThreadEntry::UserMessage(message)] = thread.entries() else {
                     panic!("one authoritative user message");
                 };
-                assert_eq!(message.content.source_blocks(), content.as_slice());
+                assert_eq!(message.content.source_blocks(), recorded_content.as_slice());
                 assert!(matches!(
                     thread.submission(submission_id).expect("echoed").state,
                     SubmissionState::Accepted { echoed: true, .. }
@@ -3712,7 +4381,7 @@ mod tests {
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let client = bounded(AcpV2Connection::stdio(
             AgentId::new("receipt-stdio"), project.clone(),
-            AgentServerCommand {
+            ResolvedAgentServerCommand::without_installation_lease(AgentServerCommand {
                 path: "/bin/sh".into(),
                 args: vec!["-c".into(), r#"
 while IFS= read -r request; do
@@ -3734,7 +4403,7 @@ while IFS= read -r request; do
 done
 "#.into()],
                 env: None,
-            },
+            }),
             WeakEntity::new_invalid(), &mut cx.to_async(),
         ), cx).await.expect("stdio connection");
         let client = Rc::new(client);
@@ -3958,6 +4627,49 @@ done
         );
         assert!(harness.new_requests.is_empty());
         assert!(harness.closes.is_empty());
+    }
+
+    #[gpui::test]
+    async fn v2_session_set_title_for_unloaded_session(cx: &mut TestAppContext) {
+        let session_id = acp::SessionId::new("saved/会話:007");
+        let unsupported = SessionHarness::new(
+            acp::AgentCapabilities::new().session(acp::SessionCapabilities::new()),
+            vec![],
+            vec![],
+            cx,
+        )
+        .await;
+        cx.update(|cx| crate::acp::set_acp_beta(false, cx));
+        assert!(
+            cx.update(|cx| unsupported
+                .client
+                .set_title(&session_id, "local".into(), cx))
+                .is_none()
+        );
+        assert!(unsupported.title_requests.is_empty());
+        let capabilities = acp::AgentCapabilities::new()
+            .session(acp::SessionCapabilities::new().title(acp::SessionTitleCapabilities::new()));
+        let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+        cx.update(|cx| crate::acp::set_acp_beta(false, cx));
+        let task = cx
+            .update(|cx| {
+                harness
+                    .client
+                    .set_title(&session_id, "  New title  ".into(), cx)
+            })
+            .expect("advertised title");
+        let (request, responder) = bounded(harness.title_requests.recv(), cx)
+            .await
+            .expect("title request");
+        assert_eq!(
+            request,
+            acp::SetSessionTitleRequest::new(session_id, "  New title  ")
+        );
+        responder
+            .respond(acp::SetSessionTitleResponse::new("New title"))
+            .expect("respond");
+        assert_eq!(bounded(task, cx).await.expect("stored title"), "New title");
+        assert!(harness.resume_requests.is_empty());
     }
 
     #[gpui::test]
@@ -5421,7 +6133,7 @@ done
         );
         assert_eq!(
             thread.read_with(cx, |thread, _| thread.foreground_activity()),
-            ForegroundActivity::Running
+            ForegroundActivity::Unconfirmed
         );
         assert!(
             bounded(thread.update(cx, |thread, cx| thread.cancel(cx)), cx)
@@ -5878,7 +6590,6 @@ done
     #[cfg(unix)]
     #[gpui::test]
     async fn v2_new_stdio_preserves_pre_response_updates_before_eof(cx: &mut TestAppContext) {
-        use acp_thread::ForegroundActivity;
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
@@ -5914,7 +6625,7 @@ done
                 AcpV2Connection::stdio(
                     AgentId::new("early-stdio"),
                     project.clone(),
-                    command,
+                    ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
                     &mut cx.to_async(),
                 ),
@@ -5933,7 +6644,11 @@ done
             .expect("new response precedes EOF");
         bounded(client.connection.incoming_closed(), cx).await;
         thread.read_with(cx, |thread, cx| {
-            assert_eq!(thread.foreground_activity(), ForegroundActivity::Running);
+            assert_eq!(
+                thread.activity_generation(),
+                1,
+                "the early running update was applied"
+            );
             assert!(thread.to_markdown(cx).contains("Early stdio message"));
         });
         assert_eq!(client.pending_session_updates.borrow().counts(), (0, 0, 0));
@@ -5982,7 +6697,7 @@ done
                 AcpV2Connection::stdio(
                     AgentId::new("session-stdio"),
                     project.clone(),
-                    command,
+                    ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
                     &mut cx.to_async(),
                 ),
@@ -6083,7 +6798,7 @@ done
                 AcpV2Connection::stdio(
                     AgentId::new("close-stdio"),
                     project.clone(),
-                    command,
+                    ResolvedAgentServerCommand::without_installation_lease(command),
                     WeakEntity::new_invalid(),
                     &mut cx.to_async(),
                 ),
@@ -6812,6 +7527,10 @@ done
         assert!(old_owner.upgrade().is_none());
         assert!(harness.client.sessions.borrow().is_empty());
         assert!(harness.client.session_owners.borrow().is_empty());
+        assert!(
+            !harness.client.is_session_interrupted(&"saved".into()),
+            "the session was never active on this connection"
+        );
         let retry = harness.reopen(true, cx);
         let (_, responder) = bounded(harness.resume_requests.recv(), cx)
             .await
@@ -6822,6 +7541,100 @@ done
             .expect("retry response");
         let thread = bounded(retry, cx).await.expect("fresh owner");
         assert!(thread.read_with(cx, |thread, _| thread.entries().is_empty()));
+        assert!(harness.closes.is_empty());
+    }
+
+    #[gpui::test]
+    async fn v2_failed_resume_of_an_active_session_keeps_its_requests(cx: &mut TestAppContext) {
+        let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+        let request_permission = |session_id: &str| {
+            harness
+                .agent
+                .send_request(acp::RequestPermissionRequest::new(
+                    session_id.to_owned(),
+                    "Keep working",
+                    vec![acp::PermissionOption::new(
+                        "allow",
+                        "Allow",
+                        acp::PermissionOptionKind::AllowOnce,
+                    )],
+                ))
+        };
+        drop(harness.resumed_thread(None, cx).await);
+        cx.update(|_| ());
+
+        let failing = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume of the active session");
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
+        );
+        responder
+            .respond_with_error(agent_client_protocol::Error::internal_error())
+            .expect("failed resume");
+        // The agent sends what it held back right after the error.
+        let mut waiting = ["saved", "child"]
+            .map(|session_id| cx.background_spawn(request_permission(session_id).block_task()));
+        let cancelled = request_permission("saved");
+        let cancellation = cancelled.cancellation_handle();
+        let cancelled = cx.background_spawn(cancelled.block_task());
+        let elicitation = cx.background_spawn(
+            harness
+                .agent
+                .send_request(acp::CreateElicitationRequest::new(
+                    acp::ElicitationFormMode::new(
+                        acp::ElicitationSessionScope::new("saved"),
+                        acp::ElicitationSchema::new(),
+                    ),
+                    "Which one?",
+                ))
+                .block_task(),
+        );
+        bounded(failing, cx).await.expect_err("failed resume");
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        assert!(harness.client.sessions.borrow().is_empty());
+        assert!(harness.client.is_session_interrupted(&"saved".into()));
+        for request in &mut waiting {
+            assert!(
+                request.now_or_never().is_none(),
+                "waits for the next resume"
+            );
+        }
+        cancellation.cancel().expect("cancel a waiting request");
+        assert_eq!(
+            i32::from(bounded(cancelled, cx).await.expect_err("cancelled").code),
+            i32::from(acp::ErrorCode::RequestCancelled)
+        );
+
+        let retry = harness.reopen(true, cx);
+        let (_, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("retry on the same connection");
+        harness.send_update(
+            "saved",
+            acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
+        );
+        harness.resume_state(acp::StateUpdate::Running(acp::RunningStateUpdate::new()));
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resumed");
+        let thread = bounded(retry, cx).await.expect("resumed thread");
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        assert!(!harness.client.is_session_interrupted(&"saved".into()));
+        let child = thread
+            .read_with(cx, |thread, _| thread.subagent(&"child".into()).cloned())
+            .expect("subagent");
+        for thread in [&thread, &child] {
+            assert_eq!(
+                thread.read_with(cx, |thread, _| thread.pending_permission_requests().count()),
+                1
+            );
+        }
+        assert!(elicitation.now_or_never().is_none(), "shown to the user");
         assert!(harness.closes.is_empty());
     }
 
@@ -7412,7 +8225,7 @@ done
         cx: &mut TestAppContext,
     ) {
         let offered: acp::InitializeResponse = serde_json::from_value(json!({
-            "protocolVersion": 2, "info": {"name": "auth-agent", "version": "1",
+            "protocolVersion": 2, "info": {"name": "auth-agent", "title": "Auth Agent", "version": "1",
                 "_meta": {"scope": "info"}},
             "capabilities": {"session": {"_meta": {"scope": "session"}}, "_meta": {"scope": "caps"}},
             "authMethods": [
@@ -7425,6 +8238,8 @@ done
         })).expect("offered initialization");
         let harness = Harness::new(offered.clone(), cx).await.expect("connect v2");
         assert_eq!(harness.client.initialize_response(), &offered);
+        assert_eq!(harness.client.agent_display_name(), Some("Auth Agent"));
+        assert_eq!(harness.client.telemetry_id(), "auth-agent");
         assert!(
             harness.client.supports_logout(),
             "auth methods, not capabilities.auth, enable logout"
@@ -7472,9 +8287,12 @@ done
             store.respond_to_elicitation(
                 &entry_id,
                 acp::CreateElicitationResponse::new(acp::ElicitationAction::Accept(
-                    acp::ElicitationAcceptAction::new().content(std::collections::BTreeMap::from(
-                        [("name".to_owned(), acp::ElicitationContentValue::from("Ada"))],
-                    )),
+                    acp::ElicitationAcceptAction::new().content(
+                        agent_client_protocol::schema::IndexMap::from([(
+                            "name".to_owned(),
+                            acp::ElicitationContentValue::from("Ada"),
+                        )]),
+                    ),
                 ))
                 .meta(meta("elicitation-response")),
                 cx,
@@ -7720,6 +8538,7 @@ done
         )
         .capabilities(acp::AgentCapabilities::new().auth(acp::AgentAuthCapabilities::new()));
         let harness = Harness::new(offered, cx).await.expect("connect");
+        assert_eq!(harness.client.agent_display_name(), Some("agent"));
         assert!(!harness.client.supports_logout());
         let login = cx.update(|cx| {
             harness
@@ -7909,7 +8728,7 @@ done
             AcpV2Connection::stdio(
                 AgentId::new("shutdown-test"),
                 project.clone(),
-                AgentServerCommand {
+                ResolvedAgentServerCommand::without_installation_lease(AgentServerCommand {
                     path: "/bin/sh".into(),
                     args: vec![
                         "-c".into(),
@@ -7928,7 +8747,7 @@ exec sleep 60
                         .into(),
                     ],
                     env: None,
-                },
+                }),
                 WeakEntity::new_invalid(),
                 &mut cx.to_async(),
             ),
@@ -8059,11 +8878,12 @@ exec sleep 60
                     AcpV2Connection::stdio(
                         AgentId::new("startup-rejection"),
                         project,
-                        AgentServerCommand {
-                            path: "/bin/sh".into(),
-                            args: vec![
-                                "-c".into(),
-                                r#"
+                        ResolvedAgentServerCommand::without_installation_lease(
+                            AgentServerCommand {
+                                path: "/bin/sh".into(),
+                                args: vec![
+                                    "-c".into(),
+                                    r#"
 while IFS= read -r request; do
     case "$request" in
         *'"method":"initialize"'*)
@@ -8075,13 +8895,14 @@ while IFS= read -r request; do
 done
 exec sleep 60
 "#
-                                .into(),
-                            ],
-                            env: Some(HashMap::from_iter([(
-                                "ACP_STARTUP_RESPONSE".into(),
-                                response.into(),
-                            )])),
-                        },
+                                    .into(),
+                                ],
+                                env: Some(HashMap::from_iter([(
+                                    "ACP_STARTUP_RESPONSE".into(),
+                                    response.into(),
+                                )])),
+                            },
+                        ),
                         WeakEntity::new_invalid(),
                         &mut cx,
                     )
@@ -8151,7 +8972,7 @@ done
             AcpV2Connection::stdio(
                 AgentId::new("stdio-test"),
                 project.clone(),
-                command,
+                ResolvedAgentServerCommand::without_installation_lease(command),
                 WeakEntity::new_invalid(),
                 &mut cx.to_async(),
             ),
@@ -8194,7 +9015,7 @@ done
             AcpV2Connection::stdio(
                 AgentId::new("early-exit"),
                 project,
-                command,
+                ResolvedAgentServerCommand::without_installation_lease(command),
                 WeakEntity::new_invalid(),
                 &mut cx.to_async(),
             ),

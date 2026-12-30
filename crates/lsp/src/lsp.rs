@@ -136,7 +136,6 @@ pub struct LanguageServer {
     pending_respond_tasks: PendingRespondTasks,
     io_handlers: Arc<Mutex<HashMap<i32, IoHandler>>>,
     executor: BackgroundExecutor,
-    #[allow(clippy::type_complexity)]
     io_tasks: Mutex<Option<(Task<Option<()>>, Task<Option<()>>)>>,
     output_done_rx: Mutex<Option<barrier::Receiver>>,
     server: Arc<Mutex<Option<Child>>>,
@@ -508,6 +507,21 @@ pub const SEMANTIC_TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
     // Language specific things below.
     // Rust
     SemanticTokenModifier::new("constant"),
+    // Go (gopls v0.24.0+ filters semantic tokens to the client-declared
+    // types/modifiers, see golang/go#80309 and golang/go#80736)
+    SemanticTokenModifier::new("format"),
+    SemanticTokenModifier::new("signature"),
+    SemanticTokenModifier::new("shadowing"),
+    SemanticTokenModifier::new("array"),
+    SemanticTokenModifier::new("bool"),
+    SemanticTokenModifier::new("chan"),
+    SemanticTokenModifier::new("interface"),
+    SemanticTokenModifier::new("map"),
+    SemanticTokenModifier::new("number"),
+    SemanticTokenModifier::new("pointer"),
+    SemanticTokenModifier::new("slice"),
+    SemanticTokenModifier::new("string"),
+    SemanticTokenModifier::new("struct"),
 ];
 
 impl LanguageServer {
@@ -990,6 +1004,7 @@ impl LanguageServer {
                                 ],
                             }),
                             deprecated_support: Some(true),
+                            preselect_support: Some(true),
                             tag_support: Some(TagSupport {
                                 value_set: vec![CompletionItemTag::DEPRECATED],
                             }),
@@ -1319,11 +1334,6 @@ impl LanguageServer {
     /// Removes a notification handler registers via [`Self::on_notification`].
     pub fn remove_notification_handler<T: notification::Notification>(&self) {
         self.notification_handlers.lock().remove(T::METHOD);
-    }
-
-    /// Checks if a notification handler has been registered via [`Self::on_notification`].
-    pub fn has_notification_handler<T: notification::Notification>(&self) -> bool {
-        self.notification_handlers.lock().contains_key(T::METHOD)
     }
 
     #[must_use]

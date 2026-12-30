@@ -17,7 +17,7 @@
 //! stays exposed and only the individual command runs without a wrap. See
 //! `sandboxing_enabled_for_project` and `ThreadSandboxGrants`.
 //!
-//! macOS (Seatbelt), Linux (Bubblewrap), and Windows (Bubblewrap via WSL)
+//! macOS (Seatbelt), Linux (Bubblewrap), and Windows (Process Security Environment)
 //! have real sandbox integrations; on platforms without one the per-command
 //! wrap is a no-op, so commands run with the agent's ambient permissions even
 //! when the flag is on.
@@ -26,6 +26,7 @@
 //! Other agent operations (e.g. file edits) are gated separately.
 
 use agent_settings::{AgentSettings, SandboxPermissions};
+use agent_skills::{AGENTS_DIR_NAME, SKILLS_DIR_NAME};
 use feature_flags::{FeatureFlagAppExt as _, SandboxingFeatureFlag};
 use gpui::App;
 use http_proxy::HostPattern;
@@ -33,6 +34,12 @@ use project::Project;
 use sandbox::{HostFilesystemLocation, SandboxFsPolicy, SandboxNetPolicy, SandboxPolicy};
 use settings::{GrantedWritePath, Settings};
 use std::path::PathBuf;
+
+pub const SANDBOX_WRITE_EXCEPTIONS: &str = if cfg!(target_os = "macos") {
+    "protected Git metadata and project .zed and .agents/skills folders"
+} else {
+    "protected Git metadata and existing project .zed and .agents/skills folders"
+};
 
 /// The directory subtrees the sandbox always grants write access to for a
 /// project: its worktree roots. This is the single source of truth shared by
@@ -44,6 +51,29 @@ pub fn sandbox_worktree_writable_paths(project: &Project, cx: &App) -> Vec<PathB
         .worktrees(cx)
         .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         .collect()
+}
+
+/// The paths the sandbox keeps read-only for a project: its Git metadata and
+/// each worktree's local settings folder and project skills folder.
+///
+/// Zed reads these folders outside the sandbox, so they stay read-only like Git
+/// metadata.
+pub fn sandbox_protected_paths(project: &Project, cx: &App) -> Vec<PathBuf> {
+    let mut protected_paths = sandbox_git_dirs(project, cx);
+
+    for worktree in project.worktrees(cx) {
+        // Listed even when they don't exist yet, like `<worktree>/.git`. The
+        // macOS sandbox then blocks creating them; other platforms drop them.
+        let worktree_abs_path = worktree.read(cx).abs_path();
+        protected_paths.push(worktree_abs_path.join(paths::local_settings_folder_name()));
+        protected_paths.push(
+            worktree_abs_path
+                .join(AGENTS_DIR_NAME)
+                .join(SKILLS_DIR_NAME),
+        );
+    }
+
+    protected_paths
 }
 
 /// The candidate `.git` paths the sandbox protects for a project. Locating these
@@ -161,6 +191,9 @@ pub fn settings_sandbox_policy(persistent: &SandboxPermissions) -> SandboxPolicy
     let fs = if persistent.allow_fs_write_all {
         SandboxFsPolicy::Unrestricted {
             protected_paths: Vec::new(),
+            protected_file_names: Vec::new(),
+            paths_disallowing_reads: Vec::new(),
+            paths_allowing_reads: Vec::new(),
         }
     } else {
         SandboxFsPolicy::Restricted {
@@ -176,6 +209,9 @@ pub fn settings_sandbox_policy(persistent: &SandboxPermissions) -> SandboxPolicy
                     .filter_map(acp_thread::granted_write_path_to_location_or_log),
             ),
             protected_paths: Vec::new(),
+            protected_file_names: Vec::new(),
+            paths_disallowing_reads: Vec::new(),
+            paths_allowing_reads: Vec::new(),
         }
     };
     let network = if persistent.allow_all_hosts {
@@ -185,9 +221,15 @@ pub fn settings_sandbox_policy(persistent: &SandboxPermissions) -> SandboxPolicy
     } else {
         SandboxNetPolicy::Restricted {
             allowed_domains: persistent.network_hosts.clone(),
+            allowed_tcp_ports: Vec::new(),
+            allow_system_network_services: true,
         }
     };
-    SandboxPolicy { fs, network }
+    SandboxPolicy {
+        fs,
+        network,
+        allowed_unix_sockets: Vec::new(),
+    }
 }
 
 /// Whether the sandboxed terminal can be exposed for this project.
@@ -205,6 +247,40 @@ pub(crate) fn sandboxing_enabled_for_project(project: &Project, cx: &App) -> boo
         && !AgentSettings::get_global(cx)
             .sandbox_permissions
             .allow_unsandboxed
+}
+
+pub(crate) fn terminal_shell(project: &Project, cx: &App) -> String {
+    #[cfg(target_os = "windows")]
+    if sandboxing_enabled_for_project(project, cx) {
+        // Git Bash runs in the native Windows sandbox starting with Git for Windows
+        // 2.98, whose MSYS2 runtime supports AppContainers.
+        if let Some((bash, Some(version))) = util::shell::get_windows_bash()
+            && version >= [2, 98, 0, 0]
+        {
+            return bash;
+        }
+        // Packaged (MSIX) applications are not yet compatible with the native Windows
+        // sandbox, so we avoid selecting MSIX versions of PowerShell.
+        let shell = util::get_windows_system_shell();
+        if !shell.to_ascii_lowercase().contains(r"\windowsapps\") {
+            return shell;
+        }
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        return format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+    }
+    project
+        .remote_client()
+        .and_then(|remote| remote.read(cx).default_system_shell())
+        .unwrap_or_else(util::get_default_system_shell_preferring_bash)
+}
+
+/// The name of the shell [`terminal_shell`] picks, for the system prompt.
+pub(crate) fn terminal_shell_name(project: &Project, cx: &App) -> String {
+    util::shell::ShellKind::new(
+        &terminal_shell(project, cx),
+        project.path_style(cx).is_windows(),
+    )
+    .to_string()
 }
 
 /// Whether agent-run terminal commands should be wrapped in an OS-level
@@ -409,9 +485,9 @@ impl ThreadSandboxGrants {
     }
 
     /// Record that the user approved running commands unsandboxed for the rest
-    /// of the thread when the sandbox can't be created. Only the Bubblewrap
-    /// sandboxes (Linux directly, Windows via WSL) can fail to create a
-    /// sandbox, so this is gated to those platforms.
+    /// of the thread when the sandbox can't be created. Only the Linux and
+    /// Windows sandboxes can fail to create a sandbox, so this is gated to
+    /// those platforms.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn record_fallback(&mut self) {
         self.sandbox_fallback = true;
@@ -439,6 +515,9 @@ impl ThreadSandboxGrants {
         let fs = if self.allow_fs_write_all {
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         } else {
             SandboxFsPolicy::Restricted {
@@ -454,6 +533,9 @@ impl ThreadSandboxGrants {
                         .filter_map(acp_thread::granted_write_path_to_location_or_log),
                 ),
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         };
         let network = if self.network_any_host {
@@ -467,9 +549,15 @@ impl ThreadSandboxGrants {
                     .iter()
                     .map(|host| host.to_string())
                     .collect(),
+                allowed_tcp_ports: Vec::new(),
+                allow_system_network_services: true,
             }
         };
-        SandboxPolicy { fs, network }
+        SandboxPolicy {
+            fs,
+            network,
+            allowed_unix_sockets: Vec::new(),
+        }
     }
 
     /// Serialize these grants for persistence in the thread's database row.
@@ -637,7 +725,10 @@ pub(crate) fn insert_host_pattern(set: &mut Vec<HostPattern>, pattern: HostPatte
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_skills::project_skills_relative_path;
+    use serde_json::json;
     use std::path::Path;
+    use util::path;
 
     fn hosts(list: &[&str]) -> NetworkRequest {
         NetworkRequest::Hosts(
@@ -699,14 +790,20 @@ mod tests {
                     .map(|p| HostFilesystemLocation::capture(p).expect("capture temp dir"))
                     .collect(),
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             },
             network: if hosts.is_empty() {
                 SandboxNetPolicy::Blocked
             } else {
                 SandboxNetPolicy::Restricted {
                     allowed_domains: hosts.iter().map(|h| h.to_string()).collect(),
+                    allowed_tcp_ports: Vec::new(),
+                    allow_system_network_services: true,
                 }
             },
+            allowed_unix_sockets: Vec::new(),
         };
 
         // Unsandboxed on either side wins — the agent runs with ambient access.
@@ -813,12 +910,17 @@ mod tests {
                     HostFilesystemLocation::capture(build_dir.path()).expect("capture temp dir")
                 ],
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         );
         assert_eq!(
             policy.network,
             SandboxNetPolicy::Restricted {
-                allowed_domains: vec!["github.com".to_string()]
+                allowed_domains: vec!["github.com".to_string()],
+                allowed_tcp_ports: Vec::new(),
+                allow_system_network_services: true,
             }
         );
 
@@ -829,6 +931,9 @@ mod tests {
             SandboxFsPolicy::Restricted {
                 writable_paths: Vec::new(),
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         );
         assert_eq!(empty.network, SandboxNetPolicy::Blocked);
@@ -841,6 +946,9 @@ mod tests {
             policy.fs,
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         );
         assert_eq!(policy.network, SandboxNetPolicy::Unrestricted);
@@ -865,12 +973,17 @@ mod tests {
                     HostFilesystemLocation::capture(log_dir.path()).expect("capture temp dir")
                 ],
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         );
         assert_eq!(
             policy.network,
             SandboxNetPolicy::Restricted {
-                allowed_domains: vec!["*.npmjs.org".to_string()]
+                allowed_domains: vec!["*.npmjs.org".to_string()],
+                allowed_tcp_ports: Vec::new(),
+                allow_system_network_services: true,
             }
         );
 
@@ -884,6 +997,9 @@ mod tests {
             policy.fs,
             SandboxFsPolicy::Unrestricted {
                 protected_paths: Vec::new(),
+                protected_file_names: Vec::new(),
+                paths_disallowing_reads: Vec::new(),
+                paths_allowing_reads: Vec::new(),
             }
         );
         assert_eq!(policy.network, SandboxNetPolicy::Unrestricted);
@@ -1220,5 +1336,46 @@ mod tests {
             &request(NetworkRequest::None, false, &["/tmp/build/cache"]),
         );
         assert_eq!(effective.write_paths, granted(&["/tmp/build"]));
+    }
+
+    #[gpui::test]
+    async fn protected_paths_include_each_worktree_settings_and_skills(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/with_settings"),
+            json!({ ".zed": { "settings.json": "{}" } }),
+        )
+        .await;
+        fs.insert_tree(path!("/without_settings"), json!({ "main.rs": "" }))
+            .await;
+        let project = Project::test(
+            fs,
+            [
+                path!("/with_settings").as_ref(),
+                path!("/without_settings").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+
+        let protected_paths =
+            project.read_with(cx, |project, cx| sandbox_protected_paths(project, cx));
+
+        for worktree_root in [path!("/with_settings"), path!("/without_settings")] {
+            for protected_folder in [".zed", ".git", project_skills_relative_path()] {
+                let protected_path = Path::new(worktree_root).join(protected_folder);
+                assert!(
+                    protected_paths.contains(&protected_path),
+                    "{protected_path:?} should be protected, got {protected_paths:?}"
+                );
+            }
+        }
     }
 }

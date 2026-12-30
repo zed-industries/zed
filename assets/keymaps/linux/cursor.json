@@ -19,18 +19,7 @@
       "ctrl-shift-i": "agent::ToggleFocus",
       "ctrl-shift-l": "agent::AddSelectionToThread", // In cursor uses "Ask" mode
       "ctrl-l": "agent::AddSelectionToThread", // In cursor uses "Agent" mode
-      "ctrl-k": "assistant::InlineAssist",
       "shift-alt-h": "call_hierarchy::ShowIncomingCalls",
-    },
-  },
-  {
-    "context": "InlineAssistant > Editor",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-shift-backspace": "editor::Cancel",
-      // "alt-enter": // Quick Question
-      // "ctrl-shift-enter": // Full File Context
-      // "ctrl-shift-k": // Toggle input focus (editor <> inline assist)
     },
   },
   {
@@ -71,13 +60,6 @@
     "bindings": {
       "ctrl-right": "editor::AcceptNextWordEditPrediction",
       "ctrl-down": "editor::AcceptNextLineEditPrediction",
-    },
-  },
-  {
-    "context": "Terminal",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-k": "assistant::InlineAssist",
     },
   },
   {

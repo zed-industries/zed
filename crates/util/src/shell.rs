@@ -88,7 +88,9 @@ pub fn get_default_system_shell() -> String {
 pub fn get_default_system_shell_preferring_bash() -> String {
     #[cfg(windows)]
     {
-        get_windows_bash().unwrap_or_else(|| get_windows_system_shell())
+        get_windows_bash()
+            .map(|(bash, _)| bash)
+            .unwrap_or_else(|| get_windows_system_shell())
     }
 
     #[cfg(not(windows))]
@@ -97,8 +99,10 @@ pub fn get_default_system_shell_preferring_bash() -> String {
     }
 }
 
+/// Git for Windows' `bin\bash.exe`, with the version of that Git for Windows
+/// installation as `[major, minor, patch, build]` when the file records one.
 #[cfg(windows)]
-pub fn get_windows_bash() -> Option<String> {
+pub fn get_windows_bash() -> Option<(String, Option<[u16; 4]>)> {
     fn find_bash_in_installation(install_root: &Path) -> Option<PathBuf> {
         if !install_root.join("git-bash.exe").is_file() {
             return None;
@@ -120,15 +124,47 @@ pub fn get_windows_bash() -> Option<String> {
         find_bash_in_installation(parent).or_else(|| find_bash_in_installation(parent.parent()?))
     }
 
-    static BASH: LazyLock<Option<String>> = LazyLock::new(|| {
-        let bash = find_bash_in_git().map(|p| p.to_string_lossy().into_owned());
-        if let Some(ref path) = bash {
-            log::info!("Found bash at {}", path);
-        }
-        bash
+    static BASH: LazyLock<Option<(String, Option<[u16; 4]>)>> = LazyLock::new(|| {
+        let bash = find_bash_in_git()?;
+        let version = windows_file_version(&bash);
+        log::info!("Found bash at {}, version {version:?}", bash.display());
+        Some((bash.to_string_lossy().into_owned(), version))
     });
 
     (*BASH).clone()
+}
+
+#[cfg(windows)]
+fn windows_file_version(path: &Path) -> Option<[u16; 4]> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::core::{HSTRING, w};
+
+    let path = HSTRING::from(path);
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    unsafe { GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()) }.ok()?;
+    let mut info = std::ptr::null_mut();
+    let mut length = 0;
+    let found = unsafe { VerQueryValueW(data.as_ptr().cast(), w!("\\"), &mut info, &mut length) };
+    if !found.as_bool()
+        || info.is_null()
+        || (length as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    // `info` points into `data`, which has no alignment guarantee.
+    let info = unsafe { std::ptr::read_unaligned(info.cast::<VS_FIXEDFILEINFO>()) };
+    Some([
+        (info.dwFileVersionMS >> 16) as u16,
+        (info.dwFileVersionMS & 0xffff) as u16,
+        (info.dwFileVersionLS >> 16) as u16,
+        (info.dwFileVersionLS & 0xffff) as u16,
+    ])
 }
 
 pub fn get_windows_system_shell() -> String {
@@ -217,6 +253,7 @@ impl ShellKind {
         match &*program {
             "powershell" => ShellKind::PowerShell,
             "pwsh" => ShellKind::Pwsh,
+            "pwsh-preview" if is_windows => ShellKind::Pwsh,
             "cmd" => ShellKind::Cmd,
             "nu" => ShellKind::Nushell,
             "fish" => ShellKind::Fish,
@@ -789,6 +826,11 @@ mod tests {
             ("CMD.EXE", ShellKind::Cmd),
             ("PowerShell.exe", ShellKind::PowerShell),
             ("PwSh.ExE", ShellKind::Pwsh),
+            ("PwSh-PrEvIeW.ExE", ShellKind::Pwsh),
+            (
+                "C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe",
+                ShellKind::Pwsh,
+            ),
             ("NU.EXE", ShellKind::Nushell),
             ("FISH.EXE", ShellKind::Fish),
             ("CSH.EXE", ShellKind::Csh),
@@ -808,11 +850,31 @@ mod tests {
     }
 
     #[test]
+    fn test_pwsh_preview_windows_argument_quoting() {
+        let preview = ShellKind::new(
+            "C:/Users/test/AppData/Local/Microsoft/WindowsApps/pwsh-preview.exe",
+            true,
+        );
+        let stable = ShellKind::new("pwsh.exe", true);
+
+        assert_eq!(preview, ShellKind::Pwsh);
+        for argument in ["", "hello world", "embedded \"quote\"", "single'quote"] {
+            assert_eq!(preview.try_quote(argument), stable.try_quote(argument));
+        }
+        assert_eq!(preview.try_quote("").as_deref(), Some("''"));
+        assert_eq!(
+            preview.try_quote("embedded \"quote\"").as_deref(),
+            Some("'embedded \"quote\"'")
+        );
+    }
+
+    #[test]
     fn test_shell_kind_unix_case_sensitive() {
         for (program, expected) in [
             ("/bin/nu", ShellKind::Nushell),
             ("/bin/NU", ShellKind::Posix),
             ("/bin/pwsh", ShellKind::Pwsh),
+            ("/bin/pwsh-preview", ShellKind::Posix),
             ("/bin/PWSH", ShellKind::Posix),
             ("/bin/bash", ShellKind::Posix),
             ("/bin/unknown", ShellKind::Posix),

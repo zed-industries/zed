@@ -4,14 +4,29 @@ set -euo pipefail
 source script/lib/blob-store.sh
 
 bucket_name="zed-nightly-host"
+if [[ $# -ne 0 ]]; then
+    # The optional Windows builds must never advance the feed or replace native assets.
+    [[ $# == 2 && $1 == --windows-cross && $2 =~ ^(x86_64|aarch64)$ ]] || exit 2
+    installer="Zed-cross-$2.exe"
+    version="$(cat "target/$2-pc-windows-msvc/release/version.txt")+nightly.${GITHUB_RUN_NUMBER}.${GITHUB_SHA}"
+    latest=$(curl -fsS --retry 3 "https://$bucket_name.nyc3.digitaloceanspaces.com/nightly/latest-sha")
+    if [[ "$latest" != "$version" ]]; then
+        echo "Refusing to upload $installer: $version is not the published Nightly" >&2
+        exit 1
+    fi
+    upload_to_blob_store_public "$bucket_name" "target/$installer" "$version/$installer"
+    upload_to_blob_store_public "$bucket_name" "target/$installer" "nightly/$installer"
+    exit 0
+fi
+
 version=$(./script/get-crate-version zed)+nightly."${GITHUB_RUN_NUMBER}.${GITHUB_SHA}"
 
 for file_to_upload in ./release-artifacts/*; do
     [ -f "$file_to_upload" ] || continue
-    upload_to_blob_store_public $bucket_name "$file_to_upload" "nightly/$(basename "$file_to_upload")"
-    upload_to_blob_store_public $bucket_name "$file_to_upload" "${version}/$(basename "$file_to_upload")"
+    upload_to_blob_store_public "$bucket_name" "$file_to_upload" "nightly/$(basename "$file_to_upload")"
+    upload_to_blob_store_public "$bucket_name" "$file_to_upload" "${version}/$(basename "$file_to_upload")"
     rm -f "$file_to_upload"
 done
 
-echo -n ${version} > ./release-artifacts/latest-sha
-upload_to_blob_store_public $bucket_name "release-artifacts/latest-sha" "nightly/latest-sha"
+echo -n "$version" > ./release-artifacts/latest-sha
+upload_to_blob_store_public "$bucket_name" "release-artifacts/latest-sha" "nightly/latest-sha"

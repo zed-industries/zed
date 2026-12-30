@@ -81,8 +81,6 @@ fn collect_agents(store: &Entity<AgentServerStore>, cx: &App) -> Vec<AgentRow> {
     store
         .external_agents()
         .cloned()
-        .collect::<Vec<_>>()
-        .into_iter()
         .map(|name| {
             let icon = store.agent_icon(&name);
             let display_name = store
@@ -170,7 +168,7 @@ fn render_agent(
     .color(Color::Muted);
 
     let source_kind = match source {
-        ExternalAgentSource::Registry => AiSettingItemSource::Registry,
+        ExternalAgentSource::Registry => AiSettingItemSource::AcpRegistry,
         ExternalAgentSource::Custom => AiSettingItemSource::Custom,
     };
 

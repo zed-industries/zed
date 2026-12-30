@@ -8,6 +8,7 @@ use crate::{
     command_json::{evaluate_json_command, evaluate_yaml_command},
     devcontainer_api::DevContainerError,
     devcontainer_json::MountDefinition,
+    devcontainer_manifest::command_to_shell_string,
 };
 
 #[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -376,14 +377,12 @@ impl DockerClient for Docker {
 
         command.arg("sh");
 
-        let mut inner_program_script: Vec<String> =
-            vec![inner_command.get_program().display().to_string()];
-        let mut args: Vec<String> = inner_command
-            .get_args()
-            .map(|arg| arg.display().to_string())
-            .collect();
-        inner_program_script.append(&mut args);
-        command.args(&["-c", &inner_program_script.join(" ")]);
+        let inner_program_script = if inner_command.get_args().next().is_none() {
+            inner_command.get_program().display().to_string()
+        } else {
+            command_to_shell_string(&inner_command)
+        };
+        command.args(&["-c", &inner_program_script]);
 
         let output = command.output().await.map_err(|e| {
             log::error!("Error running command {e} in container exec");
@@ -680,6 +679,7 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
             source: Some(source.to_string()),
             target: target.to_string(),
             mount_type: None,
+            ..Default::default()
         })
     } else {
         // No colon at all — anonymous volume with only a target path
@@ -690,6 +690,7 @@ fn parse_compose_volume_string(s: &str) -> Option<MountDefinition> {
             source: None,
             target: s.to_string(),
             mount_type: None,
+            ..Default::default()
         })
     }
 }
@@ -1155,6 +1156,7 @@ mod test {
                             mount_type: Some("bind".to_string()),
                             source: Some("/path/to".to_string()),
                             target: "/workspaces".to_string(),
+                            ..Default::default()
                         }],
                         network_mode: Some("service:db".to_string()),
 
@@ -1192,6 +1194,7 @@ mod test {
                             mount_type: Some("volume".to_string()),
                             source: Some("postgres-data".to_string()),
                             target: "/var/lib/postgresql/data".to_string(),
+                            ..Default::default()
                         }],
                         environment: Some(HashMap::from([
                             ("POSTGRES_DB".to_string(), "postgres".to_string()),

@@ -1,8 +1,8 @@
 mod worktree_settings_tests;
 
 use anyhow::Result;
-use encoding_rs;
 use fs::{FakeFs, Fs, PathEventKind, RealFs, RemoveOptions};
+use futures::channel::oneshot;
 use git::{DOT_GIT, GITIGNORE, REPO_EXCLUDE};
 use gpui::{
     AppContext as _, BackgroundExecutor, BorrowAppContext, Context, Entity, Task, TestAppContext,
@@ -30,6 +30,13 @@ use util::{
     paths::PathStyle,
     rel_path::{RelPath, rel_path},
     test::TempTree,
+};
+
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    sync::mpsc::{self, RecvTimeoutError},
+    time::Duration,
 };
 
 #[gpui::test]
@@ -87,6 +94,94 @@ async fn test_traversal(cx: &mut TestAppContext) {
             ]
         );
     })
+}
+
+#[gpui::test]
+async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut TestAppContext) {
+    init_test(cx);
+    let result: Result<()> = async {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "destination.rs": "old destination",
+                "source.rs": "source",
+            }),
+        )
+        .await;
+        let tree = Worktree::local(
+            Path::new(path!("/root")),
+            true,
+            fs.clone(),
+            Default::default(),
+            true,
+            WorktreeId::from_proto(0),
+            &mut cx.to_async(),
+        )
+        .await?;
+        cx.run_until_parked();
+        let (source_id, destination_id) = tree.read_with(cx, |tree, _| -> Result<_> {
+            let source = tree
+                .entry_for_path(rel_path("source.rs"))
+                .ok_or_else(|| anyhow::anyhow!("expected the source entry"))?;
+            let destination = tree
+                .entry_for_path(rel_path("destination.rs"))
+                .ok_or_else(|| anyhow::anyhow!("expected the destination entry"))?;
+            assert_ne!(source.inode, destination.inode);
+            Ok((source.id, destination.id))
+        })?;
+
+        // An explicit refresh leaves the overwritten entry in the snapshot until ID selection
+        fs.pause_events();
+        fs.rename(
+            Path::new(path!("/root/source.rs")),
+            Path::new(path!("/root/destination.rs")),
+            fs::RenameOptions {
+                overwrite: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        tree.read_with(cx, |tree, _| -> Result<_> {
+            Ok(tree
+                .as_local()
+                .ok_or_else(|| anyhow::anyhow!("expected a local worktree"))?
+                .refresh_entries_for_paths(vec![
+                    rel_path("destination.rs").into(),
+                    rel_path("source.rs").into(),
+                ]))
+        })?
+        .recv()
+        .await;
+
+        tree.read_with(cx, |tree, _| -> Result<()> {
+            assert!(tree.entry_for_path(rel_path("source.rs")).is_none());
+            assert!(tree.entry_for_id(destination_id).is_none());
+            assert_eq!(
+                tree.entry_for_path(rel_path("destination.rs"))
+                    .map(|entry| entry.id),
+                Some(source_id),
+            );
+            tree.as_local()
+                .ok_or_else(|| anyhow::anyhow!("expected a local worktree"))?
+                .snapshot()
+                .check_invariants(false);
+            Ok(())
+        })?;
+
+        fs.flush_events(fs.buffered_event_count());
+        cx.run_until_parked();
+        assert_eq!(
+            tree.read_with(cx, |tree, _| {
+                tree.entry_for_path(rel_path("destination.rs"))
+                    .map(|entry| entry.id)
+            }),
+            Some(source_id),
+        );
+        Ok(())
+    }
+    .await;
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[gpui::test]
@@ -1484,6 +1579,126 @@ async fn test_real_fs_scan_symlinks_expanded(cx: &mut TestAppContext) {
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_real_fs_scan_does_not_block_on_special_git_files(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    init_test(cx);
+
+    let temp_root = TempTree::new(json!({
+        "commondir_gitdir": {},
+        "project": {
+            "commondir_checkout": {},
+            "nested": {
+                "a.rs": "",
+            },
+            "src": {
+                "b.rs": "",
+            },
+        },
+    }));
+    let project_root = temp_root.path().join("project");
+    let commondir_gitdir = temp_root.path().join("commondir_gitdir");
+    let fifo_with_writer = project_root.join("src").join(GITIGNORE);
+    let fifos = [
+        project_root.join("nested").join(DOT_GIT),
+        commondir_gitdir.join("commondir"),
+        fifo_with_writer.clone(),
+    ];
+    for fifo in &fifos {
+        let status = util::command::new_command("mkfifo")
+            .arg(fifo)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "mkfifo {fifo:?} failed");
+    }
+    std::fs::write(
+        project_root.join("commondir_checkout").join(DOT_GIT),
+        format!("gitdir: {}\n", commondir_gitdir.display()),
+    )
+    .unwrap();
+    let fifo_writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo_with_writer)
+        .unwrap();
+
+    let (scan_finished_tx, scan_finished_rx) = mpsc::channel::<()>();
+    let fifo_releaser = std::thread::spawn(move || {
+        if scan_finished_rx.recv_timeout(Duration::from_secs(10)) != Err(RecvTimeoutError::Timeout)
+        {
+            return false;
+        }
+        drop(fifo_writer);
+        while scan_finished_rx.recv_timeout(Duration::from_millis(1))
+            == Err(RecvTimeoutError::Timeout)
+        {
+            for fifo in &fifos {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(fifo)
+                    .log_err();
+            }
+        }
+        true
+    });
+
+    let fs = RealFs::new(None, cx.executor());
+    let tree = Worktree::local(
+        project_root.as_path(),
+        true,
+        fs.clone(),
+        Arc::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    let mut confirmed_common_dirs = Vec::new();
+    for checkout in ["commondir_checkout", "nested"] {
+        confirmed_common_dirs.push(
+            worktree::discover_confirmed_root_repo_metadata(
+                &project_root.join(checkout),
+                fs.as_ref(),
+            )
+            .await
+            .map(|metadata| metadata.common_dir.ends_with("commondir_gitdir")),
+        );
+    }
+    drop(scan_finished_tx);
+    let scanner_blocked = fifo_releaser.join().unwrap();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            (
+                tree.entries(true, 0)
+                    .map(|entry| entry.path.as_ref())
+                    .collect::<Vec<_>>(),
+                confirmed_common_dirs,
+                scanner_blocked,
+            ),
+            (
+                vec![
+                    rel_path(""),
+                    rel_path("commondir_checkout"),
+                    rel_path("nested"),
+                    rel_path("nested/a.rs"),
+                    rel_path("src"),
+                    rel_path("src/.gitignore"),
+                    rel_path("src/b.rs"),
+                ],
+                vec![None, None],
+                false,
+            )
+        );
+    });
+}
+
 #[gpui::test]
 async fn test_internal_symlink_updates_preserve_entry_ids(cx: &mut TestAppContext) {
     init_test(cx);
@@ -1741,6 +1956,78 @@ async fn test_root_rescan_keeps_root_watcher_registered(cx: &mut TestAppContext)
         2
     };
     assert_eq!(root_watch_calls, expected_root_watch_calls);
+}
+
+async fn pause_initial_scan(
+    root: &Path,
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Worktree>, oneshot::Sender<()>) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(root, json!({ "existing.txt": "" })).await;
+
+    let (started, reading) = oneshot::channel();
+    let (resume, paused) = oneshot::channel::<()>();
+    fs.before_read_dir(
+        root,
+        Box::pin(async move {
+            started.send(()).expect("test is waiting for the read");
+            paused.await.expect("test holds the read open");
+        }),
+    );
+    let tree = Worktree::local(
+        root,
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .expect("create local worktree");
+    reading.await.expect("scanner started reading the root");
+    assert_eq!(fs.watched_paths(), vec![root.to_path_buf()]);
+    (fs, tree, resume)
+}
+
+#[gpui::test]
+async fn test_scanner_drop_cancels_pending_directory_worker(cx: &mut TestAppContext) {
+    let (fs, tree, resume) = pause_initial_scan(Path::new(path!("/root")), cx).await;
+    cx.update(|_| drop(tree));
+    cx.run_until_parked();
+
+    assert!(resume.is_canceled());
+    assert!(fs.watched_paths().is_empty());
+}
+
+#[gpui::test]
+async fn test_scanner_restart_replaces_pending_worker_and_watcher(cx: &mut TestAppContext) {
+    let root = Path::new(path!("/root"));
+    let (fs, tree, resume) = pause_initial_scan(root, cx).await;
+
+    tree.update(cx, |tree, cx| {
+        tree.as_local_mut()
+            .expect("local worktree")
+            .set_defer_watch(true, cx);
+    });
+    tree.read_with(cx, |tree, _| {
+        tree.as_local().expect("local worktree").scan_complete()
+    })
+    .await;
+    cx.run_until_parked();
+
+    assert!(resume.is_canceled());
+    assert_eq!(fs.watched_paths(), vec![root.to_path_buf()]);
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("existing.txt")).is_some());
+    });
+
+    fs.insert_file(root.join("new.txt"), b"new".to_vec()).await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("new.txt")).is_some());
+    });
 }
 
 // Native watches are recursive on macOS and Windows, so the new directory is
@@ -2037,20 +2324,15 @@ async fn test_open_gitignored_files(cx: &mut TestAppContext) {
 
     let path = PathBuf::from("/root/one/node_modules/c/lib");
 
-    // No work happens when files and directories change within an unloaded directory.
-    let prev_fs_call_count = fs.read_dir_call_count() + fs.metadata_call_count();
-    // When we open a directory, we check each ancestor whether it's a git
-    // repository. That means we have an fs.metadata call per ancestor that we
-    // need to subtract here.
-    let ancestors = path.ancestors().count();
+    // No work happens when files and directories change within an unloaded
+    // directory. Checking whether ancestors are git repositories uses `is_file`
+    // and `read_link`, which `FakeFs` does not count as directory scans.
+    let prev_read_dir_count = fs.read_dir_call_count();
 
     fs.create_dir(path.as_ref()).await.unwrap();
     cx.executor().run_until_parked();
 
-    assert_eq!(
-        fs.read_dir_call_count() + fs.metadata_call_count() - prev_fs_call_count - ancestors,
-        0
-    );
+    assert_eq!(fs.read_dir_call_count(), prev_read_dir_count);
 }
 
 #[gpui::test]
@@ -2642,6 +2924,143 @@ async fn test_file_scan_inclusions_reindexes_on_setting_change(cx: &mut TestAppC
                 .is_some_and(|f| !f.is_always_included)
         );
     });
+}
+
+#[gpui::test]
+async fn test_symlink_scanner_restart_excluding_external_directory(cx: &mut TestAppContext) {
+    let result = check_symlink_scanner_restart(cx, "../config/target", true).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[gpui::test]
+async fn test_symlink_scanner_restart_excluding_external_file(cx: &mut TestAppContext) {
+    let result = check_symlink_scanner_restart(cx, "../config/target", false).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[gpui::test]
+async fn test_symlink_scanner_restart_excluding_internal_directory(cx: &mut TestAppContext) {
+    let result = check_symlink_scanner_restart(cx, "config/target", true).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[gpui::test]
+async fn test_symlink_scanner_restart_excluding_internal_file(cx: &mut TestAppContext) {
+    let result = check_symlink_scanner_restart(cx, "config/target", false).await;
+    assert!(result.is_ok(), "{result:?}");
+}
+
+async fn check_symlink_scanner_restart(
+    cx: &mut TestAppContext,
+    target: &str,
+    is_directory: bool,
+) -> Result<()> {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    let contents = if is_directory {
+        json!({ "child.rs": "" })
+    } else {
+        json!("")
+    };
+    fs.insert_tree(
+        "/parent",
+        json!({
+            "config": { "target": contents },
+            "worktree": {
+                "config": { "target": contents },
+                "file.rs": "",
+            },
+        }),
+    )
+    .await;
+    fs.create_symlink(Path::new("/parent/worktree/link"), target.into())
+        .await?;
+
+    let tree = Worktree::local(
+        Path::new("/parent/worktree"),
+        true,
+        fs,
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await?;
+    cx.run_until_parked();
+
+    let original_entries = tree.read_with(cx, |tree, _| -> Result<_> {
+        let target = tree
+            .entry_for_path(rel_path("config/target"))
+            .ok_or_else(|| anyhow::anyhow!("expected the target entry"))?;
+        let link = tree
+            .entry_for_path(rel_path("link"))
+            .ok_or_else(|| anyhow::anyhow!("expected the symlink entry"))?;
+        if !link.is_external {
+            assert_eq!(link.inode, target.inode);
+            assert_eq!(link.mtime, target.mtime);
+        }
+        assert_ne!(link.id, target.id);
+        assert!(tree.entry_for_path(rel_path("file.rs")).is_some());
+        Ok(tree
+            .entries(true, 0)
+            .map(|entry| (entry.path.clone(), entry.id))
+            .collect::<Vec<_>>())
+    })?;
+
+    tree.update(cx, |tree, cx| -> Result<()> {
+        tree.as_local_mut()
+            .ok_or_else(|| anyhow::anyhow!("expected a local worktree"))?
+            .share_private_files(cx);
+        Ok(())
+    })?;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| (entry.path.clone(), entry.id))
+                .collect::<Vec<_>>(),
+            original_entries,
+        );
+    });
+
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(SplicingVec::from(vec!["**/link".to_string()]));
+            });
+        });
+    });
+    cx.run_until_parked();
+
+    tree.read_with(cx, |tree, _| -> Result<()> {
+        tree.as_local()
+            .ok_or_else(|| anyhow::anyhow!("expected a local worktree"))?
+            .snapshot()
+            .check_invariants(false);
+        let expected_entries = original_entries
+            .iter()
+            .filter(|(path, _)| !path.starts_with(rel_path("link")))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| (entry.path.clone(), entry.id))
+                .collect::<Vec<_>>(),
+            expected_entries,
+        );
+        for (path, id) in &original_entries {
+            if path.starts_with(rel_path("link")) {
+                assert!(tree.entry_for_id(*id).is_none());
+            } else {
+                assert_eq!(
+                    tree.entry_for_id(*id).map(|entry| (&entry.path, entry.id)),
+                    Some((path, *id)),
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 #[gpui::test]
@@ -3626,17 +4045,15 @@ async fn test_random_worktree_operations_during_initial_scan(
 
     let settings = worktree.read_with(cx, |tree, _| tree.as_local().unwrap().settings());
 
-    for (i, snapshot) in snapshots.into_iter().enumerate().rev() {
-        let mut updated_snapshot = snapshot.clone();
+    for (i, mut snapshot) in snapshots.into_iter().enumerate().rev() {
         for update in updates.lock().iter() {
-            if update.scan_id >= updated_snapshot.scan_id() as u64 {
-                updated_snapshot
-                    .apply_remote_update(update.clone(), &settings.file_scan_inclusions);
+            if update.scan_id >= snapshot.scan_id() as u64 {
+                snapshot.apply_remote_update(update.clone(), &settings.file_scan_inclusions);
             }
         }
 
         assert_eq!(
-            updated_snapshot.entries(true, 0).collect::<Vec<_>>(),
+            snapshot.entries(true, 0).collect::<Vec<_>>(),
             final_snapshot.entries(true, 0).collect::<Vec<_>>(),
             "wrong updates after snapshot {i}: {updates:#?}",
         );
@@ -5079,6 +5496,14 @@ async fn test_root_repo_common_dir(executor: BackgroundExecutor, cx: &mut TestAp
     )
     .await
     .unwrap();
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.snapshot()
+                .root_repo_work_directory()
+                .map(|path| path.as_ref()),
+            Some(Path::new(path!("/linked_worktree"))),
+        );
+    });
     tree.update(cx, |tree, _| tree.as_local().unwrap().scan_complete())
         .await;
     cx.run_until_parked();
@@ -5999,9 +6424,12 @@ fn drain_git_repo_updates(events: &mut futures::channel::mpsc::UnboundedReceiver
     found
 }
 
-fn init_test(cx: &mut gpui::TestAppContext) {
+#[ctor::ctor(unsafe)]
+fn init_logger() {
     zlog::init_test();
+}
 
+fn init_test(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);

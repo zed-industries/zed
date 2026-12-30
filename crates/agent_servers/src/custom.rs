@@ -94,7 +94,7 @@ impl AgentServer for CustomAgentServer {
                 .agent_servers
                 .get_or_insert_default()
                 .entry(agent_id.0.to_string())
-                .or_insert_with(default_settings_for_agent);
+                .or_insert_with(default_registry_agent_settings);
 
             match settings {
                 settings::CustomAgentServerSettings::Custom {
@@ -136,7 +136,7 @@ impl AgentServer for CustomAgentServer {
                 .agent_servers
                 .get_or_insert_default()
                 .entry(agent_id.0.to_string())
-                .or_insert_with(default_settings_for_agent);
+                .or_insert_with(default_registry_agent_settings);
 
             match settings {
                 settings::CustomAgentServerSettings::Custom { default_mode, .. }
@@ -174,7 +174,7 @@ impl AgentServer for CustomAgentServer {
                 .agent_servers
                 .get_or_insert_default()
                 .entry(agent_id.0.to_string())
-                .or_insert_with(default_settings_for_agent);
+                .or_insert_with(default_registry_agent_settings);
 
             match settings {
                 settings::CustomAgentServerSettings::Custom {
@@ -326,7 +326,7 @@ fn is_registry_agent(agent_id: impl Into<AgentId>, cx: &App) -> bool {
     is_in_registry || is_settings_registry
 }
 
-fn default_settings_for_agent() -> settings::CustomAgentServerSettings {
+pub fn default_registry_agent_settings() -> settings::CustomAgentServerSettings {
     settings::CustomAgentServerSettings::Registry {
         default_mode: None,
         env: Default::default(),

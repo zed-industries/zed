@@ -90,7 +90,7 @@ impl RenderOnce for SplitButton {
                 SplitButtonKind::IconButton(icon) => icon.into_any_element(),
             }))
             .child(Divider::vertical().when(is_filled_or_outlined, |s| {
-                s.h_full().color(crate::DividerColor::Border)
+                s.h_auto().self_stretch().color(crate::DividerColor::Border)
             }))
             .child(self.right)
             .when(is_filled_or_outlined, |this| {

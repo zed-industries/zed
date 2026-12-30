@@ -28,7 +28,7 @@ pub fn init(app_state: &Arc<AppState>, cx: &mut App) {
         GlobalCopilotAuth::set_global(
             app_state.languages.next_language_server_id(),
             app_state.fs.clone(),
-            app_state.node_runtime.clone(),
+            app_state.managed_resources.clone(),
             cx,
         );
     }

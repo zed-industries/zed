@@ -19,12 +19,24 @@ pub fn bump_zed_version() -> Workflow {
     named::workflow()
         .with_minimal_permissions()
         .on(Event::default()
+            // Fire every Wednesday at 15:00 UTC (10:00 AM EST / 11:00 AM EDT)
+            .schedule([Schedule::new("0 15 * * 3")])
             .workflow_dispatch(WorkflowDispatch::default().add_input(target.name, target.input())))
         .add_job(versions_job.name, versions_job.job)
         .add_job(bump_main_job.name, bump_main_job.job)
         .add_job(preview_job.name, preview_job.job)
         .add_job(stable_job.name, stable_job.job)
 }
+
+fn should_run_channel(target: &WorkflowInput, channel: &str) -> Expression {
+    Expression::new(format!(
+        "github.event_name == 'schedule' || {target} == 'all' || {target} == '{channel}'",
+        target = target.expr(),
+    ))
+}
+
+const OPTIONAL_ACTOR_SUFFIX: &str =
+    "${{ github.event_name != 'schedule' && format(' for @{0}', github.actor) || '' }}";
 
 struct ResolvedOutputs {
     next_version: vars::JobOutput,
@@ -146,13 +158,17 @@ fn bump_main(
         ])
         .into();
 
+    let (create_pr, enable_auto_merge) = steps::CreatePrStep::new(
+        format!("Bump Zed to v{}", outputs.next_version),
+        &outputs.pr_branch,
+        &token,
+    )
+    .with_assignee("${{ github.event_name != 'schedule' && github.actor || '' }}")
+    .with_auto_merge();
+
     named::job(
         Job::default()
-            .cond(Expression::new(format!(
-                "{} == 'all' || {} == 'main'",
-                target.expr(),
-                target.expr(),
-            )))
+            .cond(should_run_channel(target, "main"))
             .permissions(
                 Permissions::default()
                     .contents(Level::Write)
@@ -164,11 +180,8 @@ fn bump_main(
             .add_step(steps::checkout_repo().with_token(&token).with_ref("main"))
             .add_step(steps::install_cargo_edit())
             .add_step(bump_version())
-            .add_step(steps::CreatePrStep::new(
-                format!("Bump Zed to v{}", outputs.next_version),
-                &outputs.pr_branch,
-                &token,
-            )),
+            .add_step(create_pr)
+            .add_step(enable_auto_merge),
     )
 }
 
@@ -197,10 +210,7 @@ fn create_preview_branch(
     let main_sha = StepOutput::new(&main_sha_step, "main_sha");
 
     let commit_step: Step<Use> = steps::BotCommitStep::new(
-        format!(
-            "{} preview for @${{{{ github.actor }}}}",
-            outputs.preview_branch
-        ),
+        format!("{} preview{OPTIONAL_ACTOR_SUFFIX}", outputs.preview_branch),
         &outputs.preview_branch,
         &token,
     )
@@ -210,11 +220,7 @@ fn create_preview_branch(
 
     named::job(
         Job::default()
-            .cond(Expression::new(format!(
-                "{} == 'all' || {} == 'preview'",
-                target.expr(),
-                target.expr(),
-            )))
+            .cond(should_run_channel(target, "preview"))
             .permissions(Permissions::default().contents(Level::Write))
             .needs(vec![versions_job.name.clone()])
             .runs_on(runners::LINUX_DEFAULT)
@@ -261,10 +267,7 @@ fn promote_to_stable(
     let write_channel = named::bash("echo -n stable > crates/zed/RELEASE_CHANNEL");
 
     let commit_step: Step<Use> = steps::BotCommitStep::new(
-        format!(
-            "{} stable for @${{{{ github.actor }}}}",
-            outputs.stable_branch
-        ),
+        format!("{} stable{OPTIONAL_ACTOR_SUFFIX}", outputs.stable_branch),
         &outputs.stable_branch,
         &token,
     )
@@ -274,11 +277,7 @@ fn promote_to_stable(
 
     named::job(
         Job::default()
-            .cond(Expression::new(format!(
-                "{} == 'all' || {} == 'stable'",
-                target.expr(),
-                target.expr(),
-            )))
+            .cond(should_run_channel(target, "stable"))
             .permissions(Permissions::default().contents(Level::Write))
             .needs(vec![versions_job.name.clone()])
             .runs_on(runners::LINUX_DEFAULT)
