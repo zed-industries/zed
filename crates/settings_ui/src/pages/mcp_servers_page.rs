@@ -34,7 +34,7 @@ pub(crate) fn render_mcp_servers_page(
         if server_ids.is_empty() {
             render_empty_state(cx)
         } else {
-            render_server_list(&server_ids, store, cx)
+            render_server_list(&server_ids, store, window, cx)
         }
     } else {
         render_no_project_state(cx)
@@ -134,15 +134,16 @@ fn render_no_project_state(cx: &App) -> AnyElement {
 fn render_server_list(
     server_ids: &[ContextServerId],
     store: &Entity<ContextServerStore>,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     v_flex()
         .w_full()
         .gap_1()
         .children(itertools::intersperse_with(
-            server_ids
-                .iter()
-                .map(|server_id| render_context_server(server_id, store, cx).into_any_element()),
+            server_ids.iter().map(|server_id| {
+                render_context_server(server_id, store, window, cx).into_any_element()
+            }),
             || Divider::horizontal_dashed().into_any_element(),
         ))
         .into_any_element()
@@ -151,6 +152,7 @@ fn render_server_list(
 fn render_context_server(
     context_server_id: &ContextServerId,
     store: &Entity<ContextServerStore>,
+    window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let server_status = store
@@ -226,7 +228,14 @@ fn render_context_server(
     // ahead of runtime status feedback, so the misconfiguration is visible.
     let details = match settings_validation_error(server_settings.as_ref()) {
         Some(error) => Some(render_form_error(error).into_any_element()),
-        None => render_status_details(&server_status, context_server_id, store, should_show_logout),
+        None => render_status_details(
+            &server_status,
+            context_server_id,
+            store,
+            should_show_logout,
+            window,
+            cx,
+        ),
     };
 
     AiSettingItem::new(item_id, display_name, status, source)
@@ -379,6 +388,8 @@ fn render_status_details(
     context_server_id: &ContextServerId,
     store: &Entity<ContextServerStore>,
     should_show_logout: bool,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Option<AnyElement> {
     let feedback_base = || h_flex().py_1().min_w_0().w_full().gap_1().justify_between();
 
@@ -461,26 +472,13 @@ fn render_status_details(
                     .into_any_element(),
             )
         }
-        ContextServerStatus::ClientSecretRequired { .. } => Some(
-            feedback_base()
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Info)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                        .child(
-                            Label::new("A client secret is required to connect this server")
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
-                        ),
-                )
-                .into_any_element(),
-        ),
+        ContextServerStatus::ClientSecretRequired { error } => Some(render_client_secret_prompt(
+            error.clone().map(SharedString::from),
+            context_server_id,
+            store,
+            window,
+            cx,
+        )),
         ContextServerStatus::Authenticating => Some(
             h_flex()
                 .mt_1()
@@ -518,6 +516,89 @@ fn render_status_details(
         }
         _ => None,
     }
+}
+
+fn render_client_secret_prompt(
+    error: Option<SharedString>,
+    context_server_id: &ContextServerId,
+    store: &Entity<ContextServerStore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let secret_editor = window.use_keyed_state(
+        SharedString::from(format!("mcp-client-secret-{}", context_server_id.0)),
+        cx,
+        |window, cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("Client secret", window, cx);
+            editor.set_masked(true, cx);
+            editor
+        },
+    );
+
+    let submit = {
+        let secret_editor = secret_editor.clone();
+        let store = store.clone();
+        let context_server_id = context_server_id.clone();
+        move |cx: &mut App| {
+            let secret = secret_editor.read(cx).text(cx);
+            store.update(cx, |store, cx| {
+                store
+                    .submit_client_secret(&context_server_id, secret, cx)
+                    .log_err();
+            });
+        }
+    };
+
+    v_flex()
+        .py_1()
+        .min_w_0()
+        .w_full()
+        .gap_2()
+        .when_some(error, |this, error| this.child(render_form_error(error)))
+        .child(
+            h_flex()
+                .min_w_0()
+                .w_full()
+                .gap_2()
+                .child(
+                    Icon::new(IconName::Info)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(
+                    div().min_w_0().flex_1().child(
+                        Label::new(
+                            "Enter your OAuth client secret, or leave empty for public clients",
+                        )
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                    ),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .debug_selector(|| "mcp-client-secret-input".into())
+                        .on_action({
+                            let submit = submit.clone();
+                            move |_: &menu::Confirm, _window, cx| submit(cx)
+                        })
+                        .child(input_box(&secret_editor, cx)),
+                )
+                .child(
+                    Button::new("submit-client-secret", "Submit")
+                        .style(ButtonStyle::Outlined)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0isize)
+                        .on_click(move |_event, _window, cx| submit(cx)),
+                ),
+        )
+        .into_any_element()
 }
 
 pub(crate) fn render_add_server_popover(
@@ -1363,6 +1444,13 @@ fn collect_kv(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use credentials_provider::test_support::FakeCredentialsProvider;
+    use gpui::{Modifiers, TestAppContext};
+    use http_client::{AsyncBody, FakeHttpClient, HttpClientWithUrl, Response};
+    use project::Project;
+    use settings::SettingsStore;
+    use workspace::{AppState, MultiWorkspace, Workspace};
+    use zed_credentials_provider::ZedCredentialsProvider;
 
     fn values(transport: McpTransport) -> McpServerFormValues {
         McpServerFormValues {
@@ -1552,6 +1640,126 @@ mod tests {
         );
         assert!(settings_validation_error(Some(&http("https://example.com/mcp"))).is_none());
         assert!(settings_validation_error(None).is_none());
+    }
+
+    #[gpui::test]
+    async fn submits_client_secret_from_server_list(cx: &mut TestAppContext) {
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let app_state = cx.update(|cx| {
+            crate::test::register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            cx.set_global(ZedCredentialsProvider(credentials.clone()));
+            app_state
+        });
+
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let store = project.read_with(cx, |project, _| project.context_server_store());
+
+        cx.update(|cx| {
+            cx.set_http_client(oauth_protected_mcp_server());
+            cx.update_global::<SettingsStore, _>(|settings_store, cx| {
+                settings_store
+                    .set_user_settings(
+                        r#"{
+                            "context_servers": {
+                                "remote": {
+                                    "url": "https://mcp.example.com/mcp",
+                                    "oauth": { "client_id": "client-123" }
+                                }
+                            }
+                        }"#,
+                        cx,
+                    )
+                    .expect("settings should be valid");
+            });
+        });
+        cx.run_until_parked();
+
+        let server_id = id("remote");
+        store.update(cx, |store, cx| {
+            store
+                .authenticate_server(&server_id, cx)
+                .expect("server should require authentication");
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.status_for_server(&server_id)),
+            Some(ContextServerStatus::ClientSecretRequired { error: None })
+        );
+
+        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Default::default(),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace_handle = cx
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .expect("window should contain a multi workspace");
+        let (settings_window, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            settings_window.navigate_to_sub_page("context_servers", window, cx);
+        });
+        cx.run_until_parked();
+
+        let input_bounds = cx
+            .debug_bounds("mcp-client-secret-input")
+            .expect("client secret input should be rendered");
+        cx.simulate_click(input_bounds.center(), Modifiers::default());
+        cx.simulate_input("s3cret");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+
+        assert_eq!(
+            credentials
+                .state
+                .lock()
+                .keys
+                .get("mcp-oauth-client-secret:https://mcp.example.com/mcp")
+                .map(Vec::as_slice),
+            Some(b"s3cret".as_slice())
+        );
+        assert_eq!(
+            store.read_with(cx, |store, _| store.status_for_server(&server_id)),
+            Some(ContextServerStatus::Authenticating)
+        );
+    }
+
+    fn oauth_protected_mcp_server() -> Arc<HttpClientWithUrl> {
+        FakeHttpClient::create(|request| async move {
+            let uri = request.uri().to_string();
+            let document = if uri.contains("oauth-protected-resource") {
+                serde_json::json!({
+                    "resource": "https://mcp.example.com/mcp",
+                    "authorization_servers": ["https://auth.example.com"]
+                })
+            } else if uri.contains("oauth-authorization-server") {
+                serde_json::json!({
+                    "issuer": "https://auth.example.com",
+                    "authorization_endpoint": "https://auth.example.com/authorize",
+                    "token_endpoint": "https://auth.example.com/token",
+                    "code_challenge_methods_supported": ["S256"]
+                })
+            } else {
+                return Ok(Response::builder()
+                    .status(401)
+                    .header("WWW-Authenticate", "Bearer")
+                    .body(AsyncBody::empty())?);
+            };
+            Ok(Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(AsyncBody::from(document.to_string()))?)
+        })
     }
 
     #[test]
