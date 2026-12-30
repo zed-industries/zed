@@ -4,8 +4,8 @@ use ::settings::{Settings, SettingsStore};
 use client::{Client, UserStore};
 use collections::HashMap;
 use credentials_provider::CredentialsProvider;
-use gpui::{App, Context, Entity, Task};
-use language_model::{AuthenticateError, LanguageModelProviderId, LanguageModelRegistry};
+use gpui::{App, Context, Entity};
+use language_model::{LanguageModelProviderId, LanguageModelRegistry};
 use provider::deepseek::DeepSeekLanguageModelProvider;
 
 pub mod provider;
@@ -82,34 +82,8 @@ pub fn init(user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
 }
 
 fn ai_disabled(cx: &App) -> bool {
-    cx.try_global::<SettingsStore>().is_some_and(|store| {
-        store.is_previewing_profile()
-            || store
-                .merged_settings()
-                .project
-                .disable_ai
-                .is_some_and(|disabled| disabled.0)
-    })
-}
-
-// Loading an API key changes its URL before the keychain read starts.
-fn authenticate_after_preview<T: 'static>(
-    cx: &mut Context<T>,
-    authenticate: fn(&mut T, &mut Context<T>) -> Task<Result<(), AuthenticateError>>,
-) -> Task<Result<(), AuthenticateError>> {
-    let (sender, receiver) = futures::channel::oneshot::channel();
-    let mut sender = Some(sender);
-    let subscription = cx.observe_global::<SettingsStore>(move |state, cx| {
-        if !cx.global::<SettingsStore>().is_previewing_profile()
-            && let Some(sender) = sender.take()
-        {
-            sender.send(authenticate(state, cx)).ok();
-        }
-    });
-    cx.spawn(async move |_, _| {
-        let _subscription = subscription;
-        receiver.await.map_err(anyhow::Error::from)?.await
-    })
+    cx.try_global::<SettingsStore>()
+        .is_some_and(SettingsStore::committed_disable_ai)
 }
 
 #[derive(Default, PartialEq, Eq)]

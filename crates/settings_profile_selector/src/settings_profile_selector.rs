@@ -21,9 +21,10 @@ fn toggle_settings_profile_selector(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let workspace_id = cx.entity_id();
+    let owner = cx.weak_entity();
+    let workspace_id = owner.entity_id();
     workspace.toggle_modal(window, cx, |window, cx| {
-        let delegate = SettingsProfileSelectorDelegate::new(cx.entity().downgrade(), window, cx);
+        let delegate = SettingsProfileSelectorDelegate::new(owner, cx);
         // A new window can open the selector before its MultiWorkspace is attached.
         cx.defer_in(window, move |selector, window, cx| {
             let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
@@ -118,14 +119,11 @@ pub struct SettingsProfileSelectorDelegate {
     preview_enabled: bool,
     dismiss_pending: bool,
     selector: WeakEntity<SettingsProfileSelector>,
+    owner: WeakEntity<Workspace>,
 }
 
 impl SettingsProfileSelectorDelegate {
-    fn new(
-        selector: WeakEntity<SettingsProfileSelector>,
-        _: &mut Window,
-        cx: &mut Context<SettingsProfileSelector>,
-    ) -> Self {
+    fn new(owner: WeakEntity<Workspace>, cx: &mut Context<SettingsProfileSelector>) -> Self {
         let settings_store = cx.global::<SettingsStore>();
         let mut profile_names: Vec<SettingsProfile> = settings_store
             .configured_settings_profiles()
@@ -153,7 +151,8 @@ impl SettingsProfileSelectorDelegate {
             selected_index,
             preview_enabled: false,
             dismiss_pending: false,
-            selector,
+            selector: cx.weak_entity(),
+            owner,
         }
     }
 
@@ -164,16 +163,22 @@ impl SettingsProfileSelectorDelegate {
 
     // A stashed picker can still receive queued actions and mouse events from its last frame.
     fn is_active(&self, window: &Window, cx: &App) -> bool {
-        if self.dismiss_pending {
-            return false;
-        }
         Workspace::for_window(window, cx)
-            .and_then(|workspace| {
-                workspace
-                    .read(cx)
-                    .active_modal::<SettingsProfileSelector>(cx)
-            })
-            .is_some_and(|selector| selector.entity_id() == self.selector.entity_id())
+            .is_some_and(|workspace| workspace.entity_id() == self.owner.entity_id())
+            && self.is_open(cx)
+    }
+
+    fn is_open(&self, cx: &App) -> bool {
+        !self.dismiss_pending
+            && self
+                .owner
+                .upgrade()
+                .and_then(|workspace| {
+                    workspace
+                        .read(cx)
+                        .active_modal::<SettingsProfileSelector>(cx)
+                })
+                .is_some_and(|selector| selector.entity_id() == self.selector.entity_id())
     }
 
     fn update_preview(&self, cx: &mut App) {
@@ -289,10 +294,10 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
 
     fn dismissed(
         &mut self,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) {
-        if self.is_active(window, cx) {
+        if self.is_open(cx) {
             // The modal stays active until the queued dismissal is processed.
             self.dismiss_pending = true;
             self.selector.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
@@ -981,6 +986,124 @@ mod tests {
             assert!(!mw.sidebar_open());
             assert!(mw.project_group_keys().is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_preview_preserves_save_prompt_in_other_window(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (workspace, first) = init_test(
+            json!({
+                "agent": {"enabled": false},
+                "session": {"restore_unsaved_buffers": false},
+                "profiles": {"On": {"settings": {"agent": {"enabled": true}}}}
+            }),
+            cx,
+        )
+        .await;
+        let fs = workspace.read_with(first, |workspace, _| workspace.app_state().fs.as_fake());
+        fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
+        let multi_workspace =
+            first.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
+        let buffer = workspace
+            .update_in(first, editor::Editor::new_in_workspace)
+            .await
+            .unwrap()
+            .update_in(first, |editor, window, cx| {
+                editor.set_text("unsaved", window, cx);
+                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                assert!(buffer.read(cx).is_dirty());
+                buffer.downgrade()
+            });
+        // Keeping a strong handle would mask losing the draft on dismissal.
+        drop(workspace);
+
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(SelectNext);
+        second.dispatch_action(picker::TogglePreview);
+        assert_profile(second, Some("On"), true);
+        second.dispatch_action(menu::SelectFirst);
+        assert_profile(second, None, true);
+
+        let opening = multi_workspace.update_in(first, |mw, window, cx| {
+            assert!(!mw.multi_workspace_enabled(cx));
+            mw.open_project(
+                vec!["/other".into()],
+                workspace::OpenMode::Activate,
+                window,
+                cx,
+            )
+        });
+        first.run_until_parked();
+        assert!(first.has_pending_prompt());
+        first.simulate_prompt_answer("Cancel");
+        opening.await.unwrap();
+        multi_workspace.read_with(first, |mw, _| assert_eq!(mw.workspaces().count(), 1));
+
+        second.dispatch_action(Cancel);
+        assert_profile(second, None, false);
+        assert!(buffer.upgrade().is_some());
+    }
+
+    #[gpui::test]
+    async fn test_preview_dismissed_on_open_paths_workspace_switch(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "buffer_font_size": 10.0,
+                "profiles": {"Work": {"settings": {"buffer_font_size": 20.0}}}
+            }),
+            cx,
+        )
+        .await;
+        let app_state = workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
+        let multi_workspace =
+            cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
+        let other = multi_workspace
+            .update_in(cx, |mw, window, cx| {
+                mw.open_project(
+                    vec!["/other".into()],
+                    workspace::OpenMode::Activate,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &other));
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_profile(cx, Some("Work"), true);
+        cx.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0)));
+
+        let opened = cx
+            .update(|_, cx| {
+                workspace::open_paths(
+                    &["/test".into()],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(opened.workspace, workspace);
+        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &workspace));
+        other.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<SettingsProfileSelector>(cx)
+                    .is_none()
+            );
+        });
+        assert_profile(cx, None, false);
+        cx.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0)));
     }
 
     #[gpui::test]

@@ -389,17 +389,14 @@ impl MultiWorkspace {
         });
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
-                let enabled = this.multi_workspace_enabled(cx);
-                if this.retain_workspaces && !enabled {
-                    if cx.global::<SettingsStore>().is_previewing_profile() {
-                        if this.sidebar_has_focus(window, cx) {
-                            this.focus_active_workspace(window, cx);
-                        }
-                        return;
-                    }
+                let retain_workspaces = Self::should_retain_workspaces(cx);
+                let was_retaining = this.retain_workspaces;
+                this.retain_workspaces = retain_workspaces;
+                if was_retaining && !retain_workspaces {
                     this.collapse_to_single_workspace(window, cx);
+                } else if !this.multi_workspace_enabled(cx) && this.sidebar_has_focus(window, cx) {
+                    this.focus_active_workspace(window, cx);
                 }
-                this.retain_workspaces = enabled;
             });
         Self::subscribe_to_workspace(&workspace, window, cx);
         let weak_self = cx.weak_entity();
@@ -414,8 +411,7 @@ impl MultiWorkspace {
                 pinned: false,
                 activated_at: Some(0),
             }],
-            retain_workspaces: !DisableAiSettings::get_global(cx).disable_ai
-                && AgentSettings::get_global(cx).enabled,
+            retain_workspaces: Self::should_retain_workspaces(cx),
             project_groups: Vec::new(),
             active_workspace_id,
             sidebar: None,
@@ -484,8 +480,18 @@ impl MultiWorkspace {
             .map_or(false, |s| s.is_threads_list_view_active(cx))
     }
 
+    fn should_retain_workspaces(cx: &App) -> bool {
+        let settings = cx.global::<SettingsStore>();
+        let agent = AgentSettings::get_global(cx);
+        if settings.is_previewing_profile() {
+            agent.enabled && !settings.committed_disable_ai()
+        } else {
+            agent.enabled(cx)
+        }
+    }
+
     pub fn multi_workspace_enabled(&self, cx: &App) -> bool {
-        !DisableAiSettings::get_global(cx).disable_ai && AgentSettings::get_global(cx).enabled
+        self.retain_workspaces && !DisableAiSettings::get_global(cx).disable_ai
     }
 
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {

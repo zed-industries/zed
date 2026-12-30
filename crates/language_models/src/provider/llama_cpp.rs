@@ -113,9 +113,6 @@ impl State {
     }
 
     fn authenticate(&mut self, cx: &mut Context<Self>) -> Task<Result<(), AuthenticateError>> {
-        if cx.global::<SettingsStore>().is_previewing_profile() {
-            return crate::authenticate_after_preview(cx, Self::authenticate);
-        }
         let credentials_provider = self.credentials_provider.clone();
         let api_url = LlamaCppLanguageModelProvider::api_url(cx);
         let load_key_task = self.api_key_state.load_if_needed(
@@ -261,9 +258,6 @@ impl State {
     /// or the list changes, so capabilities stay current. Reconnects if the stream
     /// drops; on builds without `/models/sse` the refresh is simply skipped.
     fn start_model_event_stream(&mut self, cx: &mut Context<Self>) {
-        if self.stop_discovery_if_disabled(cx) {
-            return;
-        }
         let http_client = Arc::clone(&self.http_client);
         let api_url = LlamaCppLanguageModelProvider::api_url(cx);
         let api_key = self.api_key_state.key(&api_url);
@@ -274,7 +268,7 @@ impl State {
         self.model_event_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 if this
-                    .update(cx, |this, cx| this.stop_discovery_if_disabled(cx))
+                    .update(cx, |_, cx| crate::ai_disabled(cx))
                     .unwrap_or(true)
                 {
                     return;
@@ -343,17 +337,10 @@ impl State {
         }));
     }
 
-    fn stop_discovery_if_disabled(&mut self, cx: &App) -> bool {
-        if !crate::ai_disabled(cx) {
-            return false;
-        }
-        self.fetch_model_task = None;
-        self.model_event_task = None;
-        true
-    }
-
     fn start_fetch_models(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        if self.stop_discovery_if_disabled(cx) {
+        if crate::ai_disabled(cx) {
+            self.fetch_model_task = None;
+            self.model_event_task = None;
             return Task::ready(Ok(()));
         }
 
@@ -511,9 +498,6 @@ impl LlamaCppLanguageModelProvider {
                     let mut last_settings = LlamaCppLanguageModelProvider::settings(cx).clone();
                     let mut last_disable_ai = crate::ai_disabled(cx);
                     move |this: &mut State, cx| {
-                        if cx.global::<SettingsStore>().is_previewing_profile() {
-                            return;
-                        }
                         let current_settings = LlamaCppLanguageModelProvider::settings(cx);
                         let settings_changed = current_settings != &last_settings;
                         if settings_changed {
@@ -538,10 +522,7 @@ impl LlamaCppLanguageModelProvider {
                             cx.notify();
                         }
                         let disable_ai = crate::ai_disabled(cx);
-                        // An event or reconnect during preview may have paused discovery.
-                        if disable_ai != last_disable_ai
-                            || (!disable_ai && this.fetch_model_task.is_none())
-                        {
+                        if disable_ai != last_disable_ai {
                             last_disable_ai = disable_ai;
                             this.restart_fetch_models_task(cx);
                         }
@@ -2056,30 +2037,46 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 0);
 
         cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
+            store
+                .set_user_settings(r#"{"profiles":{"Work":{"settings":{}}}}"#, cx)
+                .unwrap();
         });
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
 
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
+        let selector = cx.new(|_| ());
+        let set_project_ai = |content: Option<&str>, cx: &mut TestAppContext| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        settings::WorktreeId::from_usize(1),
+                        settings::LocalSettingsPath::InWorktree(
+                            util::rel_path::RelPath::empty_arc(),
+                        ),
+                        settings::LocalSettingsKind::Settings,
+                        content,
+                        cx,
+                    )
+                    .unwrap();
             });
+        };
+        cx.update(|cx| {
+            let profile = Some(settings::ActiveSettingsProfileName("Work".into()));
+            SettingsStore::preview_profile(selector.entity_id(), profile, cx);
         });
+        cx.run_until_parked();
+        set_project_ai(Some(r#"{"disable_ai":true}"#), cx);
         cx.run_until_parked();
         release_first_fetch.send(()).ok();
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
 
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
+        cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
+        cx.run_until_parked();
+        assert_eq!(request_count.load(Ordering::SeqCst), 1);
+        set_project_ai(None, cx);
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 3);
         assert_eq!(

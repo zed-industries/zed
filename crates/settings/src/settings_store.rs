@@ -159,6 +159,7 @@ pub struct SettingsStore {
     language_semantic_token_rules: HashMap<SharedString, SemanticTokenRules>,
 
     merged_settings: Rc<SettingsContent>,
+    committed_disable_ai: bool,
 
     last_user_settings_content: Option<String>,
     last_global_settings_content: Option<String>,
@@ -324,6 +325,10 @@ impl SettingsStore {
 
             profile_previews: RefCell::default(),
             applied_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
+            committed_disable_ai: default_settings
+                .project
+                .disable_ai
+                .is_some_and(|value| value.0),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -511,6 +516,11 @@ impl SettingsStore {
     /// Get the default settings content as a raw JSON value.
     pub fn raw_default_settings(&self) -> &SettingsContent {
         &self.default_settings
+    }
+
+    /// AI policy for requests and workspace retention, including live project restrictions.
+    pub fn committed_disable_ai(&self) -> bool {
+        self.committed_disable_ai
     }
 
     /// Previewed settings may update the UI, but must not authorize network requests.
@@ -1538,6 +1548,53 @@ impl SettingsStore {
         .flatten()
     }
 
+    fn profile_disable_ai(
+        &self,
+        profile: Option<&crate::SettingsProfile>,
+    ) -> Option<crate::SaturatingBool> {
+        let mut disable_ai = self.default_settings.project.disable_ai;
+        for source in self.global_settings_sources(profile) {
+            disable_ai.merge_from(&source.project.disable_ai);
+        }
+        disable_ai
+    }
+
+    // Previews can change the UI without redirecting requests, changing how
+    // unsaved buffers are handled, or rescanning the worktree.
+    fn apply_committed_settings(
+        &self,
+        merged: &mut SettingsContent,
+        profile: Option<&crate::SettingsProfile>,
+    ) {
+        let mut scan = self.default_settings.project.worktree.clone();
+        let mut models = self.default_settings.language_models.clone();
+        let mut agent = self.default_settings.agent.clone();
+        let mut session = self.default_settings.session;
+        for source in self.global_settings_sources(profile) {
+            scan.merge_from(&source.project.worktree);
+            models.merge_from(&source.language_models);
+            agent.merge_from(&source.agent);
+            session.merge_from(&source.session);
+        }
+
+        merged.language_models = models;
+        merged.session = session;
+        if let (Some(preview), Some(agent)) = (&mut merged.agent, agent) {
+            preview.enabled = agent.enabled;
+            preview.default_model = agent.default_model;
+            preview.subagent_model = agent.subagent_model;
+            preview.commit_message_model = agent.commit_message_model;
+            preview.thread_summary_model = agent.thread_summary_model;
+            preview.compaction_model = agent.compaction_model;
+            preview.model_parameters = agent.model_parameters;
+        }
+        let worktree = &mut merged.project.worktree;
+        worktree.file_scan_exclusions = scan.file_scan_exclusions;
+        worktree.file_scan_inclusions = scan.file_scan_inclusions;
+        worktree.file_scan_depth = scan.file_scan_depth;
+        worktree.scan_symlinks = scan.scan_symlinks;
+    }
+
     fn recompute_values(
         &mut self,
         changed_local_path: Option<(WorktreeId, &RelPath)>,
@@ -1553,48 +1610,39 @@ impl SettingsStore {
             // When only a local path changed, we still need to recompute the global
             // `disable_ai` value since it depends on all local settings.
             let mut merged = self.merged_settings.as_ref().clone();
-            merged.project.disable_ai = self.default_settings.project.disable_ai;
-            for source in self.global_settings_sources(profile) {
-                merged
-                    .project
-                    .disable_ai
-                    .merge_from(&source.project.disable_ai);
-            }
+            merged.project.disable_ai = self.profile_disable_ai(profile);
             merged
         } else {
             let mut merged = self.default_settings.as_ref().clone();
             for source in self.global_settings_sources(profile) {
                 merged.merge_from(source);
             }
-            // A preview must not rescan the worktree and drop local settings.
-            // Use the committed profile, including any edits made while previewing.
-            if let Some((_, committed)) = self.profile_previews.borrow().first() {
-                let profile = committed
-                    .as_ref()
-                    .and_then(|name| user?.profiles.get(&name.0));
-                let mut scan = self.default_settings.project.worktree.clone();
-                for source in self.global_settings_sources(profile) {
-                    scan.merge_from(&source.project.worktree);
-                }
-                let worktree = &mut merged.project.worktree;
-                worktree.file_scan_exclusions = scan.file_scan_exclusions;
-                worktree.file_scan_inclusions = scan.file_scan_inclusions;
-                worktree.file_scan_depth = scan.file_scan_depth;
-                worktree.scan_symlinks = scan.scan_symlinks;
-            }
             merged
         };
+
+        let mut committed_disable_ai = merged.project.disable_ai;
+        if let Some((_, committed)) = self.profile_previews.borrow().first() {
+            let profile = committed
+                .as_ref()
+                .and_then(|name| user?.profiles.get(&name.0));
+            committed_disable_ai = self.profile_disable_ai(profile);
+            if changed_local_path.is_none() {
+                self.apply_committed_settings(&mut merged, profile);
+            }
+        }
 
         // Merge `disable_ai` from all project/local settings into the global value.
         // Since `SaturatingBool` uses OR logic, if any project has `disable_ai: true`,
         // the global value will be true. This allows project-level `disable_ai` to
         // affect the global setting used by UI elements without file context.
         for local_settings in self.local_settings.values() {
+            committed_disable_ai.merge_from(&local_settings.project.disable_ai);
             merged
                 .project
                 .disable_ai
                 .merge_from(&local_settings.project.disable_ai);
         }
+        self.committed_disable_ai = committed_disable_ai.is_some_and(|value| value.0);
         let disable_ai_changed =
             merged.project.disable_ai != self.merged_settings.project.disable_ai;
         self.merged_settings = Rc::new(merged);
