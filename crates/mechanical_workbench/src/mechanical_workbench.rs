@@ -8,6 +8,7 @@ mod handles;
 mod item_menu;
 mod joints;
 mod layout;
+mod measurement;
 mod motion;
 mod operation_form;
 mod operations;

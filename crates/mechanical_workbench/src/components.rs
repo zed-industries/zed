@@ -360,7 +360,6 @@ impl PartCanvas {
         }));
     }
 
-    #[cfg(test)]
     pub(crate) fn shows_exploded_view(&self) -> bool {
         self.components.shown_view.is_some()
     }

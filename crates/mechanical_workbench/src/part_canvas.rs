@@ -35,6 +35,7 @@ use crate::{
     handles::Dragged,
     joints::Joints,
     layout,
+    measurement::Measurement,
     motion::Studies,
     operations::{Tools, render_verdict},
     part::{Part, SketchCurve, segments_along},
@@ -106,6 +107,7 @@ pub struct PartCanvas {
     pub(crate) bounds: Bounds<Pixels>,
     gesture: Option<Gesture>,
     pub(crate) tools: Tools,
+    pub(crate) measurement: Measurement,
     pub(crate) item_menu: Option<PlacedMenu>,
     /// The sketch that was started on a face, so that its solid joins the body.
     pub(crate) sketch_on_body: Option<u64>,
@@ -632,11 +634,15 @@ impl PartCanvas {
                 MouseButton::Left => {
                     let is_selecting = !self.tools.is_in_use();
                     self.click_at(event.position, event.modifiers.shift, cx);
+                    self.measure_selection(cx);
                     if is_selecting && event.click_count == 2 && self.has_selected_edge() {
                         self.open_item_menu(event.position, window, cx);
                     }
                 }
-                MouseButton::Right => self.open_item_menu(event.position, window, cx),
+                MouseButton::Right => {
+                    self.open_item_menu(event.position, window, cx);
+                    self.measure_selection(cx);
+                }
                 _ => {}
             }
         }
@@ -945,6 +951,7 @@ impl PartCanvas {
             let mut labels = self.report_labels();
             let snap = self.shown_snap();
             labels.extend(snap.map(|snap| (snap.title.into(), snap.point)));
+            labels.extend(self.measured_labels());
             if self.playback.is_none() && ViewOptions::of(cx).shows(Layer::Remarks) {
                 labels.extend(self.remark_labels());
             }
@@ -1081,6 +1088,7 @@ impl WorkbenchCanvas for PartCanvas {
             bounds: Bounds::default(),
             gesture: None,
             tools: Tools::default(),
+            measurement: Measurement::default(),
             item_menu: None,
             sketch_on_body: None,
             selected_step: None,
@@ -1138,6 +1146,7 @@ impl WorkbenchCanvas for PartCanvas {
         self.load_remarks(cx);
         self.load_shots(cx);
         self.refresh_tools(cx);
+        self.measure_selection(cx);
         self.load_motion(cx);
         match (previous, self.active_plane()) {
             (None, Some(plane)) => {
@@ -1294,6 +1303,7 @@ impl WorkbenchCanvas for PartCanvas {
             ),
         };
         panel
+            .children(self.render_measurement(cx))
             .children(self.render_dimensions(cx))
             .children(self.render_components(cx))
             .children(self.render_joints(cx))
@@ -1674,6 +1684,16 @@ mod tests {
                 canvas.bounds.origin + camera.shown_at(place, canvas.bounds.size)
             });
             self.cx.simulate_click(at, Modifiers::default());
+            self.cx.run_until_parked();
+        }
+
+        /// Adds what is at the place to the selection.
+        fn extend_to(&mut self, place: Vector) {
+            let at = self.canvas.read_with(self.cx, |canvas, _| {
+                let camera = canvas.camera.unwrap();
+                canvas.bounds.origin + camera.shown_at(place, canvas.bounds.size)
+            });
+            self.cx.simulate_click(at, Modifiers::shift());
             self.cx.run_until_parked();
         }
 
@@ -5559,6 +5579,74 @@ mod tests {
         part.wait_until("the part has a hole", |canvas, _| {
             canvas.part.as_ref().unwrap().faces.len() > 6 && canvas.tools.removed.is_none()
         });
+    }
+
+    #[gpui::test]
+    async fn test_shows_how_long_a_clicked_edge_is(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        add_box(&mut part, [-30., -20., 0.], [60., 40., 20.]);
+        part.change(
+            "solid.hole",
+            json!({ "position": [0, 0, 20], "diameter": "8", "depth": "20" }),
+        );
+        part.look_down();
+        let expect = |part: &mut TestPart, rows: &[(&str, &str)]| {
+            part.wait_until("the edges are measured", |canvas, _| {
+                let measured = canvas.measured_rows();
+                let measured = measured.iter();
+                let measured: Vec<_> = measured.map(|(name, size)| (&**name, &**size)).collect();
+                measured == rows
+            });
+        };
+        part.click_place([10., -20., 20.]);
+        expect(&mut part, &[("Length", "60 mm")]);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            assert_eq!(canvas.measured_labels()[0].0, "60 mm");
+        });
+
+        part.click_place([4., 0., 20.]);
+        expect(
+            &mut part,
+            &[("Length", "25.133 mm"), ("Diameter", "Ø 8 mm")],
+        );
+
+        part.click_place([10., -20., 20.]);
+        part.extend_to([30., 5., 20.]);
+        let two = [("Length 1", "60 mm"), ("Length 2", "40 mm")];
+        let together = [
+            ("Total Length", "100 mm"),
+            ("Shortest Distance", "0 mm"),
+            ("Angle", "90°"),
+        ];
+        expect(&mut part, &[&two[..], &together].concat());
+        part.extend_to([10., 20., 20.]);
+        let three = [("Length 3", "60 mm"), ("Total Length", "160 mm")];
+        expect(&mut part, &[&two[..], &three].concat());
+
+        // A face has no length, and nothing of the edges stays.
+        part.click_place([20., 10., 20.]);
+        expect(&mut part, &[]);
+
+        // The size follows when the part changes.
+        part.click_place([30., 5., 20.]);
+        expect(&mut part, &[("Length", "40 mm")]);
+        part.run("solid.fillet");
+        part.wait_for_preview();
+        part.confirm();
+        part.look_down();
+        part.click_place([10., 20., 20.]);
+        part.wait_until("the shorter edge is measured", |canvas, _| {
+            let rows = canvas.measured_rows();
+            rows.first().is_some_and(|(_, size)| size != "60 mm")
+        });
+
+        // In an assembly the body is where its component is.
+        part.change("component.from_bodies", json!({ "bodies": ["Body1"] }));
+        part.look_down();
+        part.click_place([-30., 5., 20.]);
+        expect(&mut part, &[("Length", "40 mm")]);
     }
 
     #[gpui::test]
