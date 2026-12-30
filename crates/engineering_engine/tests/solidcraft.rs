@@ -10,8 +10,11 @@ use std::{
 
 use engineering_engine::{
     EngineSession, EngineStatus, SaveMode,
-    solidcraft::{SolidCraft, create_assembly, create_part},
+    solidcraft::{
+        MATERIAL_DEFINITION, SolidCraft, create_assembly, create_part, material_definition,
+    },
 };
+use engineering_materials::{Library, Material, Property};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
@@ -432,4 +435,62 @@ async fn test_moves_a_body_from_one_surface_to_another(cx: &mut TestAppContext) 
             "{reached} at {surface}"
         );
     }
+}
+
+#[gpui::test]
+async fn test_designs_keep_the_properties_of_materials(cx: &mut TestAppContext) {
+    let Some(part) = Part::new(cx).await else {
+        return;
+    };
+    part.draw_box(cx).await;
+    let assign = async |material: &Material, cx: &mut TestAppContext| {
+        let arguments = json!({
+            "bodies": ["Body1"],
+            "material": material.name,
+            MATERIAL_DEFINITION: material_definition(material).unwrap(),
+        });
+        let assigned = part.session.update(cx, |session, cx| {
+            session.run("material.assign", arguments, cx)
+        });
+        assigned
+            .await
+            .map_err(|error| format!("{}: {error:#}", material.name))
+    };
+    let mut library = Library::supplied_only().unwrap();
+    for material in library.supplied() {
+        assign(material, cx).await.unwrap();
+    }
+
+    let name = library.add(Some("Aluminum 6061-T6")).unwrap();
+    assign(library.find(&name).unwrap(), cx).await.unwrap();
+    let steps = async |cx: &mut TestAppContext| {
+        let history = part.session.update(cx, |session, cx| {
+            session.query("inspect_design", json!({}), cx)
+        });
+        history.await.unwrap()["revision"].as_u64().unwrap()
+    };
+    // The same material again is only assigned, and not described anew.
+    let before = steps(cx).await;
+    assign(library.find(&name).unwrap(), cx).await.unwrap();
+    let assigned = steps(cx).await - before;
+    let edit = |material: &mut Material| material.set(Property::Conductivity, Some(150.));
+    library.edit(&name, edit).unwrap();
+    let before = steps(cx).await;
+    assign(library.find(&name).unwrap(), cx).await.unwrap();
+    assert!(steps(cx).await - before > assigned);
+    let kept = part.session.update(cx, |session, cx| {
+        session.query("material.inspect", json!({ "material": name }), cx)
+    });
+    let kept = kept.await.unwrap()["physical_card"].to_string();
+    assert!(kept.contains("150.0"), "{kept}");
+
+    let mut steel = Material::new("Steel");
+    assert!(material_definition(&steel).is_err());
+    steel.set(Property::Density, Some(7850.)).unwrap();
+    steel.set(Property::PoissonRatio, Some(0.5)).unwrap();
+    steel.set(Property::YoungModulus, Some(0.01)).unwrap();
+    let refused = assign(&steel, cx).await.unwrap_err();
+    assert!(refused.contains("Give yours another name"), "{refused}");
+    steel.name = "Rubber".into();
+    assign(&steel, cx).await.unwrap();
 }

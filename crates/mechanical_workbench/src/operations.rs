@@ -9,8 +9,8 @@ use engineering_engine::{
     solidcraft::{GATHER_BODIES, NO_MATERIAL},
 };
 use engineering_workbench::{
-    BillLine, BillOfMaterials, FieldEditor, MenuChoice, SearchChoice, SearchPicker, Tool,
-    ToolButton,
+    BillLine, BillOfMaterials, FieldEditor, Materials, MenuChoice, OpenMaterialLibrary,
+    SearchChoice, SearchPicker, Tool, ToolButton,
     camera::{Camera, Segment, Vector, add, scaled, subtract},
     editable_value, render_bill, search_picker,
 };
@@ -221,8 +221,14 @@ async fn read_catalog(
         name: SharedString,
     }
     #[derive(Deserialize)]
-    struct Materials {
-        materials: Vec<Named>,
+    struct ListedMaterial {
+        name: SharedString,
+        #[serde(default)]
+        user: bool,
+    }
+    #[derive(Deserialize)]
+    struct ListedMaterials {
+        materials: Vec<ListedMaterial>,
     }
     #[derive(Deserialize)]
     struct Library {
@@ -240,10 +246,22 @@ async fn read_catalog(
     let mut catalog = Catalog::default();
     if operation.takes(Input::Name(Source::Materials)) {
         let list = session.update(cx, |session, cx| {
-            session.query_as::<Materials>("material.list", json!({}), cx)
+            session.query_as::<ListedMaterials>("material.list", json!({}), cx)
         });
-        let materials = list.await?.materials.into_iter();
-        catalog.materials = materials.map(|material| material.name).collect();
+        let listed = list.await?.materials;
+        catalog.materials = cx.update(|_, cx| {
+            let materials = Materials::global(cx);
+            materials.update(cx, |materials, cx| materials.read_again(cx));
+            let library = materials.read(cx).library();
+            // Those of the engine have a density and nothing else.
+            let only_here = listed
+                .into_iter()
+                .filter(|material| material.user && library.find(&material.name).is_none());
+            let only_here: Vec<_> = only_here.map(|material| material.name).collect();
+            let shared = library.all().map(|material| material.name.clone().into());
+            let none = SharedString::from(NO_MATERIAL);
+            shared.chain(only_here).chain([none]).collect()
+        })?;
     }
     if operation.takes(Input::Name(Source::StandardParts)) {
         let list = session.update(cx, |session, cx| {
@@ -796,6 +814,7 @@ impl PartCanvas {
             }
             Kind::Report => self.run_report(operation, json!({}), cx),
             Kind::MotionStudy => self.new_study(cx),
+            Kind::MaterialLibrary => window.dispatch_action(Box::new(OpenMaterialLibrary), cx),
             Kind::Form(_) | Kind::Check(_) => self.start_form(operation, None, window, cx),
         }
         cx.notify();

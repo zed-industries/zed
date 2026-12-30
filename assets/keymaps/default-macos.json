@@ -1682,7 +1682,7 @@
     },
   },
   {
-    "context": "EngineeringView && not_editing",
+    "context": "EngineeringView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "cmd-z": "engineering_workbench::Undo",
@@ -1690,7 +1690,7 @@
     },
   },
   {
-    "context": "DesignView && not_editing",
+    "context": "DesignView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "a": "electrical_workbench::PlacePart",
@@ -1715,7 +1715,7 @@
     },
   },
   {
-    "context": "PartView && not_editing",
+    "context": "PartView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "s": "mechanical_workbench::Sketch",
@@ -1737,7 +1737,7 @@
     },
   },
   {
-    "context": "CircuitView && not_editing",
+    "context": "CircuitView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "space": "circuit_workbench::ToggleRunning",
@@ -1757,7 +1757,7 @@
     },
   },
   {
-    "context": "MechanismView && not_editing",
+    "context": "MechanismView && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "space": "mechanism_workbench::ToggleRunning",
@@ -1778,7 +1778,7 @@
     },
   },
   {
-    "context": "(WingView || PropellerView) && not_editing",
+    "context": "(WingView || PropellerView) && not_editing && !Editor",
     "use_key_equivalents": true,
     "bindings": {
       "space": "study_workbench::ToggleRunning",

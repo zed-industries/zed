@@ -57,6 +57,8 @@ objc2-metal = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+editor.workspace = true
+engineering_materials.workspace = true
 engineering_workbench = { workspace = true, features = ["test-support"] }
 db = { workspace = true, features = ["test-support"] }
 fs = { workspace = true, features = ["test-support"] }

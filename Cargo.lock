@@ -5782,6 +5782,7 @@ dependencies = [
  "async-pipe",
  "async_zip",
  "collections",
+ "engineering_materials",
  "futures 0.3.34",
  "gpui",
  "log",
@@ -5795,6 +5796,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engineering_materials"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "engineering_workbench"
 version = "0.1.0"
 dependencies = [
@@ -5803,6 +5814,7 @@ dependencies = [
  "db",
  "editor",
  "engineering_engine",
+ "engineering_materials",
  "futures 0.3.34",
  "gpui",
  "language",
@@ -11117,7 +11129,9 @@ dependencies = [
  "chrono",
  "collections",
  "db",
+ "editor",
  "engineering_engine",
+ "engineering_materials",
  "engineering_workbench",
  "fs",
  "futures 0.3.34",

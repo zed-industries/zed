@@ -1412,8 +1412,11 @@ mod tests {
     use std::time::Duration;
 
     use collections::HashSet;
+    use engineering_materials::Property;
     use engineering_workbench::camera::Vector;
-    use engineering_workbench::{TogglePanel, TogglePlayback, Undo, WorkbenchView};
+    use engineering_workbench::{
+        Materials, TogglePanel, TogglePlayback, Undo, WorkbenchView, open_material_library,
+    };
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use project::{
         Project, ProjectPath,
@@ -2747,8 +2750,9 @@ mod tests {
         let mut problems = Vec::new();
         for operation in layout::operations() {
             let name = operation.command;
-            // Two of them are tools of the engine and not commands.
-            if name == "measure" {
+            // Two of them are tools of the engine and not commands, and the
+            // library gives a material all that the engine needs.
+            if name == "measure" || matches!(operation.kind, Kind::MaterialLibrary) {
                 continue;
             }
             if !commands.iter().any(|command| command.name == name) {
@@ -2796,7 +2800,7 @@ mod tests {
                         }
                     }
                 }
-                Kind::Report | Kind::MotionStudy => {}
+                Kind::Report | Kind::MotionStudy | Kind::MaterialLibrary => {}
             }
             for name_given in &given {
                 if !parameters.iter().any(|known| known.name == *name_given)
@@ -4681,6 +4685,107 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_gives_a_part_a_material_that_a_person_defined(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        part.change(
+            "solid.box",
+            json!({ "length": 40, "width": 30, "height": 10, "corner": [0, 0, 0] }),
+        );
+        part.cx.update(|_, cx| {
+            editor::init(cx);
+            engineering_workbench::init(cx);
+        });
+        let materials = part.cx.update(|_, cx| Materials::global(cx));
+        let windows = part
+            .cx
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        let windows = windows.root(part.cx).unwrap();
+        let workspace = windows.read_with(part.cx, |windows, _| windows.workspace().clone());
+        let library = workspace.update_in(part.cx, |workspace, window, cx| {
+            open_material_library(workspace, window, cx)
+        });
+        part.cx.run_until_parked();
+
+        // A new material asks for its name, and then for what is clicked.
+        part.click_button("new-material");
+        part.cx.simulate_input("Printed PETG");
+        part.cx.dispatch_action(menu::Confirm);
+        for (field, value) in [("material-field-2", "1270"), ("material-field-7", "0.2")] {
+            part.click_button(field);
+            part.cx.simulate_input(value);
+            part.cx.dispatch_action(menu::Confirm);
+        }
+        part.cx.run_until_parked();
+        materials.read_with(part.cx, |materials, _| {
+            let own = materials.library().find("Printed PETG").unwrap();
+            assert_eq!(own.summary(), "1270 kg/m³ · 0.2 W/(m·K)");
+        });
+        // A value that cannot be stays open until it is corrected.
+        part.click_button("material-field-4");
+        part.cx.simulate_input("3");
+        part.cx.dispatch_action(menu::Confirm);
+        part.cx.dispatch_action(menu::Cancel);
+        let ratio = materials.read_with(part.cx, |materials, _| {
+            let own = materials.library().find("Printed PETG").unwrap();
+            own.value(Property::PoissonRatio)
+        });
+        assert_eq!(ratio, None);
+
+        let view = part.view.clone();
+        workspace.update_in(part.cx, |workspace, window, cx| {
+            workspace.activate_item(&view, true, true, window, cx);
+        });
+        drop(library);
+        part.look_down();
+        part.run("material.assign");
+        part.wait_for_form();
+        part.click([5., 5.]);
+        // With the shortcuts of the app, letters must still reach the search.
+        part.cx.update(|_, cx| {
+            let shortcuts = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            );
+            cx.bind_keys(shortcuts.unwrap());
+        });
+        part.click_button("choose-material");
+        // The list takes the keyboard two frames after it opens, and a test
+        // window draws no frames by itself.
+        for _ in 0..2 {
+            part.cx.update(|window, cx| window.simulate_next_frame(cx));
+            part.cx.run_until_parked();
+        }
+        part.cx.simulate_input("petg");
+        part.cx.run_until_parked();
+        part.cx.dispatch_action(menu::Confirm);
+        part.cx.run_until_parked();
+        part.canvas.read_with(part.cx, |canvas, cx| {
+            let form = canvas.form().unwrap().read(cx);
+            assert_eq!(form.chosen("material"), Some("Printed PETG"));
+        });
+        part.confirm();
+        part.wait_until("the material is set", |canvas, _| canvas.form().is_none());
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx));
+        let kept = session.unwrap().update(part.cx, |session, cx| {
+            let named = json!({ "material": "Printed PETG" });
+            session.query("material.inspect", named, cx)
+        });
+        let kept = kept.await.unwrap();
+        assert_eq!(kept["density_g_cm3"], 1.27);
+        assert!(
+            kept["physical_card"]
+                .to_string()
+                .contains("thermal_conductivity")
+        );
+    }
+
+    #[gpui::test]
     async fn test_lists_materials_and_standard_parts(cx: &mut TestAppContext) {
         let Some(mut part) = open_part(cx).await else {
             return;
@@ -4698,7 +4803,7 @@ mod tests {
         part.run("material.assign");
         part.wait_for_form();
         part.click([5., 5.]);
-        part.choose("material", "Aluminum");
+        part.choose("material", "Aluminum 6061-T6");
         part.confirm();
         part.wait_until("the material is set", |canvas, _| canvas.form().is_none());
 
@@ -4735,7 +4840,7 @@ mod tests {
             let plate = bill
                 .lines
                 .iter()
-                .find(|line| line.values[4] == "Aluminum")
+                .find(|line| line.values[4] == "Aluminum 6061-T6")
                 .unwrap();
             let expected = (40. * 30. - std::f64::consts::PI * 3.3 * 3.3) * 10. * 2.7e-3;
             let mass: f64 = plate.values[7].parse().unwrap();
@@ -4748,7 +4853,7 @@ mod tests {
             design.with_file_name(format!("bom/{name}-mechanical-bom.csv"))
         });
         let list = std::fs::read_to_string(file).unwrap();
-        assert!(list.contains(",Aluminum,"), "{list}");
+        assert!(list.contains(",Aluminum 6061-T6,"), "{list}");
         assert!(list.contains(",ISO 4017 M6"), "{list}");
     }
 

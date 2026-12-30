@@ -12,6 +12,7 @@ mod design;
 mod field_editor;
 mod file_chooser;
 mod live;
+mod materials;
 #[cfg(target_os = "macos")]
 pub mod native_canvas;
 mod persistence;
@@ -49,6 +50,9 @@ pub use design::{Design, DesignEvent, Discipline, require_trust};
 pub use field_editor::{FieldEditor, editable_value};
 pub use file_chooser::choose_file;
 pub use live::{Live, LiveCanvas, LiveFrame, Part, PartValue, ValueKind, ValueSlider, readings};
+pub use materials::{
+    MaterialLibrary, Materials, NewMaterial, OpenMaterialLibrary, open_material_library,
+};
 pub use project_bill::{BillSource, BuiltDesign, ProjectBill, open_project_bill};
 pub use scope::{Plot, Scope, render_scopes};
 pub use search_picker::{SearchChoice, SearchPicker, search_picker};
@@ -61,6 +65,11 @@ pub use workbench_view::{
     CheckDesign, Redo, StepHistoryBack, StepHistoryForward, TogglePanel, TogglePlayback, Undo,
     WorkbenchCanvas, WorkbenchView, ZoomIn, ZoomOut, ZoomToFit, canvas_error,
 };
+
+/// Adds what does not belong to one workbench.
+pub fn init(cx: &mut App) {
+    materials::init(cx);
+}
 
 /// Creates the files of a new design at a path without an extension, and
 /// returns those to open. The last one is shown.

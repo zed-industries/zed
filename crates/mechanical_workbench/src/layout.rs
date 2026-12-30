@@ -37,6 +37,8 @@ pub enum Kind {
     Check(&'static [Field]),
     /// Starts a study in the panel.
     MotionStudy,
+    /// Shows all materials in a tab of their own.
+    MaterialLibrary,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -818,7 +820,7 @@ const MODIFY: Menu = Menu {
             &[BODY, field("name", "New Name", Input::Value)],
         ),
         ASSIGN_MATERIAL,
-        NEW_MATERIAL,
+        MATERIAL_LIBRARY,
         form(
             "appearance.assign",
             "Appearance",
@@ -868,17 +870,14 @@ const ASSIGN_MATERIAL: Operation = form(
     "Material",
     &[
         BODIES,
-        field("material", "Material", Input::Name(Source::Materials)).first("Steel"),
+        field("material", "Material", Input::Name(Source::Materials)).first("Steel S235"),
     ],
 );
-const NEW_MATERIAL: Operation = form(
-    "material.create",
-    "New Material",
-    &[
-        field("name", "Name", Input::Value),
-        value("density_g_cm3", "Density in g/cm³", "1"),
-    ],
-);
+const MATERIAL_LIBRARY: Operation = {
+    let mut operation = form("material.create", "Material Library", &[]);
+    operation.kind = Kind::MaterialLibrary;
+    operation
+};
 
 const PATTERN: Menu = Menu {
     title: "Pattern",

@@ -21,6 +21,7 @@ async-channel.workspace = true
 async-pipe = { workspace = true, optional = true }
 async_zip.workspace = true
 collections.workspace = true
+engineering_materials.workspace = true
 futures.workspace = true
 gpui.workspace = true
 log.workspace = true

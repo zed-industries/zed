@@ -1,3 +1,4 @@
+mod material;
 mod part_list;
 
 use std::{
@@ -22,6 +23,7 @@ use crate::{
     HistoryStep, OpenedProject, Recovery, SaveMode, SaveOutcome, connection::Requests, mcp,
 };
 
+pub use material::{MATERIAL_DEFINITION, material_definition};
 pub use part_list::{DesignParts, NO_MATERIAL, PartReader, UsedPart};
 
 const EXECUTABLE_VARIABLE: &str = "ZEE_SOLIDCRAFT";
@@ -1162,6 +1164,12 @@ fn execute_prepared<'a>(
     mut arguments: Value,
 ) -> BoxFuture<'a, Result<mcp::ToolReply>> {
     async move {
+        if let Some(definition) = arguments
+            .as_object_mut()
+            .and_then(|arguments| arguments.remove(MATERIAL_DEFINITION))
+        {
+            arguments["material"] = material::provide_material(requests, definition).await?;
+        }
         if command == CORNER_JOIN {
             for side in ["covering", "covered"] {
                 name_edge(requests, &mut arguments[side]).await?;

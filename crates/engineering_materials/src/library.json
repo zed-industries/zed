@@ -1,0 +1,1748 @@
+{
+ "materials": [
+  {
+   "name": "Steel S235",
+   "category": "metal",
+   "note": "Structural steel, up to 40 mm thick.",
+   "sources": [
+    {
+     "title": "EN 1993-1-1, 2005, including AC2 correction, 3.2.6(1), p. 28",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-2, 2005, 3.2.2(1), p. 20",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-1, 2005, including AC2 correction, Table 3.1, EN 10025-2 row, t <= 40 mm, p. 26",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-2, 2005, 3.4.1 (equations for carbon steel at 20 °C)",
+     "reference": "",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 210.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    },
+    "density": {
+     "value": 7850.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 12.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 235.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 360.0,
+     "source": 2
+    },
+    "conductivity": {
+     "value": 53.3,
+     "source": 3
+    },
+    "specific_heat": {
+     "value": 440.0,
+     "source": 3
+    }
+   },
+   "color": "#8d949c"
+  },
+  {
+   "name": "Steel S355",
+   "category": "metal",
+   "note": "Structural steel, up to 40 mm thick.",
+   "sources": [
+    {
+     "title": "EN 1993-1-1, 2005, including AC2 correction, 3.2.6(1), p. 28",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-2, 2005, 3.2.2(1), p. 20",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-1, 2005, including AC2 correction, Table 3.1, EN 10025-2 row, t <= 40 mm, p. 26",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-2, 2005, 3.4.1 (equations for carbon steel at 20 °C)",
+     "reference": "",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 210.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    },
+    "density": {
+     "value": 7850.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 12.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 355.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 510.0,
+     "source": 2
+    },
+    "conductivity": {
+     "value": 53.3,
+     "source": 3
+    },
+    "specific_heat": {
+     "value": 440.0,
+     "source": 3
+    }
+   },
+   "color": "#8d949c"
+  },
+  {
+   "name": "Steel C45",
+   "category": "metal",
+   "note": "Heat-treatable steel for shafts and bolts.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, 1C45, by M. Münch",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Steel/Steel-1C45.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7800.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 210.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 340.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 580.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 11.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    }
+   },
+   "color": "#8d949c"
+  },
+  {
+   "name": "Steel 34CrNiMo6",
+   "category": "metal",
+   "note": "Heat-treatable alloy steel for highly loaded shafts and gears.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, 34CrNiMo6, by M. Münch",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Steel/Steel-34CrNiMo6.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7800.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 210.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 1000.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 1200.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 11.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    }
+   },
+   "color": "#8d949c"
+  },
+  {
+   "name": "Stainless Steel 304",
+   "category": "metal",
+   "note": "1.4301, hot-rolled plate up to 75 mm.",
+   "sources": [
+    {
+     "title": "EN 1993-1-4, 2006, 2.1.3(1), p. 7",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "Outokumpu Core range datasheet, 1560EN:4, November 2022, Table 7, 304/14301 row, p. 10",
+     "reference": "https://www.outokumpu.com/-/media/files/products/core/outokumpu-core-range-datasheet.pdf",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-4, 2006, Table 2.1, hot-rolled plate, t <= 75 mm, p. 7",
+     "reference": "",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 200.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    },
+    "density": {
+     "value": 7900.0,
+     "source": 1
+    },
+    "conductivity": {
+     "value": 15.0,
+     "source": 1
+    },
+    "specific_heat": {
+     "value": 500.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 16.0,
+     "source": 1
+    },
+    "yield_strength": {
+     "value": 210.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 520.0,
+     "source": 2
+    }
+   },
+   "color": "#b4b9be"
+  },
+  {
+   "name": "Stainless Steel 316",
+   "category": "metal",
+   "note": "1.4401, hot-rolled plate up to 75 mm.",
+   "sources": [
+    {
+     "title": "EN 1993-1-4, 2006, 2.1.3(1), p. 7",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "Outokumpu Supra range datasheet, 1561EN:4, November 2022, Table 7, 316/14401 row, p. 8",
+     "reference": "https://www.outokumpu.com/-/media/files/products/supra/outokumpu-supra-range-datasheet.pdf",
+     "license": ""
+    },
+    {
+     "title": "EN 1993-1-4, 2006, Table 2.1, hot-rolled plate, t <= 75 mm, p. 7",
+     "reference": "",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 200.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    },
+    "density": {
+     "value": 8000.0,
+     "source": 1
+    },
+    "conductivity": {
+     "value": 15.0,
+     "source": 1
+    },
+    "specific_heat": {
+     "value": 500.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 16.0,
+     "source": 1
+    },
+    "yield_strength": {
+     "value": 220.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 520.0,
+     "source": 2
+    }
+   },
+   "color": "#b4b9be"
+  },
+  {
+   "name": "Cast Iron GJL-250",
+   "category": "metal",
+   "note": "Grey cast iron.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, EN-GJL-250, by M. Münch",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Steel/Steel-EN-GJL-250.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7200.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 115.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 165.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 250.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 10.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    }
+   },
+   "color": "#6f7378"
+  },
+  {
+   "name": "Cast Iron GJS-400-15",
+   "category": "metal",
+   "note": "Ductile cast iron.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, EN-GJS-400-15, by M. Münch",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Steel/Steel-EN-GJS-400-15.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7200.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 167.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 250.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 400.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 11.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    }
+   },
+   "color": "#6f7378"
+  },
+  {
+   "name": "Aluminum 6061-T6",
+   "category": "metal",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Aluminum 6061-T6, by FreeCAD",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Aluminum/Aluminum-6061-T6.FCMat",
+     "license": "CC-BY-4.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2700.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 68.9,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 276.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 310.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 167.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 896.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 23.6,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.33,
+     "source": 0
+    }
+   },
+   "color": "#c6cad0"
+  },
+  {
+   "name": "Aluminum 6082-T6",
+   "category": "metal",
+   "note": "Extruded, 5 to 20 mm.",
+   "sources": [
+    {
+     "title": "EN 1999-1-1, 2007+A1:2009, 3.2.5(1), p. 37",
+     "reference": "",
+     "license": ""
+    },
+    {
+     "title": "Hydro Alloy 6082, Extruded Mechanical and Physical Property Limits, Revision 2019/02 (3/2019), T6/T6511, 0.200-0.750 inch row, p. 2",
+     "reference": "https://www.hydro.com/globalassets/01-products--services/extruded-profiles/americas/ena-resources/alloy-data-sheets/hydro_2019_data_sheet_6082_revise_1.pdf",
+     "license": ""
+    },
+    {
+     "title": "Hydro Alloy 6082, Extruded Mechanical and Physical Property Limits, Revision 2019/02 (3/2019), T6/T6511, 0.200-0.750 inch row, footnotes 1-2, p. 2",
+     "reference": "https://www.hydro.com/globalassets/01-products--services/extruded-profiles/americas/ena-resources/alloy-data-sheets/hydro_2019_data_sheet_6082_revise_1.pdf",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 70.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    },
+    "density": {
+     "value": 2700.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 172.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 23.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 260.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 310.0,
+     "source": 2
+    }
+   },
+   "color": "#c6cad0"
+  },
+  {
+   "name": "Aluminum 7075-T6",
+   "category": "metal",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Aluminum 7075-T6, by FreeCAD",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Aluminum/Aluminum-7075-T6.FCMat",
+     "license": "CC-BY-4.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2810.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 71.7,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 503.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 572.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 130.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 960.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 23.6,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.33,
+     "source": 0
+    }
+   },
+   "color": "#c6cad0"
+  },
+  {
+   "name": "Aluminum 2024-T3",
+   "category": "metal",
+   "note": "Bare sheet.",
+   "sources": [
+    {
+     "title": "MIL-HDBK-5H, 1 December 1998, section reproduced in Change Notice 1 (1 October 2001), Table 3.2.3.0(b1), T3 bare sheet, p. 3-70",
+     "reference": "https://quicksearch.dla.mil/qsDocDetails.aspx?ident_number=53876",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 72.395,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.33,
+     "source": 0
+    },
+    "density": {
+     "value": 2767.99,
+     "source": 0
+    }
+   },
+   "color": "#c6cad0"
+  },
+  {
+   "name": "Aluminum AlMg3 F24",
+   "category": "metal",
+   "note": "Sheet that bends and welds well.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, AlMg3F24, by M. Münch",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Aluminum/AlMg3F24.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2700.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 70.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 180.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 250.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 150.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 900.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 23.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.3,
+     "source": 0
+    }
+   },
+   "color": "#c6cad0"
+  },
+  {
+   "name": "Titanium Ti-6Al-4V",
+   "category": "metal",
+   "note": "Annealed sheet and plate. The strengths are minimums.",
+   "sources": [
+    {
+     "title": "NASA-CR-123775, Materials Data Handbook: Titanium 6Al-4V, Second edition, May 1972, 7.221 (16,000 ksi, all forms), p. 39",
+     "reference": "https://ntrs.nasa.gov/api/citations/19720022814/downloads/19720022814.pdf",
+     "license": ""
+    },
+    {
+     "title": "TIMET, TIMETAL 6-4 / 6-4 ELI / 6-4-.1Ru, TMC-0150, copyright 2000, Table 2, physical properties, p. 1",
+     "reference": "https://www.timet.com/documents/datasheets/alpha-and-beta-alloys/timetal-6-4.pdf",
+     "license": ""
+    },
+    {
+     "title": "TIMET, TIMETAL 6-4 / 6-4 ELI / 6-4-.1Ru, TMC-0150, copyright 2000, Table 3, ASTM B265 annealed sheet/plate 0.025-1.000 inch, L and LT, footnote a, p. 2",
+     "reference": "https://www.timet.com/documents/datasheets/alpha-and-beta-alloys/timetal-6-4.pdf",
+     "license": ""
+    }
+   ],
+   "values": {
+    "young_modulus": {
+     "value": 110.316,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.31,
+     "source": 1
+    },
+    "density": {
+     "value": 4420.0,
+     "source": 1
+    },
+    "conductivity": {
+     "value": 6.6,
+     "source": 1
+    },
+    "specific_heat": {
+     "value": 580.0,
+     "source": 1
+    },
+    "expansion": {
+     "value": 9.0,
+     "source": 1
+    },
+    "yield_strength": {
+     "value": 828.0,
+     "source": 2
+    },
+    "tensile_strength": {
+     "value": 895.0,
+     "source": 2
+    }
+   },
+   "color": "#a7a49e"
+  },
+  {
+   "name": "Copper C10200",
+   "category": "metal",
+   "note": "Oxygen-free copper, cold drawn.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-102, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-102.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8940.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 119.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 323.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 334.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 391.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 385.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 16.9,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.344,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 1.70707e-08,
+     "source": 0
+    }
+   },
+   "color": "#b87333"
+  },
+  {
+   "name": "Copper C12200",
+   "category": "metal",
+   "note": "Copper for pipes, soft.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-122a, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-122a.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8940.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 104.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 46.2,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 216.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 339.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 385.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 16.9,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 2.0284e-08,
+     "source": 0
+    }
+   },
+   "color": "#b87333"
+  },
+  {
+   "name": "Red Brass C23000",
+   "category": "metal",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-230, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-230.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8750.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 103.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 89.6,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 279.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 159.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 377.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 18.7,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 4.65983e-08,
+     "source": 0
+    }
+   },
+   "color": "#c08a4e"
+  },
+  {
+   "name": "Naval Brass C46400",
+   "category": "metal",
+   "note": "Annealed.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-464, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-464.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8410.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 96.5,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 214.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 436.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 116.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 377.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 21.2,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 6.6313e-08,
+     "source": 0
+    }
+   },
+   "color": "#c9a646"
+  },
+  {
+   "name": "Phosphor Bronze C51000",
+   "category": "metal",
+   "note": "Cold drawn, for springs and contacts.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-510, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-510.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8860.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 108.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 496.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 534.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 69.2,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 377.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 17.8,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 1.14943e-07,
+     "source": 0
+    }
+   },
+   "color": "#b5803f"
+  },
+  {
+   "name": "Aluminum Bronze C95500",
+   "category": "metal",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Copper-955, by Joe Da Silva",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Copper/Copper-955.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7530.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 116.0,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 303.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 697.7,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 41.9,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 419.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 16.2,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.32,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 2.15517e-07,
+     "source": 0
+    }
+   },
+   "color": "#b08d57"
+  },
+  {
+   "name": "Invar",
+   "category": "metal",
+   "note": "Iron with 36% nickel, which hardly expands with heat.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Invar Generic, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Metal/Alloys/Invar-Generic.FCMat",
+     "license": "LGPL-2.1-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 8150.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 140.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 600.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 13.5,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 515.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 1.25,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.29,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 8e-07,
+     "source": 0
+    }
+   },
+   "color": "#9a9ea3"
+  },
+  {
+   "name": "ABS (typical)",
+   "category": "plastic",
+   "note": "A printed part is weaker than these values, most of all between its layers.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, ABS, by Juergen Riegel",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/ABS-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1060.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.3,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.158,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 2050.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 93.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.37,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "Acrylic PMMA (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PMMA-Generic, by FreeCAD",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PMMA-Generic.FCMat",
+     "license": "CC-BY-SA-4.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1170.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.93,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 60.5,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 64.6,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.199,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1490.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 70.7,
+     "source": 0
+    }
+   },
+   "color": "#cfe3ea"
+  },
+  {
+   "name": "Nylon PA6 (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Polyamide 6, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PA6-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1150.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.93,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 70.5,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 75.5,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.262,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1670.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 82.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.39,
+     "source": 0
+    }
+   },
+   "color": "#ded8c8"
+  },
+  {
+   "name": "Polycarbonate PC (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PC-Molded, by Michael Schloh von Bennewitz",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PC-Molded.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1200.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.2,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.2,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1250.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 68.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.37,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "PEEK (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PEEK-Generic, by FreeCAD",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PEEK-Generic.FCMat",
+     "license": "CC-BY-SA-4.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1340.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 3.88,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 97.1,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 98.9,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.299,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1410.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 52.9,
+     "source": 0
+    }
+   },
+   "color": "#b59a73"
+  },
+  {
+   "name": "PET (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PET, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PET-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1380.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 3.15,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.181,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1140.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 72.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.36,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "PLA (typical)",
+   "category": "plastic",
+   "note": "A printed part is weaker than these values, most of all between its layers.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PLA, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PLA-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1240.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 3.64,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.13,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1800.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 41.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.36,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "Acetal POM-C (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, POM-Copolymer-Generic, by FreeCAD",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/POM-Copolymer-Generic.FCMat",
+     "license": "CC-BY-SA-4.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1410.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.66,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.304,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1460.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 109.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.363,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "Polypropylene PP (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Polypropylene, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PP-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 916.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 1.47,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 32.8,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 79.7,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.249,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1920.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 123.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.44,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "PTFE (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PTFE, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PTFE-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2070.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 0.564,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 20.5,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 34.6,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.263,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1010.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 108.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.46,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "PVC (typical)",
+   "category": "plastic",
+   "note": "Differs between makers and grades.",
+   "sources": [
+    {
+     "title": "FreeCAD material library, PVC, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Thermoplast/PVC-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1380.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 2.8,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 50.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 0.15,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1000.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 75.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.38,
+     "source": 0
+    }
+   },
+   "color": "#d9dadb"
+  },
+  {
+   "name": "Glass (typical)",
+   "category": "other",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Glass, by Przemo Firszt",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Glass/Glass-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2520.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 72.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 9.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.22,
+     "source": 0
+    }
+   },
+   "color": "#bcd6d6"
+  },
+  {
+   "name": "Graphite",
+   "category": "other",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Graphite, by Uwe Stöhr",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Carbon/Graphite.FCMat",
+     "license": "LGPL-2.0-or-later"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 1750.0,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 34.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 96.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 720.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 8.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.2,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 5e-05,
+     "source": 0
+    }
+   },
+   "color": "#3c3e42"
+  },
+  {
+   "name": "Concrete (typical)",
+   "category": "other",
+   "note": "",
+   "sources": [
+    {
+     "title": "FreeCAD material library, Concrete, by Yorik van Havre",
+     "reference": "https://github.com/FreeCAD/FreeCAD/blob/929a297af68f2175af1fa70327dbf3d0f0f91b3f/src/Mod/Material/Resources/Materials/Standard/Aggregate/Concrete-Generic.FCMat",
+     "license": "CC-BY-3.0"
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2400.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 32.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.17,
+     "source": 0
+    }
+   },
+   "color": "#a8a49a"
+  },
+  {
+   "name": "FR-4 Laminate",
+   "category": "electronics",
+   "note": "The conductivity is through the board. Along the board, the glass alone reaches about 0.8 W/(m·K), and the copper far more.",
+   "sources": [
+    {
+     "title": "Isola 370HR data sheet, revision C, 2021",
+     "reference": "https://www.isola-group.com/wp-content/uploads/data-sheets/370hr.pdf",
+     "license": ""
+    },
+    {
+     "title": "Acculam Epoxyglas G10/FR4 sheet, as given by Wikipedia, FR-4",
+     "reference": "https://en.wikipedia.org/wiki/FR-4",
+     "license": "CC-BY-SA-4.0"
+    }
+   ],
+   "values": {
+    "conductivity": {
+     "value": 0.4,
+     "source": 0
+    },
+    "expansion": {
+     "value": 13.5,
+     "source": 0
+    },
+    "max_temperature": {
+     "value": 130.0,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 21.9,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.171,
+     "source": 0
+    },
+    "density": {
+     "value": 1800.0,
+     "source": 1
+    }
+   },
+   "color": "#3f6b45"
+  },
+  {
+   "name": "Solder SAC305",
+   "category": "electronics",
+   "note": "Lead-free solder. It begins to melt at the highest temperature given here.",
+   "sources": [
+    {
+     "title": "Indium Corporation, Indalloy 256 for preforms, PDS 100346",
+     "reference": "https://www.indium.com/wp-content/uploads/2025/03/Indalloy256-for-Preforms-PDS-100346-R0-1.pdf",
+     "license": ""
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 7350.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 61.0,
+     "source": 0
+    },
+    "resistivity": {
+     "value": 1.32e-07,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 6.9,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.35,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 39.58,
+     "source": 0
+    },
+    "yield_strength": {
+     "value": 22.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 21.0,
+     "source": 0
+    },
+    "max_temperature": {
+     "value": 217.0,
+     "source": 0
+    }
+   },
+   "color": "#b9bcc0"
+  },
+  {
+   "name": "Alumina 96%",
+   "category": "electronics",
+   "note": "Ceramic for circuit boards and insulators.",
+   "sources": [
+    {
+     "title": "CoorsTek, Ceramic Material Properties, AD-96",
+     "reference": "https://coorstek.com/media/4244/ceramic-material-properties.pdf",
+     "license": ""
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 3720.0,
+     "source": 0
+    },
+    "poisson_ratio": {
+     "value": 0.21,
+     "source": 0
+    },
+    "tensile_strength": {
+     "value": 221.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 24.7,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 880.0,
+     "source": 0
+    },
+    "expansion": {
+     "value": 8.2,
+     "source": 0
+    }
+   },
+   "color": "#ece9e0"
+  },
+  {
+   "name": "Thermal Pad 1.5 W/(m·K)",
+   "category": "electronics",
+   "note": "Soft pad between a warm part and a heat sink.",
+   "sources": [
+    {
+     "title": "Bergquist, Gap Pad 1500, 2006",
+     "reference": "https://www.farnell.com/datasheets/57348.pdf",
+     "license": ""
+    }
+   ],
+   "values": {
+    "density": {
+     "value": 2100.0,
+     "source": 0
+    },
+    "specific_heat": {
+     "value": 1000.0,
+     "source": 0
+    },
+    "conductivity": {
+     "value": 1.5,
+     "source": 0
+    },
+    "young_modulus": {
+     "value": 0.00031,
+     "source": 0
+    },
+    "max_temperature": {
+     "value": 200.0,
+     "source": 0
+    }
+   },
+   "color": "#7f8fa6"
+  }
+ ]
+}

@@ -5,12 +5,13 @@
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use engineering_engine::solidcraft::{MATERIAL_DEFINITION, NO_MATERIAL, material_definition};
 use engineering_workbench::{
-    FieldEditor,
+    FieldEditor, Materials, OpenMaterialLibrary, SearchChoice,
     camera::{Vector, add, cross, dot, normalized, scaled, subtract},
-    choose_file, editable_value,
+    choose_file, editable_value, search_picker,
 };
-use gpui::{EventEmitter, SharedString, Window};
+use gpui::{EventEmitter, SharedString, Task, Window};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ui::{Checkbox, ContextMenu, PopoverMenu, ToggleState, prelude::*};
@@ -870,6 +871,12 @@ impl OperationForm {
                 || parameters.contains_key("at"),
             "Choose a size, or click a hole that the part has to fit."
         );
+        if let Some(name) = parameters.get("material").and_then(Value::as_str)
+            && let Some(material) = Materials::known(cx).and_then(|library| library.find(name))
+        {
+            let definition = material_definition(material)?;
+            parameters.insert(MATERIAL_DEFINITION.into(), definition);
+        }
         Ok(Value::Object(parameters))
     }
 
@@ -1074,6 +1081,12 @@ impl OperationForm {
                     .collect()
             }
             Input::Profile => self.names.catalog.profiles.iter().map(same).collect(),
+            Input::Name(Source::Materials) => {
+                let materials = self.names.catalog.materials.iter();
+                materials
+                    .map(|name| (name.clone(), material_title(name)))
+                    .collect()
+            }
             Input::Name(source) | Input::Names(source) => {
                 self.names.of(source).iter().map(same).collect()
             }
@@ -1191,6 +1204,43 @@ impl OperationForm {
             .into_any_element()
     }
 
+    /// There are too many materials for a menu, and their names alone say little.
+    fn render_materials(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let listed = self.names.catalog.materials.clone();
+        let button = Button::new(("form-material", index), self.summary(row))
+            .label_size(LabelSize::Small)
+            .truncate(true)
+            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall));
+        let menu = PopoverMenu::new(("form-materials", index))
+            .trigger(button)
+            .menu(move |window, cx| {
+                let (this, listed) = (this.clone(), listed.clone());
+                Some(search_picker(
+                    "Search materials…",
+                    move |text, cx| Task::ready(Ok(matching_materials(&text, &listed, cx))),
+                    move |choice, window, cx| {
+                        if choice.id.is_empty() {
+                            window.dispatch_action(Box::new(OpenMaterialLibrary), cx);
+                            return;
+                        }
+                        let set = this.update(cx, |this, cx| {
+                            this.set_value(index, RowValue::Names(vec![choice.id]), cx)
+                        });
+                        if let Err(error) = set {
+                            log::debug!("the form closed before the choice: {error}");
+                        }
+                    },
+                    window,
+                    cx,
+                ))
+            });
+        div()
+            .debug_selector(|| "choose-material".into())
+            .child(menu)
+            .into_any_element()
+    }
+
     /// The few choices that a person has to know of, all in sight.
     fn render_choices(&self, index: usize, row: &Row, cx: &Context<Self>) -> Option<AnyElement> {
         let (Input::Choice(choices) | Input::Mode(choices)) = row.input else {
@@ -1274,6 +1324,9 @@ impl OperationForm {
             .label_size(LabelSize::Small)
             .on_click(cx.listener(move |this, _, _, cx| this.choose_file(index, types, cx)))
             .into_any_element();
+        }
+        if row.input == Input::Name(Source::Materials) {
+            return self.render_materials(index, row, cx);
         }
         let menu = (!self.offered(row).is_empty()).then(|| self.render_menu(index, row, cx));
         if row.input.accepts().is_empty() {
@@ -1377,6 +1430,51 @@ fn toggle_name(value: &mut RowValue, name: SharedString, takes_many: bool) {
         None => names.push(name),
     }
     *value = RowValue::Names(names);
+}
+
+fn material_title(name: &SharedString) -> SharedString {
+    if name == NO_MATERIAL {
+        "No Material".into()
+    } else {
+        name.clone()
+    }
+}
+
+/// The last choice, without an id, opens the library.
+fn matching_materials(search: &str, listed: &[SharedString], cx: &App) -> Vec<SearchChoice> {
+    let library = Materials::known(cx);
+    let shared = library.into_iter().flat_map(|library| library.all());
+    let mut found: Vec<_> = shared
+        .filter(|material| material.matches(search))
+        .map(|material| SearchChoice {
+            id: material.name.clone().into(),
+            label: material.name.clone().into(),
+            detail: material.summary().into(),
+        })
+        .collect();
+    let is_shared =
+        |name: &SharedString| library.is_some_and(|library| library.find(name).is_some());
+    for name in listed.iter().filter(|name| !is_shared(name)) {
+        let label = material_title(name);
+        if label.to_lowercase().contains(&search.to_lowercase()) {
+            let detail = if name == NO_MATERIAL {
+                "The mass is then only a guess"
+            } else {
+                "Only in this design"
+            };
+            found.push(SearchChoice {
+                id: name.clone(),
+                label,
+                detail: detail.into(),
+            });
+        }
+    }
+    found.push(SearchChoice {
+        id: SharedString::default(),
+        label: "Open the Material Library…".into(),
+        detail: "See all properties, or define your own material".into(),
+    });
+    found
 }
 
 impl Render for OperationForm {
