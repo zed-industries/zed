@@ -2332,7 +2332,21 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
             command.arg("--init");
         }
 
-        command.args(host_user_mapping.userns_flags());
+        // NB: Using --userns=keep-id changes the default user of the container, overriding any
+        // user specified by the image (i.e. `USER` directive). Avoid starting the container as
+        // root only because the host user is mapped to root.
+        let userns_flags = host_user_mapping.userns_flags();
+        if userns_flags
+            .iter()
+            .any(|flag| flag.starts_with("--userns=keep-id:uid=0,"))
+        {
+            command.arg("--user");
+            command.arg(get_container_user_from_config(
+                &build_resources.image,
+                self,
+            )?);
+        }
+        command.args(userns_flags);
 
         let run_args = match &self.dev_container().run_args {
             Some(run_args) => run_args,
@@ -7857,6 +7871,71 @@ RUN sed -i -E 's/((^|\s)PATH=)([^\$]*)$/\1\${PATH:-\3}/g' /etc/profile || true
                     .recorded_user_id_resolutions("vscode")
                     .is_empty(),
                 "{run_args}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_mapping_to_root_preserves_container_user(cx: &mut TestAppContext) {
+        let host_user_mapping = super::HostUserMapping::Map {
+            host: Some(UserIds {
+                uid: 1000,
+                gid: 1000,
+            }),
+            container: UserIds { uid: 0, gid: 0 },
+            keep_id_behavior: super::KeepIdBehavior::Supported,
+        };
+
+        for (image_user, container_user, expected) in [
+            (Some("app"), None, "app"),
+            (Some("1000:0"), None, "1000:0"),
+            (Some("app"), Some("daemon"), "daemon"),
+            (Some("app"), Some("root"), "root"),
+            (Some("root"), None, "root"),
+            (None, None, "root"),
+        ] {
+            let mut config = serde_json_lenient::json!({ "image": "test_image:latest" });
+            if let Some(container_user) = container_user {
+                config["containerUser"] = container_user.into();
+            }
+            let (_, mut devcontainer_manifest) = init_runtime_devcontainer_manifest(
+                cx,
+                FakeDockerRuntime::RootlessPodman,
+                &config.to_string(),
+            )
+            .await
+            .unwrap();
+            devcontainer_manifest.parse_nonremote_vars().unwrap();
+
+            let image = DockerInspect {
+                id: "test_image:latest".to_string(),
+                config: DockerInspectConfig {
+                    labels: DockerConfigLabels { metadata: None },
+                    image_user: image_user.map(str::to_string),
+                    env: Vec::new(),
+                },
+                mounts: None,
+                state: None,
+            };
+            let build_resources = devcontainer_manifest
+                .build_merged_resources(image, "test_image:latest")
+                .unwrap();
+
+            let command = devcontainer_manifest
+                .create_docker_run_command(build_resources, &host_user_mapping)
+                .unwrap();
+            let args = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect::<Vec<_>>();
+            let user = args
+                .iter()
+                .position(|arg| *arg == "--user")
+                .map(|index| args[index + 1]);
+            assert_eq!(
+                user,
+                Some(expected),
+                "USER {image_user:?}, containerUser {container_user:?}"
             );
         }
     }
