@@ -159,7 +159,6 @@ pub struct SettingsStore {
     language_semantic_token_rules: HashMap<SharedString, SemanticTokenRules>,
 
     merged_settings: Rc<SettingsContent>,
-    committed_disable_ai: bool,
 
     last_user_settings_content: Option<String>,
     last_global_settings_content: Option<String>,
@@ -325,10 +324,6 @@ impl SettingsStore {
 
             profile_previews: RefCell::default(),
             applied_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
-            committed_disable_ai: default_settings
-                .project
-                .disable_ai
-                .is_some_and(|value| value.0),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -518,11 +513,6 @@ impl SettingsStore {
         &self.default_settings
     }
 
-    /// AI policy for requests and workspace retention, including live project restrictions.
-    pub fn committed_disable_ai(&self) -> bool {
-        self.committed_disable_ai
-    }
-
     /// Previewed settings may update the UI, but must not authorize network requests.
     pub fn is_previewing_profile(&self) -> bool {
         !self.profile_previews.borrow().is_empty()
@@ -595,7 +585,8 @@ impl SettingsStore {
         was_previewing: bool,
         cx: &mut App,
     ) {
-        if cx.try_global::<ActiveSettingsProfileName>() != profile.as_ref() {
+        let profile_changed = cx.try_global::<ActiveSettingsProfileName>() != profile.as_ref();
+        if profile_changed {
             if let Some(profile) = &profile {
                 cx.set_global(profile.clone());
             } else {
@@ -603,8 +594,10 @@ impl SettingsStore {
             }
         }
         let store = cx.global::<Self>();
-        let profile_changed = store.applied_profile != profile;
-        if profile_changed || was_previewing != store.is_previewing_profile() {
+        if profile_changed
+            || store.applied_profile != profile
+            || was_previewing != store.is_previewing_profile()
+        {
             // A store notification may already be queued. Publish the flag and values together.
             Self::update(cx, |store, cx| {
                 store.applied_profile = profile;
@@ -1559,40 +1552,44 @@ impl SettingsStore {
         disable_ai
     }
 
-    // Previews can change the UI without redirecting requests, changing how
-    // unsaved buffers are handled, or rescanning the worktree.
-    fn apply_committed_settings(
-        &self,
-        merged: &mut SettingsContent,
-        profile: Option<&crate::SettingsProfile>,
-    ) {
-        let mut scan = self.default_settings.project.worktree.clone();
-        let mut models = self.default_settings.language_models.clone();
-        let mut agent = self.default_settings.agent.clone();
-        let mut session = self.default_settings.session;
+    fn merge_profile(&self, profile: Option<&crate::SettingsProfile>) -> SettingsContent {
+        let mut merged = self.default_settings.as_ref().clone();
         for source in self.global_settings_sources(profile) {
-            scan.merge_from(&source.project.worktree);
-            models.merge_from(&source.language_models);
-            agent.merge_from(&source.agent);
-            session.merge_from(&source.session);
+            merged.merge_from(source);
+        }
+        merged
+    }
+
+    // Only reversible appearance changes can be previewed. All settings consumers,
+    // including ones registered during a preview, see the same effective values.
+    fn apply_profile_preview(merged: &mut SettingsContent, preview: SettingsContent) {
+        merged.theme = preview.theme;
+        merged.title_bar = preview.title_bar;
+        merged.status_bar = preview.status_bar;
+        merged.tab_bar = preview.tab_bar;
+        merged.reduce_motion = preview.reduce_motion;
+        merged.line_indicator_format = preview.line_indicator_format;
+        if let (Some(tabs), Some(preview)) = (&mut merged.tabs, preview.tabs) {
+            tabs.file_icons = preview.file_icons;
+            tabs.git_status = preview.git_status;
+            tabs.show_diagnostics = preview.show_diagnostics;
+            tabs.show_close_button = preview.show_close_button;
+            tabs.close_position = preview.close_position;
         }
 
-        merged.language_models = models;
-        merged.session = session;
-        if let (Some(preview), Some(agent)) = (&mut merged.agent, agent) {
-            preview.enabled = agent.enabled;
-            preview.default_model = agent.default_model;
-            preview.subagent_model = agent.subagent_model;
-            preview.commit_message_model = agent.commit_message_model;
-            preview.thread_summary_model = agent.thread_summary_model;
-            preview.compaction_model = agent.compaction_model;
-            preview.model_parameters = agent.model_parameters;
-        }
-        let worktree = &mut merged.project.worktree;
-        worktree.file_scan_exclusions = scan.file_scan_exclusions;
-        worktree.file_scan_inclusions = scan.file_scan_inclusions;
-        worktree.file_scan_depth = scan.file_scan_depth;
-        worktree.scan_symlinks = scan.scan_symlinks;
+        let editor = &mut merged.editor;
+        let preview = preview.editor;
+        editor.toolbar = preview.toolbar;
+        editor.gutter = preview.gutter;
+        editor.minimap = preview.minimap;
+        editor.scrollbar = preview.scrollbar;
+        editor.relative_line_numbers = preview.relative_line_numbers;
+        editor.current_line_highlight = preview.current_line_highlight;
+        editor.selection_highlight = preview.selection_highlight;
+        editor.rounded_selection = preview.rounded_selection;
+        editor.cursor_shape = preview.cursor_shape;
+        editor.cursor_blink = preview.cursor_blink;
+        editor.cursor_animation = preview.cursor_animation;
     }
 
     fn recompute_values(
@@ -1605,44 +1602,35 @@ impl SettingsStore {
         let mut paths_stack = Vec::<Option<(WorktreeId, &RelPath)>>::new();
 
         let user = self.user_settings.as_ref();
-        let profile = user.and_then(|settings| settings.for_profile(cx));
+        let active = user.and_then(|settings| settings.for_profile(cx));
+        // The first preview displaced the confirmed profile, which may be Disabled.
+        let committed = match self.profile_previews.borrow().first() {
+            Some((_, name)) => name.as_ref().and_then(|name| user?.profiles.get(&name.0)),
+            None => active,
+        };
         let mut merged = if changed_local_path.is_some() {
-            // When only a local path changed, we still need to recompute the global
-            // `disable_ai` value since it depends on all local settings.
+            // A local edit can remove the last project-level restriction.
             let mut merged = self.merged_settings.as_ref().clone();
-            merged.project.disable_ai = self.profile_disable_ai(profile);
+            merged.project.disable_ai = self.profile_disable_ai(committed);
             merged
         } else {
-            let mut merged = self.default_settings.as_ref().clone();
-            for source in self.global_settings_sources(profile) {
-                merged.merge_from(source);
+            let mut merged = self.merge_profile(committed);
+            if self.is_previewing_profile() {
+                Self::apply_profile_preview(&mut merged, self.merge_profile(active));
             }
             merged
         };
-
-        let mut committed_disable_ai = merged.project.disable_ai;
-        if let Some((_, committed)) = self.profile_previews.borrow().first() {
-            let profile = committed
-                .as_ref()
-                .and_then(|name| user?.profiles.get(&name.0));
-            committed_disable_ai = self.profile_disable_ai(profile);
-            if changed_local_path.is_none() {
-                self.apply_committed_settings(&mut merged, profile);
-            }
-        }
 
         // Merge `disable_ai` from all project/local settings into the global value.
         // Since `SaturatingBool` uses OR logic, if any project has `disable_ai: true`,
         // the global value will be true. This allows project-level `disable_ai` to
         // affect the global setting used by UI elements without file context.
         for local_settings in self.local_settings.values() {
-            committed_disable_ai.merge_from(&local_settings.project.disable_ai);
             merged
                 .project
                 .disable_ai
                 .merge_from(&local_settings.project.disable_ai);
         }
-        self.committed_disable_ai = committed_disable_ai.is_some_and(|value| value.0);
         let disable_ai_changed =
             merged.project.disable_ai != self.merged_settings.project.disable_ai;
         self.merged_settings = Rc::new(merged);
@@ -2103,10 +2091,11 @@ mod tests {
             SettingsStore::update(cx, |store, cx| {
                 store.set_user_settings(settings, cx).unwrap()
             });
+            let committed = DisableAi::get_global(cx).0;
             SettingsStore::preview_profile(selector.entity_id(), work.clone(), cx);
-            assert_eq!(DisableAi::get_global(cx).0, expected);
+            assert_eq!(DisableAi::get_global(cx).0, committed);
             set_local("root1", local, cx);
-            assert_eq!(DisableAi::get_global(cx).0, expected);
+            assert_eq!(DisableAi::get_global(cx).0, committed);
             SettingsStore::confirm_profile(work.clone(), cx);
             assert_eq!(DisableAi::get(Some(other), cx).0, expected);
             SettingsStore::confirm_profile(None, cx);

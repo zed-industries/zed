@@ -82,8 +82,13 @@ pub fn init(user_store: Entity<UserStore>, client: Arc<Client>, cx: &mut App) {
 }
 
 fn ai_disabled(cx: &App) -> bool {
-    cx.try_global::<SettingsStore>()
-        .is_some_and(SettingsStore::committed_disable_ai)
+    cx.try_global::<SettingsStore>().is_some_and(|store| {
+        store
+            .merged_settings()
+            .project
+            .disable_ai
+            .is_some_and(|disabled| disabled.0)
+    })
 }
 
 #[derive(Default, PartialEq, Eq)]

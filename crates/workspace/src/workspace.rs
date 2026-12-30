@@ -6117,17 +6117,18 @@ impl Workspace {
         let try_dock =
             |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
 
-        let sidebar = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_render_state(cx));
         let sidebar_target = self
             .sidebar_focus_handle
             .as_ref()
-            .filter(|_| sidebar.as_ref().is_none_or(|sidebar| sidebar.open))
             .map(|h| Target::Sidebar(h.clone()));
-        let sidebar_on_right = sidebar.is_some_and(|sidebar| sidebar.side == SidebarSide::Right);
+
+        let sidebar_on_right = self
+            .multi_workspace
+            .as_ref()
+            .and_then(|mw| mw.upgrade())
+            .map_or(false, |mw| {
+                mw.read(cx).sidebar_side(cx) == SidebarSide::Right
+            });
 
         let away_from_sidebar = if sidebar_on_right {
             SplitDirection::Left

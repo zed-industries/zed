@@ -182,8 +182,14 @@ impl SettingsProfileSelectorDelegate {
     }
 
     fn update_preview(&self, cx: &mut App) {
-        if self.preview_enabled {
-            self.preview(self.selected_profile_name().cloned(), cx);
+        let selector = self.selector.entity_id();
+        let profile = self
+            .selected_profile_name()
+            .filter(|profile| self.preview_enabled && profile.is_configured(cx));
+        if let Some(profile) = profile {
+            SettingsStore::preview_profile(selector, profile.clone().into_active_name(), cx);
+        } else {
+            SettingsStore::dismiss_profile_preview(selector, cx);
         }
     }
 
@@ -191,29 +197,15 @@ impl SettingsProfileSelectorDelegate {
         if !self.is_active(window, cx) {
             return;
         }
-        if self.preview_enabled {
-            self.disable_preview(cx);
-        } else {
-            self.preview_enabled = true;
-            self.update_preview(cx);
-        }
+        self.preview_enabled = !self.preview_enabled;
+        self.update_preview(cx);
         cx.notify();
     }
 
     fn disable_preview(&mut self, cx: &mut App) {
         if self.preview_enabled {
             self.preview_enabled = false;
-            self.preview(None, cx);
-        }
-    }
-
-    fn preview(&self, profile: Option<SettingsProfile>, cx: &mut App) {
-        let selector = self.selector.entity_id();
-        match profile {
-            Some(profile) => {
-                SettingsStore::preview_profile(selector, profile.into_active_name(), cx)
-            }
-            None => SettingsStore::dismiss_profile_preview(selector, cx),
+            self.update_preview(cx);
         }
     }
 }
@@ -249,14 +241,16 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
     ) {
         if self.is_active(window, cx) {
             self.selected_index = ix;
-            self.update_preview(cx);
+            if self.preview_enabled {
+                self.update_preview(cx);
+            }
         }
     }
 
     fn update_matches(
         &mut self,
         query: String,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<SettingsProfileSelectorDelegate>>,
     ) -> Task<()> {
         // Match the small list of profile names before another selector can confirm.
@@ -271,7 +265,9 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         self.selected_index = self
             .selected_index
             .min(self.matches.len().saturating_sub(1));
-        self.update_preview(cx);
+        if self.preview_enabled && self.is_active(window, cx) {
+            self.update_preview(cx);
+        }
         Task::ready(())
     }
 
@@ -287,8 +283,10 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         let Some(profile_name) = self.selected_profile_name().cloned() else {
             return;
         };
-        self.preview_enabled = false;
-        SettingsStore::confirm_profile(profile_name.into_active_name(), cx);
+        if profile_name.is_configured(cx) {
+            self.preview_enabled = false;
+            SettingsStore::confirm_profile(profile_name.into_active_name(), cx);
+        }
         self.dismissed(window, cx);
     }
 
@@ -355,6 +353,14 @@ enum SettingsProfile {
 }
 
 impl SettingsProfile {
+    fn is_configured(&self, cx: &App) -> bool {
+        self.name().is_none_or(|name| {
+            cx.global::<SettingsStore>()
+                .configured_settings_profiles()
+                .any(|configured| configured == name)
+        })
+    }
+
     fn into_active_name(self) -> Option<ActiveSettingsProfileName> {
         match self {
             Self::Disabled => None,
@@ -557,13 +563,30 @@ mod tests {
             json!({
                 "profiles": {
                     "Preview": {
-                        "settings": {}
+                        "settings": {
+                            "tabs": {"file_icons": true},
+                            "disable_ai": true,
+                            "edit_predictions": {"ollama": {"api_url": "http://preview.invalid"}}
+                        }
                     }
                 }
             }),
             cx,
         )
         .await;
+        let prediction_url = |cx: &App| {
+            cx.global::<SettingsStore>()
+                .merged_settings()
+                .project
+                .all_languages
+                .edit_predictions
+                .as_ref()?
+                .ollama
+                .as_ref()?
+                .api_url
+                .clone()
+        };
+        let initial_url = cx.read(prediction_url);
         let assert_active = |cx: &mut VisualTestContext, expected| {
             cx.update(|_, cx| {
                 assert_eq!(active_profile(cx).name(), expected);
@@ -575,8 +598,14 @@ mod tests {
         assert_active(cx, None);
         cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, Some("Preview"));
+        cx.read(|cx| {
+            assert!(workspace::item::ItemSettings::get_global(cx).file_icons);
+            assert!(!project::DisableAiSettings::get_global(cx).disable_ai);
+            assert_eq!(prediction_url(cx), initial_url);
+        });
         cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, None);
+        cx.read(|cx| assert!(!workspace::item::ItemSettings::get_global(cx).file_icons));
         cx.dispatch_action(picker::TogglePreview);
         assert_active(cx, Some("Preview"));
         cx.run_until_parked();
@@ -594,6 +623,13 @@ mod tests {
         cx.dispatch_action(SelectNext);
         cx.dispatch_action(Confirm);
         assert_active(cx, Some("Preview"));
+        cx.read(|cx| {
+            assert!(project::DisableAiSettings::get_global(cx).disable_ai);
+            assert_eq!(
+                prediction_url(cx).as_deref(),
+                Some("http://preview.invalid")
+            );
+        });
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);
@@ -711,7 +747,12 @@ mod tests {
         });
         cx.run_until_parked();
         assert_profile(cx, Some("Work"), true);
-        cx.dispatch_action(Cancel);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.cancel(&Cancel, window, cx);
+            picker.update_matches("Disabled".into(), window, cx);
+            assert_eq!(active_profile(cx), SettingsProfile::Named("Work".into()));
+        });
+        cx.run_until_parked();
         assert_profile(cx, None, false);
     }
 

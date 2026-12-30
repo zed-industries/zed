@@ -1248,7 +1248,8 @@ async fn test_profile_preview_keeps_project_scan_settings(cx: &mut TestAppContex
         store
             .set_user_settings(
                 r#"{"profiles":{"Work":{"settings":{
-                    "file_scan_exclusions":[".zed/settings.json"]
+                    "file_scan_exclusions":[".zed/settings.json"],
+                    "hidden_files":["draft.txt"]
                 }}}}"#,
                 cx,
             )
@@ -1272,14 +1273,23 @@ async fn test_profile_preview_keeps_project_scan_settings(cx: &mut TestAppContex
             assert!(DisableAiSettings::get_global(cx).disable_ai);
         })
     });
+    let draft_is_hidden = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        worktree.read_with(cx, |tree, _| {
+            tree.as_local()
+                .unwrap()
+                .settings()
+                .is_path_hidden(rel_path("draft.txt"))
+        })
+    };
     cx.update(|cx| SettingsStore::preview_profile(selector.entity_id(), profile.clone(), cx));
-    cx.run_until_parked();
+    assert!(!draft_is_hidden(cx));
     cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
     cx.run_until_parked();
     drop(subscription);
 
     cx.update(|cx| SettingsStore::confirm_profile(profile.clone(), cx));
-    cx.run_until_parked();
+    assert!(draft_is_hidden(cx));
     fs.write(
         Path::new(path!("/dir/.zed/settings.json")),
         br#"{"file_scan_exclusions":[".zed/settings.json"],"file_scan_depth":123}"#,

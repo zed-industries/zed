@@ -9,8 +9,8 @@ use gpui::{
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project, WorktreePaths};
 use remote::RemoteConnectionOptions;
+use settings::Settings;
 pub use settings::SidebarSide;
-use settings::{Settings, SettingsStore};
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -343,7 +343,6 @@ struct HeldWorkspace {
 pub struct MultiWorkspace {
     window_id: WindowId,
     held: Vec<HeldWorkspace>,
-    retain_workspaces: bool,
     project_groups: Vec<ProjectGroupState>,
     /// Source of truth for which workspace is presented in this window, shared
     /// with each member `Workspace` so they can tell whether they own the
@@ -387,17 +386,18 @@ impl MultiWorkspace {
                 task.detach();
             }
         });
-        let settings_subscription =
-            cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
-                let retain_workspaces = Self::should_retain_workspaces(cx);
-                let was_retaining = this.retain_workspaces;
-                this.retain_workspaces = retain_workspaces;
-                if was_retaining && !retain_workspaces {
+        let settings_subscription = cx.observe_global_in::<settings::SettingsStore>(window, {
+            let mut previous_multi_workspace_enabled = !DisableAiSettings::get_global(cx)
+                .disable_ai
+                && AgentSettings::get_global(cx).enabled;
+            move |this, window, cx| {
+                let multi_workspace_enabled = this.multi_workspace_enabled(cx);
+                if previous_multi_workspace_enabled && !multi_workspace_enabled {
                     this.collapse_to_single_workspace(window, cx);
-                } else if !this.multi_workspace_enabled(cx) && this.sidebar_has_focus(window, cx) {
-                    this.focus_active_workspace(window, cx);
                 }
-            });
+                previous_multi_workspace_enabled = multi_workspace_enabled;
+            }
+        });
         Self::subscribe_to_workspace(&workspace, window, cx);
         let weak_self = cx.weak_entity();
         let active_workspace_id = Rc::new(Cell::new(workspace.entity_id()));
@@ -411,7 +411,6 @@ impl MultiWorkspace {
                 pinned: false,
                 activated_at: Some(0),
             }],
-            retain_workspaces: Self::should_retain_workspaces(cx),
             project_groups: Vec::new(),
             active_workspace_id,
             sidebar: None,
@@ -480,18 +479,8 @@ impl MultiWorkspace {
             .map_or(false, |s| s.is_threads_list_view_active(cx))
     }
 
-    fn should_retain_workspaces(cx: &App) -> bool {
-        let settings = cx.global::<SettingsStore>();
-        let agent = AgentSettings::get_global(cx);
-        if settings.is_previewing_profile() {
-            agent.enabled && !settings.committed_disable_ai()
-        } else {
-            agent.enabled(cx)
-        }
-    }
-
     pub fn multi_workspace_enabled(&self, cx: &App) -> bool {
-        self.retain_workspaces && !DisableAiSettings::get_global(cx).disable_ai
+        !DisableAiSettings::get_global(cx).disable_ai && AgentSettings::get_global(cx).enabled
     }
 
     pub fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -521,19 +510,18 @@ impl MultiWorkspace {
         }
     }
 
-    fn sidebar_has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.sidebar
-            .as_ref()
-            .is_some_and(|sidebar| sidebar.focus_handle(cx).contains_focused(window, cx))
-    }
-
     pub fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multi_workspace_enabled(cx) {
             return;
         }
 
         if self.sidebar_open() {
-            if self.sidebar_has_focus(window, cx) {
+            let sidebar_is_focused = self
+                .sidebar
+                .as_ref()
+                .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
+
+            if sidebar_is_focused {
                 self.restore_previous_focus(false, window, cx);
             } else {
                 self.previous_focus_handle = window.focused(cx);
@@ -592,7 +580,11 @@ impl MultiWorkspace {
                 workspace.set_sidebar_focus_handle(None);
             });
         }
-        if self.sidebar_has_focus(window, cx) {
+        let sidebar_has_focus = self
+            .sidebar
+            .as_ref()
+            .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx));
+        if sidebar_has_focus {
             self.restore_previous_focus(true, window, cx);
         } else {
             self.previous_focus_handle.take();
@@ -1461,7 +1453,7 @@ impl MultiWorkspace {
 
         let old_active_workspace = self.workspace().clone();
         let old_active_was_retained = self.active_workspace_is_retained();
-        let should_retain_workspaces = self.retain_workspaces;
+        let should_retain_workspaces = self.multi_workspace_enabled(cx);
 
         if should_retain_workspaces && !old_active_was_retained {
             let key = old_active_workspace.read(cx).project_group_key(cx);
@@ -2079,7 +2071,7 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
-        if self.retain_workspaces {
+        if self.multi_workspace_enabled(cx) {
             let empty_workspace = if self
                 .workspace()
                 .read(cx)
