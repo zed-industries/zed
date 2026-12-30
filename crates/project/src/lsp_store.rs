@@ -1816,13 +1816,31 @@ impl LocalLspStore {
                 .any(|enabled| *enabled);
             if have_code_actions_to_run_on_format {
                 zlog::trace!(logger => "going to run code actions on format");
+                let enabled_kinds = settings
+                    .code_actions_on_format
+                    .iter()
+                    .filter_map(|(action, enabled)| enabled.then_some(action))
+                    .cloned()
+                    .map(CodeActionKind::from)
+                    .collect::<Vec<_>>();
                 code_actions_on_format_formatters = Some(
-                    settings
-                        .code_actions_on_format
+                    enabled_kinds
                         .iter()
-                        .filter_map(|(action, enabled)| enabled.then_some(action))
-                        .cloned()
-                        .map(Formatter::CodeAction)
+                        // Requesting a kind also returns its sub-kinds, so running
+                        // those separately would only repeat the same actions.
+                        .filter(|kind| {
+                            !enabled_kinds.iter().any(|other| {
+                                other != *kind && code_action_kind_matches(other, kind)
+                            })
+                        })
+                        // The setting is a hash map, so sort to keep the order stable
+                        // when the actions' edits affect each other.
+                        .sorted_by_key(|kind| {
+                            let is_fix_all =
+                                code_action_kind_matches(&CodeActionKind::SOURCE_FIX_ALL, kind);
+                            (!is_fix_all, kind.as_str())
+                        })
+                        .map(|kind| Formatter::CodeAction(kind.as_str().to_string()))
                         .collect::<Vec<_>>(),
                 );
             }

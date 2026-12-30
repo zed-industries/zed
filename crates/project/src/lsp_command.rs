@@ -43,7 +43,10 @@ use util::{ResultExt as _, debug_panic};
 
 pub use signature_help::SignatureHelp;
 
-fn code_action_kind_matches(requested: &lsp::CodeActionKind, actual: &lsp::CodeActionKind) -> bool {
+pub(crate) fn code_action_kind_matches(
+    requested: &lsp::CodeActionKind,
+    actual: &lsp::CodeActionKind,
+) -> bool {
     let requested_str = requested.as_str();
     let actual_str = actual.as_str();
 
