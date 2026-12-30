@@ -147,6 +147,8 @@ impl PartCanvas {
             ("A Color for Each Body", Shading::Bodies),
             ("Draft for Molding", Shading::Draft),
             ("Zebra Stripes", Shading::Zebra),
+            ("Curvature", Shading::Curvature),
+            ("Reflections", Shading::Surroundings),
         ];
         let shadings = shadings.map(|(title, shading)| {
             let choice = self.choice(title, cx, move |this, _, cx| this.shade(shading, cx));
@@ -174,6 +176,10 @@ impl PartCanvas {
             Shading::Draft => {
                 "Green leaves a mold upwards, blue downwards. Red slopes less than 1° and sticks."
             }
+            Shading::Curvature => {
+                "Blue is flat. Red bends as tightly as a tenth of the part's size, or more."
+            }
+            Shading::Surroundings => "A reflection that jumps shows where it is not smooth.",
             Shading::Zebra => "Stripes that break or bend sharply show where it is not smooth.",
         })
     }

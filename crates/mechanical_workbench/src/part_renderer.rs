@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use engineering_workbench::{
-    camera::{Camera, Placement},
+    camera::{Camera, Placement, subtract},
     depth_canvas::{DepthCanvas, Lines, Pipeline, View, draw_faces},
     native_canvas::{CanvasArea, CanvasRenderer, upload},
 };
@@ -42,10 +42,43 @@ fragment float4 zebra_fragment(FaceVertex in [[stage_in]],
     float soft = max(fwidth(wave), 1e-4);
     return float4(float3(smoothstep(-soft, soft, wave) * 0.9 + 0.05), 1.0);
 }
+
+fragment float4 curvature_fragment(FaceVertex in [[stage_in]],
+                                   constant float4 &color [[buffer(0)]],
+                                   constant View &view [[buffer(1)]]) {
+    float3 normal = normalize(in.normal);
+    // How far the surface runs from pixel to pixel, also away from the person.
+    float2 deeper = float2(dfdx(in.position.z), dfdy(in.position.z)) * 2.0 * view.reach;
+    float2 run = length(float2(1.0 / view.scale, 0.0)) + abs(deeper);
+    float2 turn = float2(length(dfdx(normal)), length(dfdy(normal)));
+    float bend = clamp(max(turn.x / run.x, turn.y / run.y) * color.x, 0.0, 1.0);
+    float3 shade = bend < 0.5
+        ? mix(float3(0.25, 0.45, 0.9), float3(0.3, 0.75, 0.4), bend * 2.0)
+        : mix(float3(0.3, 0.75, 0.4), float3(0.9, 0.25, 0.2), bend * 2.0 - 1.0);
+    float3 light = normalize(view.back.xyz + 0.5 * view.up.xyz - 0.35 * view.right.xyz);
+    return float4(shade * (0.6 + 0.4 * abs(dot(normal, light))), 1.0);
+}
+
+fragment float4 surroundings_fragment(FaceVertex in [[stage_in]],
+                                      constant float4 &color [[buffer(0)]],
+                                      constant View &view [[buffer(1)]]) {
+    float3 mirrored = reflect(-view.back.xyz, normalize(in.normal));
+    // A bright room with a dark floor and tall windows all around.
+    float3 sky = mix(float3(0.62, 0.7, 0.8), float3(0.95, 0.97, 1.0), saturate(mirrored.z));
+    float3 ground = mix(float3(0.36, 0.33, 0.3), float3(0.12, 0.11, 0.1), saturate(-mirrored.z));
+    float3 shade = mix(ground, sky, smoothstep(-0.03, 0.03, mirrored.z));
+    float around = atan2(mirrored.y, mirrored.x) / (2.0 * M_PI_F) * color.x;
+    float is_window = smoothstep(0.28, 0.24, abs(fract(around) - 0.5))
+        * smoothstep(0.1, 0.14, mirrored.z) * smoothstep(0.7, 0.66, mirrored.z);
+    return float4(mix(shade, float3(1.0), is_window * 0.85), 1.0);
+}
 "#;
 /// The least slope with which a part leaves its mold, in degrees.
 pub const LEAST_DRAFT: f32 = 1.;
 const STRIPES: f32 = 12.;
+const WINDOWS: f32 = 6.;
+/// The radius that shows as tight, as a share of the size of the part.
+const TIGHT: f32 = 0.1;
 
 /// What the colours of the faces tell.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -58,10 +91,14 @@ pub enum Shading {
     Draft,
     /// Stripes that break where a surface is not smooth.
     Zebra,
+    /// From flat to tightly bent.
+    Curvature,
+    /// As if it were polished and stood in a bright room.
+    Surroundings,
 }
 
 /// Colours that are easy to tell apart, also next to each other.
-const BODY_COLORS: [[f32; 4]; 8] = [
+pub const BODY_COLORS: [[f32; 4]; 8] = [
     [0.35, 0.6, 0.85, 1.],
     [0.9, 0.6, 0.25, 1.],
     [0.4, 0.72, 0.45, 1.],
@@ -79,6 +116,8 @@ pub struct Marks {
     pub face_color: [f32; 4],
     pub bodies: Vec<usize>,
     pub body_color: [f32; 4],
+    /// Faces that each have a colour with a meaning.
+    pub colored_faces: Vec<(usize, [f32; 4])>,
 }
 
 #[derive(Clone)]
@@ -128,6 +167,8 @@ pub struct PartRenderer {
     canvas: DepthCanvas,
     draft: Pipeline,
     zebra: Pipeline,
+    curvature: Pipeline,
+    surroundings: Pipeline,
     uploaded: Option<UploadedPart>,
     removed: Option<UploadedPart>,
 }
@@ -170,6 +211,8 @@ impl CanvasRenderer for PartRenderer {
         Ok(Self {
             draft: canvas.pipeline("face_vertex", "draft_fragment")?,
             zebra: canvas.pipeline("face_vertex", "zebra_fragment")?,
+            curvature: canvas.pipeline("face_vertex", "curvature_fragment")?,
+            surroundings: canvas.pipeline("face_vertex", "surroundings_fragment")?,
             canvas,
             uploaded: None,
             removed: None,
@@ -209,6 +252,14 @@ impl CanvasRenderer for PartRenderer {
                 Shading::Plain | Shading::Bodies => (&canvas.faces, None),
                 Shading::Draft => (&self.draft, Some(LEAST_DRAFT)),
                 Shading::Zebra => (&self.zebra, Some(STRIPES)),
+                Shading::Curvature => {
+                    let size = frame.part.extent().map_or(1., |extent| {
+                        let sides = subtract(extent.max, extent.min);
+                        sides.into_iter().fold(0., f32::max)
+                    });
+                    (&self.curvature, Some(size * TIGHT))
+                }
+                Shading::Surroundings => (&self.surroundings, Some(WINDOWS)),
             };
             encoder.setRenderPipelineState(pipeline);
             // SAFETY: The shader reads the vertices that the indices name, and
@@ -238,6 +289,11 @@ impl CanvasRenderer for PartRenderer {
             for face in marked.filter_map(|face| frame.part.faces.get(*face)) {
                 let color = frame.marks.face_color;
                 draw_faces(&encoder, indices, face.indices.clone(), color);
+            }
+            for (face, color) in &frame.marks.colored_faces {
+                if let Some(face) = frame.part.faces.get(*face) {
+                    draw_faces(&encoder, indices, face.indices.clone(), *color);
+                }
             }
             let selected = frame.selected_faces.iter();
             for face in selected.filter_map(|face| frame.part.faces.get(*face)) {
@@ -283,7 +339,7 @@ fn mixed(body: [f32; 4], edge: [f32; 4]) -> [f32; 4] {
 #[cfg(test)]
 pub mod tests {
     use engineering_workbench::{
-        camera::{Plane, Segment},
+        camera::{Plane, Segment, normalized},
         native_canvas::picture,
     };
     use serde_json::json;
@@ -392,6 +448,24 @@ pub mod tests {
         frame.shading = Shading::Bodies;
         let [blue, _, red, _] = middle(&frame);
         assert!(blue > red);
+
+        frame.shading = Shading::Surroundings;
+        frame.camera.look_from([0., 0., 1.]);
+        let sky: u32 = middle(&frame)[..3].iter().map(|it| u32::from(*it)).sum();
+        frame.camera.look_from([0., 0., -1.]);
+        let floor: u32 = middle(&frame)[..3].iter().map(|it| u32::from(*it)).sum();
+        assert!(sky > floor + 300, "{sky} and {floor}");
+
+        frame.shading = Shading::Curvature;
+        let [flat_blue, flat_green, ..] = middle(&frame);
+        assert!(flat_blue > flat_green);
+        let mut bent = crate::section::tests::cubes(&[20.]);
+        for corner in &mut bent.vertices {
+            corner.normal = normalized(corner.position);
+        }
+        frame.part = Arc::new(bent);
+        let [blue, green, ..] = middle(&frame);
+        assert!(blue < flat_blue && green > flat_green);
     }
 
     #[test]

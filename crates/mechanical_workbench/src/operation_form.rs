@@ -4,8 +4,12 @@
 
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Result, bail, ensure};
-use engineering_workbench::{FieldEditor, choose_file, editable_value};
+use anyhow::{Context as _, Result, bail, ensure};
+use engineering_workbench::{
+    FieldEditor,
+    camera::{scaled, subtract},
+    choose_file, editable_value,
+};
 use gpui::{EventEmitter, SharedString, Window};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -20,6 +24,9 @@ use crate::{
 
 /// More choices than this go into a menu.
 const MOST_CHOICES_IN_SIGHT: usize = 5;
+
+/// How deep inside a body a point is that stands for the space there.
+const INSIDE: f32 = 0.01;
 
 /// The names that a design offers to choose from.
 #[derive(Clone, Debug, Default)]
@@ -45,6 +52,7 @@ pub struct Catalog {
     pub materials: Vec<SharedString>,
     pub standard_parts: Arc<[StandardPart]>,
     pub profiles: Vec<SharedString>,
+    pub plastic_rules: Vec<SharedString>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +80,7 @@ impl Names {
             Source::Links => &self.links,
             Source::Views => &self.views,
             Source::Materials => &self.catalog.materials,
+            Source::PlasticRules => &self.catalog.plastic_rules,
             // They have titles of their own.
             Source::StandardParts => &[],
         }
@@ -87,6 +96,7 @@ struct Row {
     /// Whether it only shows among the further options.
     is_extra: bool,
     along: Option<Along>,
+    only: Option<(&'static str, &'static [&'static str])>,
     value: RowValue,
 }
 
@@ -96,6 +106,7 @@ enum RowValue {
     Text(String),
     On(bool),
     Picks(Vec<Pick>),
+    Points(Vec<[f64; 2]>),
     Names(Vec<SharedString>),
 }
 
@@ -106,6 +117,7 @@ impl RowValue {
             RowValue::Text(text) => text.trim().is_empty(),
             RowValue::On(_) => false,
             RowValue::Picks(picks) => picks.is_empty(),
+            RowValue::Points(points) => points.is_empty(),
             RowValue::Names(names) => names.is_empty(),
         }
     }
@@ -146,6 +158,19 @@ fn number(text: &str) -> Value {
     }
 }
 
+/// Sets a parameter. Dots in its name lead into the objects that hold it.
+fn insert(parameters: &mut Map<String, Value>, name: &str, value: Value) -> Result<()> {
+    let Some((outer, inner)) = name.split_once('.') else {
+        parameters.insert(name.into(), value);
+        return Ok(());
+    };
+    let nested = parameters.entry(outer).or_insert_with(|| json!({}));
+    let nested = nested
+        .as_object_mut()
+        .with_context(|| format!("{outer} has a value already"))?;
+    insert(nested, inner, value)
+}
+
 impl Row {
     fn of(field: &Field, details: &[crate::signature::Parameter]) -> Self {
         let kind = details
@@ -170,6 +195,7 @@ impl Row {
             is_required: field.is_required,
             is_extra: false,
             along: field.along,
+            only: field.only,
             value,
         }
     }
@@ -198,11 +224,11 @@ impl Row {
             );
             return Ok(());
         }
-        let name = self.name.to_string();
+        let name = self.name.as_ref();
         match value {
             RowValue::Nothing => {}
             RowValue::On(is_on) => {
-                parameters.insert(name, json!(is_on));
+                insert(parameters, name, json!(is_on))?;
             }
             RowValue::Text(text) => {
                 let text = text.trim();
@@ -220,7 +246,7 @@ impl Row {
                     (_, ValueKind::Number | ValueKind::Angle | ValueKind::Other) => number(text),
                     _ => json!(text),
                 };
-                parameters.insert(name, value);
+                insert(parameters, name, value)?;
             }
             RowValue::Names(names) => {
                 let value = match (self.input, names.as_slice()) {
@@ -242,8 +268,9 @@ impl Row {
                     (_, [name, ..]) => json!(name.as_ref()),
                     (_, []) => return Ok(()),
                 };
-                parameters.insert(name, value);
+                insert(parameters, name, value)?;
             }
+            RowValue::Points(points) => insert(parameters, name, json!(points))?,
             RowValue::Picks(picks) => self.write_picks(picks, parameters)?,
         }
         Ok(())
@@ -303,10 +330,30 @@ impl Row {
             }
             _ => None,
         };
+        if target == Some(Target::EdgesOfBody) {
+            let mut points = Vec::new();
+            let mut chosen = None;
+            for pick in picks {
+                if let PickedItem::Edge { point, body, .. } = &pick.item {
+                    ensure!(
+                        *chosen.get_or_insert(body) == body,
+                        "Pick edges of one body only: {}.",
+                        self.label
+                    );
+                    points.push(point);
+                }
+            }
+            let body = chosen.map(|body| body.as_ref());
+            let edges = json!({ "body": body, "edges": points });
+            return insert(parameters, &self.name, edges);
+        }
         let mut values = Vec::new();
         for pick in picks {
             values.push(match (&pick.item, self.input) {
                 (PickedItem::Edge { direction, .. }, Input::Direction) => json!(direction),
+                (PickedItem::Face { point, normal, .. }, _) if target == Some(Target::Inside) => {
+                    json!(subtract(*point, scaled(*normal, INSIDE)))
+                }
                 (PickedItem::Face { point, .. }, _)
                     if matches!(target, Some(Target::Face | Target::Seat)) =>
                 {
@@ -372,8 +419,7 @@ impl Row {
                 None => bail!("Pick {} on the canvas.", self.label),
             }
         };
-        parameters.insert(self.name.to_string(), value);
-        Ok(())
+        insert(parameters, &self.name, value)
     }
 }
 
@@ -397,7 +443,9 @@ impl OperationForm {
             fields.iter().any(|field| match field.input {
                 Input::Chain(sketch, curves) => name == sketch || name == curves,
                 Input::Pick(Target::CurveOfSketch) => name == field.name || name == "sketch",
-                input => name == field.name || input.place_name() == Some(name),
+                input => {
+                    field.name.split('.').next() == Some(name) || input.place_name() == Some(name)
+                }
             })
         };
         for parameter in parameters {
@@ -415,6 +463,7 @@ impl OperationForm {
                     is_required: false,
                     is_extra: true,
                     along: None,
+                    only: None,
                     value: RowValue::Nothing,
                 });
             }
@@ -469,6 +518,14 @@ impl OperationForm {
         rows.position(|row| row.input == Input::PickMany(Target::Seat))
     }
 
+    /// Whether the choices in other rows leave a meaning for this one.
+    fn counts(&self, row: &Row) -> bool {
+        row.only.is_none_or(|(field, choices)| {
+            let chosen = self.chosen(field);
+            chosen.is_some_and(|chosen| choices.contains(&chosen))
+        })
+    }
+
     fn next_to_pick(&self, from: usize) -> Option<usize> {
         let mut rows = self.rows.iter().enumerate().skip(from);
         let next = rows.find(|(_, row)| {
@@ -478,7 +535,7 @@ impl OperationForm {
                 }
                 value => value.is_empty(),
             };
-            row.is_required && is_open && !row.input.accepts().is_empty()
+            row.is_required && is_open && !row.input.accepts().is_empty() && self.counts(row)
         });
         next.map(|(index, _)| index)
     }
@@ -486,7 +543,7 @@ impl OperationForm {
     /// Chooses a name for a row before the form is shown.
     pub fn takes_file(&self) -> bool {
         let mut rows = self.rows.iter();
-        rows.any(|row| matches!(row.input, Input::File(_)))
+        rows.any(|row| matches!(row.input, Input::File(_) | Input::Points))
     }
 
     pub fn choose(&mut self, name: &str, choice: impl Into<SharedString>) {
@@ -608,6 +665,9 @@ impl OperationForm {
     pub fn arguments(&self, cx: &App) -> Result<Value> {
         let mut parameters = Map::new();
         for (index, row) in self.rows.iter().enumerate() {
+            if !self.counts(row) {
+                continue;
+            }
             let editing = self.editing.as_ref();
             let text = editing
                 .filter(|editing| editing.index == index)
@@ -634,7 +694,7 @@ impl OperationForm {
         }
         // A file is all that the first step can be, so ask for it right away.
         if let Some(row) = self.rows.first()
-            && let Input::File(types) = row.input
+            && let Some(types) = file_types(row.input)
             && row.value.is_empty()
         {
             self.choose_file(0, types, cx);
@@ -647,6 +707,12 @@ impl OperationForm {
         if let Some(index) = first {
             self.edit(index, window, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub fn pick_for(&mut self, name: &str) {
+        self.picking = self.rows.iter().position(|row| row.name == name);
+        assert!(self.picking.is_some(), "{name} is not in the form");
     }
 
     #[cfg(test)]
@@ -707,6 +773,11 @@ impl OperationForm {
                     }
                 }
             }
+            // A choice can bring in rows that need a pick, or take one away.
+            let is_shown = |index| self.rows.get(index).is_some_and(|row| self.counts(row));
+            if !self.picking.is_some_and(is_shown) {
+                self.picking = self.next_to_pick(0);
+            }
             self.refusal = None;
             cx.notify();
         }
@@ -724,7 +795,30 @@ impl OperationForm {
             let Some(file) = chosen else {
                 return anyhow::Ok(());
             };
+            let points = std::path::Path::to_owned(&file);
+            let points = cx.background_spawn(async move {
+                let is_table = points
+                    .extension()
+                    .is_some_and(|it| it == "csv" || it == "txt");
+                let text = is_table.then(|| std::fs::read_to_string(&points));
+                anyhow::Ok(text.transpose()?.map(|text| points_in(&text)))
+            });
+            let points = points.await?;
             this.update(cx, |this, cx| {
+                let wants_points = this
+                    .rows
+                    .get(index)
+                    .is_some_and(|row| row.input == Input::Points);
+                if let Some(points) = points.filter(|_| wants_points) {
+                    match points {
+                        Ok(points) => this.set_value(index, RowValue::Points(points), cx),
+                        Err(error) => {
+                            this.refusal = Some(error.to_string().into());
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 let extension = file.extension().unwrap_or_default().to_string_lossy();
                 if types.contains(&extension.to_lowercase().as_str()) {
                     let file = file.to_string_lossy().into_owned();
@@ -964,11 +1058,12 @@ impl OperationForm {
                 }))
                 .into_any_element();
         }
-        if let Input::File(types) = row.input {
+        if let Some(types) = file_types(row.input) {
             let name = match &row.value {
                 RowValue::Text(path) => std::path::Path::new(path)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned()),
+                RowValue::Points(points) => Some(format!("{} points", points.len())),
                 _ => None,
             };
             return Button::new(
@@ -1040,6 +1135,35 @@ impl OperationForm {
     }
 }
 
+fn file_types(input: Input) -> Option<&'static [&'static str]> {
+    match input {
+        Input::File(types) => Some(types),
+        Input::Points => Some(&["csv", "txt"]),
+        _ => None,
+    }
+}
+
+/// Reads two numbers from each line. The first line can hold titles.
+fn points_in(text: &str) -> Result<Vec<[f64; 2]>> {
+    let mut points = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut numbers = line
+            .split(|letter: char| letter.is_whitespace() || ",;".contains(letter))
+            .filter(|number| !number.is_empty())
+            .map(str::parse::<f64>);
+        match (numbers.next(), numbers.next()) {
+            (Some(Ok(x)), Some(Ok(y))) => points.push([x, y]),
+            _ if index == 0 => {}
+            _ => bail!("Line {} does not start with two numbers.", index + 1),
+        }
+    }
+    ensure!(points.len() > 1, "The file has fewer than two points.");
+    Ok(points)
+}
+
 fn toggle_name(value: &mut RowValue, name: SharedString, takes_many: bool) {
     let mut names = match std::mem::replace(value, RowValue::Nothing) {
         RowValue::Names(names) if takes_many => names,
@@ -1059,7 +1183,7 @@ impl Render for OperationForm {
         let mut shown = v_flex().w_full().gap_0p5();
         let missing = self.arguments(cx).err().map(|missing| missing.to_string());
         for (index, row_shown) in self.rows.iter().enumerate() {
-            if row_shown.is_extra && !self.shows_extras {
+            if row_shown.is_extra && !self.shows_extras || !self.counts(row_shown) {
                 continue;
             }
             if let Some(choices) = self.render_choices(index, row_shown, cx) {
@@ -1118,5 +1242,30 @@ impl Render for OperationForm {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancelled))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reads_points_from_a_table() {
+        let points = points_in("x,y\n0, 1\n\n2.5;-3\n4 5 6\n").unwrap();
+        assert_eq!(points, [[0., 1.], [2.5, -3.], [4., 5.]]);
+        let error = points_in("0,1\n2,three").unwrap_err();
+        assert_eq!(error.to_string(), "Line 2 does not start with two numbers.");
+        assert!(points_in("1,2").is_err());
+    }
+
+    #[test]
+    fn test_dots_in_a_name_lead_into_objects() {
+        let mut parameters = Map::new();
+        insert(&mut parameters, "size.a", json!(3)).unwrap();
+        insert(&mut parameters, "size.z", json!(4)).unwrap();
+        insert(&mut parameters, "kind", json!("fillet")).unwrap();
+        let expected = json!({ "size": { "a": 3, "z": 4 }, "kind": "fillet" });
+        assert_eq!(Value::Object(parameters.clone()), expected);
+        assert!(insert(&mut parameters, "kind.a", json!(1)).is_err());
     }
 }

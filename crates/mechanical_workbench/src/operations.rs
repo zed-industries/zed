@@ -30,11 +30,12 @@ use crate::{
     layout::{self, Group, Input, Kind, Operation, Source},
     operation_form::{Catalog, FormEvent, Names, OperationForm, StandardPart},
     overlap::Fault,
-    part::{Part, Sketch, segments_along},
+    part::{Part, Reach, Sketch, segments_along},
     part_canvas::{Extrude, FinishSketch, Rectangle, Sketch as StartSketch},
+    part_renderer::BODY_COLORS,
     picking::{Pick, Pickable, PickedItem},
     sheet_view::{SheetTool, UseSheetTool},
-    signature::CommandDetails,
+    signature::{CommandDetails, title},
     step_inspector::row,
 };
 
@@ -97,6 +98,18 @@ struct OpenForm {
     _events: [Subscription; 2],
 }
 
+/// What the colours of the bodies are called, in their order.
+const COLOR_NAMES: [&str; 8] = [
+    "blue",
+    "orange",
+    "green",
+    "red",
+    "purple",
+    "yellow",
+    "turquoise",
+    "pink",
+];
+
 struct Report {
     title: &'static str,
     bill: Option<BillOfMaterials>,
@@ -109,6 +122,9 @@ struct Report {
     part: Option<Arc<Part>>,
     seen: Option<Arc<Part>>,
     faces: Vec<usize>,
+    /// Faces of what a person saw, in colours that the rows explain.
+    colors: Vec<(usize, [f32; 4])>,
+    curves: Vec<Segment>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -228,6 +244,17 @@ async fn read_catalog(
         });
         let series = list.await?.sizes.into_iter();
         catalog.profiles = series.flat_map(|series| series.names).collect();
+    }
+    if operation.takes(Input::Name(Source::PlasticRules)) {
+        #[derive(Deserialize)]
+        struct Rules {
+            rules: Vec<Named>,
+        }
+        let list = session.update(cx, |session, cx| {
+            session.query_as::<Rules>("plastic.rules", json!({}), cx)
+        });
+        let rules = list.await?.rules.into_iter();
+        catalog.plastic_rules = rules.map(|rule| rule.name).collect();
     }
     Ok(catalog)
 }
@@ -362,6 +389,26 @@ fn report_rows(command: &str, reply: &Value) -> Vec<(String, String)> {
                 rows.push(("Not Checked".into(), format!("{unchecked} pairs")));
             }
         }
+        "inspect.curvature_comb" => {
+            for comb in list(&reply["combs"]) {
+                let radius = &comb["min_radius"];
+                let tightest = if radius.is_number() {
+                    format!("{} mm", number(radius))
+                } else {
+                    "Straight".into()
+                };
+                rows.push(("Tightest Radius".into(), tightest));
+            }
+        }
+        "inspect.isocurve" => {
+            let count = list(&reply["curves"]).len();
+            rows.push(("Lines".into(), count.to_string()));
+        }
+        layout::CONTROL_NET => {
+            let net = list(&reply["control_points"]);
+            let across = net.first().map_or(0, |row| list(row).len());
+            rows.push(("Control Points".into(), format!("{} × {across}", net.len())));
+        }
         "inspect.minimum_radius" => {
             let tightest = &reply["min_radius"];
             let value = if tightest.is_number() {
@@ -489,6 +536,39 @@ fn report_places(command: &str, reply: &Value) -> Vec<Place> {
                 place(&overlap["a"], &overlap["center"], label, None)
             });
             overlaps.collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The lines that a report draws on the part.
+fn report_curves(command: &str, reply: &Value) -> Vec<Segment> {
+    let chain = |points: &Value| {
+        let points = listed(points).filter_map(|point| Vector::deserialize(point).ok());
+        let points: Vec<_> = points.collect();
+        let pairs = points.windows(2).map(|pair| Segment {
+            start: pair[0],
+            end: pair[1],
+        });
+        pairs.collect::<Vec<_>>()
+    };
+    match command {
+        "inspect.isocurve" => listed(&reply["curves"]).flat_map(chain).collect(),
+        "inspect.curvature_comb" => listed(&reply["combs"])
+            .flat_map(|comb| {
+                let teeth = listed(&comb["teeth"]).flat_map(chain);
+                teeth.chain(chain(&comb["envelope"])).collect::<Vec<_>>()
+            })
+            .collect(),
+        layout::CONTROL_NET => {
+            let rows: Vec<_> = listed(&reply["control_points"]).collect();
+            let width = rows.first().map_or(0, |row| listed(row).count());
+            let columns = (0..width).map(|column| {
+                let points = rows.iter().map(|row| row[column].clone());
+                Value::Array(points.collect())
+            });
+            let columns: Vec<_> = columns.collect();
+            rows.into_iter().chain(&columns).flat_map(chain).collect()
         }
         _ => Vec::new(),
     }
@@ -719,15 +799,21 @@ impl PartCanvas {
         let Some(session) = self.session(cx) else {
             return;
         };
-        match operation.command {
+        let mut command = operation.command;
+        match command {
+            layout::SURFACE_TYPES => return self.show_surface_types(operation, session, cx),
+            layout::ACCESSIBILITY => return self.show_reach(operation, &arguments, cx),
+            // The engine draws the net only in its own window.
+            layout::CONTROL_NET => {
+                command = "model.control_net";
+                arguments = json!({ "face": arguments["faces"][0] });
+            }
             "measure" => arguments["summary"] = json!(true),
             layout::BILL => arguments = json!({ "mass": true, "levels": "flat" }),
             "inspect.thickness" => arguments["places"] = json!(MOST_PLACES),
             _ => {}
         }
-        let reply = session.update(cx, |session, cx| {
-            session.query(operation.command, arguments, cx)
-        });
+        let reply = session.update(cx, |session, cx| session.query(command, arguments, cx));
         self.tools._start = Some(cx.spawn(async move |this, cx| {
             let reply = reply.await;
             let shown = this.update(cx, |this, cx| {
@@ -746,6 +832,8 @@ impl PartCanvas {
                             part: this.part.clone(),
                             seen,
                             faces: faces.unwrap_or_default(),
+                            colors: Vec::new(),
+                            curves: report_curves(operation.command, &reply),
                         });
                     }
                     Err(error) => this
@@ -1580,6 +1668,174 @@ impl PartCanvas {
         } else {
             faulty_faces(&report.places, part)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn report_lines(&self) -> &[(String, String)] {
+        self.report_shown().map_or(&[], |report| &report.rows)
+    }
+
+    pub(crate) fn report_curves(&self) -> Vec<Segment> {
+        let report = self.report_shown();
+        report.map_or_else(Vec::new, |report| report.curves.clone())
+    }
+
+    pub(crate) fn report_colors(&self, part: &Arc<Part>) -> Vec<(usize, [f32; 4])> {
+        let report = self.report_shown();
+        let is_seen = |seen: &Arc<Part>| Arc::ptr_eq(seen, part);
+        let report = report.filter(|report| report.seen.as_ref().is_some_and(is_seen));
+        report.map_or_else(Vec::new, |report| report.colors.clone())
+    }
+
+    fn show_colors(
+        &mut self,
+        operation: &'static Operation,
+        seen: Arc<Part>,
+        rows: Vec<(String, String)>,
+        verdict: Option<Verdict>,
+        colors: Vec<(usize, [f32; 4])>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tools.report = Some(Report {
+            title: operation.title,
+            bill: None,
+            verdict,
+            rows,
+            places: Vec::new(),
+            part: self.part.clone(),
+            seen: Some(seen),
+            faces: Vec::new(),
+            colors,
+            curves: Vec::new(),
+        });
+        cx.notify();
+    }
+
+    /// Colours the faces by what they are to the modeller.
+    fn show_surface_types(
+        &mut self,
+        operation: &'static Operation,
+        session: Entity<EngineSession>,
+        cx: &mut Context<Self>,
+    ) {
+        #[derive(Deserialize)]
+        struct Faces {
+            faces: Vec<Kind>,
+        }
+        #[derive(Deserialize)]
+        struct Kind {
+            index: usize,
+            surface_type: String,
+        }
+
+        let Some(seen) = self.seen_part() else {
+            return;
+        };
+        let lists = seen.bodies.iter().map(|body| {
+            let body = json!({ "body": body.name.as_ref() });
+            session.update(cx, |session, cx| {
+                session.query_as::<Faces>("model.faces", body, cx)
+            })
+        });
+        let lists = futures::future::try_join_all(lists.collect::<Vec<_>>());
+        self.tools._start = Some(cx.spawn(async move |this, cx| {
+            let lists = lists.await;
+            let shown = this.update(cx, |this, cx| {
+                let lists = match lists {
+                    Ok(lists) => lists,
+                    Err(error) => {
+                        this.design
+                            .update(cx, |design, cx| design.show_error(&error, cx));
+                        return;
+                    }
+                };
+                let mut kinds: Vec<(String, usize)> = Vec::new();
+                let mut colors = Vec::new();
+                for (body, list) in lists.into_iter().enumerate() {
+                    let faces = seen.faces.iter().enumerate();
+                    let faces: Vec<_> = faces
+                        .filter(|(_, face)| face.body == body)
+                        .map(|(face, _)| face)
+                        .collect();
+                    for kind in list.faces {
+                        let known = kinds
+                            .iter()
+                            .position(|(name, _)| *name == kind.surface_type);
+                        let place = known.unwrap_or_else(|| {
+                            kinds.push((kind.surface_type, 0));
+                            kinds.len() - 1
+                        });
+                        kinds[place].1 += 1;
+                        let color = BODY_COLORS[place % BODY_COLORS.len()];
+                        colors.extend(faces.get(kind.index).map(|face| (*face, color)));
+                    }
+                }
+                let rows = kinds.into_iter().enumerate().map(|(place, (name, count))| {
+                    let color = COLOR_NAMES[place % COLOR_NAMES.len()];
+                    (title(&name), format!("{count}, {color}"))
+                });
+                this.show_colors(operation, seen, rows.collect(), None, colors, cx);
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its report: {error}");
+            }
+        }));
+    }
+
+    /// Colours the faces by whether a straight tool can get to them.
+    fn show_reach(
+        &mut self,
+        operation: &'static Operation,
+        arguments: &Value,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(seen) = self.seen_part() else {
+            return;
+        };
+        let from = Vector::deserialize(&arguments["direction"]).unwrap_or([0., 0., 1.]);
+        let found = cx.background_spawn({
+            let seen = seen.clone();
+            async move { seen.reached_from(from) }
+        });
+        self.tools._start = Some(cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let shown = this.update(cx, |this, cx| {
+                let count = |reach| found.iter().filter(|found| **found == reach).count();
+                let hidden = count(Reach::None);
+                let kinds = [
+                    (Reach::Full, "Reached", "green", [0.25, 0.7, 0.35, 1.]),
+                    (
+                        Reach::Part,
+                        "Partly Reached",
+                        "yellow",
+                        [0.9, 0.75, 0.25, 1.],
+                    ),
+                    (Reach::None, "Not Reached", "red", [0.85, 0.22, 0.2, 1.]),
+                ];
+                let rows = kinds.map(|(reach, title, color, _)| {
+                    (title.to_owned(), format!("{}, {color}", count(reach)))
+                });
+                let color = |reach: &Reach| {
+                    let kind = kinds.iter().find(|(kind, ..)| kind == reach);
+                    kind.map(|(.., color)| *color)
+                };
+                let colors = found.iter().enumerate();
+                let colors = colors.filter_map(|(face, reach)| Some((face, color(reach)?)));
+                let verdict = Verdict {
+                    is_good: hidden == 0,
+                    text: match hidden {
+                        0 => "A straight tool gets to every face.".into(),
+                        1 => "1 face is out of reach from there.".into(),
+                        count => format!("{count} faces are out of reach from there."),
+                    },
+                };
+                let colors = colors.collect();
+                this.show_colors(operation, seen, rows.to_vec(), Some(verdict), colors, cx);
+            });
+            if let Err(error) = shown {
+                log::debug!("the design closed before its report: {error}");
+            }
+        }));
     }
 
     pub(crate) fn report_labels(&self) -> Vec<(SharedString, Vector)> {

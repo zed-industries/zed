@@ -2,7 +2,7 @@
 
 Written by `test_the_tools_fit_the_engine`. Set `ZEE_UPDATE_COVERAGE=1` to write it again.
 
-Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
+Zee has 290 of the 348 commands that SolidCraft shows on its own toolbar. These are missing:
 
 ## ARRANGE
 
@@ -12,10 +12,6 @@ Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These 
 - `drawing.view.move_to_sheet.planned`
 - `drawing.view.copy_to_sheet.planned`
 - `drawing.dimension.tidy`
-
-## ASSEMBLE
-
-- `joint.cam`
 
 ## ASSEMBLY
 
@@ -38,13 +34,7 @@ Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## CREATE
 
-- `sketch.spline.fit_tolerance`
-- `sketch.spline.control_knots`
-- `surface.blend`
 - `surface.tspline`
-- `surface.offset_curve`
-- `solid.boundary_fill`
-- `weld.create`
 
 ## FILES
 
@@ -82,17 +72,9 @@ Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 ## INSPECT
 
-- `inspect.curvature_comb`
-- `inspect.isocurve`
-- `inspect.environment_map`
-- `inspect.accessibility`
-- `inspect.curvature_map`
-- `inspect.control_net`
 - `note.add`
 - `annotation.frame.add`
 - `annotation.datum.add`
-- `inspect.surface_types`
-- `inspect.measure`
 - `view.review`
 
 ## LIGHTS
@@ -109,8 +91,6 @@ Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These 
 ## MODIFY
 
 - `scan.align`
-- `surface.morph`
-- `sheet.corner_join`
 
 ## NOTES
 
@@ -133,11 +113,6 @@ Zee has 271 of the 348 commands that SolidCraft shows on its own toolbar. These 
 
 - `view.render_dock`
 - `render.scene`
-
-## SETUP
-
-- `plastic.manage_rules`
-- `plastic.assign_rule`
 
 ## SYMBOLS
 

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use engineering_workbench::camera::{
-    Plane, Ray, Segment, Vector, add, cross, dot, normalized, scaled, subtract,
+    Plane, Ray, Segment, Vector, Vertex, add, cross, dot, normalized, scaled, subtract,
 };
 use gpui::SharedString;
 
@@ -40,8 +40,10 @@ impl Input {
         match self {
             Input::Pick(target) | Input::PickMany(target) | Input::PickSome(target, _) => {
                 match target {
-                    Target::Face | Target::FaceOfBody | Target::NumberedFace => &[Face],
-                    Target::Edge => &[Edge],
+                    Target::Face | Target::FaceOfBody | Target::NumberedFace | Target::Inside => {
+                        &[Face]
+                    }
+                    Target::Edge | Target::EdgesOfBody => &[Edge],
                     Target::Vertex => &[Corner],
                     Target::Body => &[Body],
                     Target::Geometry => &[Corner, Edge, Face],
@@ -113,6 +115,8 @@ pub enum PickedItem {
     Face {
         index: usize,
         point: Vector,
+        /// Out of the body, at the point.
+        normal: Vector,
         is_flat: bool,
         body: SharedString,
         /// Its number among the faces of the body.
@@ -121,6 +125,7 @@ pub enum PickedItem {
     Edge {
         point: Vector,
         direction: Vector,
+        body: SharedString,
     },
     Corner(Vector),
     Body(SharedString),
@@ -350,6 +355,15 @@ impl Part {
     fn pick_face(&self, ray: Ray) -> Option<Pick> {
         let (index, point) = self.face_at(ray)?;
         let body = self.faces.get(index)?.body;
+        let corners = self.indices.get(self.faces.get(index)?.indices.clone())?;
+        let corners = corners
+            .iter()
+            .filter_map(|corner| self.vertices.get(*corner as usize));
+        let away = |corner: &Vertex| {
+            let offset = subtract(corner.position, point);
+            dot(offset, offset)
+        };
+        let nearest = corners.min_by(|one, other| away(one).total_cmp(&away(other)))?;
         let before = self.faces.iter().take(index);
         Some(Pick {
             item: PickedItem::Face {
@@ -357,6 +371,7 @@ impl Part {
                 number: before.filter(|face| face.body == body).count(),
                 index,
                 point,
+                normal: normalized(nearest.normal),
                 is_flat: self.is_flat(index),
             },
             outline: self.outline_of(index),
@@ -420,9 +435,13 @@ impl Part {
 
     fn nearest_edge(&self, ray: Ray, reach: f32) -> Option<(usize, Vector)> {
         let sight = self.sight(ray, reach);
+        let faces = self.faces.iter();
+        let beads = faces.filter(|face| self.is_bead(face.body));
+        let beads: Vec<_> = beads.map(|face| face.edges.clone()).collect();
         self.edges
             .iter()
             .enumerate()
+            .filter(|(index, _)| !beads.iter().any(|edges| edges.contains(index)))
             .filter_map(|(index, segment)| {
                 let (distance, point) = approach(ray, segment);
                 let depth = dot(subtract(point, ray.origin), ray.direction);
@@ -441,6 +460,7 @@ impl Part {
                 .position(|face| face.edges.contains(&index))
         };
         let face = face_of(nearest)?;
+        let body = self.bodies.get(self.faces.get(face)?.body)?.name.clone();
         // An edge is where the same two faces meet.
         let mut faces_at: HashMap<[Key; 2], Vec<usize>> = HashMap::new();
         for (index, face) in self.faces.iter().enumerate() {
@@ -472,6 +492,7 @@ impl Part {
                 // The middle, because several edges can meet at its ends.
                 point: scaled(add(segment.start, segment.end), 0.5),
                 direction: normalized(subtract(segment.end, segment.start)),
+                body,
             },
             outline,
         })

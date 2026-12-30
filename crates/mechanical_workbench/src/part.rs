@@ -2,7 +2,8 @@ use std::{collections::HashMap, ops::Range};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use engineering_workbench::camera::{
-    Extent, Placement, Plane, Ray, Segment, Vector, Vertex, cross, dot, normalized, subtract,
+    Extent, Placement, Plane, Ray, Segment, Vector, Vertex, add, cross, dot, normalized, scaled,
+    subtract,
 };
 use gpui::SharedString;
 use serde::Deserialize;
@@ -23,6 +24,9 @@ pub struct Part {
     /// The corners of the triangles, face by face.
     pub indices: Vec<u32>,
     pub bodies: Vec<Body>,
+    /// The bodies that only show the beads of welds. The engine has no such
+    /// bodies, so nothing can be done with them.
+    pub beads: Vec<SharedString>,
     pub faces: Vec<Face>,
     pub edges: Vec<Segment>,
     pub sketches: Vec<Sketch>,
@@ -34,6 +38,18 @@ pub struct Part {
     pub caps: Vec<Cap>,
     /// The lines along which a section cuts the bodies.
     pub cut_edges: Vec<Segment>,
+}
+
+const BEAD_COLOR: [f32; 4] = [0.78, 0.6, 0.32, 1.];
+/// Triangles of one face that are tried, for a quick answer on large parts.
+const MOST_SAMPLES: usize = 24;
+const SLIGHT: f32 = 1e-3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    Full,
+    Part,
+    None,
 }
 
 #[derive(Debug)]
@@ -108,6 +124,8 @@ struct Design {
     active_sketch: Option<u64>,
     #[serde(default)]
     planes: Vec<NamedPlane>,
+    #[serde(default)]
+    beads: Vec<SharedString>,
     #[serde(default)]
     sketches: Vec<DesignSketch>,
 }
@@ -411,6 +429,7 @@ impl Part {
 
     fn read_sketches(&mut self, design: Design) {
         self.planes = design.planes;
+        self.beads = design.beads;
         for sketch in design.sketches {
             let is_active = design.active_sketch == Some(sketch.id);
             let Some(plane) = sketch.world_plane.filter(|_| sketch.visible || is_active) else {
@@ -552,10 +571,15 @@ impl Part {
             .and_then(|material| material.surface.as_ref()?.color)
             .unwrap_or([0.5, 0.5, 0.5, 1.]);
         let [red, green, blue, alpha] = color;
+        let color = if self.beads.contains(&name) {
+            BEAD_COLOR
+        } else {
+            [screen(red), screen(green), screen(blue), alpha]
+        };
         self.bodies.push(Body {
             name,
             within: within.to_vec(),
-            color: [screen(red), screen(green), screen(blue), alpha],
+            color,
             indices: start..self.indices.len(),
         });
         Ok(())
@@ -672,6 +696,61 @@ impl Part {
 
     /// The nearest face on a line, and where the line meets it. Where a body is
     /// cut there is no face.
+    pub fn is_bead(&self, body: usize) -> bool {
+        let body = self.bodies.get(body);
+        body.is_some_and(|body| self.beads.contains(&body.name))
+    }
+
+    /// Whether a straight tool that comes from a direction gets to each face.
+    pub fn reached_from(&self, from: Vector) -> Vec<Reach> {
+        let from = normalized(from);
+        let size = self.extent().map_or(1., |extent| {
+            let sides = subtract(extent.max, extent.min);
+            dot(sides, sides).sqrt()
+        });
+        let faces = self.faces.iter().enumerate();
+        let faces = faces.map(|(index, face)| {
+            let corners = self.indices.get(face.indices.clone()).unwrap_or_default();
+            let triangles = corners.as_chunks::<3>().0;
+            let step = triangles.len().div_ceil(MOST_SAMPLES).max(1);
+            let (mut reached, mut hidden) = (false, false);
+            for triangle in triangles.iter().step_by(step) {
+                let corners = triangle.map(|corner| self.vertices.get(corner as usize));
+                let [Some(one), Some(two), Some(three)] = corners else {
+                    continue;
+                };
+                let all = [one, two, three];
+                let mean = |value: fn(&Vertex) -> Vector| {
+                    let sum = all.map(value).into_iter().reduce(add);
+                    scaled(sum.unwrap_or_default(), 1. / 3.)
+                };
+                let (middle, normal) = (mean(|it| it.position), mean(|it| it.normal));
+                // A wall along the tool counts: its side can cut there. Start a
+                // hair outside, or else the wall would be in its own way.
+                let is_open = dot(normalized(normal), from) > -SLIGHT && {
+                    let outside = add(middle, scaled(normalized(normal), size * SLIGHT));
+                    let origin = add(outside, scaled(from, 2. * size));
+                    let ray = Ray {
+                        origin,
+                        direction: scaled(from, -1.),
+                    };
+                    self.face_at(ray).is_none_or(|(face, point)| {
+                        let above = dot(subtract(point, outside), from);
+                        face == index || above < size * SLIGHT
+                    })
+                };
+                reached |= is_open;
+                hidden |= !is_open;
+            }
+            match (reached, hidden) {
+                (true, false) => Reach::Full,
+                (true, true) => Reach::Part,
+                _ => Reach::None,
+            }
+        });
+        faces.collect()
+    }
+
     pub fn face_at(&self, ray: Ray) -> Option<(usize, Vector)> {
         let (face, point) = self.surface_at(ray)?;
         Some((face?, point))
@@ -681,6 +760,7 @@ impl Part {
     pub fn surface_at(&self, ray: Ray) -> Option<(Option<usize>, Vector)> {
         let mut nearest: Option<(Option<usize>, f32)> = None;
         let faces = self.faces.iter().enumerate();
+        let faces = faces.filter(|(_, face)| !self.is_bead(face.body));
         let faces = faces.map(|(index, face)| (Some(index), &face.indices));
         let caps = self.caps.iter().map(|cap| (None, &cap.indices));
         for (index, indices) in faces.chain(caps) {

@@ -40,6 +40,8 @@ pub struct Field {
     pub is_required: bool,
     /// Where the arrow on the canvas points that sets this size.
     pub along: Option<Along>,
+    /// Another field, and the choices there for which this one counts.
+    pub only: Option<(&'static str, &'static [&'static str])>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,6 +88,8 @@ pub enum Input {
     Axis,
     Direction,
     File(&'static [&'static str]),
+    /// Many places in the sketch, from a table with two columns.
+    Points,
     /// A size, and a length, of the chosen family of standard parts.
     PartSize,
     PartLength,
@@ -133,6 +137,10 @@ pub enum Target {
     OtherCurve,
     /// A face, or a curve of another sketch, that meets another surface.
     Meeting,
+    /// Edges of one body, with its name.
+    EdgesOfBody,
+    /// A face, for a point just inside of it.
+    Inside,
 }
 
 /// Lists of names to choose from.
@@ -148,6 +156,7 @@ pub enum Source {
     /// Exploded views.
     Views,
     Materials,
+    PlasticRules,
     /// Families of standard parts, such as hexagon nuts.
     StandardParts,
 }
@@ -248,6 +257,7 @@ const fn field(name: &'static str, label: &'static str, input: Input) -> Field {
         first: None,
         is_required: true,
         along: None,
+        only: None,
     }
 }
 
@@ -266,6 +276,11 @@ impl Field {
 
     const fn along(mut self, along: Along) -> Self {
         self.along = Some(along);
+        self
+    }
+
+    const fn only(mut self, field: &'static str, choices: &'static [&'static str]) -> Self {
+        self.only = Some((field, choices));
         self
     }
 
@@ -333,6 +348,9 @@ const NEAR: Field = pick("near", "Place of the Circle", Target::Spot);
 pub const EXTRUDE: &str = "solid.extrude";
 pub const RECTANGLE: &str = "sketch.rectangle.two_point";
 pub const DIMENSION: &str = "sketch.dimension";
+pub const SURFACE_TYPES: &str = "inspect.surface_types";
+pub const ACCESSIBILITY: &str = "inspect.accessibility";
+pub const CONTROL_NET: &str = "inspect.control_net";
 
 const CREATE: Menu = Menu {
     title: "Create",
@@ -492,6 +510,21 @@ const CREATE: Menu = Menu {
             ],
         ),
         form("solid.bounding_solid", "Bounding Solid", &[BODIES]),
+        form(
+            "solid.boundary_fill",
+            "Fill between Bodies",
+            &[
+                pick_many("tools", "Bodies Around It", Target::Body),
+                pick_many("cells", "Faces of What to Fill", Target::Inside),
+                field(
+                    "operation",
+                    "Result",
+                    Input::Choice(&["new", "join", "cut", "intersect", "new_component"]),
+                )
+                .first("new"),
+                option("remove_tools", "Remove the Bodies"),
+            ],
+        ),
     ],
 };
 
@@ -931,6 +964,15 @@ const SURFACE_CREATE: Menu = Menu {
             &[BODIES, value("thickness", "Thickness", "2"), OPERATION],
         )
         .icon(IconName::Shell),
+        form(
+            "surface.blend",
+            "Blend between Edges",
+            &[
+                pick_many("from", "From Edges", Target::EdgesOfBody),
+                pick_many("to", "To Edges", Target::EdgesOfBody),
+                option("stitch", "Join to Both"),
+            ],
+        ),
     ],
 };
 
@@ -977,6 +1019,16 @@ const SURFACE_MODIFY: Menu = Menu {
                 pick("target", "Surface It Meets", Target::Body),
                 pick_many("edges", "Edges Where It Meets", Target::Edge),
                 option("order", "Smoothness"),
+            ],
+        ),
+        form(
+            "surface.morph",
+            "Morph",
+            &[
+                BODY,
+                pick("base", "From the Shape Of", Target::Body),
+                pick("control", "To the Shape Of", Target::Body),
+                option("keep_original", "Keep the Original"),
             ],
         ),
     ],
@@ -1056,6 +1108,30 @@ const SHEET: Menu = Menu {
         instant("sheet.unfold", "Unfold", &[]),
         instant("sheet.refold", "Refold", &[]),
         instant("sheet.flat_pattern", "Flat Pattern", &[]),
+        form(
+            "sheet.corner_join",
+            "Join Corner",
+            &[
+                field(
+                    "covering",
+                    "Bend Edge That Covers",
+                    Input::PickSome(Target::EdgesOfBody, 1),
+                ),
+                field(
+                    "covered",
+                    "Bend Edge That Is Covered",
+                    Input::PickSome(Target::EdgesOfBody, 1),
+                ),
+                field(
+                    "kind",
+                    "Corner",
+                    Input::Choice(&["butt", "partial_overlap", "full_overlap"]),
+                )
+                .first("butt"),
+                value("overlap", "Overlap", "1").only("kind", &["partial_overlap"]),
+                option("gap", "Gap"),
+            ],
+        ),
     ],
 };
 
@@ -1106,6 +1182,26 @@ const PLASTIC: Menu = Menu {
             "solid.parting_draft",
             "Parting Draft",
             &[BODY, PLANE.first("XY"), value("angle", "Angle", "3")],
+        ),
+        form(
+            "plastic.assign_rule",
+            "Assign Rule",
+            &[
+                BODIES,
+                field("rule", "Rule", Input::Name(Source::PlasticRules)),
+            ],
+        ),
+        form(
+            "plastic.manage_rules",
+            "Change or Add Rule",
+            &[
+                field("name", "Name", Input::Value),
+                field("from", "Starts From", Input::Name(Source::PlasticRules)).optional(),
+                option("material", "Material"),
+                option("thickness", "Wall Thickness"),
+                option("draft", "Draft"),
+                option("clearance", "Clearance"),
+            ],
         ),
     ],
 };
@@ -1176,6 +1272,46 @@ const FRAME: Menu = Menu {
             ],
         ),
     ],
+};
+
+const WELD: Menu = Menu {
+    title: "Weld",
+    operations: &[form(
+        "weld.create",
+        "Weld",
+        &[
+            field(
+                "weld_type",
+                "Kind",
+                Input::Choice(&[
+                    "fillet",
+                    "butt",
+                    "spot",
+                    "seam",
+                    "stud",
+                    "surfacing",
+                    "plug",
+                ]),
+            )
+            .first("fillet"),
+            pick_many("picks.line", "Faces to Join", Target::NumberedFace)
+                .only("weld_type", &["fillet", "seam"]),
+            pick_many("picks.groove", "Faces to Join", Target::NumberedFace)
+                .only("weld_type", &["butt"]),
+            pick_many("picks.point", "Where It Goes", Target::NumberedFace)
+                .only("weld_type", &["spot", "stud"]),
+            pick_many("picks.area", "Faces to Cover", Target::NumberedFace)
+                .only("weld_type", &["surfacing"]),
+            pick_many("picks.hole", "Wall of the Hole", Target::NumberedFace)
+                .only("weld_type", &["plug"]),
+            value("size.a", "Throat", "3").only("weld_type", &["fillet"]),
+            value("size.d", "Diameter", "5").only("weld_type", &["spot", "stud"]),
+            value("size.w", "Width", "3").only("weld_type", &["seam"]),
+            value("size.t", "Thickness", "2").only("weld_type", &["surfacing"]),
+            value("size.h", "Depth", "3").only("weld_type", &["plug"]),
+            option("side", "Side"),
+        ],
+    )],
 };
 
 const COMPONENTS: Menu = Menu {
@@ -1328,6 +1464,26 @@ const MOTION: Menu = Menu {
         instant("contact.enable_sets", "Stop at Contact in Sets", &[]),
         instant("contact.enable_all", "Stop at Every Contact", &[]),
         instant("contact.disable_all", "Ignore Contact", &[]),
+        form(
+            "joint.cam",
+            "Cam",
+            &[
+                field("a", "Joint of the Cam", Input::Name(Source::Joints)),
+                field("b", "Joint of the Follower", Input::Name(Source::Joints)),
+                pick_many("profile.edges", "Edges around the Cam", Target::Edge),
+                field(
+                    "follower",
+                    "Follower",
+                    Input::Choice(&["knife", "roller", "flat"]),
+                )
+                .first("knife"),
+                value("radius", "Roller Radius", "5").only("follower", &["roller"]),
+                pick("tip", "Touches At", Target::Place)
+                    .optional()
+                    .only("follower", &["knife", "roller"]),
+                option("flip", "Other Side"),
+            ],
+        ),
     ],
 };
 
@@ -1528,6 +1684,27 @@ const INSPECT: Menu = Menu {
             "Overhangs for 3D Printing",
             &[value("angle", "Steepest Angle from Vertical", "45")],
         ),
+        report(SURFACE_TYPES, "Kinds of Faces"),
+        check(
+            ACCESSIBILITY,
+            "Reach of a Tool",
+            &[field("direction", "Tool Comes From", Input::Direction).first("Z")],
+        ),
+        check(
+            "inspect.curvature_comb",
+            "Curvature Comb",
+            &[EDGES.optional(), FACES.optional()],
+        ),
+        check(
+            "inspect.isocurve",
+            "Lines along a Face",
+            &[FACES, value("count", "Lines Each Way", "8")],
+        ),
+        check(
+            CONTROL_NET,
+            "Control Points of a Face",
+            &[field("faces", "Face", Input::PickSome(Target::Face, 1))],
+        ),
     ],
 };
 
@@ -1547,7 +1724,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         title: "Sheet, Plastic & Frame",
-        menus: &[SHEET, PLASTIC, FRAME, CONSTRUCT, INSPECT, INSERT],
+        menus: &[SHEET, PLASTIC, FRAME, WELD, CONSTRUCT, INSPECT, INSERT],
     },
     Group {
         title: "Assemble",
@@ -2095,6 +2272,33 @@ pub const SKETCH: Group = Group {
         Menu {
             title: "Insert",
             operations: &[
+                form(
+                    "sketch.spline.fit_tolerance",
+                    "Spline near Points from a File",
+                    &[
+                        field("points", "Points (CSV)", Input::Points),
+                        value("tolerance", "Farthest from a Point", "0.01"),
+                        option("periodic", "Closed"),
+                    ],
+                ),
+                form(
+                    "sketch.spline.control_knots",
+                    "Spline from Control Points and Knots",
+                    &[
+                        field("points", "Control Points (CSV)", Input::Points),
+                        value("degree", "Degree", "3"),
+                        field("knots", "Knots", Input::Vector),
+                    ],
+                ),
+                form(
+                    "surface.offset_curve",
+                    "Offset Edge on a Face",
+                    &[
+                        pick("face", "Face", Target::Face),
+                        pick("from.edge", "Edge of the Face", Target::Edge),
+                        value("distance", "Distance", "2"),
+                    ],
+                ),
                 form(
                     "sketch.insert_svg",
                     "SVG Drawing",

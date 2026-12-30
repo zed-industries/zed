@@ -746,8 +746,12 @@ impl PartCanvas {
             width: 2.,
             ..sketch_lines(self.motion_trace(), true)
         };
+        let curves = Lines {
+            width: 1.5,
+            ..sketch_lines(self.report_curves(), true)
+        };
         lines.extend(
-            [marks, trace]
+            [marks, trace, curves]
                 .into_iter()
                 .filter(|it| !it.segments.is_empty()),
         );
@@ -765,6 +769,7 @@ impl PartCanvas {
             face_color: color(status.warning),
             bodies,
             body_color: color(status.error),
+            colored_faces: self.report_colors(&part),
         };
         Frame {
             marks,
@@ -1305,7 +1310,11 @@ mod tests {
     /// section, which Zee cuts itself because the engine cuts only its own picture.
     /// The toolbar of the engine names the tools for drawings and not the
     /// commands that they run in the end, so those names stand here.
-    const BUILT_IN: [&str; 34] = [
+    const BUILT_IN: [&str; 37] = [
+        "inspect.curvature_map",
+        "inspect.environment_map",
+        // The same as the tool `measure`.
+        "inspect.measure",
         "inspect.colored_components",
         "inspect.draft",
         // The check for 3D printing colours the faces.
@@ -1530,6 +1539,23 @@ mod tests {
             self.wait_for_form();
             for place in picks {
                 self.click_place(*place);
+            }
+            self.wait_for_preview();
+            self.confirm();
+        }
+
+        /// The same for a tool that asks for several things of any number.
+        fn use_tool_with(&mut self, command: &'static str, picks: &[(&str, &[Vector])]) {
+            self.run(command);
+            self.wait_for_form();
+            for (name, places) in picks {
+                self.canvas.update(self.cx, |canvas, cx| {
+                    let form = canvas.form().unwrap().clone();
+                    form.update(cx, |form, _| form.pick_for(name));
+                });
+                for place in *places {
+                    self.click_place(*place);
+                }
             }
             self.wait_for_preview();
             self.confirm();
@@ -2428,7 +2454,8 @@ mod tests {
                             Input::Pick(layout::Target::PlaceOf(_)) => given.push(field.name),
                             Input::Chain(sketch, curves) => given.extend([sketch, curves]),
                             input => {
-                                given.extend([field.name].into_iter().chain(input.place_name()))
+                                given.extend(field.name.split('.').next());
+                                given.extend(input.place_name());
                             }
                         }
                     }
@@ -2495,6 +2522,136 @@ mod tests {
             std::fs::write(&file, &report).unwrap();
         }
         assert_eq!(std::fs::read_to_string(&file).unwrap(), report);
+    }
+
+    #[gpui::test]
+    async fn test_blends_and_fills_between_bodies(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let sides = json!({ "length": 10, "width": 10, "height": 10, "corner": [0, 0, 0] });
+        part.change("solid.box", sides);
+        let sides = json!({ "length": 10, "width": 10, "height": 10, "corner": [30, 0, 0] });
+        part.change("solid.box", sides);
+        part.look_down();
+        part.use_tool_with(
+            "surface.blend",
+            &[("from", &[[10., 5., 10.]]), ("to", &[[30., 5., 10.]])],
+        );
+        assert_eq!(part.body_count(), 3);
+
+        for x in [0, 5] {
+            let sides = json!({ "length": 10, "width": 10, "height": 10, "corner": [x, 20, 0] });
+            part.change("solid.box", sides);
+        }
+        part.use_tool_with(
+            "solid.boundary_fill",
+            &[
+                ("tools", &[[2., 25., 10.], [13., 25., 10.]]),
+                ("cells", &[[7.5, 25., 10.]]),
+            ],
+        );
+        assert_eq!(part.body_count(), 6);
+        let filled = part.canvas.read_with(part.cx, |canvas, _| {
+            let shown = canvas.part.as_ref().unwrap();
+            let last = shown.bodies.last().unwrap();
+            let corners = shown.indices[last.indices.clone()].iter();
+            let sides = corners.map(|corner| shown.vertices[*corner as usize].position[0]);
+            sides.fold((f32::MAX, f32::MIN), |(low, high), side| {
+                (low.min(side), high.max(side))
+            })
+        });
+        assert_eq!(filled, (5., 10.));
+    }
+
+    #[gpui::test]
+    async fn test_welds_show_but_cannot_be_picked(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let plate = json!({ "length": 40, "width": 40, "height": 5, "corner": [-20, -20, 0] });
+        part.change("solid.box", plate);
+        let wall = json!({ "length": 40, "width": 5, "height": 20, "corner": [-20, 0, 5] });
+        part.change("solid.box", wall);
+        part.look_from([0., -1., 1.]);
+        part.use_tool("weld.create", &[[0., -10., 5.], [0., 0., 15.]]);
+        part.wait_until("the bead shows", |canvas, _| {
+            canvas.part.as_ref().unwrap().beads.len() == 1
+        });
+        assert_eq!(part.body_count(), 3);
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let shown = canvas.part.as_ref().unwrap();
+            let bead = shown.bodies.iter().position(|it| it.name == shown.beads[0]);
+            use engineering_workbench::camera::{Ray, normalized};
+            let ray = Ray {
+                origin: [0., -50., 56.],
+                direction: normalized([0., 1., -1.]),
+            };
+            let (face, _) = shown.face_at(ray).unwrap();
+            assert_ne!(Some(shown.faces[face].body), bead);
+        });
+        // Without the weld nothing is left of what the picture needed.
+        let session = part
+            .canvas
+            .read_with(part.cx, |canvas, cx| canvas.session(cx).unwrap());
+        let welds = session.update(part.cx, |session, cx| {
+            session.query("weld.status", json!({}), cx)
+        });
+        let welds = welds.await.unwrap();
+        part.change("weld.delete", json!({ "id": welds["welds"][0]["id"] }));
+        part.wait_until("the bead is gone", |canvas, _| {
+            canvas.part.as_ref().unwrap().bodies.len() == 2
+        });
+    }
+
+    #[gpui::test]
+    async fn test_analyses_show_on_the_part(cx: &mut TestAppContext) {
+        let Some(mut part) = open_part(cx).await else {
+            return;
+        };
+        let cylinder = json!({ "radius": 10, "height": 20 });
+        part.change("solid.cylinder", cylinder);
+        part.look_down();
+        let rows =
+            |canvas: &PartCanvas| -> Vec<(String, String)> { canvas.report_lines().to_vec() };
+
+        part.run(layout::SURFACE_TYPES);
+        part.wait_until("the faces have colors", |canvas, _| {
+            canvas.report_colors(canvas.part.as_ref().unwrap()).len() == 3
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let expected = [("Cylinder", "1, blue"), ("Plane", "2, orange")];
+            let expected = expected.map(|(name, count)| (name.to_owned(), count.to_owned()));
+            assert_eq!(rows(canvas), expected);
+        });
+
+        part.run(layout::ACCESSIBILITY);
+        part.wait_for_form();
+        part.cx.dispatch_action(menu::Confirm);
+        part.wait_until("the reach is known", |canvas, _| {
+            canvas.report_verdict().is_some()
+        });
+        part.canvas.read_with(part.cx, |canvas, _| {
+            let verdict = canvas.report_verdict().unwrap();
+            assert_eq!(verdict.text, "1 face is out of reach from there.");
+        });
+
+        for (command, field, place) in [
+            ("inspect.curvature_comb", "edges", [10., 0., 20.]),
+            ("inspect.isocurve", "faces", [2., 2., 20.]),
+        ] {
+            part.run(command);
+            part.wait_for_form();
+            part.canvas.update(part.cx, |canvas, cx| {
+                let form = canvas.form().unwrap().clone();
+                form.update(cx, |form, _| form.pick_for(field));
+            });
+            part.click_place(place);
+            part.cx.dispatch_action(menu::Confirm);
+            part.wait_until(command, |canvas, _| {
+                canvas.form().is_none() && !canvas.report_curves().is_empty()
+            });
+        }
     }
 
     #[gpui::test]

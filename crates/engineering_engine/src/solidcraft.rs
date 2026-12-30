@@ -55,6 +55,8 @@ const ASSEMBLY_GAP: f64 = 10.;
 /// Makes a component of the bodies that are in none. The engine does not have
 /// this as one command.
 pub const GATHER_BODIES: &str = "zee.gather_bodies";
+/// The only command that takes edges by their names alone.
+const CORNER_JOIN: &str = "sheet.corner_join";
 /// Where the reply to an insertion names the component that the bodies of the
 /// design became.
 const OWN_COMPONENT: &str = "own_component";
@@ -272,6 +274,40 @@ impl SolidCraft {
         inspect(connection.requests()).await
     }
 
+    async fn has_welds(&self, connection: &Connection) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Welds {
+            welds: Vec<serde::de::IgnoredAny>,
+        }
+        let reply = self.execute(connection, "weld.status", json!({})).await?;
+        Ok(!serde_json::from_str::<Welds>(&reply)?.welds.is_empty())
+    }
+
+    /// Like `visible_scene`, with the beads of welds, which the engine exports
+    /// only as bodies. This changes the design, so it needs a visit.
+    async fn scene_with_beads(&self, connection: &Connection, planes: Value) -> Result<Vec<u8>> {
+        #[derive(Deserialize)]
+        struct Beads {
+            converted: Vec<Bead>,
+        }
+        #[derive(Deserialize)]
+        struct Bead {
+            body: String,
+        }
+        let mut names = Vec::new();
+        if self.has_welds(connection).await? {
+            match self.execute(connection, "weld.to_bodies", json!({})).await {
+                Ok(reply) => {
+                    let beads = serde_json::from_str::<Beads>(&reply)?.converted;
+                    names.extend(beads.into_iter().map(|bead| bead.body));
+                }
+                // None of them can be built now, so there is nothing to show.
+                Err(error) => log::info!("no bead shows: {error:#}"),
+            }
+        }
+        self.visible_scene(connection, planes, &names).await
+    }
+
     fn has_visible_body(design: &str) -> Result<bool> {
         #[derive(Deserialize)]
         struct Bodies {
@@ -288,11 +324,17 @@ impl SolidCraft {
     /// Reads what a canvas shows: the length of a JSON text in four bytes, that
     /// text, which has the sketches, and a GLB file if there are visible bodies.
     /// The caller has the turn.
-    async fn visible_scene(&self, connection: &Connection, planes: Value) -> Result<Vec<u8>> {
+    async fn visible_scene(
+        &self,
+        connection: &Connection,
+        planes: Value,
+        beads: &[String],
+    ) -> Result<Vec<u8>> {
         let arguments = json!({ "measure": false, "timeline": false });
         let design = self.tool(connection, "inspect_design", arguments).await?;
         let mut with_planes: Value = serde_json::from_str(&design)?;
         with_planes["planes"] = planes;
+        with_planes["beads"] = json!(beads);
         let design = with_planes.to_string();
         let mut scene = u32::try_from(design.len())?.to_le_bytes().to_vec();
         scene.extend_from_slice(design.as_bytes());
@@ -774,7 +816,11 @@ impl EngineAdapter for SolidCraft {
             let planes = self
                 .planes(connection, &serde_json::from_str(&design)?)
                 .await?;
-            self.visible_scene(connection, planes).await
+            if self.has_welds(connection).await? {
+                let scene = self.scene_with_beads(connection, planes);
+                return self.visit(connection, scene).await;
+            }
+            self.visible_scene(connection, planes, &[]).await
         }
         .boxed()
     }
@@ -791,7 +837,7 @@ impl EngineAdapter for SolidCraft {
             self.exchange_file(command, &mut arguments)?;
             self.visit(connection, async {
                 self.execute(connection, command, arguments).await?;
-                self.visible_scene(connection, json!([])).await
+                self.scene_with_beads(connection, json!([])).await
             })
             .await
         }
@@ -810,7 +856,9 @@ impl EngineAdapter for SolidCraft {
                 for position in 0..=steps {
                     let to = json!({ "position": position });
                     self.execute(connection, "timeline.rollback", to).await?;
-                    scenes.push(self.visible_scene(connection, json!([])).await?);
+                    // Beads would add steps and so move the later ones. They
+                    // only show once the history is complete.
+                    scenes.push(self.visible_scene(connection, json!([]), &[]).await?);
                 }
                 Ok(scenes)
             })
@@ -857,6 +905,11 @@ impl EngineAdapter for SolidCraft {
             if insertion_commands().any(|insertion| insertion == command) {
                 return insert_beside(&requests, &command, arguments).await;
             }
+            if command == CORNER_JOIN {
+                for side in ["covering", "covered"] {
+                    name_edge(&requests, &mut arguments[side]).await?;
+                }
+            }
             if command == GATHER_BODIES {
                 let name = gather_own_bodies(&requests, false).await?;
                 return Ok(json!({ OWN_COMPONENT: name }).to_string());
@@ -894,6 +947,61 @@ impl EngineAdapter for SolidCraft {
         }
         .boxed()
     }
+}
+
+/// Puts the engine's name for an edge in the place of a point on it.
+async fn name_edge(requests: &Requests, edge: &mut Value) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Picked {
+        body: String,
+        edges: Vec<[f64; 3]>,
+    }
+    #[derive(Deserialize)]
+    struct Edges {
+        edges: Vec<Edge>,
+    }
+    #[derive(Deserialize)]
+    struct Edge {
+        name: String,
+        start: [f64; 3],
+        mid: [f64; 3],
+        end: [f64; 3],
+    }
+
+    if edge.is_string() {
+        return Ok(());
+    }
+    let picked = Picked::deserialize(&*edge).context("Pick an edge.")?;
+    let point = *picked.edges.first().context("Pick an edge.")?;
+    let reply = execute(requests, "model.edges", json!({ "body": picked.body })).await?;
+    let known: Edges = serde_json::from_str(&reply.into_result()?)?;
+    let away = |edge: &Edge| {
+        let halves = [(edge.start, edge.mid), (edge.mid, edge.end)];
+        let away = halves.map(|(from, to)| distance_to_line(point, from, to));
+        away[0].min(away[1])
+    };
+    let nearest = known
+        .edges
+        .into_iter()
+        .min_by(|one, other| away(one).total_cmp(&away(other)))
+        .context("The body has no edges.")?;
+    *edge = json!(nearest.name);
+    Ok(())
+}
+
+fn distance_to_line(point: [f64; 3], from: [f64; 3], to: [f64; 3]) -> f64 {
+    let difference = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let along = difference(to, from);
+    let length = dot(along, along);
+    let share = if length > 0. {
+        (dot(difference(point, from), along) / length).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let nearest = [0, 1, 2].map(|side| from[side] + along[side] * share);
+    let rest = difference(point, nearest);
+    dot(rest, rest).sqrt()
 }
 
 async fn inspect(requests: &Requests) -> Result<Design> {
