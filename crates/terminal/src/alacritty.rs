@@ -982,7 +982,7 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) -> 
 
 /// Reuses the previous snapshot when the program hasn't changed its palette, so syncing a frame
 /// doesn't allocate.
-fn color_overrides(term: &Term<ZedListener>, last: &ColorOverrides) -> ColorOverrides {
+pub(super) fn color_overrides(term: &Term<ZedListener>, last: &ColorOverrides) -> ColorOverrides {
     let colors = term.colors();
     let unchanged =
         (0..=u8::MAX).all(|index| colors[index as usize] == last.palette_entry(index as usize));
