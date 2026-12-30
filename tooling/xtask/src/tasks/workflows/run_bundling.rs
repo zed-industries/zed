@@ -205,7 +205,7 @@ pub(crate) fn bundle_linux(
     }
 }
 
-pub(crate) fn bundle_windows(
+fn bundle_windows(
     arch: Arch,
     release_channel: Option<ReleaseChannel>,
     deps: &[&NamedJob],
@@ -218,6 +218,20 @@ pub(crate) fn bundle_windows(
         };
         step.working_directory("${{ env.ZED_WORKSPACE }}")
     }
+    let job = bundle_job(deps)
+        .runs_on(runners::WINDOWS_DEFAULT)
+        .envs(bundle_envs(platform))
+        .add_step(steps::checkout_repo())
+        .when_some(release_channel, |job, release_channel| {
+            job.add_step(set_release_channel(platform, release_channel))
+        })
+        .add_step(steps::setup_sentry())
+        .add_step(steps::clear_target_dir_if_large(platform))
+        .add_step(bundle_windows(arch));
+    upload_windows_bundle(job, arch)
+}
+
+pub(super) fn upload_windows_bundle(job: Job, arch: Arch) -> NamedJob {
     let artifact_name = match arch {
         Arch::X86_64 => assets::WINDOWS_X86_64,
         Arch::AARCH64 => assets::WINDOWS_AARCH64,
@@ -228,16 +242,7 @@ pub(crate) fn bundle_windows(
     };
     NamedJob {
         name: format!("bundle_windows_{arch}"),
-        job: bundle_job(deps)
-            .runs_on(runners::WINDOWS_DEFAULT)
-            .envs(bundle_envs(platform))
-            .add_step(steps::checkout_repo())
-            .when_some(release_channel, |job, release_channel| {
-                job.add_step(set_release_channel(platform, release_channel))
-            })
-            .add_step(steps::setup_sentry())
-            .add_step(steps::clear_target_dir_if_large(platform))
-            .add_step(bundle_windows(arch))
+        job: job
             .add_step(upload_artifact(&format!("target/{artifact_name}")))
             .add_step(upload_artifact(&format!(
                 "target/{remote_server_artifact_name}"

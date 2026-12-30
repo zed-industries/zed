@@ -329,9 +329,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "5.9.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186"
+checksum = "66ced73f124af0757e04b871b75ab9496d1f14a7e49e6c56cab77eeb5283daa2"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
@@ -348,9 +348,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "5.9.0"
+version = "5.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4449c5848f8e9145d027ec92f4bd88dd37c4861dce46c873cb693a9acdfa1669"
+checksum = "c1162a949199ec1707ef3ffcb394dbf18fded196f6f8c5d47ed6add589bbff02"
 dependencies = [
  "quote",
  "syn 3.0.3",
@@ -358,9 +358,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.25.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7"
+checksum = "b4bc17cc5ef7b062a8c228d97758de7564a1e0c9695e40c1afeee5c71ca1223a"
 dependencies = [
  "anyhow",
  "derive_more",
@@ -545,6 +545,8 @@ dependencies = [
  "text",
  "theme",
  "theme_settings",
+ "time",
+ "time_format",
  "ui",
  "unicode-script",
  "unicode-segmentation",
@@ -23213,7 +23215,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.35.0"
+version = "1.36.0"
 dependencies = [
  "acp_thread",
  "acp_tools",

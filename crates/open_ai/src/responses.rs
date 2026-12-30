@@ -273,6 +273,10 @@ pub enum ResponseIncludable {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseInputItem {
     Message(ResponseMessageItem),
+    AdditionalTools {
+        role: Role,
+        tools: Vec<ToolDefinition>,
+    },
     FunctionCall(ResponseFunctionCallItem),
     FunctionCallOutput(ResponseFunctionCallOutputItem),
     CustomToolCall(ResponseCustomToolCallItem),
@@ -282,6 +286,29 @@ pub enum ResponseInputItem {
     CompactionTrigger,
     ToolSearchCall(ResponseToolSearchCallItem),
     ToolSearchOutput(ResponseToolSearchOutputItem),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AllowedTools {
+    AllowedTools {
+        mode: AllowedToolsMode,
+        tools: Vec<AllowedTool>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AllowedToolsMode {
+    Auto,
+    Required,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AllowedTool {
+    Function { name: String },
+    Custom { name: String },
 }
 
 /// A model request to load deferred tools through the `tool_search` tool.
@@ -344,8 +371,7 @@ pub struct ResponseFunctionCallItem {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
-    /// Set on calls to a tool that a tool search loaded. OpenAI rejects a
-    /// replayed call to such a tool without it.
+    /// Required when replaying a call to a tool introduced inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }
@@ -363,8 +389,7 @@ pub struct ResponseCustomToolCallItem {
     pub call_id: String,
     pub name: String,
     pub input: String,
-    /// Set on calls to a tool that a tool search loaded. OpenAI rejects a
-    /// replayed call to such a tool without it.
+    /// Required when replaying a call to a tool introduced inline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub namespace: Option<String>,
 }

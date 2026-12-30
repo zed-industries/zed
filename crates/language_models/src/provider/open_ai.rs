@@ -700,6 +700,9 @@ fn language_model(model: &open_ai::Model) -> LanguageModel {
         } => *supports_images,
     };
     LanguageModel {
+        supports_system_prompt_updates: model.uses_responses_api(),
+        supports_tool_updates: model.uses_responses_api()
+            && open_ai::supports_additional_tools(model.id()),
         supports_tools: true,
         supports_images,
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,
