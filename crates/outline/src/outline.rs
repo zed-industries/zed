@@ -249,14 +249,26 @@ impl OutlineViewDelegate {
         })
     }
 
+    fn is_active(&self, cx: &App) -> bool {
+        self.active_editor
+            .read(cx)
+            .workspace()
+            .and_then(|workspace| workspace.read(cx).active_modal::<OutlineView>(cx))
+            .is_some_and(|modal| modal == self.outline_view)
+    }
+
     fn set_selected_index(
         &mut self,
         ix: usize,
         navigate: bool,
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) {
+        self.selected_match_index = ix.min(self.matches.len());
+        if !navigate {
+            return;
+        }
+
         if ix >= self.matches.len() {
-            self.selected_match_index = self.matches.len();
             self.active_editor.update(cx, |editor, cx| {
                 editor.clear_row_highlights::<OutlineRowHighlights>();
                 cx.notify();
@@ -264,11 +276,8 @@ impl OutlineViewDelegate {
             return;
         }
 
-        self.selected_match_index = ix;
-
-        if navigate
-            && (matches!(self.preview_layout, None | Some(PreviewLayout::Hidden))
-                || OutlineSettings::get_global(cx).follow_selection_with_preview)
+        if matches!(self.preview_layout, None | Some(PreviewLayout::Hidden))
+            || OutlineSettings::get_global(cx).follow_selection_with_preview
         {
             self.reveal_selected_match(cx);
         }
@@ -416,7 +425,7 @@ impl PickerDelegate for OutlineViewDelegate {
 
             let _ = this.update(cx, |this, cx| {
                 this.delegate.matches = matches;
-                let selected_index = if is_query_empty {
+                let index = if is_query_empty {
                     let (buffer, cursor_offset) =
                         this.delegate.active_editor.update(cx, |editor, cx| {
                             let snapshot = editor.display_snapshot(cx);
@@ -454,8 +463,9 @@ impl PickerDelegate for OutlineViewDelegate {
                         .unwrap_or(0)
                 };
 
-                this.delegate
-                    .set_selected_index(selected_index, !is_query_empty, cx);
+                // A dismissed picker can finish searching while stashed for ReopenLastPicker.
+                let navigate = !is_query_empty && this.delegate.is_active(cx);
+                this.delegate.set_selected_index(index, navigate, cx);
             });
         })
     }
@@ -1009,9 +1019,25 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_outline_follows_selection_with_preview_by_default(cx: &mut TestAppContext) {
+    fn set_preview_following(enabled: bool, cx: &mut App) {
+        SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .outline
+                    .get_or_insert_default()
+                    .follow_selection_with_preview = Some(enabled);
+            });
+        });
+    }
+
+    async fn setup_outline_preview(
+        cx: &mut TestAppContext,
+        follow_selection_with_preview: Option<bool>,
+    ) -> (Entity<Workspace>, Entity<Editor>, &mut VisualTestContext) {
         init_test(cx);
+        if let Some(enabled) = follow_selection_with_preview {
+            cx.update(|cx| set_preview_following(enabled, cx));
+        }
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -1050,6 +1076,12 @@ mod tests {
             .downcast::<Editor>()
             .unwrap();
 
+        (workspace, editor, cx)
+    }
+
+    #[gpui::test]
+    async fn test_outline_follows_selection_with_preview_by_default(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, None).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewRight);
         assert_eq!(outline_names(&outline_view, cx).len(), 2);
@@ -1088,55 +1120,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_outline_editor_stays_put_while_preview_is_visible(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline
-                        .get_or_insert_default()
-                        .follow_selection_with_preview = Some(false);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({
-                "a.rs": format!(
-                    "struct First;\n{}struct Second;\n",
-                    "\n".repeat(200)
-                )
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(language::rust_lang())
-        });
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-
-        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
-
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
-
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewRight);
 
@@ -1208,55 +1192,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_outline_confirm_without_matches_keeps_caret(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline
-                        .get_or_insert_default()
-                        .follow_selection_with_preview = Some(false);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({
-                "a.rs": format!(
-                    "struct First;\n{}struct Second;\n",
-                    "\n".repeat(200)
-                )
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(language::rust_lang())
-        });
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-
-        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
-
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
-
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         set_single_caret_at_row(&editor, 10, cx);
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewRight);
@@ -1275,139 +1211,84 @@ mod tests {
 
     #[gpui::test]
     async fn test_outline_reopen_restores_current_scroll(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline
-                        .get_or_insert_default()
-                        .follow_selection_with_preview = Some(false);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({
-                "a.rs": format!(
-                    "struct First;\n{}struct Second;\n",
-                    "\n".repeat(200)
-                )
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(language::rust_lang())
-        });
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-
-        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
-
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
-
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewHidden);
-        cx.dispatch_action(menu::SelectNext);
-        cx.executor().advance_clock(Duration::from_millis(200));
+        let initial_scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
         cx.dispatch_action(menu::Cancel);
         cx.executor().advance_clock(Duration::from_millis(200));
+
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            initial_scroll
+        );
+
         editor.update_in(cx, |editor, window, cx| {
             editor.set_scroll_position(gpui::point(0., 70.), window, cx);
         });
         cx.executor().advance_clock(Duration::from_millis(200));
         let scroll = editor.update(cx, |editor, cx| editor.scroll_position(cx));
+        assert_eq!(scroll.y, 70.0);
+
         cx.dispatch_action(workspace::ReopenLastPicker);
         cx.executor().advance_clock(Duration::from_millis(200));
-        assert_eq!(workspace.read_with(cx, |workspace, cx| {
-            workspace.active_modal::<OutlineView>(cx).unwrap().read(cx).picker.clone()
-        }), outline_view);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<OutlineView>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .clone()
+            }),
+            outline_view
+        );
         cx.dispatch_action(picker::SetPreviewRight);
         cx.executor().advance_clock(Duration::from_millis(200));
-        assert_eq!(editor.update(cx, |editor, cx| editor.scroll_position(cx)), scroll);
+        assert_eq!(
+            editor.update(cx, |editor, cx| editor.scroll_position(cx)),
+            scroll
+        );
+    }
+
+    #[gpui::test]
+    async fn test_inactive_outline_preserves_active_outline_highlight(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let previous = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+
+        let current = open_outline_view(&workspace, cx);
+        assert_ne!(previous, current);
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.dispatch_action(menu::SelectNext);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+
+        for query in ["First", "NoSuchSymbol"] {
+            previous
+                .update_in(cx, |picker, window, cx| {
+                    picker.delegate.update_matches(query.into(), window, cx)
+                })
+                .await;
+            assert_eq!(highlighted_display_rows(&editor, cx), vec![201]);
+        }
     }
 
     #[gpui::test]
     async fn test_outline_reopen_uses_current_setting(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline
-                        .get_or_insert_default()
-                        .follow_selection_with_preview = Some(false);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({
-                "a.rs": format!(
-                    "struct First;\n{}struct Second;\n",
-                    "\n".repeat(200)
-                )
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(language::rust_lang())
-        });
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-
-        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
-
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
-
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewRight);
         cx.dispatch_action(menu::Cancel);
         cx.executor().advance_clock(Duration::from_millis(200));
-        cx.update(|_, cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.outline.get_or_insert_default().follow_selection_with_preview =
-                        Some(true);
-                });
-            });
-        });
+        cx.update(|_, cx| set_preview_following(true, cx));
         cx.dispatch_action(workspace::ReopenLastPicker);
         cx.executor().advance_clock(Duration::from_millis(200));
         outline_view.update_in(cx, |picker, window, cx| {
@@ -1419,55 +1300,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_outline_opening_preview_undoes_editor_navigation(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store: &mut SettingsStore, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline
-                        .get_or_insert_default()
-                        .follow_selection_with_preview = Some(false);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/dir"),
-            json!({
-                "a.rs": format!(
-                    "struct First;\n{}struct Second;\n",
-                    "\n".repeat(200)
-                )
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(language::rust_lang())
-        });
-
-        let (workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-
-        let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
-
-        let worktree_id = workspace.update(cx, |workspace, cx| {
-            workspace.project().update(cx, |project, cx| {
-                project.worktrees(cx).next().unwrap().read(cx).id()
-            })
-        });
-
-        let editor = workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_path((worktree_id, rel_path("a.rs")), None, true, window, cx)
-            })
-            .await
-            .unwrap()
-            .downcast::<Editor>()
-            .unwrap();
-
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewHidden);
 
