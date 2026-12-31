@@ -1984,7 +1984,9 @@ impl LocalLspStore {
             Formatter::External { command, arguments } => {
                 let logger = zlog::scoped!(logger => "command");
 
-                if buffer.ranges.is_some() {
+                let allow_full_format_fallback = trigger == FormatTrigger::Save
+                    && settings.format_on_save == FormatOnSave::ModificationsIfAvailable;
+                if buffer.ranges.is_some() && !allow_full_format_fallback {
                     zlog::debug!(logger => "External formatter does not support range formatting; skipping");
                     return Ok(());
                 }
