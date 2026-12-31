@@ -1303,6 +1303,8 @@ mod tests {
         cx.dispatch_action(picker::SetPreviewRight);
         cx.dispatch_action(menu::SelectNext);
         assert!(highlighted_display_rows(&editor, cx).is_empty());
+        cx.dispatch_action(menu::SelectNext);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
         cx.dispatch_action(menu::Cancel);
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.update(|_, cx| set_preview_following(true, cx));
