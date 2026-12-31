@@ -1228,6 +1228,15 @@ async fn test_local_settings_reload_after_self_exclusion(cx: &mut TestAppContext
     assert_eq!(scan_depth(&worktree, cx), Some(124));
     assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
 
+    let subscription = cx.update(|cx| {
+        cx.observe_global::<SettingsStore>(|_| panic!("unrelated file triggered a settings update"))
+    });
+    fs.write(Path::new(path!("/dir/.zed/other.json")), b"{}")
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    drop(subscription);
+
     fs.rename(
         Path::new(path!("/dir")),
         Path::new(path!("/new")),

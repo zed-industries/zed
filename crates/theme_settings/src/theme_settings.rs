@@ -8,7 +8,7 @@
 mod schema;
 mod settings;
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use ::settings::{IntoGpui, Settings, SettingsStore};
 use anyhow::{Context as _, Result};
@@ -64,28 +64,28 @@ impl ThemeSettingsProvider for ThemeSettingsProviderImpl {
     }
 }
 
-// A preview may temporarily hide an adjustment. Only a committed change discards it.
-fn font_size_observer<Adjustment: gpui::Global, Size: Copy + PartialEq>(
+// Overlapping previews can each hide a different temporary zoom.
+fn font_size_observer<Adjustment: gpui::Global, Size: Copy + Ord>(
     mut previous: Size,
 ) -> impl FnMut(Size, bool, &mut App) {
-    let mut saved = None;
+    let mut saved = BTreeMap::new();
     move |size, previewing, cx| {
         if size != previous {
             if cx.has_global::<Adjustment>() {
                 let adjustment = cx.remove_global::<Adjustment>();
-                if previewing && saved.is_none() {
-                    saved = Some((previous, adjustment));
+                if previewing {
+                    saved.insert(previous, adjustment);
                 }
                 cx.refresh_windows();
             }
-            if let Some((_, adjustment)) = saved.take_if(|(original, _)| *original == size) {
+            if let Some(adjustment) = saved.remove(&size) {
                 cx.set_global(adjustment);
                 cx.refresh_windows();
             }
             previous = size;
         }
         if !previewing {
-            saved = None;
+            saved.clear();
         }
     }
 }

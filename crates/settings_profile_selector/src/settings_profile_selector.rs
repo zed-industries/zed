@@ -778,6 +778,89 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_confirmed_profile_removed_during_preview(cx: &mut TestAppContext) {
+        let settings = json!({
+            "buffer_font_size": 10,
+            "profiles": {
+                "Home": {"settings": {"buffer_font_size": 15}},
+                "Work": {"settings": {"buffer_font_size": 20}}
+            }
+        });
+        let (_, cx) = init_test(settings.clone(), cx).await;
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(Confirm);
+        assert_profile(cx, Some("Home"), false);
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+
+        let mut without_home = settings.clone();
+        without_home["profiles"]
+            .as_object_mut()
+            .unwrap()
+            .remove("Home");
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(&without_home.to_string(), cx)
+                .unwrap();
+        });
+        assert_profile(cx, Some("Work"), true);
+        cx.dispatch_action(Cancel);
+        assert_profile(cx, None, false);
+        assert_eq!(
+            cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
+            px(10.0)
+        );
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&settings.to_string(), cx).unwrap();
+        });
+        assert_profile(cx, None, false);
+    }
+
+    #[gpui::test]
+    async fn test_preview_restores_temporary_zoom_across_windows(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (_, first) = init_test(
+            json!({
+                "buffer_font_size": 10,
+                "profiles": {
+                    "Work": {"settings": {"buffer_font_size": 20}},
+                    "Talk": {"settings": {"buffer_font_size": 30}}
+                }
+            }),
+            cx,
+        )
+        .await;
+        let font_size = |cx: &App| ThemeSettings::get_global(cx).buffer_font_size(cx);
+        first.update(|_, cx| theme_settings::increase_buffer_font_size(cx));
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        first.update(|_, cx| theme_settings::increase_buffer_font_size(cx));
+        assert_eq!(first.read(font_size), px(21.0));
+
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(SelectNext);
+        second.dispatch_action(picker::TogglePreview);
+        assert_eq!(second.read(font_size), px(30.0));
+        second.dispatch_action(Cancel);
+        assert_profile(first, Some("Work"), true);
+        assert_eq!(first.read(font_size), px(21.0));
+        first.dispatch_action(Cancel);
+        assert_eq!(first.read(font_size), px(11.0));
+
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(SelectNext);
+        second.dispatch_action(picker::TogglePreview);
+        assert_eq!(second.read(font_size), px(20.0));
+        second.dispatch_action(Cancel);
+    }
+
+    #[gpui::test]
     async fn test_preview_preserves_temporary_font_size(cx: &mut TestAppContext) {
         let (_, cx) = init_test(
             json!({
@@ -1210,8 +1293,8 @@ mod tests {
             .await
             .unwrap();
         for inactive in [false, true] {
-            multi_workspace.update_in(cx, |mw, window, cx| {
-                mw.activate(other.clone(), None, window, cx);
+            multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+                multi_workspace.activate(other.clone(), None, window, cx);
             });
             cx.run_until_parked();
             cx.dispatch_action(settings_profile_selector::Toggle);
