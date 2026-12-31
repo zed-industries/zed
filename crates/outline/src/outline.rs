@@ -216,6 +216,7 @@ struct OutlineViewDelegate {
     active_editor: Entity<Editor>,
     outline: Arc<Outline<Anchor>>,
     selected_match_index: usize,
+    latest_search_id: usize,
     prev_scroll_position: Option<Point<ScrollOffset>>,
     matches: Vec<OutlineSearchEntry>,
     preview_layout: Option<PreviewLayout>,
@@ -233,6 +234,7 @@ impl OutlineViewDelegate {
             outline_view,
             matches: Default::default(),
             selected_match_index: 0,
+            latest_search_id: 0,
             prev_scroll_position: None,
             active_editor: editor,
             outline: Arc::new(outline),
@@ -396,6 +398,9 @@ impl PickerDelegate for OutlineViewDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) -> Task<()> {
+        // Clearing the query must also invalidate searches already in flight.
+        self.latest_search_id += 1;
+        let search_id = self.latest_search_id;
         if query.is_empty() {
             // Hiding the preview can reveal the selection before a spawned task runs.
             self.restore_active_editor(window, cx);
@@ -443,6 +448,9 @@ impl PickerDelegate for OutlineViewDelegate {
                 return;
             };
             picker.update(cx, |this, cx| {
+                if search_id != this.delegate.latest_search_id {
+                    return;
+                }
                 this.delegate.matches = matches;
                 let index = this
                     .delegate
@@ -552,7 +560,7 @@ pub fn render_item<T, M: IntoIterator<Item = Range<usize>>>(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{cell::Cell, rc::Rc, time::Duration};
 
     use super::*;
     use futures::stream::StreamExt as _;
@@ -1117,7 +1125,18 @@ mod tests {
     #[gpui::test]
     async fn test_outline_editor_stays_put_while_preview_is_visible(cx: &mut TestAppContext) {
         let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let preview = Rc::new(Cell::new(None));
+        let subscription = cx.update(|_, cx| {
+            let preview = preview.clone();
+            cx.observe_new(move |editor: &mut Editor, _, cx| {
+                if editor.mode().is_full() && editor.read_only(cx) {
+                    preview.set(Some(cx.entity()));
+                }
+            })
+        });
         let outline_view = open_outline_view(&workspace, cx);
+        drop(subscription);
+        let preview = preview.take().expect("expected a read-only preview editor");
         cx.dispatch_action(picker::SetPreviewRight);
 
         assert_eq!(outline_names(&outline_view, cx).len(), 2);
@@ -1141,11 +1160,21 @@ mod tests {
 
         assert_single_caret_at_row(&editor, 0, cx);
 
+        assert_preview_line(&preview, "struct Second;", cx);
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("First", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct First"]);
+        assert_preview_line(&preview, "struct First;", cx);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+
         outline_view.update_in(cx, |picker, window, cx| {
             picker.set_query("Second", window, cx);
         });
         cx.executor().advance_clock(Duration::from_millis(200));
         assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+        assert_preview_line(&preview, "struct Second;", cx);
         assert!(highlighted_display_rows(&editor, cx).is_empty());
         assert_eq!(
             editor.update(cx, |editor, cx| editor.scroll_position(cx)),
@@ -1203,6 +1232,32 @@ mod tests {
         cx.dispatch_action(picker::SetPreviewHidden);
         cx.executor().advance_clock(Duration::from_millis(200));
         assert_eq!(highlighted_display_rows(&editor, cx), vec![0]);
+    }
+
+    #[gpui::test]
+    async fn test_outline_clearing_query_invalidates_pending_search(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, None).await;
+        set_single_caret_at_row(&editor, 10, cx);
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+
+        // Keep the old task alive so it finishes after the reset regardless of scheduling.
+        let pending = outline_view.update_in(cx, |picker, window, cx| {
+            let pending = picker.delegate.update_matches("Second".into(), window, cx);
+            picker.update_matches(String::new(), window, cx);
+            pending
+        });
+        pending.await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            outline_names(&outline_view, cx),
+            vec!["struct First", "struct Second"]
+        );
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
+        assert_single_caret_at_row(&editor, 10, cx);
+        cx.dispatch_action(menu::Confirm);
+        assert_single_caret_at_row(&editor, 0, cx);
     }
 
     #[gpui::test]
@@ -1388,6 +1443,15 @@ mod tests {
                 .map(|hit| items[hit.candidate_id()].text.clone())
                 .collect::<Vec<_>>()
         })
+    }
+
+    fn assert_preview_line(preview: &Entity<Editor>, expected: &str, cx: &mut VisualTestContext) {
+        let rows = highlighted_display_rows(preview, cx);
+        let [row] = rows.as_slice() else {
+            panic!("expected one highlighted preview row, got {rows:?}");
+        };
+        let text = preview.read_with(cx, |editor, cx| editor.text(cx));
+        assert_eq!(text.lines().nth(*row as usize), Some(expected));
     }
 
     fn highlighted_display_rows(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<u32> {
