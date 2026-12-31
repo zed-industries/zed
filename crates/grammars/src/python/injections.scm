@@ -43,39 +43,44 @@
 ; it must either be the first positional argument or a keyword argument with keyword `pattern`
 (call
   function: (attribute
-    object: (identifier) @_module (#eq? @_module "re")
-    attribute: (identifier) @_function (#any-of? @_function "compile" "search" "match" "prefixmatch" "fullmatch" "sub" "subn" "findall" "finditer" "split"))
+    object: (identifier) @_module
+    (#eq? @_module "re")
+    attribute: (identifier) @_function
+    (#any-of? @_function
+      "compile" "search" "match" "prefixmatch" "fullmatch" "sub" "subn" "findall" "finditer" "split"))
   arguments: (argument_list
-    "(" . (comment)* @_leading . [
-        (string
-            .
-            (string_start) @_start
-            .
-            (string_content) @injection.content
-            .
-            (string_end)
-            .)
-    ])
+    "("
+    .
+    (comment)* @_leading
+    .
+    (string
+      .
+      (string_start) @_start
+      .
+      (string_content) @injection.content
+      .
+      (string_end) .))
   (#match? @_start "(?i)^(br|rb?)[\"']")
   (#not-match? @_leading "^(#|#\\s+)(?i:sql)\\s*$")
   (#set! injection.language "regex")) @injection.host
 
 (call
-    function: (attribute
-        object: (identifier) @_module
-        attribute: (identifier) @_function (#any-of? @_function "compile" "search" "match" "prefixmatch" "fullmatch" "sub" "subn" "findall" "finditer" "split"))
-    arguments: (argument_list
-        (keyword_argument
-            name: (identifier) @_keyword
-            value: (string
-                .
-                (string_start) @_start
-                .
-                (string_content) @injection.content
-                .
-                (string_end)
-                .)))
-    (#eq? @_module "re")
-    (#eq? @_keyword "pattern")
-    (#match? @_start "(?i)^(br|rb?)[\"']")
-    (#set! injection.language "regex")) @injection.host
+  function: (attribute
+    object: (identifier) @_module
+    attribute: (identifier) @_function
+    (#any-of? @_function
+      "compile" "search" "match" "prefixmatch" "fullmatch" "sub" "subn" "findall" "finditer" "split"))
+  arguments: (argument_list
+    (keyword_argument
+      name: (identifier) @_keyword
+      value: (string
+        .
+        (string_start) @_start
+        .
+        (string_content) @injection.content
+        .
+        (string_end) .)))
+  (#eq? @_module "re")
+  (#eq? @_keyword "pattern")
+  (#match? @_start "(?i)^(br|rb?)[\"']")
+  (#set! injection.language "regex")) @injection.host
