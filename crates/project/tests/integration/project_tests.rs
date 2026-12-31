@@ -1165,8 +1165,11 @@ fn scan_depth(worktree: &Entity<Worktree>, cx: &mut TestAppContext) -> Option<u3
 
 #[gpui::test]
 async fn test_local_settings_reload_after_self_exclusion(cx: &mut TestAppContext) {
+    use settings::Settings;
+
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
+    fs.set_case_sensitive(false);
     fs.insert_tree(path!("/dir"), json!({ ".zed": {} })).await;
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
@@ -1209,13 +1212,21 @@ async fn test_local_settings_reload_after_self_exclusion(cx: &mut TestAppContext
     .await
     .unwrap();
     assert_eq!(scan_depth(&worktree, cx), Some(123));
+    fs.pause_events();
     fs.write(
         path,
-        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124}"#,
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124,"disable_ai":true}"#,
     )
     .await
     .unwrap();
+    fs.clear_buffered_events();
+    fs.emit_fs_event(
+        path!("/DIR/.zed/settings.json"),
+        Some(PathEventKind::Changed),
+    );
+    fs.unpause_events_and_flush();
     assert_eq!(scan_depth(&worktree, cx), Some(124));
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
 
     fs.rename(
         Path::new(path!("/dir")),
@@ -1237,6 +1248,32 @@ async fn test_local_settings_reload_after_self_exclusion(cx: &mut TestAppContext
     assert_eq!(scan_depth(&worktree, cx), Some(125));
     fs.remove_file(path, Default::default()).await.unwrap();
     assert_eq!(scan_depth(&worktree, cx), Some(5));
+}
+
+#[gpui::test]
+async fn test_self_excluded_settings_in_symlinked_directory(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"config": {"settings.json": r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":123}"#}}),
+    )
+    .await;
+    fs.insert_symlink(path!("/dir/.zed"), "config".into()).await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    assert_eq!(scan_depth(&worktree, cx), Some(123));
+
+    fs.write(
+        Path::new(path!("/dir/config/settings.json")),
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124,"disable_ai":true}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
 }
 
 #[gpui::test]
@@ -1306,6 +1343,30 @@ async fn test_profile_preview_keeps_project_scan_settings(cx: &mut TestAppContex
     assert_eq!(scan_depth(&worktree, cx), Some(123));
     cx.update(|cx| SettingsStore::confirm_profile(profile, cx));
     assert_eq!(scan_depth(&worktree, cx), Some(5));
+}
+
+#[gpui::test]
+async fn test_settings_file_replaced_by_directory(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({".zed": {"settings.json": r#"{"disable_ai":true}"#}}),
+    )
+    .await;
+    let _project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+
+    let path = Path::new(path!("/dir/.zed/settings.json"));
+    fs.pause_events();
+    fs.remove_file(path, Default::default()).await.unwrap();
+    fs.create_dir(path).await.unwrap();
+    fs.unpause_events_and_flush();
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
 }
 
 #[gpui::test]

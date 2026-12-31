@@ -1285,20 +1285,21 @@ impl SettingsObserver {
         });
         let task = cx.spawn(async move |this, cx| {
             let Some(dir) = path.parent() else { return };
-            let (events, _watcher) = fs.watch(dir, worktree::FS_WATCH_LATENCY).await;
-            let mut events = events.filter(|batch| {
-                futures::future::ready(batch.iter().any(|event| path.starts_with(&event.path)))
-            });
+            // Watch events may name a symlink target or use different casing.
+            let (mut events, _watcher) = fs.watch(dir, worktree::FS_WATCH_LATENCY).await;
+            let mut previous = None;
             loop {
                 let content = match fs.metadata(&path).await {
                     Ok(None) => Ok(None),
-                    Ok(Some(metadata)) if !metadata.is_dir && !metadata.is_fifo => {
-                        fs.load(&path).await.map(Some)
-                    }
+                    Ok(Some(metadata)) if metadata.is_dir => Ok(None),
+                    Ok(Some(metadata)) if !metadata.is_fifo => fs.load(&path).await.map(Some),
                     Ok(Some(_)) => Err(anyhow::anyhow!("{path:?} is not a file")),
                     Err(error) => Err(error),
                 };
-                if let Some(content) = content.log_err() {
+                if let Some(content) = content.log_err()
+                    && (content.is_none() || content != previous)
+                {
+                    previous.clone_from(&content);
                     let deleted = content.is_none();
                     this.update(cx, |this, cx| {
                         this.update_excluded_settings(id, content, cx)
@@ -1431,13 +1432,14 @@ impl SettingsObserver {
                 continue;
             };
 
+            let tree = worktree.read(cx);
+            let entry = tree.entry_for_path(path);
             let removed = change == &PathChange::Removed;
             // Replacing a file can remove its old entry and add a new one at the same path.
-            if removed && worktree.read(cx).entry_for_path(path).is_some() {
+            if removed && entry.is_some() {
                 continue;
             }
             if path.as_ref() == local_settings_file_relative_path() {
-                let tree = worktree.read(cx);
                 if removed
                     && tree
                         .as_local()
@@ -1450,7 +1452,8 @@ impl SettingsObserver {
                 self.excluded_settings_watchers.remove(&tree.id());
             }
             let fs = fs.clone();
-            let abs_path = worktree.read(cx).absolutize(path);
+            let abs_path = tree.absolutize(path);
+            let removed = removed || entry.is_some_and(|entry| entry.is_dir());
             settings_contents.push(async move {
                 (
                     settings_dir,

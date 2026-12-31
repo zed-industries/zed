@@ -112,7 +112,7 @@ pub fn default_theme(appearance: Appearance) -> &'static str {
 }
 
 #[derive(Default)]
-struct BufferFontSize(Pixels);
+pub(super) struct BufferFontSize(Pixels);
 
 impl Global for BufferFontSize {}
 

@@ -142,12 +142,49 @@ pub struct SettingsLocation<'a> {
     pub path: &'a RelPath,
 }
 
+struct ProfileSelection {
+    committed: Option<ActiveSettingsProfileName>,
+    previews: Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>,
+}
+
+impl ProfileSelection {
+    fn applied(&self) -> Option<&ActiveSettingsProfileName> {
+        self.previews
+            .last()
+            .map_or(&self.committed, |(_, profile)| profile)
+            .as_ref()
+    }
+
+    fn confirm(&mut self, profile: Option<ActiveSettingsProfileName>) {
+        self.previews.clear();
+        self.committed = profile;
+    }
+
+    // An external profile change can precede its observer in the same update.
+    fn sync_from_global(&mut self, cx: &App) -> bool {
+        let active = cx.try_global::<ActiveSettingsProfileName>();
+        if self.applied() == active {
+            return false;
+        }
+        self.confirm(active.cloned());
+        true
+    }
+
+    fn publish(&self, cx: &mut App) {
+        let profile = self.applied();
+        if profile != cx.try_global::<ActiveSettingsProfileName>() {
+            if let Some(profile) = profile {
+                cx.set_global(profile.clone());
+            } else {
+                cx.remove_global::<ActiveSettingsProfileName>();
+            }
+        }
+    }
+}
+
 pub struct SettingsStore {
-    /// Each open preview records the profile it displaced, in preview order across windows.
-    /// Changing which selector owns a preview must not notify settings observers.
-    profile_previews: RefCell<Vec<(gpui::EntityId, Option<ActiveSettingsProfileName>)>>,
-    /// The profile already applied to the effective settings.
-    applied_profile: Option<ActiveSettingsProfileName>,
+    // Changing which selector owns the same preview must not notify settings observers.
+    profile_selection: RefCell<ProfileSelection>,
     setting_values: TypeIdHashMap<Box<dyn AnySettingValue>>,
     default_settings: Rc<SettingsContent>,
     user_settings: Option<UserSettingsContent>,
@@ -322,8 +359,10 @@ impl SettingsStore {
             extension_settings: None,
             language_semantic_token_rules: HashMap::default(),
 
-            profile_previews: RefCell::default(),
-            applied_profile: cx.try_global::<ActiveSettingsProfileName>().cloned(),
+            profile_selection: RefCell::new(ProfileSelection {
+                committed: cx.try_global::<ActiveSettingsProfileName>().cloned(),
+                previews: Vec::new(),
+            }),
             merged_settings: default_settings,
             last_user_settings_content: None,
             last_global_settings_content: None,
@@ -346,9 +385,13 @@ impl SettingsStore {
 
     pub fn observe_active_settings_profile_name(cx: &mut App) -> gpui::Subscription {
         cx.observe_global::<ActiveSettingsProfileName>(|cx| {
-            let profile = cx.try_global::<ActiveSettingsProfileName>();
-            if cx.global::<Self>().applied_profile.as_ref() != profile {
-                Self::confirm_profile(profile.cloned(), cx);
+            if cx
+                .global::<Self>()
+                .profile_selection
+                .borrow_mut()
+                .sync_from_global(cx)
+            {
+                Self::update(cx, |store, cx| store.recompute_values(None, cx));
             }
         })
     }
@@ -515,7 +558,7 @@ impl SettingsStore {
 
     /// Previewed settings may update the UI, but must not authorize network requests.
     pub fn is_previewing_profile(&self) -> bool {
-        !self.profile_previews.borrow().is_empty()
+        !self.profile_selection.borrow().previews.is_empty()
     }
 
     pub fn preview_profile(
@@ -523,87 +566,41 @@ impl SettingsStore {
         profile: Option<ActiveSettingsProfileName>,
         cx: &mut App,
     ) {
-        let store = cx.global::<Self>();
-        // Another selector can take ownership of the same preview.
-        if cx.try_global::<ActiveSettingsProfileName>() == profile.as_ref()
-            && store
-                .profile_previews
-                .borrow()
-                .last()
-                .is_none_or(|(id, _)| *id == selector)
-        {
-            return;
-        }
-        let was_previewing = store.is_previewing_profile();
-        let previous = store.remove_preview(selector, cx);
-        store
-            .profile_previews
-            .borrow_mut()
-            .push((selector, previous));
-        Self::apply_profile(profile, was_previewing, cx);
+        Self::update_profile_selection(cx, |selection| {
+            if selection.previews.is_empty() && selection.committed == profile {
+                return;
+            }
+            selection.previews.retain(|(id, _)| *id != selector);
+            selection.previews.push((selector, profile));
+        });
     }
 
     pub fn dismiss_profile_preview(selector: gpui::EntityId, cx: &mut App) {
-        let store = cx.global::<Self>();
-        if !store.is_previewing_profile() {
-            return;
-        }
-        let previous = store.remove_preview(selector, cx);
-        Self::apply_profile(previous, true, cx);
-    }
-
-    fn remove_preview(
-        &self,
-        selector: gpui::EntityId,
-        cx: &App,
-    ) -> Option<ActiveSettingsProfileName> {
-        let mut previews = self.profile_previews.borrow_mut();
-        let active = cx.try_global::<ActiveSettingsProfileName>();
-        if active != self.applied_profile.as_ref() {
-            // An external profile change can precede its observer in the same update.
-            previews.clear();
-        } else if let Some(index) = previews.iter().position(|(id, _)| *id == selector) {
-            let (_, previous) = previews.remove(index);
-            let Some((_, next)) = previews.get_mut(index) else {
-                return previous;
-            };
-            // Dismissing an older selector must not disturb a newer preview.
-            *next = previous;
-        }
-        active.cloned()
+        Self::update_profile_selection(cx, |selection| {
+            selection.previews.retain(|(id, _)| *id != selector);
+        });
     }
 
     pub fn confirm_profile(profile: Option<ActiveSettingsProfileName>, cx: &mut App) {
-        let store = cx.global::<Self>();
-        let was_previewing = store.is_previewing_profile();
-        store.profile_previews.borrow_mut().clear();
-        Self::apply_profile(profile, was_previewing, cx);
+        Self::update_profile_selection(cx, |selection| selection.confirm(profile));
     }
 
-    fn apply_profile(
-        profile: Option<ActiveSettingsProfileName>,
-        was_previewing: bool,
-        cx: &mut App,
-    ) {
-        let profile_changed = cx.try_global::<ActiveSettingsProfileName>() != profile.as_ref();
-        if profile_changed {
-            if let Some(profile) = &profile {
-                cx.set_global(profile.clone());
-            } else {
-                cx.remove_global::<ActiveSettingsProfileName>();
-            }
-        }
-        let store = cx.global::<Self>();
-        if profile_changed
-            || store.applied_profile != profile
-            || was_previewing != store.is_previewing_profile()
+    fn update_profile_selection(cx: &mut App, update: impl FnOnce(&mut ProfileSelection)) {
+        let mut selection = cx.global::<Self>().profile_selection.borrow_mut();
+        let external_change = selection.sync_from_global(cx);
+        let was_empty = selection.previews.is_empty();
+        update(&mut selection);
+        if !external_change
+            && selection.applied() == cx.try_global::<ActiveSettingsProfileName>()
+            && was_empty == selection.previews.is_empty()
         {
-            // A store notification may already be queued. Publish the flag and values together.
-            Self::update(cx, |store, cx| {
-                store.applied_profile = profile;
-                store.recompute_values(None, cx);
-            });
+            return;
         }
+        drop(selection);
+        Self::update(cx, |store, cx| {
+            store.profile_selection.get_mut().publish(cx);
+            store.recompute_values(None, cx);
+        });
     }
 
     /// Get the configured settings profile names.
@@ -1102,6 +1099,15 @@ impl SettingsStore {
         );
 
         if let Some(settings) = settings {
+            let selection = self.profile_selection.get_mut();
+            selection.sync_from_global(cx);
+            let configured =
+                |profile: &ActiveSettingsProfileName| settings.profiles.contains_key(&profile.0);
+            selection
+                .previews
+                .retain(|(_, profile)| profile.as_ref().is_none_or(configured));
+            selection.committed = selection.committed.take().filter(configured);
+            selection.publish(cx);
             self.user_settings = Some(settings);
             self.recompute_values(None, cx);
         }
@@ -1602,12 +1608,12 @@ impl SettingsStore {
         let mut paths_stack = Vec::<Option<(WorktreeId, &RelPath)>>::new();
 
         let user = self.user_settings.as_ref();
-        let active = user.and_then(|settings| settings.for_profile(cx));
-        // The first preview displaced the confirmed profile, which may be Disabled.
-        let committed = match self.profile_previews.borrow().first() {
-            Some((_, name)) => name.as_ref().and_then(|name| user?.profiles.get(&name.0)),
-            None => active,
-        };
+        let committed = self
+            .profile_selection
+            .get_mut()
+            .committed
+            .as_ref()
+            .and_then(|name| user?.profiles.get(&name.0));
         let mut merged = if changed_local_path.is_some() {
             // A local edit can remove the last project-level restriction.
             let mut merged = self.merged_settings.as_ref().clone();
@@ -1616,6 +1622,7 @@ impl SettingsStore {
         } else {
             let mut merged = self.merge_profile(committed);
             if self.is_previewing_profile() {
+                let active = user.and_then(|settings| settings.for_profile(cx));
                 Self::apply_profile_preview(&mut merged, self.merge_profile(active));
             }
             merged

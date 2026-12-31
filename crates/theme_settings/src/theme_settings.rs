@@ -26,7 +26,6 @@ pub use crate::schema::{
     ThemeColorsContent, ThemeContent, ThemeFamilyContent, ThemeStyleContent,
     WindowBackgroundContent, status_colors_refinement, syntax_overrides, theme_colors_refinement,
 };
-use crate::settings::adjust_buffer_font_size;
 pub use crate::settings::{
     AgentBufferFontSize, AgentUiFontSize, BufferLineHeight, FontFamilyName,
     GitCommitBufferFontSize, IconThemeName, IconThemeSelection, MarkdownPreviewFontSize,
@@ -38,6 +37,7 @@ pub use crate::settings::{
     reset_buffer_font_size, reset_git_commit_buffer_font_size, reset_markdown_preview_font_size,
     reset_ui_font_size, set_icon_theme, set_mode, set_theme, setup_ui_font,
 };
+use crate::settings::{BufferFontSize, UiFontSize, adjust_buffer_font_size};
 pub use theme::UiDensity;
 
 struct ThemeSettingsProviderImpl;
@@ -64,6 +64,32 @@ impl ThemeSettingsProvider for ThemeSettingsProviderImpl {
     }
 }
 
+// A preview may temporarily hide an adjustment. Only a committed change discards it.
+fn font_size_observer<Adjustment: gpui::Global, Size: Copy + PartialEq>(
+    mut previous: Size,
+) -> impl FnMut(Size, bool, &mut App) {
+    let mut saved = None;
+    move |size, previewing, cx| {
+        if size != previous {
+            if cx.has_global::<Adjustment>() {
+                let adjustment = cx.remove_global::<Adjustment>();
+                if previewing && saved.is_none() {
+                    saved = Some((previous, adjustment));
+                }
+                cx.refresh_windows();
+            }
+            if let Some((_, adjustment)) = saved.take_if(|(original, _)| *original == size) {
+                cx.set_global(adjustment);
+                cx.refresh_windows();
+            }
+            previous = size;
+        }
+        if !previewing {
+            saved = None;
+        }
+    }
+}
+
 /// Initialize the theme system with settings integration.
 ///
 /// This is the full initialization for the application. It calls [`theme::init`]
@@ -86,12 +112,17 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
     let settings = ThemeSettings::get_global(cx);
 
-    let mut prev_buffer_font_size_settings = settings.buffer_font_size_settings();
-    let mut prev_ui_font_size_settings = settings.ui_font_size_settings();
-    let mut prev_agent_ui_font_size_settings = settings.agent_ui_font_size_settings();
-    let mut prev_agent_buffer_font_size_settings = settings.agent_buffer_font_size_settings();
-    let mut prev_git_commit_buffer_font_size_settings =
-        settings.git_commit_buffer_font_size_settings();
+    let mut update_buffer_font_size =
+        font_size_observer::<BufferFontSize, _>(settings.buffer_font_size_settings());
+    let mut update_ui_font_size =
+        font_size_observer::<UiFontSize, _>(settings.ui_font_size_settings());
+    let mut update_agent_ui_font_size =
+        font_size_observer::<AgentUiFontSize, _>(settings.agent_ui_font_size_settings());
+    let mut update_agent_buffer_font_size =
+        font_size_observer::<AgentBufferFontSize, _>(settings.agent_buffer_font_size_settings());
+    let mut update_git_commit_buffer_font_size = font_size_observer::<GitCommitBufferFontSize, _>(
+        settings.git_commit_buffer_font_size_settings(),
+    );
     let mut prev_markdown_preview_font_size_settings =
         settings.markdown_preview_font_size_settings();
     let mut prev_theme_name = settings.theme.name(SystemAppearance::global(cx).0);
@@ -117,30 +148,12 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             settings.theme_overrides.clone(),
         );
 
-        if buffer_font_size_settings != prev_buffer_font_size_settings {
-            prev_buffer_font_size_settings = buffer_font_size_settings;
-            reset_buffer_font_size(cx);
-        }
-
-        if ui_font_size_settings != prev_ui_font_size_settings {
-            prev_ui_font_size_settings = ui_font_size_settings;
-            reset_ui_font_size(cx);
-        }
-
-        if agent_ui_font_size_settings != prev_agent_ui_font_size_settings {
-            prev_agent_ui_font_size_settings = agent_ui_font_size_settings;
-            reset_agent_ui_font_size(cx);
-        }
-
-        if agent_buffer_font_size_settings != prev_agent_buffer_font_size_settings {
-            prev_agent_buffer_font_size_settings = agent_buffer_font_size_settings;
-            reset_agent_buffer_font_size(cx);
-        }
-
-        if git_commit_buffer_font_size_settings != prev_git_commit_buffer_font_size_settings {
-            prev_git_commit_buffer_font_size_settings = git_commit_buffer_font_size_settings;
-            reset_git_commit_buffer_font_size(cx);
-        }
+        let previewing = cx.global::<SettingsStore>().is_previewing_profile();
+        update_buffer_font_size(buffer_font_size_settings, previewing, cx);
+        update_ui_font_size(ui_font_size_settings, previewing, cx);
+        update_agent_ui_font_size(agent_ui_font_size_settings, previewing, cx);
+        update_agent_buffer_font_size(agent_buffer_font_size_settings, previewing, cx);
+        update_git_commit_buffer_font_size(git_commit_buffer_font_size_settings, previewing, cx);
 
         if markdown_preview_font_size_settings != prev_markdown_preview_font_size_settings {
             prev_markdown_preview_font_size_settings = markdown_preview_font_size_settings;

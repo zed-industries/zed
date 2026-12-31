@@ -32,12 +32,16 @@ fn toggle_settings_profile_selector(
             };
             selector._subscriptions.push(cx.subscribe(
                 &multi_workspace,
-                move |this, _, event, cx| {
-                    if let MultiWorkspaceEvent::WorkspaceRemoved(id) = event
-                        && *id == workspace_id
-                    {
+                move |this, multi_workspace, event, cx| match event {
+                    MultiWorkspaceEvent::WorkspaceRemoved(id) if *id == workspace_id => {
                         this.disable_preview(cx);
                     }
+                    MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
+                        if multi_workspace.read(cx).workspace().entity_id() != workspace_id =>
+                    {
+                        cx.emit(DismissEvent);
+                    }
+                    _ => {}
                 },
             ));
         });
@@ -385,11 +389,10 @@ mod tests {
     use super::*;
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
     use menu::{Cancel, Confirm, SelectNext};
-    use project::{FakeFs, Project};
+    use project::{FakeFs, Fs, Project};
     use serde_json::json;
     use settings::Settings;
     use theme_settings::ThemeSettings;
-    use workspace::{self, AppState};
     use zed_actions::settings_profile_selector;
 
     fn active_profile(cx: &App) -> SettingsProfile {
@@ -403,14 +406,11 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> (Entity<Workspace>, &mut VisualTestContext) {
         cx.update(|cx| {
-            let state = AppState::test(cx);
-            let settings_store = SettingsStore::test(cx);
-            cx.set_global(settings_store);
+            <dyn Fs>::set_global(FakeFs::new(cx.background_executor().clone()), cx);
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             super::init(cx);
             editor::init(cx);
-            state
         });
 
         cx.update(|cx| {
@@ -725,6 +725,100 @@ mod tests {
                 }
             }
             assert_profile(first, None, false);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_preview_profile_removed_from_settings(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let mut settings = json!({
+            "buffer_font_size": 10,
+            "profiles": {
+                "Home": {"settings": {"buffer_font_size": 15}},
+                "Work": {"settings": {"buffer_font_size": 20}},
+                "Talk": {"settings": {"buffer_font_size": 30}}
+            }
+        });
+        let (_, first) = init_test(settings.clone(), cx).await;
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(Confirm);
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        assert_profile(first, Some("Work"), true);
+
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.run_until_parked();
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(SelectNext);
+        second.dispatch_action(picker::TogglePreview);
+        assert_profile(second, Some("Talk"), true);
+
+        settings["profiles"].as_object_mut().unwrap().remove("Work");
+        second.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&settings.to_string(), cx).unwrap();
+        });
+        assert_profile(second, Some("Talk"), true);
+        second.dispatch_action(Cancel);
+        assert_profile(second, Some("Home"), false);
+        second.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0)));
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.dispatch_action(menu::SelectLast);
+        assert_profile(first, Some("Talk"), true);
+        settings["profiles"].as_object_mut().unwrap().remove("Talk");
+        first.update_global::<SettingsStore, _>(|store, cx| {
+            store.set_user_settings(&settings.to_string(), cx).unwrap();
+        });
+        assert_profile(first, Some("Home"), false);
+        first.dispatch_action(Cancel);
+        assert_profile(first, Some("Home"), false);
+    }
+
+    #[gpui::test]
+    async fn test_preview_preserves_temporary_font_size(cx: &mut TestAppContext) {
+        let (_, cx) = init_test(
+            json!({
+                "buffer_font_size": 10,
+                "ui_font_size": 12,
+                "profiles": {
+                    "W": {"settings": {"buffer_font_size": 20, "ui_font_size": 22}},
+                    "Work": {"settings": {}}
+                }
+            }),
+            cx,
+        )
+        .await;
+        let font_sizes = |cx: &App| {
+            let settings = ThemeSettings::get_global(cx);
+            (settings.buffer_font_size(cx), settings.ui_font_size(cx))
+        };
+        cx.update(|_, cx| {
+            theme_settings::increase_buffer_font_size(cx);
+            theme_settings::adjust_ui_font_size(cx, |size| size + px(2.0));
+        });
+        assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
+        assert_profile(cx, Some("Work"), true);
+        cx.dispatch_action(Cancel);
+        assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
+
+        for confirm in [false, true] {
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.dispatch_action(picker::TogglePreview);
+            assert_eq!(cx.read(font_sizes), (px(20.0), px(22.0)));
+            if confirm {
+                cx.dispatch_action(Confirm);
+                assert_eq!(cx.read(font_sizes), (px(20.0), px(22.0)));
+            } else {
+                cx.dispatch_action(Cancel);
+                assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
+            }
         }
     }
 
@@ -1090,6 +1184,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_dismissed_on_open_paths_workspace_switch(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
         let (workspace, cx) = init_test(
             json!({
                 "buffer_font_size": 10.0,
@@ -1114,37 +1209,58 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.run_until_parked();
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &other));
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        assert_profile(cx, Some("Work"), true);
-        cx.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(20.0)));
-
-        let opened = cx
-            .update(|_, cx| {
-                workspace::open_paths(
-                    &["/test".into()],
-                    app_state,
-                    workspace::OpenOptions::default(),
-                    cx,
-                )
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        assert_eq!(opened.workspace, workspace);
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &workspace));
-        other.read_with(cx, |workspace, cx| {
-            assert!(
-                workspace
-                    .active_modal::<SettingsProfileSelector>(cx)
-                    .is_none()
+        for inactive in [false, true] {
+            multi_workspace.update_in(cx, |mw, window, cx| {
+                mw.activate(other.clone(), None, window, cx);
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.dispatch_action(picker::TogglePreview);
+            assert_profile(cx, Some("Work"), true);
+            assert_eq!(
+                cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
+                px(20.0)
             );
-        });
-        assert_profile(cx, None, false);
-        cx.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(10.0)));
+
+            if inactive {
+                let project = Project::test(
+                    FakeFs::new(other_app.executor()),
+                    ["/unrelated".as_ref()],
+                    &mut other_app,
+                )
+                .await;
+                other_app.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+                cx.run_until_parked();
+                assert_profile(cx, Some("Work"), true);
+            }
+            let opened = cx
+                .update(|_, cx| {
+                    workspace::open_paths(
+                        &["/test".into()],
+                        app_state.clone(),
+                        workspace::OpenOptions::default(),
+                        cx,
+                    )
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(opened.workspace, workspace);
+            multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &workspace));
+            other.read_with(cx, |workspace, cx| {
+                assert!(
+                    workspace
+                        .active_modal::<SettingsProfileSelector>(cx)
+                        .is_none()
+                );
+            });
+            assert_profile(cx, None, false);
+            assert_eq!(
+                cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
+                px(10.0)
+            );
+        }
     }
 
     #[gpui::test]
