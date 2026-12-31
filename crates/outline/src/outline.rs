@@ -396,75 +396,71 @@ impl PickerDelegate for OutlineViewDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<OutlineViewDelegate>>,
     ) -> Task<()> {
-        let is_query_empty = query.is_empty();
-        if is_query_empty {
+        if query.is_empty() {
+            // Hiding the preview can reveal the selection before a spawned task runs.
             self.restore_active_editor(window, cx);
+            self.matches = (0..self.outline.items.len())
+                .map(|candidate_id| {
+                    OutlineSearchEntry::Match(StringMatch {
+                        candidate_id,
+                        score: Default::default(),
+                        positions: Default::default(),
+                        string: Default::default(),
+                    })
+                })
+                .collect();
+
+            let (buffer, cursor_offset) = self.active_editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                let cursor_offset = editor
+                    .selections
+                    .newest::<MultiBufferOffset>(&snapshot)
+                    .head();
+                (snapshot.buffer().clone(), cursor_offset)
+            });
+            let index = self
+                .outline
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| {
+                    let range = item.range.to_offset(&buffer);
+                    range.contains(&cursor_offset).then_some((ix, item.depth))
+                })
+                .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
+                .map(|(ix, _)| ix)
+                .unwrap_or(0);
+            self.set_selected_index(index, false, cx);
+            return Task::ready(());
         }
 
         let outline = self.outline.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if is_query_empty {
-                outline
-                    .items
+            let matches = outline
+                .search(&query, cx.background_executor().clone())
+                .await;
+            let Some(picker) = this.upgrade() else {
+                return;
+            };
+            picker.update(cx, |this, cx| {
+                this.delegate.matches = matches;
+                let index = this
+                    .delegate
+                    .matches
                     .iter()
                     .enumerate()
-                    .map(|(index, _)| {
-                        OutlineSearchEntry::Match(StringMatch {
-                            candidate_id: index,
-                            score: Default::default(),
-                            positions: Default::default(),
-                            string: Default::default(),
-                        })
+                    .filter_map(|(ix, entry)| {
+                        entry
+                            .as_match()
+                            .filter(|m| !m.positions.is_empty())
+                            .map(|m| (ix, m.score))
                     })
-                    .collect()
-            } else {
-                outline
-                    .search(&query, cx.background_executor().clone())
-                    .await
-            };
-
-            let _ = this.update(cx, |this, cx| {
-                this.delegate.matches = matches;
-                let index = if is_query_empty {
-                    let (buffer, cursor_offset) =
-                        this.delegate.active_editor.update(cx, |editor, cx| {
-                            let snapshot = editor.display_snapshot(cx);
-                            let cursor_offset = editor
-                                .selections
-                                .newest::<MultiBufferOffset>(&snapshot)
-                                .head();
-                            (snapshot.buffer().clone(), cursor_offset)
-                        });
-                    this.delegate
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, entry)| {
-                            let item = &this.delegate.outline.items[entry.candidate_id()];
-                            let range = item.range.to_offset(&buffer);
-                            range.contains(&cursor_offset).then_some((ix, item.depth))
-                        })
-                        .max_by_key(|(ix, depth)| (*depth, cmp::Reverse(*ix)))
-                        .map(|(ix, _)| ix)
-                        .unwrap_or(0)
-                } else {
-                    this.delegate
-                        .matches
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(ix, entry)| {
-                            entry
-                                .as_match()
-                                .filter(|m| !m.positions.is_empty())
-                                .map(|m| (ix, m.score))
-                        })
-                        .max_by(|(ix_a, a), (ix_b, b)| a.total_cmp(b).then(ix_b.cmp(ix_a)))
-                        .map(|(ix, _)| ix)
-                        .unwrap_or(0)
-                };
+                    .max_by(|(ix_a, a), (ix_b, b)| a.total_cmp(b).then(ix_b.cmp(ix_a)))
+                    .map(|(ix, _)| ix)
+                    .unwrap_or(0);
 
                 // A dismissed picker can finish searching while stashed for ReopenLastPicker.
-                let navigate = !is_query_empty && this.delegate.is_active(cx);
+                let navigate = this.delegate.is_active(cx);
                 this.delegate.set_selected_index(index, navigate, cx);
             });
         })
@@ -1191,6 +1187,25 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_outline_clearing_query_then_hiding_preview(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
+        let outline_view = open_outline_view(&workspace, cx);
+        cx.dispatch_action(picker::SetPreviewRight);
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("Second", window, cx);
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(outline_names(&outline_view, cx), vec!["struct Second"]);
+
+        outline_view.update_in(cx, |picker, window, cx| {
+            picker.set_query("", window, cx);
+        });
+        cx.dispatch_action(picker::SetPreviewHidden);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        assert_eq!(highlighted_display_rows(&editor, cx), vec![0]);
+    }
+
+    #[gpui::test]
     async fn test_outline_confirm_without_matches_keeps_caret(cx: &mut TestAppContext) {
         let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         set_single_caret_at_row(&editor, 10, cx);
@@ -1286,6 +1301,8 @@ mod tests {
         let (workspace, editor, cx) = setup_outline_preview(cx, Some(false)).await;
         let outline_view = open_outline_view(&workspace, cx);
         cx.dispatch_action(picker::SetPreviewRight);
+        cx.dispatch_action(menu::SelectNext);
+        assert!(highlighted_display_rows(&editor, cx).is_empty());
         cx.dispatch_action(menu::Cancel);
         cx.executor().advance_clock(Duration::from_millis(200));
         cx.update(|_, cx| set_preview_following(true, cx));
