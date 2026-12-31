@@ -755,6 +755,54 @@ impl SemanticTokenStylizer {
     }
 }
 
+fn semantic_token_end_offset_utf16(
+    buffer_snapshot: &text::BufferSnapshot,
+    start: PointUtf16,
+    start_offset: OffsetUtf16,
+    length: u32,
+) -> OffsetUtf16 {
+    if buffer_snapshot.line_ending() != text::LineEnding::Windows {
+        return start_offset + OffsetUtf16(length as usize);
+    }
+
+    // LSP lengths are measured against the document text sent to the server.
+    // For CRLF files that text uses `\r\n`, while the buffer stores `\n`.
+    const CRLF_UTF16_LEN: u32 = 2;
+    let mut remaining = length;
+    let mut row = start.row;
+    let mut column = start.column;
+    let max_row = buffer_snapshot.max_point_utf16().row;
+
+    while remaining > 0 && row <= max_row {
+        let line_end_column = buffer_snapshot
+            .clip_point_utf16(Unclipped(PointUtf16::new(row, u32::MAX)), Bias::Left)
+            .column;
+        let available_on_line = line_end_column.saturating_sub(column);
+        if remaining <= available_on_line {
+            column += remaining;
+            break;
+        }
+
+        remaining -= available_on_line;
+        if row == max_row {
+            column = line_end_column;
+            break;
+        }
+
+        if remaining < CRLF_UTF16_LEN {
+            column = line_end_column;
+            break;
+        }
+
+        remaining -= CRLF_UTF16_LEN;
+        row += 1;
+        column = 0;
+    }
+
+    let end = buffer_snapshot.clip_point_utf16(Unclipped(PointUtf16::new(row, column)), Bias::Left);
+    buffer_snapshot.point_utf16_to_offset_utf16(end)
+}
+
 async fn raw_to_buffer_semantic_tokens(
     raw_tokens: RawSemanticTokens,
     buffer_snapshot: text::BufferSnapshot,
@@ -782,7 +830,12 @@ async fn raw_to_buffer_semantic_tokens(
                     let start_offset = buffer_snapshot
                         .as_rope()
                         .point_utf16_to_offset_utf16(clipped_start);
-                    let end_offset = start_offset + OffsetUtf16(token.length as usize);
+                    let end_offset = semantic_token_end_offset_utf16(
+                        &buffer_snapshot,
+                        clipped_start,
+                        start_offset,
+                        token.length,
+                    );
 
                     let start = buffer_snapshot
                         .as_rope()
@@ -957,6 +1010,7 @@ mod tests {
     use super::*;
     use crate::lsp_command::SemanticTokensEdit;
     use lsp::SEMANTIC_TOKEN_MODIFIERS;
+    use text::OffsetRangeExt as _;
 
     fn modifier_names(bits: u32) -> String {
         if bits == 0 {
@@ -1247,6 +1301,81 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn resolved_token_ranges(
+        text: &str,
+        data: Vec<u32>,
+    ) -> (text::BufferSnapshot, Vec<Range<usize>>) {
+        let buffer = text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).expect("buffer id"),
+            text.to_string(),
+        );
+        let snapshot = buffer.snapshot().clone();
+        let mut raw_tokens = RawSemanticTokens::default();
+        raw_tokens.servers.insert(
+            LanguageServerId(1),
+            Arc::new(ServerSemanticTokens::from_full(data, None)),
+        );
+        let resolved = smol::block_on(raw_to_buffer_semantic_tokens(raw_tokens, snapshot.clone()));
+        let ranges = resolved
+            .get(&LanguageServerId(1))
+            .expect("resolved tokens for test server")
+            .iter()
+            .map(|token| token.range.to_offset(&snapshot))
+            .collect();
+        (snapshot, ranges)
+    }
+
+    #[test]
+    fn multiline_semantic_token_range_uses_buffer_line_endings() {
+        // Language servers see CRLF text, so a multiline token length counts each
+        // `\r\n` as two UTF-16 units. The buffer itself is LF-normalized.
+        let crlf_source = "\"\"\"\r\n@author: Someone\r\n@contact: someone@sample.com\r\n\"\"\"\r\nimport struct\r\n";
+        let docstring_crlf_len = 3 + 2 + 16 + 2 + 28 + 2 + 3;
+        let (crlf_snapshot, crlf_ranges) = resolved_token_ranges(
+            crlf_source,
+            vec![0, 0, docstring_crlf_len, 0, 0, 4, 0, 6, 0, 0],
+        );
+        assert_eq!(crlf_snapshot.line_ending(), text::LineEnding::Windows);
+        let crlf_buffer_text = crlf_snapshot.text();
+        assert_eq!(
+            crlf_ranges
+                .first()
+                .map(|range| &crlf_buffer_text[range.clone()]),
+            Some("\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\"")
+        );
+        assert_eq!(crlf_ranges.len(), 2);
+        assert_eq!(&crlf_buffer_text[crlf_ranges[1].clone()], "import");
+
+        let lf_text =
+            "\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\"\nimport struct\n";
+        let docstring_lf_len = 3 + 1 + 16 + 1 + 28 + 1 + 3;
+        let (lf_snapshot, lf_ranges) =
+            resolved_token_ranges(lf_text, vec![0, 0, docstring_lf_len, 0, 0, 4, 0, 6, 0, 0]);
+        assert_eq!(lf_snapshot.line_ending(), text::LineEnding::Unix);
+        let lf_buffer_text = lf_snapshot.text();
+        assert_eq!(
+            &lf_buffer_text[lf_ranges[0].clone()],
+            "\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\""
+        );
+        assert_eq!(&lf_buffer_text[lf_ranges[1].clone()], "import");
+
+        let (single_line_snapshot, single_line_ranges) =
+            resolved_token_ranges("let value = 1\r\n", vec![0, 0, 3, 0, 0]);
+        assert_eq!(
+            single_line_snapshot.line_ending(),
+            text::LineEnding::Windows
+        );
+        let single_line_text = single_line_snapshot.text();
+        assert_eq!(&single_line_text[single_line_ranges[0].clone()], "let");
+
+        // 😀 is two UTF-16 units; the CRLF after it is also two units.
+        let (utf16_snapshot, utf16_ranges) =
+            resolved_token_ranges("😀\r\nfoo\r\n", vec![0, 0, 2 + 2 + 3, 0, 0]);
+        let utf16_text = utf16_snapshot.text();
+        assert_eq!(&utf16_text[utf16_ranges[0].clone()], "😀\nfoo");
     }
 
     #[test]
