@@ -558,6 +558,254 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_preview_keeps_runnables_on_committed_profile(cx: &mut TestAppContext) {
+        use editor::EditorSettings;
+        use project::project_settings::ProjectSettings;
+
+        let (_, cx) = init_test(
+            json!({
+                "gutter": {"runnables": false, "line_numbers": true},
+                "lsp": {"rust-analyzer": {"enable_lsp_tasks": true}},
+                "profiles": {"Work": {"settings": {
+                    "gutter": {"runnables": true, "line_numbers": false},
+                    "lsp": {"rust-analyzer": {"enable_lsp_tasks": false}}
+                }}}
+            }),
+            cx,
+        )
+        .await;
+        let lsp_tasks_enabled = |cx: &App| {
+            ProjectSettings::get_global(cx)
+                .lsp
+                .get(&"rust-analyzer".into())
+                .is_none_or(|settings| settings.enable_lsp_tasks)
+        };
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.read(|cx| {
+            let gutter = &EditorSettings::get_global(cx).gutter;
+            assert!(!gutter.line_numbers);
+            assert!(lsp_tasks_enabled(cx));
+            assert!(!gutter.runnables);
+        });
+        cx.dispatch_action(Confirm);
+        cx.read(|cx| {
+            assert!(EditorSettings::get_global(cx).gutter.runnables);
+            assert!(!lsp_tasks_enabled(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_preview_preserves_editor_toggles(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "toolbar": {"breadcrumbs": true},
+                "minimap": {"show": "never"},
+                "profiles": {
+                    "W": {"settings": {"toolbar": {"breadcrumbs": false}, "minimap": {"show": "always"}}},
+                    "Work": {"settings": {}}
+                }
+            }),
+            cx,
+        )
+        .await;
+        let editor = workspace
+            .update_in(cx, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        cx.dispatch_action(editor::actions::ToggleBreadcrumb);
+        cx.dispatch_action(editor::actions::ToggleMinimap);
+        let assert_toggles = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, _| {
+                assert!(!editor.breadcrumbs_visible());
+                assert!(editor.minimap().is_some());
+            });
+        };
+        assert_toggles(cx);
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
+        cx.read(|cx| assert_eq!(active_profile(cx).name(), Some("Work")));
+        cx.dispatch_action(Cancel);
+        assert_toggles(cx);
+
+        let other = workspace
+            .update_in(cx, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.dispatch_action(workspace::SendKeystrokes("w".into()));
+        cx.read(|cx| assert_eq!(active_profile(cx).name(), Some("W")));
+        other.read_with(cx, |editor, _| {
+            assert!(!editor.breadcrumbs_visible());
+            assert!(editor.minimap().is_some());
+        });
+        cx.dispatch_action(Cancel);
+        assert_toggles(cx);
+        other.read_with(cx, |editor, _| {
+            assert!(editor.breadcrumbs_visible());
+            assert!(editor.minimap().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_editor_toggles_during_preview(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (_, cx) = init_test(
+            json!({
+                "toolbar": {"breadcrumbs": true},
+                "minimap": {"show": "never"},
+                "profiles": {"W": {"settings": {
+                    "toolbar": {"breadcrumbs": false},
+                    "minimap": {"show": "always"}
+                }}}
+            }),
+            cx,
+        )
+        .await;
+        let (workspace, second) = add_test_window(&mut other_app).await;
+        let editor = workspace
+            .update_in(second, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        let toggle = |second: &mut VisualTestContext| {
+            second.dispatch_action(editor::actions::ToggleBreadcrumb);
+            second.dispatch_action(editor::actions::ToggleMinimap);
+        };
+        let visibility = |second: &mut VisualTestContext| {
+            editor.read_with(second, |editor, _| {
+                (editor.breadcrumbs_visible(), editor.minimap().is_some())
+            })
+        };
+        toggle(second);
+        assert_eq!(visibility(second), (false, true));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        for confirm in [false, true] {
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.dispatch_action(picker::TogglePreview);
+            assert_profile(cx, Some("W"), true);
+            toggle(second);
+            assert_eq!(visibility(second), (true, false));
+            if confirm {
+                cx.dispatch_action(Confirm);
+                assert_profile(cx, Some("W"), false);
+                assert_eq!(visibility(second), (true, false));
+            } else {
+                toggle(second);
+                cx.dispatch_action(Cancel);
+                assert_eq!(visibility(second), (false, true));
+            }
+        }
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(menu::SelectFirst);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_profile(cx, None, true);
+        let log_editor = workspace
+            .update_in(second, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        log_editor.update_in(second, |editor, window, cx| {
+            editor.hide_minimap_by_default(window, cx);
+        });
+        cx.dispatch_action(Cancel);
+        assert_profile(cx, Some("W"), false);
+        log_editor.read_with(second, |editor, _| assert!(editor.minimap().is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_editor_toggles_follow_confirmed_settings(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (workspace, cx) = init_test(
+            json!({
+                "gutter": {"line_numbers": true},
+                "git": {"inline_blame": {"enabled": false}},
+                "diagnostics": {"inline": {"enabled": false}},
+                "code_lens": "off",
+                "profiles": {"W": {"settings": {
+                    "buffer_font_size": 21,
+                    "gutter": {"line_numbers": false},
+                    "git": {"inline_blame": {"enabled": true}},
+                    "diagnostics": {"inline": {"enabled": true}},
+                    "code_lens": "menu"
+                }}}
+            }),
+            cx,
+        )
+        .await;
+        let editor = workspace
+            .update_in(cx, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        let visibility = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                (
+                    editor.line_numbers_enabled(cx),
+                    editor.show_inline_diagnostics(),
+                    editor.git_blame_inline_enabled(),
+                    editor.code_lens_enabled(),
+                )
+            })
+        };
+        cx.dispatch_action(editor::actions::ToggleLineNumbers);
+        cx.dispatch_action(editor::actions::ToggleInlineDiagnostics);
+        cx.dispatch_action(editor::actions::ToggleGitBlameInline);
+        cx.dispatch_action(editor::actions::ToggleCodeLens);
+        let toggled = visibility(cx);
+        assert_eq!(toggled, (false, true, true, true));
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        cx.dispatch_action(workspace::SendKeystrokes("w x".into()));
+        assert!(cx.read(|cx| !cx.has_global::<ActiveSettingsProfileName>()));
+        cx.dispatch_action(Cancel);
+        assert_eq!(visibility(cx), toggled);
+
+        let (second_workspace, second) = add_test_window(&mut other_app).await;
+        let other = second_workspace
+            .update_in(second, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        other.read_with(second, |editor, cx| {
+            assert!(!editor.line_numbers_enabled(cx));
+            assert!(!editor.show_inline_diagnostics());
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        for before_preview in [false, true] {
+            assert_eq!(visibility(cx).0, before_preview);
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(SelectNext);
+            cx.dispatch_action(picker::TogglePreview);
+            assert_profile(cx, Some("W"), true);
+            assert_eq!(visibility(cx), toggled);
+            second.dispatch_action(editor::actions::ToggleLineNumbers);
+            assert!(visibility(cx).0);
+            second.dispatch_action(editor::actions::ToggleLineNumbers);
+            assert!(!visibility(cx).0);
+            assert_profile(cx, Some("W"), true);
+            cx.dispatch_action(Cancel);
+            assert_profile(cx, None, false);
+            assert_eq!(visibility(cx).0, before_preview);
+            second.dispatch_action(editor::actions::ToggleLineNumbers);
+        }
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(Confirm);
+        assert_profile(cx, Some("W"), false);
+        assert_eq!(visibility(cx), (false, true, true, false));
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(menu::SelectFirst);
+        cx.dispatch_action(Confirm);
+        assert_eq!(visibility(cx), (true, false, false, false));
+    }
+
+    #[gpui::test]
     async fn test_settings_profile_selector_preview(cx: &mut TestAppContext) {
         let (workspace, cx) = init_test(
             json!({

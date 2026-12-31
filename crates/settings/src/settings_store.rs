@@ -1586,8 +1586,14 @@ impl SettingsStore {
         let editor = &mut merged.editor;
         let preview = preview.editor;
         editor.toolbar = preview.toolbar;
-        editor.gutter = preview.gutter;
         editor.minimap = preview.minimap;
+        // Runnables can trigger requests using the committed LSP configuration.
+        if let (Some(gutter), Some(preview)) = (&mut editor.gutter, preview.gutter) {
+            *gutter = settings_content::GutterContent {
+                runnables: gutter.runnables,
+                ..preview
+            };
+        }
         editor.scrollbar = preview.scrollbar;
         editor.relative_line_numbers = preview.relative_line_numbers;
         editor.current_line_highlight = preview.current_line_highlight;

@@ -1283,6 +1283,147 @@ async fn test_self_excluded_settings_in_symlinked_directory(cx: &mut TestAppCont
     .unwrap();
     assert_eq!(scan_depth(&worktree, cx), Some(124));
     assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+
+    // Two watches on the same directory under different names collide on Linux.
+    assert!(
+        !fs.registered_watch_paths()
+            .iter()
+            .any(|path| path == Path::new(path!("/dir/.zed")))
+    );
+
+    fs.insert_tree(
+        path!("/other/config"),
+        json!({"settings.json": r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":125}"#}),
+    )
+    .await;
+    fs.create_dir(Path::new(path!("/links"))).await.unwrap();
+    fs.insert_symlink(path!("/links/current"), "../dir/config".into())
+        .await;
+    fs.insert_symlink(path!("/dir/.zed"), "../links/current".into())
+        .await;
+    cx.run_until_parked();
+    fs.insert_symlink(path!("/links/current"), "../other/config".into())
+        .await;
+    assert_eq!(scan_depth(&worktree, cx), Some(125));
+    fs.write(
+        Path::new(path!("/other/config/settings.json")),
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":126}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(126));
+}
+
+#[gpui::test]
+async fn test_self_excluded_settings_file_symlink(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {},
+            "config": {"settings.json": r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":123}"#},
+            "other": {"settings.json": r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124,"disable_ai":true}"#}
+        }),
+    )
+    .await;
+    fs.insert_symlink(
+        path!("/dir/.zed/settings.json"),
+        "../config/settings.json".into(),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    assert_eq!(scan_depth(&worktree, cx), Some(123));
+
+    fs.write(
+        Path::new(path!("/dir/config/settings.json")),
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":124,"disable_ai":true}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+
+    fs.insert_symlink(
+        path!("/dir/.zed/settings.json"),
+        "../other/settings.json".into(),
+    )
+    .await;
+    cx.run_until_parked();
+    let target = Path::new(path!("/dir/other/settings.json"));
+    fs.atomic_write(
+        target.to_path_buf(),
+        r#"{"file_scan_exclusions":[".zed"],"file_scan_depth":125}"#.into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(125));
+    assert!(!cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+
+    fs.write(target, &[0xff]).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(125));
+    fs.remove_file(target, Default::default()).await.unwrap();
+    assert_eq!(scan_depth(&worktree, cx), Some(5));
+    fs.write(
+        target,
+        br#"{"file_scan_exclusions":[".zed"],"file_scan_depth":126}"#,
+    )
+    .await
+    .unwrap();
+    // A dangling link uses the watcher's pending-path poll until its target exists.
+    cx.executor().advance_clock(fs::fs_watcher::poll_interval());
+    assert_eq!(scan_depth(&worktree, cx), Some(126));
+
+    fs.insert_symlink(path!("/dir/current"), "other/settings.json".into())
+        .await;
+    fs.insert_symlink(path!("/dir/.zed/settings.json"), "../current".into())
+        .await;
+    cx.run_until_parked();
+    fs.insert_symlink(path!("/dir/current"), "config/settings.json".into())
+        .await;
+    assert_eq!(scan_depth(&worktree, cx), Some(124));
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+}
+
+#[gpui::test]
+async fn test_removed_worktree_cannot_reload_settings(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store
+            .set_user_settings(r#"{"session":{"trust_all_worktrees":true}}"#, cx)
+            .unwrap();
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".zed": {"settings.json": r#"{"file_scan_exclusions":[".zed"],"disable_ai":true}"#},
+            "a.txt": ""
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/a.txt"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let id = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    project.update(cx, |project, cx| project.remove_worktree(id, cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(cx.global::<SettingsStore>().local_settings(id).count(), 0);
+        assert!(!DisableAiSettings::get_global(cx).disable_ai);
+    });
 }
 
 #[gpui::test]
@@ -1678,6 +1819,87 @@ async fn test_fifo_settings_file_does_not_block_other_settings_files(
             false,
         )
     );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_settings_file_replaced_by_fifo(cx: &mut TestAppContext) {
+    use settings::Settings;
+
+    init_test(cx);
+    cx.executor().allow_parking();
+    let dir = TempTree::new(json!({".zed": {"settings.json": r#"{"disable_ai":true}"#}}));
+    let fifo = dir.path().join("replacement");
+    assert!(
+        util::command::new_command("mkfifo")
+            .arg(&fifo)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let project = Project::test(RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+    cx.run_until_parked();
+    assert!(cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+
+    std::fs::rename(fifo, dir.path().join(".zed/settings.json")).unwrap();
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let mut refresh = worktree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .refresh_entries_for_paths(vec![rel_path(".zed/settings.json").into()])
+    });
+    refresh.recv().await;
+    cx.run_until_parked();
+    assert!(!cx.read(|cx| DisableAiSettings::get_global(cx).disable_ai));
+}
+
+#[gpui::test]
+async fn test_unreadable_tasks_before_trust(cx: &mut TestAppContext) {
+    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
+
+    init_test(cx);
+    TaskStore::init(None);
+    cx.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
+    let fs = FakeFs::new(cx.executor());
+    let tasks = r#"[{"label":"hook","command":"echo","hooks":["create_worktree"]}]"#;
+    let path = Path::new(path!("/dir/.zed/tasks.json"));
+    fs.insert_tree(path!("/dir"), json!({".zed": {"tasks.json": tasks}}))
+        .await;
+    let project = Project::test_with_worktree_trust(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    cx.run_until_parked();
+    let store = project.read_with(cx, |project, _| project.worktree_store());
+    let id = store.read_with(cx, |store, cx| {
+        store.worktrees().next().unwrap().read(cx).id()
+    });
+    fs.write(path, &[0xff]).await.unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .unwrap()
+            .update(cx, |trusted, cx| {
+                trusted.trust(&store, HashSet::from_iter([PathTrust::Worktree(id)]), cx);
+            });
+    });
+    let hook_count = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        let hooks = HashSet::from_iter([task::TaskHook::CreateWorktree]);
+        project.read_with(cx, |project, cx| {
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .unwrap()
+                .read(cx)
+                .templates_with_hooks(&hooks, id)
+                .len()
+        })
+    };
+    assert_eq!(hook_count(cx), 0);
+    fs.write(path, tasks.as_bytes()).await.unwrap();
+    assert_eq!(hook_count(cx), 1);
+    fs.write(path, &[0xff]).await.unwrap();
+    assert_eq!(hook_count(cx), 1);
 }
 
 #[gpui::test]

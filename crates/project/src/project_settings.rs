@@ -3,7 +3,7 @@ use collections::HashMap;
 use context_server::ContextServerCommand;
 use dap::adapters::DebugAdapterName;
 use fs::Fs;
-use futures::StreamExt as _;
+use futures::{StreamExt as _, stream};
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
@@ -26,7 +26,13 @@ use settings::{
     LocalSettingsPath, ProjectSettingsContent, RegisterSetting, SemanticTokenRules, Settings,
     SettingsLocation, SettingsStore, parse_json_with_comments, watch_config_file,
 };
-use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    cell::OnceCell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
 use util::{ResultExt, rel_path::RelPath, serde::default_true};
 use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings};
@@ -923,6 +929,7 @@ pub struct SettingsObserver {
         PathTrust,
         BTreeMap<(WorktreeId, Arc<RelPath>), HashMap<LocalSettingsKind, Option<String>>>,
     >,
+    worktree_subscriptions: HashMap<WorktreeId, Subscription>,
     excluded_settings_watchers: HashMap<WorktreeId, (Task<()>, Subscription)>,
     _trusted_worktrees_watcher: Option<Subscription>,
     _user_settings_watcher: Option<Subscription>,
@@ -981,7 +988,7 @@ impl SettingsObserver {
                                                         directory_path.clone(),
                                                     ),
                                                     kind,
-                                                    content,
+                                                    Ok(content),
                                                 )
                                             }),
                                             false,
@@ -1016,7 +1023,7 @@ impl SettingsObserver {
                             [(
                                 path.clone(),
                                 LocalSettingsKind::Editorconfig,
-                                content.clone(),
+                                Ok(content.clone()),
                             )],
                             false,
                             cx,
@@ -1033,6 +1040,7 @@ impl SettingsObserver {
             downstream_client: None,
             _trusted_worktrees_watcher,
             pending_local_settings: HashMap::default(),
+            worktree_subscriptions: HashMap::default(),
             excluded_settings_watchers: HashMap::default(),
             _user_settings_watcher: None,
             _editorconfig_watcher: Some(_editorconfig_watcher),
@@ -1098,6 +1106,7 @@ impl SettingsObserver {
             project_id: REMOTE_SERVER_PROJECT_ID,
             _trusted_worktrees_watcher: None,
             pending_local_settings: HashMap::default(),
+            worktree_subscriptions: HashMap::default(),
             excluded_settings_watchers: HashMap::default(),
             _user_settings_watcher: user_settings_watcher,
             _editorconfig_watcher: None,
@@ -1202,7 +1211,7 @@ impl SettingsObserver {
                 [(
                     path,
                     local_settings_kind_from_proto(kind),
-                    envelope.payload.content,
+                    Ok(envelope.payload.content),
                 )],
                 is_via_collab,
                 cx,
@@ -1233,22 +1242,29 @@ impl SettingsObserver {
         cx: &mut Context<Self>,
     ) {
         match event {
-            WorktreeStoreEvent::WorktreeAdded(worktree) => cx
-                .subscribe(worktree, |this, worktree, event, cx| match event {
-                    worktree::Event::UpdatedEntries(changes) => {
-                        this.update_local_worktree_settings(&worktree, changes, cx)
-                    }
-                    worktree::Event::UpdatedRootAbsPath { .. }
-                        if this
-                            .excluded_settings_watchers
-                            .contains_key(&worktree.read(cx).id()) =>
-                    {
-                        this.watch_excluded_settings(&worktree, cx);
-                    }
-                    _ => {}
-                })
-                .detach(),
+            WorktreeStoreEvent::WorktreeAdded(worktree) => {
+                let subscription =
+                    cx.subscribe(worktree, |this, worktree, event, cx| match event {
+                        worktree::Event::UpdatedEntries(changes) => {
+                            this.update_local_worktree_settings(&worktree, changes, cx)
+                        }
+                        worktree::Event::UpdatedRootAbsPath { .. }
+                            if this
+                                .excluded_settings_watchers
+                                .contains_key(&worktree.read(cx).id()) =>
+                        {
+                            this.watch_excluded_settings(&worktree, cx);
+                        }
+                        _ => {}
+                    });
+                self.worktree_subscriptions
+                    .insert(worktree.read(cx).id(), subscription);
+            }
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
+                // An open buffer can keep the worktree and its scanner alive after removal.
+                self.worktree_subscriptions.remove(worktree_id);
+                self.pending_local_settings
+                    .remove(&PathTrust::Worktree(*worktree_id));
                 self.excluded_settings_watchers.remove(worktree_id);
                 if cx
                     .global::<SettingsStore>()
@@ -1279,38 +1295,73 @@ impl SettingsObserver {
         let subscription = cx.observe_global::<SettingsStore>(move |this, cx| {
             if WorktreeSettings::get_global(cx)
                 .is_path_excluded(local_settings_file_relative_path())
+                && this.excluded_settings_watchers.remove(&id).is_some()
             {
-                this.update_excluded_settings(id, None, cx);
+                this.update_excluded_settings(id, Ok(None), cx);
             }
         });
         let task = cx.spawn(async move |this, cx| {
             let Some(dir) = path.parent() else { return };
-            // Watch events may name a symlink target or use different casing.
-            let (mut events, _watcher) = fs.watch(dir, worktree::FS_WATCH_LATENCY).await;
+            let Some(root) = dir.parent() else { return };
             let mut previous = None;
             loop {
-                let content = match fs.metadata(&path).await {
-                    Ok(None) => Ok(None),
-                    Ok(Some(metadata)) if metadata.is_dir => Ok(None),
-                    Ok(Some(metadata)) if !metadata.is_fifo => fs.load(&path).await.map(Some),
-                    Ok(Some(_)) => Err(anyhow::anyhow!("{path:?} is not a file")),
-                    Err(error) => Err(error),
+                // Register before reading to cover changes during setup. Re-register after
+                // each batch because links can move and replaced directories lose their watch.
+                let directory_link = fs.read_link(dir).await.ok();
+                // Linux shares a watch descriptor between aliases. Watching the link
+                // itself can steal events from the scanner watching its real directory.
+                let watch_root = if directory_link.is_some() { root } else { dir };
+                let (mut events, watcher) = fs.watch(watch_root, worktree::FS_WATCH_LATENCY).await;
+                if fs.read_link(dir).await.ok() != directory_link {
+                    continue;
+                }
+                // A parent rename doesn't generate events on its descendants. Intermediate
+                // links can also be replaced independently of their final targets.
+                let watch_parent = async |target: &Path| {
+                    if let Some(parent) = target.parent()
+                        && let Ok(parent) = fs.canonicalize(parent).await
+                        && !fs.requires_poll_watcher(&parent)
+                    {
+                        watcher.add(&parent).log_err();
+                    }
                 };
-                if let Some(content) = content.log_err()
-                    && (content.is_none() || content != previous)
-                {
-                    previous.clone_from(&content);
-                    let deleted = content.is_none();
+                if let Some(target) = &directory_link {
+                    let target = root.join(target);
+                    if fs.read_link(&target).await.is_ok() {
+                        watch_parent(&target).await;
+                    }
+                    let target = fs.canonicalize(dir).await.unwrap_or(target);
+                    watch_parent(&target).await;
+                    watcher.add(&target).log_err();
+                }
+                let file_link = fs.read_link(&path).await.ok();
+                let _file_watch;
+                if let Some(target) = &file_link {
+                    let target = dir.join(target);
+                    if fs.read_link(&target).await.is_ok() {
+                        watch_parent(&target).await;
+                    }
+                    // Only a watch on the link itself follows an external file target.
+                    let (file_events, watcher) = fs.watch(&path, worktree::FS_WATCH_LATENCY).await;
+                    _file_watch = watcher;
+                    events = stream::select(events, file_events).boxed();
+                }
+                let content = load_excluded_settings(fs.as_ref(), &path).await;
+                // A dangling link may become readable again without a scanner event.
+                let stop =
+                    matches!(content, Ok(None)) && file_link.is_none() && directory_link.is_none();
+                if stop || content.is_err() || content.as_ref().ok() != previous.as_ref() {
+                    previous = content.as_ref().ok().cloned();
                     this.update(cx, |this, cx| {
-                        this.update_excluded_settings(id, content, cx)
+                        if stop {
+                            this.excluded_settings_watchers.remove(&id);
+                        }
+                        this.update_excluded_settings(id, content, cx);
                     })
                     .ok();
-                    if deleted {
-                        break;
-                    }
                 }
-                if events.next().await.is_none() {
-                    break;
+                if stop || events.next().await.is_none() {
+                    return;
                 }
             }
         });
@@ -1321,12 +1372,9 @@ impl SettingsObserver {
     fn update_excluded_settings(
         &mut self,
         id: WorktreeId,
-        content: Option<String>,
+        content: anyhow::Result<Option<String>>,
         cx: &mut Context<Self>,
     ) {
-        if content.is_none() && self.excluded_settings_watchers.remove(&id).is_none() {
-            return;
-        }
         if let Some(worktree) = self.worktree_store.read(cx).worktree_for_id(id, cx) {
             let root = LocalSettingsPath::InWorktree(RelPath::empty_arc());
             self.update_settings(
@@ -1348,6 +1396,7 @@ impl SettingsObserver {
             return;
         };
 
+        let worktree_id = worktree.read(cx).id();
         let fs = fs.clone();
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
@@ -1411,7 +1460,6 @@ impl SettingsObserver {
                     continue;
                 };
                 if matches!(change, PathChange::Loaded) || matches!(change, PathChange::Added) {
-                    let worktree_id = worktree.read(cx).id();
                     let worktree_path = worktree.read(cx).abs_path();
                     let fs = fs.clone();
                     cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -1453,9 +1501,13 @@ impl SettingsObserver {
             }
             let fs = fs.clone();
             let abs_path = tree.absolutize(path);
-            let removed = removed || entry.is_some_and(|entry| entry.is_dir());
+            let removed = removed || entry.is_some_and(|entry| entry.is_dir() || entry.is_fifo);
+            let path = path.clone();
+            let entry = entry.cloned();
             settings_contents.push(async move {
                 (
+                    path,
+                    entry,
                     settings_dir,
                     kind,
                     if removed {
@@ -1517,20 +1569,34 @@ impl SettingsObserver {
             return;
         }
 
-        let worktree = worktree.clone();
         cx.spawn(async move |this, cx| {
-            let settings_contents: Vec<(Arc<RelPath>, _, _)> =
+            let mut settings_contents: Vec<(_, _, Arc<RelPath>, _, _)> =
                 futures::future::join_all(settings_contents).await;
             cx.update(|cx| {
                 this.update(cx, |this, cx| {
+                    // The worktree may have been removed while the files were being read.
+                    let Some(worktree) = this
+                        .worktree_store
+                        .read(cx)
+                        .worktree_for_id(worktree_id, cx)
+                    else {
+                        return;
+                    };
+                    // A newer scan or the self-exclusion watcher may have taken over
+                    // while another file in the same batch was still loading.
+                    let tree = worktree.read(cx);
+                    settings_contents
+                        .retain(|(path, entry, ..)| tree.entry_for_path(path) == entry.as_ref());
                     this.update_settings(
                         worktree,
                         settings_contents
                             .into_iter()
-                            .filter_map(|(path, kind, content)| {
-                                // Failed reads should leave the last valid settings in place.
-                                let content = content.transpose().log_err()?;
-                                Some((LocalSettingsPath::InWorktree(path), kind, content))
+                            .map(|(_, _, path, kind, content)| {
+                                (
+                                    LocalSettingsPath::InWorktree(path),
+                                    kind,
+                                    content.transpose(),
+                                )
                             }),
                         false,
                         cx,
@@ -1545,7 +1611,11 @@ impl SettingsObserver {
         &mut self,
         worktree: Entity<Worktree>,
         settings_contents: impl IntoIterator<
-            Item = (LocalSettingsPath, LocalSettingsKind, Option<String>),
+            Item = (
+                LocalSettingsPath,
+                LocalSettingsKind,
+                anyhow::Result<Option<String>>,
+            ),
         >,
         is_via_collab: bool,
         cx: &mut Context<Self>,
@@ -1559,6 +1629,18 @@ impl SettingsObserver {
             OnceCell::new()
         };
         for (directory_path, kind, file_content) in settings_contents {
+            let Some(file_content) = file_content.log_err() else {
+                // Preserve applied settings, but never replay unreadable files on trust.
+                if let LocalSettingsPath::InWorktree(directory) = directory_path
+                    && let Some(pending) = self
+                        .pending_local_settings
+                        .get_mut(&PathTrust::Worktree(worktree_id))
+                        .and_then(|settings| settings.get_mut(&(worktree_id, directory)))
+                {
+                    pending.remove(&kind);
+                }
+                continue;
+            };
             if kind != LocalSettingsKind::Editorconfig
                 && !*can_trust_worktree.get_or_init(|| {
                     if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
@@ -1767,6 +1849,29 @@ impl SettingsObserver {
                     .ok();
             }
         })
+    }
+}
+
+async fn load_excluded_settings(fs: &dyn Fs, path: &Path) -> anyhow::Result<Option<String>> {
+    let Some(metadata) = fs.metadata(path).await? else {
+        return Ok(None);
+    };
+    if metadata.is_dir || metadata.is_fifo {
+        return Ok(None);
+    }
+    // RealFs returns the link's own metadata when the target is missing.
+    match fs.load(path).await {
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+            }) =>
+        {
+            Ok(None)
+        }
+        result => result.map(Some),
     }
 }
 
