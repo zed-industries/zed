@@ -46,7 +46,7 @@
     object: (identifier) @_module (#eq? @_module "re")
     attribute: (identifier) @_function (#any-of? @_function "compile" "search" "match" "prefixmatch" "fullmatch" "sub" "subn" "findall" "finditer" "split"))
   arguments: (argument_list
-    "(" . (comment)* . [
+    "(" . (comment)* @_leading . [
         (string
             .
             (string_start) @_start
@@ -56,8 +56,9 @@
             (string_end)
             .)
     ])
-  (#match? @_start "[rR]")
-  (#set! injection.language "regex"))
+  (#match? @_start "(?i)^(br|rb?)[\"']")
+  (#not-match? @_leading "^(#|#\\s+)(?i:sql)\\s*$")
+  (#set! injection.language "regex")) @injection.host
 
 (call
     function: (attribute
@@ -76,5 +77,5 @@
                 .)))
     (#eq? @_module "re")
     (#eq? @_keyword "pattern")
-    (#match? @_start "[rR]")
-    (#set! injection.language "regex"))
+    (#match? @_start "(?i)^(br|rb?)[\"']")
+    (#set! injection.language "regex")) @injection.host

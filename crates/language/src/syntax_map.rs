@@ -1751,6 +1751,9 @@ fn get_injections(
                     .language_for_name_or_extension(&language_name)
                     .now_or_never()
                     .and_then(|language| language.ok());
+                if let Some(host_range) = &host_range {
+                    step_range = host_range.clone();
+                }
                 let range = text.anchor_before(step_range.start)..text.anchor_after(step_range.end);
 
                 if let Some(language) = language {
@@ -1788,7 +1791,12 @@ fn get_injections(
                         },
                         included_ranges: content_ranges,
                         range,
-                        mode: ParseMode::Single,
+                        mode: host_range.map_or(ParseMode::Single, |host_range| {
+                            ParseMode::Combined {
+                                parent_layer_changed_ranges: vec![host_range.clone()],
+                                parent_layer_range: host_range,
+                            }
+                        }),
                     });
                 }
             }
@@ -1813,7 +1821,10 @@ fn get_injections(
             ),
             InjectionGroupKey::Host { host_range, .. } => (
                 text.anchor_before(host_range.start)..text.anchor_after(host_range.end),
-                ParseMode::Single,
+                ParseMode::Combined {
+                    parent_layer_changed_ranges: vec![host_range.clone()],
+                    parent_layer_range: host_range,
+                },
             ),
         };
 
