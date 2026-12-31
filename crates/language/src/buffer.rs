@@ -3811,9 +3811,13 @@ impl BufferSnapshot {
         let mut indent_ranges = Vec::<Range<Point>>::new();
         let mut start_positions = Vec::<StartPosition>::new();
         let mut outdent_positions = Vec::<Point>::new();
+        // A range opened by a multi-line `@start` node, such as a start tag with one attribute
+        // per line, begins on that node's last row but is indented relative to its first.
+        let mut basis_rows = HashMap::<Point, u32>::default();
         while let Some(mat) = matches.peek() {
             let mut start: Option<Point> = None;
             let mut end: Option<Point> = None;
+            let mut multi_line_start_row = None;
 
             let config = indent_configs[mat.grammar_index];
             for capture in mat.captures {
@@ -3822,6 +3826,10 @@ impl BufferSnapshot {
                     end.get_or_insert(Point::from_ts_point(capture.node.end_position()));
                 } else if Some(capture.index) == config.start_capture_ix {
                     start = Some(Point::from_ts_point(capture.node.end_position()));
+                    let start_row = capture.node.start_position().row;
+                    if start_row < capture.node.end_position().row {
+                        multi_line_start_row = Some(start_row as u32);
+                    }
                 } else if Some(capture.index) == config.end_capture_ix {
                     end = Some(Point::from_ts_point(capture.node.start_position()));
                 } else if Some(capture.index) == config.outdent_capture_ix {
@@ -3841,6 +3849,9 @@ impl BufferSnapshot {
                     continue;
                 }
                 let range = start..end;
+                if let Some(basis_row) = multi_line_start_row {
+                    basis_rows.insert(range.start, basis_row);
+                }
                 match indent_ranges.binary_search_by_key(&range.start, |r| r.start) {
                     Err(ix) => indent_ranges.insert(ix, range),
                     Ok(ix) => {
@@ -3968,6 +3979,7 @@ impl BufferSnapshot {
             let row_start = Point::new(row, self.indent_size_for_line(row).len);
 
             let mut indent_from_prev_row = false;
+            let mut indent_basis_row = prev_row;
             let mut outdent_from_prev_row = false;
             let mut outdent_to_row = u32::MAX;
             let mut from_regex = false;
@@ -3997,11 +4009,16 @@ impl BufferSnapshot {
                 if range.start.row >= row {
                     break;
                 }
+                let basis_row = basis_rows
+                    .get(&range.start)
+                    .copied()
+                    .unwrap_or(range.start.row);
                 if range.start.row == prev_row && range.end > row_start {
                     indent_from_prev_row = true;
+                    indent_basis_row = basis_row;
                 }
                 if range.end > prev_row_start && range.end <= row_start {
-                    outdent_to_row = outdent_to_row.min(range.start.row);
+                    outdent_to_row = outdent_to_row.min(basis_row);
                 }
             }
 
@@ -4026,7 +4043,7 @@ impl BufferSnapshot {
                 })
             } else if indent_from_prev_row {
                 Some(IndentSuggestion {
-                    basis_row: prev_row,
+                    basis_row: indent_basis_row,
                     delta: Ordering::Greater,
                     within_error: within_error && !from_regex,
                     explicit_outdent: false,

@@ -2414,6 +2414,81 @@ fn test_autoindent_does_not_adjust_lines_within_newly_created_errors(cx: &mut Ap
 }
 
 #[gpui::test]
+fn test_autoindent_after_multi_line_start_tag(cx: &mut App) {
+    init_settings(cx, |_| {});
+
+    let element_query = "
+        (element
+          (start_tag) @start
+          (end_tag)? @end) @indent
+    ";
+    let start_tag_and_element_query = r#"
+        (start_tag
+          ">" @end) @indent
+
+        (element
+          (start_tag) @start
+          (end_tag)? @end) @indent
+    "#;
+    for indents_query in [element_query, start_tag_and_element_query] {
+        let language = Arc::new(html_lang().with_indents_query(indents_query).unwrap());
+
+        cx.new(|cx| {
+            let mut buffer = Buffer::local(
+                r#"
+                <root a="1"
+                      b="2"
+                      c="3">
+                </root>
+                "#
+                .unindent(),
+                cx,
+            )
+            .with_language(language.clone(), cx);
+
+            let end_of_start_tag = Point::new(2, buffer.line_len(2));
+            buffer.edit(
+                [(end_of_start_tag..end_of_start_tag, "\n")],
+                Some(AutoindentMode::EachLine),
+                cx,
+            );
+            assert_eq!(
+                buffer.text(),
+                "<root a=\"1\"\n      b=\"2\"\n      c=\"3\">\n    \n</root>\n"
+            );
+
+            buffer
+        });
+
+        cx.new(|cx| {
+            let mut buffer = Buffer::local(
+                r#"
+                <root a="1"
+                      b="2"
+                      c="3"></root>
+                "#
+                .unindent(),
+                cx,
+            )
+            .with_language(language, cx);
+
+            let end_of_start_tag = Point::new(2, buffer.line_len(2) - "</root>".len() as u32);
+            buffer.edit(
+                [(end_of_start_tag..end_of_start_tag, "\n")],
+                Some(AutoindentMode::EachLine),
+                cx,
+            );
+            assert_eq!(
+                buffer.text(),
+                "<root a=\"1\"\n      b=\"2\"\n      c=\"3\">\n</root>\n"
+            );
+
+            buffer
+        });
+    }
+}
+
+#[gpui::test]
 fn test_autoindent_adjusts_lines_when_only_text_changes(cx: &mut App) {
     init_settings(cx, |_| {});
 
