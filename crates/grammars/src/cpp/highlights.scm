@@ -113,8 +113,8 @@
 (attribute
   name: (identifier) @attribute)
 
-((identifier) @constant.builtin
-  (#match? @constant.builtin "^_*[A-Z][A-Z\\d_]*$"))
+((identifier) @constant
+  (#match? @constant "^_*[A-Z][A-Z\\d_]*$"))
 
 (statement_identifier) @label
 
@@ -287,6 +287,9 @@
   "<="
   ">="
   "?"
+] @operator
+
+[
   "and"
   "and_eq"
   "bitand"
@@ -298,7 +301,7 @@
   "or_eq"
   "xor"
   "xor_eq"
-] @operator
+] @keyword.operator
 
 "<=>" @operator.spaceship
 
