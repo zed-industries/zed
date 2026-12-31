@@ -1069,7 +1069,9 @@
     "context": "GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector",
     "bindings": {
       "left": "git_panel::CollapseSelectedEntry",
+      "ctrl-left": "git_panel::CollapseAllEntries",
       "right": "git_panel::ExpandSelectedEntry",
+      "ctrl-right": "git_panel::ExpandAllEntries",
       "up": "git_panel::PreviousEntry",
       "down": "git_panel::NextEntry",
       "alt-y": "git::StageFile",
