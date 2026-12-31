@@ -5,21 +5,22 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context as _, Result};
 use client::proto::ViewId;
 use collections::HashMap;
-use editor::EditorSettingsScrollbarProxy;
+use editor::{EditorSettings, EditorSettingsScrollbarProxy};
 use feature_flags::{FeatureFlagAppExt as _, NotebookFeatureFlag};
 use futures::FutureExt;
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListScrollEvent,
-    ListState, Point, Task, TaskExt, actions, list, prelude::*,
+    ListState, Point, Task, TaskExt, actions, canvas, list, prelude::*,
 };
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
 use project::{Project, ProjectEntryId, ProjectPath};
+use settings::Settings as _;
 use ui::{
-    CommonAnimationExt, KeyBinding, ScrollAxes, ScrollbarStyle, Scrollbars, Tooltip, WithScrollbar,
-    prelude::*,
+    CommonAnimationExt, EDITOR_SCROLLBAR_WIDTH, KeyBinding, ScrollAxes, ScrollbarStyle, Scrollbars,
+    Tooltip, WithScrollbar, prelude::*, scrollbars::ShowScrollbar,
 };
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
@@ -68,13 +69,32 @@ pub(crate) const MEDIUM_SPACING_SIZE: f32 = 12.0;
 pub(crate) const GUTTER_WIDTH: f32 = 19.0;
 pub(crate) const CODE_BLOCK_INSET: f32 = MEDIUM_SPACING_SIZE;
 pub(crate) const CONTROL_SIZE: f32 = 20.0;
-pub(crate) fn new_cell_list_state(cell_count: usize) -> ListState {
-    ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.)).measure_all()
-}
 
-fn reset_cell_list_state(state: &mut ListState, cell_count: usize) {
-    state.reset(cell_count);
-    *state = state.clone().measure_all();
+/// Average cell height judging by line counts, used for cells that haven't been laid out
+/// yet, since measuring every cell on each width change is too slow for large notebooks.
+fn estimate_cell_height(cells: &[nbformat::v4::Cell], line_height: Pixels) -> Pixels {
+    use nbformat::v4::{Cell, Output};
+
+    const CELL_PADDING: Pixels = px(48.);
+    const RICH_OUTPUT_LINES: usize = 10;
+
+    let line_count = cells
+        .iter()
+        .map(|cell| match cell {
+            Cell::Markdown { source, .. } | Cell::Raw { source, .. } => source.len(),
+            Cell::Code {
+                source, outputs, ..
+            } => {
+                let output_lines = outputs.iter().map(|output| match output {
+                    Output::Stream { text, .. } => text.0.lines().count(),
+                    Output::Error(error) => error.traceback.len(),
+                    Output::DisplayData(_) | Output::ExecuteResult(_) => RICH_OUTPUT_LINES,
+                });
+                source.len() + output_lines.sum::<usize>()
+            }
+        })
+        .sum::<usize>();
+    CELL_PADDING + line_height * (line_count as f32 / cells.len().max(1) as f32).max(1.)
 }
 
 const NOTEBOOK_EXTENSION: &str = "ipynb";
@@ -106,6 +126,7 @@ pub struct NotebookEditor {
     notebook_language: Shared<Task<Option<Arc<Language>>>>,
     remote_id: Option<ViewId>,
     cell_list: ListState,
+    estimated_cell_height: Pixels,
     notebook_mode: NotebookMode,
     selected_cell_index: usize,
     cell_order: Vec<CellId>,
@@ -215,7 +236,9 @@ impl NotebookEditor {
         let cell_count = cell_order.len();
 
         let this = cx.entity();
-        let cell_list = new_cell_list_state(cell_count);
+        let cell_list = ListState::new(cell_count, gpui::ListAlignment::Top, px(1000.));
+        let estimated_cell_height =
+            estimate_cell_height(&notebook_item.read(cx).notebook.cells, window.line_height());
 
         let mut editor = Self {
             project,
@@ -226,6 +249,7 @@ impl NotebookEditor {
             notebook_language,
             remote_id: None,
             cell_list,
+            estimated_cell_height,
             notebook_mode: NotebookMode::Command,
             selected_cell_index: 0,
             cell_order: cell_order.clone(),
@@ -629,6 +653,20 @@ impl NotebookEditor {
         } else {
             self.execution_requests.insert(msg_id, cell_id.clone());
         }
+        if let Some(index) = self.cell_order.iter().position(|id| *id == cell_id) {
+            self.invalidate_cell_height(index);
+        }
+    }
+
+    fn invalidate_cell_height(&self, index: usize) {
+        if index == self.cell_list.logical_scroll_top().item_ix {
+            // Preserves the scroll position within the cell.
+            self.cell_list.remeasure_items(index..index + 1);
+        } else {
+            // `remeasure_items` would keep the old height until the cell is next laid out,
+            // leaving the scrollbar stale while the cell is offscreen.
+            self.cell_list.splice(index..index + 1, 1);
+        }
     }
 
     fn get_selected_cell(&self) -> Option<&Cell> {
@@ -655,6 +693,14 @@ impl NotebookEditor {
                     cx.notify();
                 });
             }
+        }
+        self.estimated_cell_height =
+            estimate_cell_height(&self.to_notebook(cx).cells, window.line_height());
+        self.cell_list
+            .clone()
+            .with_uniform_item_height(self.estimated_cell_height);
+        for index in 0..self.cell_order.len() {
+            self.invalidate_cell_height(index);
         }
         cx.notify();
     }
@@ -1371,11 +1417,12 @@ impl NotebookEditor {
 
     fn cell_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        let colors = cx.theme().colors();
+        let scrollbar = EditorSettings::get_global(cx).scrollbar;
+        let show_scrollbar = scrollbar.show != ShowScrollbar::Never && scrollbar.axes.vertical;
+        let track_color = cx.theme().colors().editor_background;
         div()
-            .id("notebook-cell-list")
+            .relative()
             .size_full()
-            .bg(colors.editor_background)
             .child(
                 list(self.cell_list.clone(), move |index, window, cx| {
                     view.update(cx, |this, cx| {
@@ -1384,17 +1431,44 @@ impl NotebookEditor {
                         this.render_cell(index, cell, window, cx).into_any_element()
                     })
                 })
-                .size_full(),
+                .size_full()
+                .when(show_scrollbar, |list| list.pr(EDITOR_SCROLLBAR_WIDTH)),
             )
-            .custom_scrollbars(
-                Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
-                    .show_along(ScrollAxes::Vertical)
-                    .style(ScrollbarStyle::Editor)
-                    .with_stable_track_along(ScrollAxes::Vertical, colors.editor_background)
-                    .tracked_scroll_handle(&self.cell_list),
-                window,
-                cx,
-            )
+            .child({
+                // Laying out the list at a new width drops the heights of offscreen cells, which
+                // would shrink the scroll range to the cells around the viewport. Restore it
+                // before the scrollbar is laid out.
+                let cell_list = self.cell_list.clone();
+                let estimated_cell_height = self.estimated_cell_height;
+                canvas(
+                    move |_, _, _| {
+                        if cell_list.is_scrolled_to_end().is_none() {
+                            cell_list.with_uniform_item_height(estimated_cell_height);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+            })
+            .when(show_scrollbar, |this| {
+                // The scrollbar reserves space by padding its parent, so it gets its own
+                // overlay to keep the list's scroll hitbox under the track.
+                this.child(
+                    div()
+                        .id("notebook-scrollbar")
+                        .absolute()
+                        .inset_0()
+                        .custom_scrollbars(
+                            Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
+                                .show_along(ScrollAxes::Vertical)
+                                .style(ScrollbarStyle::Editor)
+                                .with_stable_track_along(ScrollAxes::Vertical, track_color)
+                                .tracked_scroll_handle(&self.cell_list),
+                            window,
+                            cx,
+                        ),
+                )
+            })
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1634,25 +1708,18 @@ impl Render for NotebookEditor {
                     .flex_1()
                     .w_full()
                     .h_full()
+                    .gap_2()
                     .child(
                         div()
                             .flex_1()
                             .h_full()
-                            .bg(cx.theme().colors().editor_background)
                             .child(if self.cell_order.is_empty() {
                                 self.render_empty_state(cx).into_any_element()
                             } else {
                                 self.cell_list(window, cx).into_any_element()
                             }),
                     )
-                    .child(
-                        div()
-                            .h_full()
-                            .border_l_1()
-                            .border_color(cx.theme().colors().border)
-                            .bg(cx.theme().colors().editor_background)
-                            .child(self.render_notebook_controls(window, cx)),
-                    ),
+                    .child(self.render_notebook_controls(window, cx)),
             )
             .child(self.render_kernel_status_bar(window, cx))
     }
@@ -1994,7 +2061,9 @@ impl Item for NotebookEditor {
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
-                reset_cell_list_state(&mut this.cell_list, this.cell_order.len());
+                this.cell_list.reset(this.cell_order.len());
+                this.estimated_cell_height =
+                    estimate_cell_height(&notebook.cells, window.line_height());
                 cx.notify();
             })?;
 
@@ -2050,6 +2119,10 @@ impl KernelSession for NotebookEditor {
                     cell.update(cx, |cell, cx| {
                         cell.handle_message(message, window, cx);
                     });
+                    if let Some(index) = self.cell_order.iter().position(|id| id == cell_id) {
+                        self.invalidate_cell_height(index);
+                    }
+                    cx.notify();
                 }
             }
         }
@@ -2077,7 +2150,10 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{
+        Modifiers, ScrollDelta, ScrollEvent, TestAppContext, UpdateGlobal as _, VisualTestContext,
+        point, size,
+    };
     use project::{FakeFs, Project, ProjectItem as _};
     use serde_json::json;
     use settings::SettingsStore;
@@ -2142,11 +2218,11 @@ mod tests {
         Ok(())
     }
 
-    /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
-    /// running a cell must not leave it stuck in the executing state. It should
-    /// instead surface the kernel launch error as an error output on the cell.
-    #[gpui::test]
-    async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
+    /// Opens a notebook whose kernel has failed to launch.
+    async fn open_notebook<'a>(
+        notebook: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<NotebookEditor>, &'a mut VisualTestContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2155,11 +2231,8 @@ mod tests {
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/notebooks"),
-            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
-        )
-        .await;
+        fs.insert_tree(path!("/notebooks"), json!({ "test.ipynb": notebook }))
+            .await;
 
         let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
         cx.update(|cx| ReplStore::init(fs.clone(), cx));
@@ -2240,6 +2313,16 @@ mod tests {
                 editor.kernel.status().to_string()
             );
         });
+
+        (editor, cx)
+    }
+
+    /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
+    /// running a cell must not leave it stuck in the executing state. It should
+    /// instead surface the kernel launch error as an error output on the cell.
+    #[gpui::test]
+    async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(NOTEBOOK_WITH_ONE_CODE_CELL, cx).await;
 
         // Run the (only) cell via the production action handler.
         editor.update_in(cx, |editor, window, cx| {
@@ -2421,39 +2504,110 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn test_new_cell_list_state_reports_scroll_range_for_many_cells(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
-        let cell_count = 40;
-        const PROBE_CELL_HEIGHT: Pixels = px(128.);
-        let state = new_cell_list_state(cell_count);
+    fn notebook_with_outputs(cell_count: usize) -> String {
+        let cells = (0..cell_count)
+            .map(|index| {
+                json!({
+                    "cell_type": "code",
+                    "id": format!("cell-{index}"),
+                    "metadata": {},
+                    "execution_count": null,
+                    "outputs": [{
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": "line\n".repeat(20),
+                    }],
+                    "source": ["print('hello')"]
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "metadata": {}, "nbformat": 4, "nbformat_minor": 5, "cells": cells }).to_string()
+    }
 
-        struct Probe(ListState);
-        impl Render for Probe {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                list(
-                    self.0.clone(),
-                    |_, _, _| div().h(PROBE_CELL_HEIGHT).w_full().into_any(),
-                )
-                    .w_full()
-                    .h_full()
-            }
+    struct CellList(Entity<NotebookEditor>);
+
+    impl Render for CellList {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |editor, cx| {
+                editor.cell_list(window, cx).into_any_element()
+            })
         }
+    }
 
-        let view = cx.update(|_, cx| cx.new(|_| Probe(state.clone())));
+    fn draw_cell_list(view: &Entity<CellList>, width: f32, cx: &mut VisualTestContext) {
+        cx.draw(point(px(0.), px(0.)), size(px(width), px(600.)), |_, _| {
+            view.clone().into_any_element()
+        });
+    }
 
-        let viewport = gpui::size(px(400.), px(200.));
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            viewport,
-            |_, _| view.into_any_element(),
+    #[gpui::test]
+    async fn test_resizing_does_not_measure_offscreen_cells(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(60), cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+
+        for width in [800., 801.] {
+            draw_cell_list(&view, width, cx);
+            assert!(cell_list.bounds_for_item(59).is_none());
+            // Each cell has 20 lines of output, so 60 of them are far taller than this.
+            assert!(cell_list.max_offset_for_scrollbar().y > px(60. * 20. * 15.));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_clearing_offscreen_outputs_updates_scroll_range(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(60), cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+
+        for index in 0..60 {
+            cell_list.scroll_to_reveal_item(index);
+            draw_cell_list(&view, 800., cx);
+        }
+        let range_with_outputs = cell_list.max_offset_for_scrollbar().y;
+
+        editor.update_in(cx, |editor, window, cx| editor.clear_outputs(window, cx));
+        draw_cell_list(&view, 800., cx);
+        let range_without_outputs = cell_list.max_offset_for_scrollbar().y;
+        assert!(
+            range_without_outputs < range_with_outputs / 2.,
+            "{range_without_outputs:?} should be well below {range_with_outputs:?}"
         );
+    }
 
-        let max_y = state.max_offset_for_scrollbar().y;
-        assert_eq!(max_y, PROBE_CELL_HEIGHT * cell_count - viewport.height);
+    #[gpui::test]
+    async fn test_scrollbar_track_scrolls_and_honors_axes_setting(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(10), cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+        let over_track = point(px(795.), px(500.));
+
+        for vertical in [true, false] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        let scrollbar = settings.editor.scrollbar.get_or_insert_default();
+                        scrollbar.show = Some(settings::ShowScrollbar::Always);
+                        scrollbar.axes.get_or_insert_default().vertical = Some(vertical);
+                    });
+                });
+            });
+            cell_list.scroll_to(gpui::ListOffset::default());
+            // The scrollbar is laid out from the list's previous measurements.
+            draw_cell_list(&view, 800., cx);
+            draw_cell_list(&view, 800., cx);
+
+            cx.simulate_event(ScrollEvent {
+                position: over_track,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            assert_eq!(cell_list.scroll_px_offset_for_scrollbar().y, px(-40.));
+
+            draw_cell_list(&view, 800., cx);
+            cx.simulate_click(over_track, Modifiers::none());
+            let scrolled_by_click = cell_list.scroll_px_offset_for_scrollbar().y != px(-40.);
+            assert_eq!(scrolled_by_click, vertical);
+        }
     }
 }
