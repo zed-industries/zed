@@ -172,6 +172,10 @@ impl LspAdapter for TailwindLspAdapter {
                 .unwrap_or_default()
         });
 
+        if !tailwind_user_settings.is_object() {
+            tailwind_user_settings = json!({});
+        }
+
         if tailwind_user_settings.get("emmetCompletions").is_none() {
             tailwind_user_settings["emmetCompletions"] = Value::Bool(true);
         }
@@ -238,4 +242,74 @@ async fn get_cached_server_binary(
     })
     .await
     .log_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
+    use project::{Project, lsp_store::LocalLspAdapterDelegate};
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+    use std::path::Path;
+    use util::{path, rel_path::RelPath};
+
+    #[gpui::test]
+    async fn test_workspace_configuration_defaults(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({"index.html": ""})).await;
+        let project = Project::test(fs, [root], cx).await;
+        let (worktree_id, delegate) = project.update(cx, |project, cx| {
+            let worktree = project.worktrees(cx).next().expect("test worktree");
+            let worktree_id = worktree.read(cx).id();
+            let delegate: Arc<dyn LspAdapterDelegate> =
+                project.lsp_store().update(cx, |store, cx| {
+                    LocalLspAdapterDelegate::from_local_lsp(
+                        store.as_local().expect("local test project"),
+                        &worktree,
+                        cx,
+                    )
+                });
+            (worktree_id, delegate)
+        });
+        let adapter = Arc::new(TailwindLspAdapter::new(
+            cx.new(|_| ManagedResourceStore::default()),
+        ));
+
+        for (settings, expected_emmet) in [
+            (json!(false), true),
+            (json!([]), true),
+            (json!({"emmetCompletions": false}), false),
+        ] {
+            let contents =
+                json!({"lsp": {"tailwindcss-language-server": {"settings": settings}}}).to_string();
+            cx.update(|cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store
+                        .set_local_settings(
+                            worktree_id,
+                            LocalSettingsPath::InWorktree(RelPath::empty().into()),
+                            LocalSettingsKind::Settings,
+                            Some(&contents),
+                            cx,
+                        )
+                        .expect("valid local settings");
+                });
+            });
+
+            let config = adapter
+                .clone()
+                .workspace_configuration(&delegate, None, None, &mut cx.to_async())
+                .await
+                .expect("Tailwind workspace configuration");
+            assert_eq!(config["tailwindCSS"]["emmetCompletions"], expected_emmet);
+            assert_eq!(config["tailwindCSS"]["includeLanguages"]["html"], "html");
+        }
+    }
 }

@@ -6,7 +6,8 @@ use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCustomToolFormat, LanguageModelCustomToolGrammarSyntax, LanguageModelImage,
     LanguageModelProviderId, LanguageModelRequest, LanguageModelRequestMessage,
-    LanguageModelRequestToolInput, LanguageModelToolChoice, LanguageModelToolResultContent,
+    LanguageModelRequestTool, LanguageModelRequestToolInput, LanguageModelToolChoice,
+    LanguageModelToolLoading, LanguageModelToolResult, LanguageModelToolResultContent,
     LanguageModelToolUse, LanguageModelToolUseId, LanguageModelToolUseInput, MessageContent,
     ProviderErrorCategory, Role, StopReason, TokenUsage, provider_name_for_id,
     util::{fix_streamed_json, parse_tool_arguments},
@@ -19,9 +20,10 @@ use crate::responses::{
     ResponseFunctionCallOutputContent, ResponseFunctionCallOutputItem, ResponseIncludable,
     ResponseInputContent, ResponseInputItem, ResponseMessageItem, ResponseOutputItem,
     ResponseOutputMessage, ResponseReasoningInputItem, ResponseReasoningItem,
-    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary,
-    ResponseUsage as ResponsesUsage, StreamEvent as ResponsesStreamEvent,
-    provider_compaction_items, provider_compaction_state_from_items,
+    ResponseReasoningSummaryPart, ResponseSummary as ResponsesSummary, ResponseToolSearchCallItem,
+    ResponseToolSearchOutputItem, ResponseUsage as ResponsesUsage,
+    StreamEvent as ResponsesStreamEvent, ToolSearchExecution, provider_compaction_items,
+    provider_compaction_state_from_items,
 };
 use crate::{
     FunctionContent, FunctionDefinition, ImageUrl, MessagePart, ReasoningEffort, ServiceTier,
@@ -97,7 +99,7 @@ pub fn into_open_ai(
                 MessageContent::Thinking { text, .. } if interleaved_reasoning => {
                     current_reasoning.get_or_insert_default().push_str(&text);
                 }
-                MessageContent::Text(text) | MessageContent::Thinking { text, .. } => {
+                MessageContent::Text(text) => {
                     let should_add = if message.role == Role::User {
                         // Including whitespace-only user messages can cause error with OpenAI compatible APIs
                         // See https://github.com/zed-industries/zed/issues/40097
@@ -123,8 +125,13 @@ pub fn into_open_ai(
                         }
                     }
                 }
-                MessageContent::RedactedThinking(_)
+                // Without interleaved reasoning there is no field to replay thinking in.
+                // Replaying it as assistant text teaches the model to write its reasoning
+                // into visible output.
+                MessageContent::Thinking { .. }
+                | MessageContent::RedactedThinking(_)
                 | MessageContent::Compaction(_)
+                | MessageContent::ToolSet(_)
                 | MessageContent::ReasoningEffort { .. } => {}
                 MessageContent::Image(image) => {
                     add_message_content_part(
@@ -253,14 +260,105 @@ pub fn into_open_ai(
                 )),
             })
             .collect::<Result<_>>()?,
-        tool_choice: request.tool_choice.map(|choice| match choice {
-            LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
-            LanguageModelToolChoice::Any => crate::ToolChoice::Required,
-            LanguageModelToolChoice::None => crate::ToolChoice::None,
-        }),
+        tool_choice: request.tool_choice.map(tool_choice),
         reasoning_effort,
         service_tier,
     })
+}
+
+fn tool_choice(choice: LanguageModelToolChoice) -> crate::ToolChoice {
+    match choice {
+        LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
+        LanguageModelToolChoice::Any => crate::ToolChoice::Required,
+        LanguageModelToolChoice::None => crate::ToolChoice::None,
+    }
+}
+
+#[derive(Default)]
+struct AdditionalTools {
+    additions: HashMap<usize, ResponseInputItem>,
+    introduced_at: HashMap<String, usize>,
+    choice: Option<crate::ToolChoice>,
+}
+
+fn additional_tools(request: &mut LanguageModelRequest) -> Result<AdditionalTools> {
+    use crate::responses::{AllowedTool, AllowedTools, AllowedToolsMode};
+
+    let snapshots = language_model_core::tool_snapshots(request);
+    let Some(initial) = snapshots.first() else {
+        return Ok(AdditionalTools::default());
+    };
+    // An opaque Responses window may already declare some of these names.
+    if request
+        .messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|content| matches!(content, MessageContent::Compaction(_)))
+    {
+        return Ok(AdditionalTools::default());
+    }
+
+    let mut declared = initial.by_name.clone();
+    let mut updates = AdditionalTools::default();
+    for [previous, snapshot] in snapshots.array_windows() {
+        let mut tools = Vec::new();
+        for tool in snapshot.additions_since(previous) {
+            if let Some(definition) = declared.insert(&tool.name, tool) {
+                // Responses only permits one definition per name. Fall back
+                // to the live set without emitting any of the earlier changes.
+                if definition != tool {
+                    return Ok(AdditionalTools::default());
+                }
+            } else {
+                updates
+                    .introduced_at
+                    .insert(tool.name.clone(), snapshot.before_message);
+                tools.push(response_tool_definition(tool.clone())?);
+            }
+        }
+        if !tools.is_empty() {
+            updates.additions.insert(
+                snapshot.before_message,
+                ResponseInputItem::AdditionalTools {
+                    role: crate::Role::Developer,
+                    tools,
+                },
+            );
+        }
+    }
+    // The last snapshot is the live set, so any extra declarations are
+    // withdrawn. Responses only accepts top-level names in allowed_tools,
+    // not additional_tools, tool_search, or tools loaded by a search.
+    if request.tools.is_empty() {
+        updates.choice = Some(crate::ToolChoice::None);
+    } else if declared.len() > request.tools.len()
+        && request.tool_choice != Some(LanguageModelToolChoice::None)
+    {
+        let mut tools = Vec::new();
+        for tool in &request.tools {
+            if tool.loading != LanguageModelToolLoading::Eager
+                || !initial.by_name.contains_key(tool.name.as_str())
+            {
+                return Ok(AdditionalTools::default());
+            }
+            let name = tool.name.clone();
+            tools.push(match tool.input {
+                LanguageModelRequestToolInput::Function { .. } => AllowedTool::Function { name },
+                LanguageModelRequestToolInput::Custom { .. } => AllowedTool::Custom { name },
+            });
+        }
+        let mode = if request.tool_choice == Some(LanguageModelToolChoice::Any) {
+            AllowedToolsMode::Required
+        } else {
+            AllowedToolsMode::Auto
+        };
+        updates.choice = Some(crate::ToolChoice::Allowed(AllowedTools::AllowedTools {
+            mode,
+            tools,
+        }));
+    }
+    request.tools = initial.tools.to_vec();
+    Ok(updates)
 }
 
 /// `compaction_state_owner` identifies the backend this request will be sent
@@ -269,7 +367,7 @@ pub fn into_open_ai(
 /// not interchangeable, so only state owned by this id is replayed; state
 /// owned by any other backend falls back to replaying the full transcript.
 pub fn into_open_ai_response(
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
     model_id: &str,
     supports_parallel_tool_calls: bool,
     supports_prompt_cache_key: bool,
@@ -280,6 +378,16 @@ pub fn into_open_ai_response(
 ) -> Result<ResponseRequest> {
     let max_output_tokens = request.effective_max_output_tokens(max_output_tokens);
     let stream = !model_id.starts_with("o1-");
+    anyhow::ensure!(
+        !request.tools.is_empty() || request.tool_choice != Some(LanguageModelToolChoice::Any),
+        "cannot require a tool from an empty set"
+    );
+    let mut updates = if crate::supports_additional_tools(model_id) {
+        additional_tools(&mut request)?
+    } else {
+        AdditionalTools::default()
+    };
+    let deferred_tools = request.deferred_tool_names();
 
     let LanguageModelRequest {
         thread_id,
@@ -288,7 +396,7 @@ pub fn into_open_ai_response(
         intent: _,
         messages,
         tools,
-        tool_choice,
+        tool_choice: choice,
         stop: _,
         temperature,
         thinking_allowed,
@@ -300,12 +408,24 @@ pub fn into_open_ai_response(
 
     let service_tier = service_tier_for(speed);
 
+    let tool_search_tool_name = tools
+        .iter()
+        .find(|tool| tool.loading == LanguageModelToolLoading::Search)
+        .map(|tool| tool.name.clone());
+    let tool_search = tool_search_tool_name
+        .as_deref()
+        .map(|tool_name| ResponseToolSearch {
+            tool_name,
+            tools: &tools,
+        });
+
     let mut provider_items = Vec::new();
     let mut input_items = Vec::new();
     let mut replayed_reasoning_item_indexes = HashMap::default();
     let mut tool_use_kinds_by_id = HashMap::default();
     let mut system_instructions = Vec::new();
     let mut in_initial_system_prompt = true;
+    let end = messages.len();
     for (index, message) in messages.into_iter().enumerate() {
         // Collect the initial prompt separately so a compaction window cannot
         // discard it. Later instructions must retain their position.
@@ -322,41 +442,29 @@ pub fn into_open_ai_response(
         if !message.contents_empty() {
             in_initial_system_prompt = false;
         }
+        input_items.extend(updates.additions.remove(&index));
         append_message_to_response_items(
             message,
             index,
             compaction_state_owner,
+            tool_search.as_ref(),
+            &updates.introduced_at,
             &mut replayed_reasoning_item_indexes,
             &mut tool_use_kinds_by_id,
             &mut provider_items,
             &mut input_items,
         )?;
     }
+    input_items.extend(updates.additions.remove(&end));
 
+    // With client-executed search, deferred tools reach the model only
+    // through `tool_search_output`, so they stay out of the cached prefix.
+    // Without a search tool nothing could load them, so they go up front.
     let tools: Vec<_> = tools
         .into_iter()
-        .map(|tool| match tool.input {
-            LanguageModelRequestToolInput::Function { input_schema, .. } => {
-                crate::responses::ToolDefinition::Function {
-                    name: tool.name,
-                    description: Some(tool.description),
-                    parameters: Some(input_schema),
-                    strict: Some(false),
-                }
-            }
-            LanguageModelRequestToolInput::Custom { format } => {
-                crate::responses::ToolDefinition::Custom {
-                    name: tool.name,
-                    description: if tool.description.is_empty() {
-                        None
-                    } else {
-                        Some(tool.description)
-                    },
-                    format: format.map(custom_tool_format_into_open_ai),
-                }
-            }
-        })
-        .collect();
+        .filter(|tool| !deferred_tools.contains(&tool.name))
+        .map(response_tool_definition)
+        .collect::<Result<_>>()?;
 
     let default_reasoning_effort =
         default_reasoning_effort.filter(|effort| *effort != ReasoningEffort::None);
@@ -393,6 +501,10 @@ pub fn into_open_ai_response(
         Vec::new()
     };
 
+    let has_tools = !tools.is_empty()
+        || input_items
+            .iter()
+            .any(|item| matches!(item, ResponseInputItem::AdditionalTools { .. }));
     let mut input = crate::responses::ResponseInput::new(provider_items, input_items);
     if !system_instructions.is_empty() {
         // Match Codex: the current system prompt precedes even a replayed
@@ -415,16 +527,8 @@ pub fn into_open_ai_response(
         temperature: temperature_for_model(model_id, temperature, reasoning_effort),
         top_p: None,
         max_output_tokens,
-        parallel_tool_calls: if tools.is_empty() {
-            None
-        } else {
-            Some(supports_parallel_tool_calls)
-        },
-        tool_choice: tool_choice.map(|choice| match choice {
-            LanguageModelToolChoice::Auto => crate::ToolChoice::Auto,
-            LanguageModelToolChoice::Any => crate::ToolChoice::Required,
-            LanguageModelToolChoice::None => crate::ToolChoice::None,
-        }),
+        parallel_tool_calls: has_tools.then_some(supports_parallel_tool_calls),
+        tool_choice: updates.choice.or_else(|| choice.map(tool_choice)),
         tools,
         prompt_cache_key: if supports_prompt_cache_key {
             prompt_cache_key.or(thread_id)
@@ -438,10 +542,71 @@ pub fn into_open_ai_response(
     })
 }
 
+/// The request's client-executed tool search, used to replay its calls and results.
+struct ResponseToolSearch<'a> {
+    tool_name: &'a str,
+    tools: &'a [LanguageModelRequestTool],
+}
+
+impl ResponseToolSearch<'_> {
+    /// The tool named `tool_name`, if the search can load it.
+    fn deferred_tool(&self, tool_name: &str) -> Option<&LanguageModelRequestTool> {
+        self.tools.iter().find(|tool| {
+            tool.name == tool_name && tool.loading == LanguageModelToolLoading::Deferred
+        })
+    }
+}
+
+/// Converts a request tool. Deferred tools need no marker: with client-executed
+/// search, their definitions are only ever sent in `tool_search_output`.
+fn response_tool_definition(
+    tool: LanguageModelRequestTool,
+) -> Result<crate::responses::ToolDefinition> {
+    Ok(match (tool.input, tool.loading) {
+        (
+            LanguageModelRequestToolInput::Function { input_schema, .. },
+            LanguageModelToolLoading::Search,
+        ) => crate::responses::ToolDefinition::ToolSearch {
+            execution: Some(ToolSearchExecution::Client),
+            description: Some(tool.description),
+            parameters: Some(input_schema),
+        },
+        (
+            LanguageModelRequestToolInput::Function { input_schema, .. },
+            LanguageModelToolLoading::Eager | LanguageModelToolLoading::Deferred,
+        ) => crate::responses::ToolDefinition::Function {
+            name: tool.name,
+            description: Some(tool.description),
+            parameters: Some(input_schema),
+            strict: Some(false),
+        },
+        (LanguageModelRequestToolInput::Custom { .. }, LanguageModelToolLoading::Search) => {
+            anyhow::bail!(
+                "the tool search tool `{}` must be a function tool",
+                tool.name
+            )
+        }
+        (
+            LanguageModelRequestToolInput::Custom { format },
+            LanguageModelToolLoading::Eager | LanguageModelToolLoading::Deferred,
+        ) => crate::responses::ToolDefinition::Custom {
+            name: tool.name,
+            description: if tool.description.is_empty() {
+                None
+            } else {
+                Some(tool.description)
+            },
+            format: format.map(custom_tool_format_into_open_ai),
+        },
+    })
+}
+
 fn append_message_to_response_items(
     message: LanguageModelRequestMessage,
     index: usize,
     compaction_state_owner: &LanguageModelProviderId,
+    tool_search: Option<&ResponseToolSearch>,
+    introduced_at: &HashMap<String, usize>,
     replayed_reasoning_item_indexes: &mut HashMap<String, usize>,
     tool_use_kinds_by_id: &mut HashMap<LanguageModelToolUseId, ReplayToolKind>,
     provider_items: &mut Vec<serde_json::Value>,
@@ -494,6 +659,7 @@ fn append_message_to_response_items(
                     provider_items.extend(items);
                 }
             }
+            MessageContent::ToolSet(_) => {}
             MessageContent::Compaction(CompactedContext::Summary { .. })
             | MessageContent::ReasoningEffort { .. } => {}
             MessageContent::Image(image) => {
@@ -508,6 +674,28 @@ fn append_message_to_response_items(
                     input_items,
                 );
                 let call_id = tool_use.id.to_string();
+                if tool_search.is_some_and(|search| *search.tool_name == *tool_use.name) {
+                    let LanguageModelToolUseInput::Json(arguments) = tool_use.input else {
+                        anyhow::bail!("tool search arguments must be JSON");
+                    };
+                    tool_use_kinds_by_id.insert(tool_use.id, ReplayToolKind::ToolSearch);
+                    input_items.push(ResponseInputItem::ToolSearchCall(
+                        ResponseToolSearchCallItem {
+                            id: None,
+                            call_id: Some(call_id),
+                            execution: Some(ToolSearchExecution::Client),
+                            status: Some("completed".to_string()),
+                            arguments,
+                        },
+                    ));
+                    continue;
+                }
+                // Tools introduced by additional_tools or tool_search_output
+                // live in their own namespace, not the default one.
+                let name = tool_use.name.as_ref();
+                let namespace = (introduced_at.get(name).is_some_and(|&at| at <= index)
+                    || tool_search.is_some_and(|search| search.deferred_tool(name).is_some()))
+                .then(|| name.to_owned());
                 match tool_use.input {
                     LanguageModelToolUseInput::Json(_) => {
                         tool_use_kinds_by_id.insert(tool_use.id, ReplayToolKind::Function);
@@ -516,6 +704,7 @@ fn append_message_to_response_items(
                                 call_id,
                                 name: tool_use.name.to_string(),
                                 arguments: tool_use.raw_input,
+                                namespace,
                             },
                         ));
                     }
@@ -527,6 +716,7 @@ fn append_message_to_response_items(
                                 call_id,
                                 name: tool_use.name.to_string(),
                                 input: tool_use.raw_input,
+                                namespace,
                             },
                         ));
                     }
@@ -540,6 +730,15 @@ fn append_message_to_response_items(
                     &mut content_parts,
                     input_items,
                 );
+                if let Some(ReplayToolKind::ToolSearch) =
+                    tool_use_kinds_by_id.get(&tool_result.tool_use_id)
+                    && let Some(tool_search) = tool_search
+                {
+                    input_items.push(ResponseInputItem::ToolSearchOutput(
+                        tool_search_output_item(&tool_result, tool_search)?,
+                    ));
+                    continue;
+                }
                 let output = match tool_result.content.as_slice() {
                     [LanguageModelToolResultContent::Text(text)] => {
                         ResponseFunctionCallOutputContent::Text(text.to_string())
@@ -573,7 +772,7 @@ fn append_message_to_response_items(
                             },
                         ));
                     }
-                    Some(ReplayToolKind::Function) | None => {
+                    Some(ReplayToolKind::Function | ReplayToolKind::ToolSearch) | None => {
                         input_items.push(ResponseInputItem::FunctionCallOutput(
                             ResponseFunctionCallOutputItem {
                                 call_id: tool_result.tool_use_id.to_string(),
@@ -600,6 +799,31 @@ fn append_message_to_response_items(
 enum ReplayToolKind {
     Function,
     Custom,
+    ToolSearch,
+}
+
+/// Sends the full definitions of the tools a search result loaded. The output
+/// has no text field, so the result's `content` does not reach the model.
+fn tool_search_output_item(
+    tool_result: &LanguageModelToolResult,
+    tool_search: &ResponseToolSearch,
+) -> Result<ResponseToolSearchOutputItem> {
+    // Tools that are gone or no longer deferred are skipped: OpenAI would
+    // otherwise see a definition the request no longer offers, or a second
+    // copy of a top-level tool.
+    let tools = tool_result
+        .loaded_tools
+        .iter()
+        .filter_map(|tool_name| tool_search.deferred_tool(tool_name))
+        .map(|tool| response_tool_definition(tool.clone()))
+        .collect::<Result<_>>()?;
+    Ok(ResponseToolSearchOutputItem {
+        id: None,
+        call_id: Some(tool_result.tool_use_id.to_string()),
+        execution: Some(ToolSearchExecution::Client),
+        status: Some("completed".to_string()),
+        tools,
+    })
 }
 
 fn custom_tool_format_into_open_ai(
@@ -772,6 +996,7 @@ pub struct OpenAiResponseEventMapper {
     current_message_phase: Option<String>,
     pending_stop_reason: Option<StopReason>,
     pending_compaction_items: usize,
+    tool_search_tool_name: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -798,7 +1023,15 @@ impl OpenAiResponseEventMapper {
             current_message_phase: None,
             pending_stop_reason: None,
             pending_compaction_items: 0,
+            tool_search_tool_name: None,
         }
+    }
+
+    /// Reports client-executed `tool_search_call` items as uses of the named
+    /// tool, which is the request's `ToolSearch` tool.
+    pub fn with_tool_search_tool(mut self, tool_name: Arc<str>) -> Self {
+        self.tool_search_tool_name = Some(tool_name);
+        self
     }
 
     pub fn map_stream<E: Into<LanguageModelCompletionError> + 'static>(
@@ -871,7 +1104,9 @@ impl OpenAiResponseEventMapper {
                             CompactionUpdate::Started,
                         )));
                     }
-                    ResponseOutputItem::Reasoning(_) | ResponseOutputItem::Unknown => {}
+                    ResponseOutputItem::Reasoning(_)
+                    | ResponseOutputItem::ToolSearchCall(_)
+                    | ResponseOutputItem::Unknown => {}
                 }
                 events
             }
@@ -1094,6 +1329,9 @@ impl OpenAiResponseEventMapper {
                         Err(error) => vec![Err(LanguageModelCompletionError::Other(error))],
                     }
                 }
+                ResponseOutputItem::ToolSearchCall(tool_search_call) => {
+                    self.emit_tool_search_call(&tool_search_call)
+                }
                 ResponseOutputItem::FunctionCall(_) | ResponseOutputItem::Unknown => Vec::new(),
             },
             ResponsesStreamEvent::OutputTextDone { .. }
@@ -1216,10 +1454,45 @@ impl OpenAiResponseEventMapper {
                 ResponseOutputItem::CustomToolCall(custom_tool_call) => {
                     events.extend(self.emit_custom_tool_call(custom_tool_call));
                 }
+                ResponseOutputItem::ToolSearchCall(tool_search_call) => {
+                    events.extend(self.emit_tool_search_call(tool_search_call));
+                }
                 _ => {}
             }
         }
         events
+    }
+
+    fn emit_tool_search_call(
+        &mut self,
+        tool_search_call: &ResponseToolSearchCallItem,
+    ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
+        // OpenAI runs server-side searches itself and adds their results to the
+        // response, so only client searches need a tool use.
+        if tool_search_call.execution == Some(ToolSearchExecution::Server) {
+            return Vec::new();
+        }
+        let Some(call_id) = tool_search_call.call_id.clone() else {
+            return vec![Err(LanguageModelCompletionError::Other(anyhow!(
+                "client tool search call is missing its call_id"
+            )))];
+        };
+        let Some(name) = self.tool_search_tool_name.clone() else {
+            return vec![Err(LanguageModelCompletionError::Other(anyhow!(
+                "received a tool search call for a request without a search tool"
+            )))];
+        };
+        self.pending_stop_reason = Some(StopReason::ToolUse);
+        vec![Ok(LanguageModelCompletionEvent::ToolUse(
+            LanguageModelToolUse {
+                id: LanguageModelToolUseId::from(call_id),
+                name,
+                is_input_complete: true,
+                raw_input: tool_search_call.arguments.to_string(),
+                input: LanguageModelToolUseInput::Json(tool_search_call.arguments.clone()),
+                thought_signature: None,
+            },
+        ))]
     }
 
     fn emit_custom_tool_call(
@@ -1503,14 +1776,16 @@ fn response_content_is_refusal(content: &serde_json::Value) -> bool {
 
 pub fn token_usage_from_response_usage(usage: &ResponsesUsage) -> TokenUsage {
     let cache_read_input_tokens = usage.input_tokens_details.cached_tokens;
+    let cache_creation_input_tokens = usage.input_tokens_details.cache_write_tokens;
 
     TokenUsage {
         input_tokens: usage
             .input_tokens
             .unwrap_or_default()
-            .saturating_sub(cache_read_input_tokens),
+            .saturating_sub(cache_read_input_tokens)
+            .saturating_sub(cache_creation_input_tokens),
         output_tokens: usage.output_tokens.unwrap_or_default(),
-        cache_creation_input_tokens: 0,
+        cache_creation_input_tokens,
         cache_read_input_tokens,
     }
 }
@@ -1565,6 +1840,98 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn additional_tools_and_withdrawals_control_the_next_call() -> Result<()> {
+        use language_model_core::MessageContent::{ToolSet, ToolUse};
+        let tool = |name: &str| {
+            LanguageModelRequestTool::function(
+                name.into(),
+                name.into(),
+                json!({"type":"object"}),
+                false,
+            )
+        };
+        let convert = |request| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(into_open_ai_response(
+                request,
+                "gpt-5.4",
+                true,
+                true,
+                None,
+                None,
+                false,
+                &OPEN_AI_PROVIDER_ID,
+            )?)?)
+        };
+        let message = |role, block| LanguageModelRequestMessage {
+            role,
+            content: vec![block],
+            cache: false,
+            reasoning_details: None,
+        };
+        let mut request = LanguageModelRequest {
+            tools: vec![tool("edit"), tool("read")],
+            messages: vec![
+                message(Role::User, "Start".into()),
+                message(Role::System, ToolSet(vec![tool("edit")])),
+                message(Role::Assistant, "Ready".into()),
+                message(Role::User, "Review".into()),
+            ],
+            ..Default::default()
+        };
+        let initial = convert(request.clone())?;
+        assert_eq!(
+            initial["input"][3],
+            json!({
+                "type": "additional_tools", "role": "developer",
+                "tools": [{"type":"function", "name":"read", "description":"read",
+                           "parameters":{"type":"object"}, "strict":false}]
+            })
+        );
+        request.messages.extend([
+            message(Role::System, ToolSet(request.tools.clone())),
+            message(
+                Role::Assistant,
+                ToolUse(LanguageModelToolUse {
+                    id: "call".into(),
+                    name: "read".into(),
+                    raw_input: "{}".into(),
+                    input: LanguageModelToolUseInput::Json(json!({})),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            ),
+            message(Role::User, "Continue".into()),
+        ]);
+        request.tools = vec![tool("edit")];
+        request.tool_choice = Some(LanguageModelToolChoice::Any);
+        let wire = convert(request.clone())?;
+        assert_eq!(wire["input"][3], initial["input"][3]);
+        assert_eq!(wire["input"][4]["namespace"], "read");
+        assert_eq!(
+            wire["tool_choice"],
+            json!({
+                "type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"edit"}]
+            })
+        );
+        request.tools.clear();
+        assert!(convert(request.clone()).is_err());
+        request.tool_choice = None;
+        assert_eq!(convert(request.clone())?["tool_choice"], "none");
+
+        // Neither an inline-only allowlist nor a second definition for
+        // the same name is legal. Both must match a request without history.
+        let mut changed = tool("read");
+        changed.description = "Updated".into();
+        for live in [vec![tool("read")], vec![tool("edit"), changed]] {
+            request.tools = live;
+            let mut flat = request.clone();
+            flat.messages.retain(|message| message.role != Role::System);
+            assert_eq!(convert(request.clone())?, convert(flat)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn prompt_cache_key_respects_override_fallback_and_capability() -> Result<()> {
@@ -1688,7 +2055,10 @@ mod tests {
                 response: ResponseSummary {
                     usage: Some(ResponseUsage {
                         input_tokens: Some(5),
-                        input_tokens_details: ResponseInputTokensDetails { cached_tokens: 2 },
+                        input_tokens_details: ResponseInputTokensDetails {
+                            cached_tokens: 2,
+                            cache_write_tokens: 0,
+                        },
                         output_tokens: Some(3),
                         total_tokens: Some(8),
                         ..Default::default()
@@ -1759,6 +2129,31 @@ mod tests {
                 input_tokens: 3,
                 output_tokens: 3,
                 cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 2,
+            }
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn response_usage_deserializes_cache_write_tokens() -> Result<()> {
+        let usage: ResponseUsage = serde_json::from_value(json!({
+            "input_tokens": 10,
+            "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+            },
+            "output_tokens": 4,
+            "total_tokens": 14,
+        }))?;
+
+        assert_eq!(
+            token_usage_from_response_usage(&usage),
+            TokenUsage {
+                input_tokens: 5,
+                output_tokens: 4,
+                cache_creation_input_tokens: 3,
                 cache_read_input_tokens: 2,
             }
         );
@@ -1876,6 +2271,7 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("Sunny"))],
             output: Some(json!({ "forecast": "Sunny" })),
+            loaded_tools: Vec::new(),
         };
         let user_image = LanguageModelImage {
             source: SharedString::from("aGVsbG8="),
@@ -2075,6 +2471,208 @@ mod tests {
     }
 
     #[test]
+    fn into_open_ai_response_sends_client_tool_search_and_replays_loaded_tools() {
+        let tool_call_id = LanguageModelToolUseId::from("call_search");
+        let tool_use = LanguageModelToolUse {
+            id: tool_call_id.clone(),
+            name: Arc::from("tool_search"),
+            raw_input: r#"{"query":"select:web_search"}"#.to_string(),
+            input: LanguageModelToolUseInput::Json(json!({"query": "select:web_search"})),
+            is_input_complete: true,
+            thought_signature: None,
+        };
+        let tool_result = LanguageModelToolResult {
+            tool_use_id: tool_call_id,
+            tool_name: Arc::from("tool_search"),
+            is_error: false,
+            content: vec![LanguageModelToolResultContent::Text(Arc::from(
+                "Loaded web_search.",
+            ))],
+            output: None,
+            // `removed_tool` is no longer in the request, so it is skipped.
+            loaded_tools: vec![Arc::from("web_search"), Arc::from("removed_tool")],
+        };
+        let loaded_tool_use = LanguageModelToolUse {
+            id: LanguageModelToolUseId::from("call_web"),
+            name: Arc::from("web_search"),
+            raw_input: r#"{"query":"zed"}"#.to_string(),
+            input: LanguageModelToolUseInput::Json(json!({"query": "zed"})),
+            is_input_complete: true,
+            thought_signature: None,
+        };
+
+        let request = LanguageModelRequest {
+            thread_id: None,
+            prompt_cache_key: None,
+            prompt_id: None,
+            intent: None,
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::Assistant,
+                content: vec![
+                    MessageContent::ToolUse(tool_use),
+                    MessageContent::ToolResult(tool_result),
+                    MessageContent::ToolUse(loaded_tool_use),
+                ],
+                cache: false,
+                reasoning_details: None,
+            }],
+            tools: vec![
+                LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Search,
+                    ..LanguageModelRequestTool::function(
+                        "tool_search".into(),
+                        "Load deferred tools.".into(),
+                        json!({"type": "object"}),
+                        false,
+                    )
+                },
+                LanguageModelRequestTool::function(
+                    "read_file".into(),
+                    "Read a file.".into(),
+                    json!({"type": "object"}),
+                    false,
+                ),
+                LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Deferred,
+                    ..LanguageModelRequestTool::function(
+                        "web_search".into(),
+                        "Search the web.".into(),
+                        json!({"type": "object"}),
+                        false,
+                    )
+                },
+            ],
+            tool_choice: None,
+            stop: Vec::new(),
+            temperature: None,
+            thinking_allowed: false,
+            thinking_effort: None,
+            speed: None,
+            compact_at_tokens: None,
+            max_output_tokens: None,
+        };
+
+        let response = into_open_ai_response(
+            request,
+            "gpt-5.4",
+            false,
+            false,
+            None,
+            None,
+            false,
+            &OPEN_AI_PROVIDER_ID,
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            serialized["input"],
+            json!([
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "completed",
+                    "arguments": {"query": "select:web_search"}
+                },
+                {
+                    "type": "tool_search_output",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "completed",
+                    "tools": [{
+                        "type": "function",
+                        "name": "web_search",
+                        "description": "Search the web.",
+                        "parameters": {"type": "object"},
+                        "strict": false
+                    }]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_web",
+                    "name": "web_search",
+                    "arguments": "{\"query\":\"zed\"}",
+                    "namespace": "web_search"
+                }
+            ])
+        );
+        assert_eq!(
+            serialized["tools"],
+            json!([
+                {
+                    "type": "tool_search",
+                    "execution": "client",
+                    "description": "Load deferred tools.",
+                    "parameters": {"type": "object"}
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read a file.",
+                    "parameters": {"type": "object"},
+                    "strict": false
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn responses_stream_maps_client_tool_search_call_to_search_tool_use() {
+        let tool_search_call = ResponseOutputItem::ToolSearchCall(ResponseToolSearchCallItem {
+            id: Some("tsc_1".into()),
+            call_id: Some("call_search".into()),
+            execution: Some(ToolSearchExecution::Client),
+            status: Some("completed".into()),
+            arguments: json!({"query": "web"}),
+        });
+        let events = vec![
+            ResponsesStreamEvent::OutputItemAdded {
+                output_index: 0,
+                sequence_number: None,
+                item: tool_search_call.clone(),
+            },
+            ResponsesStreamEvent::OutputItemDone {
+                output_index: 0,
+                sequence_number: None,
+                item: tool_search_call.clone(),
+            },
+            ResponsesStreamEvent::Completed {
+                response: ResponseSummary {
+                    output: vec![tool_search_call],
+                    ..ResponseSummary::default()
+                },
+            },
+        ];
+
+        let mapped = block_on(
+            OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID)
+                .with_tool_search_tool(Arc::from("tool_search"))
+                .map_stream(Box::pin(futures::stream::iter(
+                    events.into_iter().map(Ok::<_, crate::RequestError>),
+                )))
+                .collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+
+        assert_eq!(
+            mapped,
+            vec![
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: LanguageModelToolUseId::from("call_search"),
+                    name: Arc::from("tool_search"),
+                    raw_input: r#"{"query":"web"}"#.to_string(),
+                    input: LanguageModelToolUseInput::Json(json!({"query": "web"})),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+                LanguageModelCompletionEvent::Stop(StopReason::ToolUse),
+            ]
+        );
+    }
+
+    #[test]
     fn into_open_ai_response_replays_custom_tool_calls() {
         let tool_call_id = LanguageModelToolUseId::from("call_abc");
         let raw_input = "*** Begin Patch\n*** End Patch".to_string();
@@ -2092,6 +2690,7 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("ok"))],
             output: None,
+            loaded_tools: Vec::new(),
         };
 
         let request = LanguageModelRequest {
@@ -2117,6 +2716,7 @@ mod tests {
                         definition: "start: /.+/".into(),
                     }),
                 },
+                loading: LanguageModelToolLoading::Eager,
             }],
             tool_choice: None,
             stop: Vec::new(),
@@ -4243,6 +4843,7 @@ mod tests {
             is_error: false,
             content: vec![LanguageModelToolResultContent::Text(Arc::from("result"))],
             output: None,
+            loaded_tools: Vec::new(),
         };
         let request = LanguageModelRequest {
             thread_id: None,
@@ -4338,10 +4939,7 @@ mod tests {
                 {"role": "user", "content": "search for something"},
                 {
                     "role": "assistant",
-                    "content": [
-                        {"type": "text", "text": "I should search"},
-                        {"type": "text", "text": "Searching now."}
-                    ],
+                    "content": "Searching now.",
                     "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "search", "arguments": tool_arguments}}]
                 },
                 {"role": "tool", "content": "result", "tool_call_id": "call-1"}

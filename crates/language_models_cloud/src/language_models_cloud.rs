@@ -1,6 +1,6 @@
 use anthropic::AnthropicModelMode;
 use anyhow::{Context as _, Result};
-use cloud_api_client::ClientApiError;
+use cloud_api_client::{ClientApiError, CloudUrlExt as _};
 use cloud_llm_client::{
     CLIENT_SUPPORTS_STATUS_MESSAGES_HEADER_NAME, CLIENT_SUPPORTS_STATUS_STREAM_ENDED_HEADER_NAME,
     CLIENT_SUPPORTS_X_AI_HEADER_NAME, CompletionBody, CompletionEvent, CompletionRequestStatus,
@@ -263,7 +263,7 @@ impl<TP: CloudLlmTokenProvider> CloudModelProvider<TP> {
         body: CompletionBody,
     ) -> Result<PerformLlmCompletionResponse, LanguageModelCompletionError> {
         let url = http_client
-            .build_zed_llm_url(path, &[])
+            .build_llm_url(path, &[])
             .map_err(LanguageModelCompletionError::Other)?;
         let host = url.host_str().unwrap_or(url.as_str()).to_owned();
         let body = serde_json::to_string(&body).map_err(|error| {
@@ -537,6 +537,14 @@ pub fn language_model(model: &cloud_llm_client::LanguageModel) -> LanguageModel 
             OpenAi => true,
             Google | XAi => false,
         },
+        supports_tool_updates: model.supports_tools
+            && match model.provider {
+                Anthropic => anthropic::supports_mid_conversation_system_messages(&model.id.0),
+                OpenAi => open_ai::supports_additional_tools(&model.id.0),
+                Google | XAi => false,
+            },
+        supports_incremental_reasoning_effort: model.provider == Anthropic
+            && anthropic::supports_per_message_effort(&model.id.0),
         supports_server_side_compaction: model.supports_server_side_compaction,
         supports_explicit_compaction,
         supports_explicit_compaction_output_limit: model.provider == Anthropic
@@ -639,7 +647,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
         token_provider: &TP,
         auth_context: TP::AuthContext,
     ) -> Result<ListModelsResponse> {
-        let url = http_client.build_zed_llm_url("/models", &[])?;
+        let url = http_client.build_llm_url("/models", &[])?;
         let mut response =
             authenticated_llm_request(http_client, token_provider, auth_context, |token| {
                 Ok(http_client::Request::builder()
@@ -1082,6 +1090,7 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
             cloud_llm_client::LanguageModelProvider::OpenAi => {
                 let http_client = self.http_client.clone();
                 let token_provider = self.token_provider.clone();
+                let tool_search_tool_name = request.tool_search_tool_name().map(Arc::<str>::from);
                 let request = match open_ai_request(&config, request) {
                     Ok(request) => request,
                     Err(error) => return async move { Err(error.into()) }.boxed(),
@@ -1114,6 +1123,9 @@ impl<TP: CloudLlmTokenProvider + 'static> CloudModelProvider<TP> {
                     .await?;
 
                     let mut mapper = OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID);
+                    if let Some(tool_name) = tool_search_tool_name {
+                        mapper = mapper.with_tool_search_tool(tool_name);
+                    }
                     let events = map_cloud_completion_events(
                         Box::pin(response_lines(response, includes_status_messages)),
                         &provider_name,
@@ -2291,6 +2303,17 @@ mod tests {
             ),
             "Expected DeserializeResponse, got: {deserialize:?}"
         );
+    }
+
+    #[test]
+    fn hosted_tool_updates_require_catalog_and_upstream_support() {
+        let mut config = cloud_anthropic_test_config();
+        assert!(!language_model(&config).supports_tool_updates);
+        config.id = cloud_llm_client::LanguageModelId("claude-sonnet-5-5".into());
+        assert!(language_model(&config).supports_tool_updates);
+        config.supports_tools = false;
+        assert!(!language_model(&config).supports_tool_updates);
+        assert!(language_model(&cloud_test_config()).supports_tool_updates);
     }
 
     #[test]

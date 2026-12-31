@@ -1060,7 +1060,7 @@ For the case of "open", regular selection behavior can be achieved by holding `a
 }
 ```
 
-Other provider values are `"codestral"`, `"ollama"`, `"open_ai_compatible_api"`, and `"mercury"`.
+Other provider values are `"codestral"`, `"ollama"`, and `"open_ai_compatible_api"`.
 See [Other Providers](../ai/edit-prediction.md#other-providers) for setup.
 
 ### Display and Data Collection {#edit-prediction-display-and-data-collection}
@@ -1104,7 +1104,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 ### Codestral Predictions {#edit-predictions-codestral}
 
-- Description: Codestral settings for edit predictions.
+- Description: Settings for a server implementing the Codestral fill-in-the-middle API.
 - Setting: `codestral`
 - Default:
 
@@ -1112,7 +1112,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 {
   "edit_predictions": {
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150
     }
@@ -1122,7 +1122,7 @@ See [Switching Modes](../ai/edit-prediction.md#switching-modes) and [Edit Predic
 
 **Options**
 
-- `api_url`: Codestral API URL.
+- `api_url`: Base URL of your server. Configure this to enable Codestral edit predictions.
 - `model`: Model used for completions.
 - `max_tokens`: Maximum generated tokens per completion.
 
@@ -1210,7 +1210,7 @@ Relative patterns are matched against paths relative to the worktree root. Absol
 
 - Description: How long Zed waits after you stop typing before automatically requesting an edit prediction.
 - Setting: `edit_predictions.<provider>.prediction_debounce`
-- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Mercury, Ollama, and OpenAI-compatible APIs.
+- Default: `75` for GitHub Copilot, `150` for Codestral, and `0` for Zed, Ollama, and OpenAI-compatible APIs.
 
 **Options**
 
@@ -5071,7 +5071,8 @@ This is separate from `project_panel.sticky_scroll`, which controls sticky folde
     "include_ignored": false,
     "regex": false,
     "center_on_match": false,
-    "search_on_type": true
+    "search_on_type": true,
+    "focus_results_on_confirm": true
   }
 }
 ```
@@ -5118,6 +5119,12 @@ This is separate from `project_panel.sticky_scroll`, which controls sticky folde
 
 - Description: Start searching as you type in project search, without pressing Enter.
 - Setting: `search_on_type`
+- Default: `true`
+
+### Focus Results On Confirm
+
+- Description: Whether to move focus to the results when confirming a project search with Enter. Set to `false` to keep focus in the search query.
+- Setting: `focus_results_on_confirm`
 - Default: `true`
 
 ## Search Wrap
@@ -7091,7 +7098,6 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `auto_compact.enabled`                 | `true`                                          | Summarize earlier messages automatically at the configured context threshold.                                     |
 | `auto_compact.threshold`               | `"90%"`                                         | Percentage of context capacity, positive tokens-used count, or negative tokens-remaining count.                   |
 | `enable_feedback`                      | `true`                                          | Show feedback controls where supported and permitted by organization policy.                                      |
-| `inline_assistant_use_streaming_tools` | `true`                                          | Use streaming tools for inline assists when supported by the selected model.                                      |
 | `commit_message_include_project_rules` | `true`                                          | Include project instruction files when generating Git commit messages.                                            |
 | `notify_when_agent_waiting`            | `"primary_screen"`                              | Notification display: `"primary_screen"`, `"all_screens"`, or `"never"`.                                          |
 | `play_sound_when_agent_done`           | `"never"`                                       | Completion and input-required sounds: `"never"`, `"when_hidden"`, or `"always"`.                                  |

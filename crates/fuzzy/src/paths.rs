@@ -11,7 +11,7 @@ use std::{
 use crate::{
     CharBag,
     char_bag::simple_lowercase,
-    matcher::{MatchCandidate, Matcher},
+    matcher::{MatchCandidate, Query},
 };
 
 #[derive(Clone, Debug)]
@@ -95,11 +95,8 @@ pub fn match_fixed_path_set(
     max_results: usize,
     path_style: PathStyle,
 ) -> Vec<PathMatch> {
-    let lowercase_query = query.chars().map(simple_lowercase).collect::<Vec<_>>();
-    let query = query.chars().collect::<Vec<_>>();
-    let query_char_bag = CharBag::from(&lowercase_query[..]);
-
-    let mut matcher = Matcher::new(&query, &lowercase_query, query_char_bag, smart_case, true);
+    let query = Query::new(query.chars());
+    let mut matcher = query.matcher(smart_case, true);
 
     let mut results = Vec::with_capacity(candidates.len());
     let (path_prefix, path_prefix_chars, lowercase_prefix) = match worktree_root_name {
@@ -139,13 +136,13 @@ pub fn match_fixed_path_set(
     results
 }
 
-pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
-    candidate_sets: &'a [Set],
+pub async fn match_path_sets<Set: for<'a> PathMatchCandidateSet<'a> + 'static>(
+    candidate_sets: Vec<Set>,
     query: &str,
     relative_to: &Option<Arc<RelPath>>,
     smart_case: bool,
     max_results: usize,
-    cancel_flag: &AtomicBool,
+    cancel_flag: Arc<AtomicBool>,
     executor: BackgroundExecutor,
 ) -> Vec<PathMatch> {
     let path_count: usize = candidate_sets.iter().map(|s| s.len()).sum();
@@ -155,109 +152,80 @@ pub async fn match_path_sets<'a, Set: PathMatchCandidateSet<'a>>(
 
     let path_style = candidate_sets[0].path_style();
 
-    let query = query
-        .chars()
-        .map(|char| {
-            if path_style.is_windows() && char == '\\' {
-                '/'
-            } else {
-                char
-            }
-        })
-        .collect::<Vec<_>>();
+    let query = Query::new(query.chars().map(|char| {
+        if path_style.is_windows() && char == '\\' {
+            '/'
+        } else {
+            char
+        }
+    }));
 
-    let lowercase_query = query
-        .iter()
-        .map(|query| simple_lowercase(*query))
-        .collect::<Vec<_>>();
+    let relative_to = relative_to.clone();
 
-    let query = &query;
-    let lowercase_query = &lowercase_query;
-    let query_char_bag = CharBag::from_iter(lowercase_query.iter().copied());
+    crate::match_segments(
+        executor,
+        path_count,
+        max_results,
+        cancel_flag,
+        move |range, results, cancel_flag| {
+            let mut matcher = query.matcher(smart_case, true);
 
-    let num_cpus = executor.num_cpus().min(path_count);
-    let segment_size = path_count.div_ceil(num_cpus);
-    let mut segment_results = (0..num_cpus)
-        .map(|_| Vec::with_capacity(max_results))
-        .collect::<Vec<_>>();
+            let mut tree_start = 0;
+            for candidate_set in &candidate_sets {
+                if cancel_flag.load(atomic::Ordering::Acquire) {
+                    break;
+                }
 
-    executor
-        .scoped(|scope| {
-            for (segment_idx, results) in segment_results.iter_mut().enumerate() {
-                scope.spawn(async move {
-                    let segment_start = segment_idx * segment_size;
-                    let segment_end = segment_start + segment_size;
-                    let mut matcher =
-                        Matcher::new(query, lowercase_query, query_char_bag, smart_case, true);
+                let tree_end = tree_start + candidate_set.len();
 
-                    let mut tree_start = 0;
-                    for candidate_set in candidate_sets {
-                        if cancel_flag.load(atomic::Ordering::Acquire) {
-                            break;
-                        }
+                if tree_start < range.end && range.start < tree_end {
+                    let start = cmp::max(tree_start, range.start) - tree_start;
+                    let end = cmp::min(tree_end, range.end) - tree_start;
+                    let candidates = candidate_set.candidates(start).take(end - start);
 
-                        let tree_end = tree_start + candidate_set.len();
-
-                        if tree_start < segment_end && segment_start < tree_end {
-                            let start = cmp::max(tree_start, segment_start) - tree_start;
-                            let end = cmp::min(tree_end, segment_end) - tree_start;
-                            let candidates = candidate_set.candidates(start).take(end - start);
-
-                            let worktree_id = candidate_set.id();
-                            let mut prefix = candidate_set
-                                .prefix()
-                                .as_unix_str()
-                                .chars()
-                                .collect::<Vec<_>>();
-                            if !candidate_set.root_is_file() && !prefix.is_empty() {
-                                prefix.push('/');
-                            }
-                            let lowercase_prefix = prefix
-                                .iter()
-                                .map(|c| simple_lowercase(*c))
-                                .collect::<Vec<_>>();
-                            matcher.match_candidates(
-                                &prefix,
-                                &lowercase_prefix,
-                                candidates,
-                                results,
-                                cancel_flag,
-                                |candidate, score, positions| PathMatch {
-                                    score,
-                                    worktree_id,
-                                    positions: positions.clone(),
-                                    path: Arc::from(candidate.path),
-                                    is_dir: candidate.is_dir,
-                                    path_prefix: candidate_set.prefix(),
-                                    distance_to_relative_ancestor: relative_to.as_ref().map_or(
-                                        usize::MAX,
-                                        |relative_to| {
-                                            distance_between_paths(
-                                                candidate.path,
-                                                relative_to.as_ref(),
-                                            )
-                                        },
-                                    ),
-                                },
-                            );
-                        }
-                        if tree_end >= segment_end {
-                            break;
-                        }
-                        tree_start = tree_end;
+                    let worktree_id = candidate_set.id();
+                    let mut prefix = candidate_set
+                        .prefix()
+                        .as_unix_str()
+                        .chars()
+                        .collect::<Vec<_>>();
+                    if !candidate_set.root_is_file() && !prefix.is_empty() {
+                        prefix.push('/');
                     }
-                })
+                    let lowercase_prefix = prefix
+                        .iter()
+                        .map(|c| simple_lowercase(*c))
+                        .collect::<Vec<_>>();
+                    matcher.match_candidates(
+                        &prefix,
+                        &lowercase_prefix,
+                        candidates,
+                        results,
+                        cancel_flag,
+                        |candidate, score, positions| PathMatch {
+                            score,
+                            worktree_id,
+                            positions: positions.clone(),
+                            path: Arc::from(candidate.path),
+                            is_dir: candidate.is_dir,
+                            path_prefix: candidate_set.prefix(),
+                            distance_to_relative_ancestor: relative_to.as_ref().map_or(
+                                usize::MAX,
+                                |relative_to| {
+                                    distance_between_paths(candidate.path, relative_to.as_ref())
+                                },
+                            ),
+                        },
+                    );
+                }
+                if tree_end >= range.end {
+                    break;
+                }
+                tree_start = tree_end;
             }
-        })
-        .await;
-
-    if cancel_flag.load(atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
-
-    let mut results = segment_results.into_iter().flatten().collect::<Vec<_>>();
-    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
-    results
+        },
+    )
+    .await
 }
 
 /// Compute the distance from a given path to some other path

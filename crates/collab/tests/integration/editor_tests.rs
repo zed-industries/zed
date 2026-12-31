@@ -2,6 +2,7 @@ use crate::TestServer;
 use call::ActiveCall;
 use collab::rpc::RECONNECT_TIMEOUT;
 use collections::{HashMap, HashSet};
+use context_server::{ContextServer, ContextServerId, test::create_fake_transport};
 use editor::{
     DocumentColorsRenderMode, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, MultiBufferOffset, RowInfo,
     SelectionEffects,
@@ -37,6 +38,7 @@ use multi_buffer::{AnchorRangeExt as _, MultiBufferRow};
 use pretty_assertions::assert_eq;
 use project::{
     ProgressToken, ProjectPath, SERVER_PROGRESS_THROTTLE_TIMEOUT,
+    context_server_store::ContextServerStore,
     lsp_store::{
         TokenType,
         emmet_ext::LspExpandAbbreviation,
@@ -53,10 +55,12 @@ use settings::{
 };
 use std::{
     any::TypeId,
+    cell::RefCell,
     collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref as _, Range},
     path::{Path, PathBuf},
+    rc::Rc,
     str::FromStr as _,
     sync::{
         Arc,
@@ -7512,6 +7516,169 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
         !has_restricted_worktrees(&project_b, cx_b),
         "remote client should still be trusted"
     );
+}
+
+#[gpui::test]
+async fn test_collab_guest_ignores_project_context_servers(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    // Install the factory before either project is created so even startup uses
+    // fake transports.
+    let track_context_server_creation = |cx: &mut TestAppContext| {
+        let created = Rc::new(RefCell::new(Vec::new()));
+
+        cx.update(|cx| {
+            let created = created.clone();
+
+            cx.observe_new::<ContextServerStore>(move |store, _, cx| {
+                let created = created.clone();
+                let executor = cx.background_executor().clone();
+
+                store.set_context_server_factory(Box::new(move |id, configuration| {
+                    let transport = create_fake_transport(id.0.to_string(), executor.clone());
+                    let command = configuration
+                        .command()
+                        .expect("context server configuration should have a command");
+
+                    created
+                        .borrow_mut()
+                        .push((id.clone(), command.path.clone()));
+
+                    Arc::new(ContextServer::new(id, Arc::new(transport)))
+                }));
+            })
+            .detach();
+        });
+        created
+    };
+
+    let host_servers = track_context_server_creation(cx_a);
+    let guest_servers = track_context_server_creation(cx_b);
+
+    // Define a context server named `"user"` on the guest's user settings, so
+    // we can later assert that it is not overwritten by the host's project
+    // settings.
+    cx_b.update(|cx| {
+        project::trusted_worktrees::init(HashMap::default(), cx);
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{ "context_servers": { "user": { "command": "guest-user", "args": [] } } }"#,
+                    cx,
+                )
+                .result()
+                .unwrap();
+        });
+    });
+
+    let user_server_id = ContextServerId("user".into());
+    let project_server_id = ContextServerId("project".into());
+
+    // Define two context servers in the host's project settings, one of which
+    // shares an identifier with the guest's user-defined server.
+    // Neither should affect the guest's context server configuration.
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/a"),
+            json!({
+                ".zed": {
+                    "settings.json": r#"{
+                        "tab_size": 2,
+                        "context_server_timeout": 42,
+                        "context_servers": {
+                            "project": { "command": "host-project", "args": [] },
+                            "user": { "command": "host-override", "args": [] }
+                        }
+                    }"#
+                }
+            }),
+        )
+        .await;
+
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/a"), cx_a).await;
+
+    // Verify that the host created both project-defined context servers,
+    // including the one that conflicts with the guest's user settings.
+    let host_project_server = (project_server_id.clone(), PathBuf::from("host-project"));
+    let host_override_server = (user_server_id.clone(), PathBuf::from("host-override"));
+    assert!(host_servers.borrow().contains(&host_project_server));
+    assert!(host_servers.borrow().contains(&host_override_server));
+
+    let shared_project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .unwrap();
+
+    let project_b = client_b.join_remote_project(shared_project_id, cx_b).await;
+    let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let guest_store = project_b.read_with(cx_b, |project, _| project.context_server_store());
+    let expected_guest_servers = [(user_server_id.clone(), PathBuf::from("guest-user"))];
+
+    let assert_guest_mcp_isolation = |expected_tab_size| {
+        cx_b.read(|cx| {
+            let worktree_store = project_b.read(cx).worktree_store();
+            let is_restricted = TrustedWorktrees::has_restricted_worktrees(&worktree_store, cx);
+            let (_, project_settings) = cx
+                .global::<SettingsStore>()
+                .local_settings(worktree_id)
+                .next()
+                .expect("guest should receive the shared project's settings");
+
+            // The tab size confirms that editor settings synced without a trust prompt.
+            let tab_size = project_settings.all_languages.defaults.tab_size;
+            assert!(!is_restricted);
+            assert_eq!(tab_size, NonZeroU32::new(expected_tab_size));
+
+            // The guest should ignore the host's MCP settings and timeout.
+            assert!(project_settings.context_servers.is_empty());
+            assert_eq!(project_settings.context_server_timeout, None);
+
+            let store = guest_store.read(cx);
+            let running_user_server = store.get_running_server(&user_server_id);
+            let project_server_settings = store.settings_for_server(&project_server_id);
+            let created_servers = guest_servers.borrow();
+
+            // Check the creation history too, so we catch even a short-lived
+            // project server.
+            assert!(running_user_server.is_some());
+            assert!(project_server_settings.is_none());
+            assert_eq!(created_servers.as_slice(), &expected_guest_servers);
+        });
+    };
+
+    assert_guest_mcp_isolation(2);
+
+    // A live update should change the guest's indentation without disabling
+    // their server or starting the host's server.
+    client_a
+        .fs()
+        .insert_file(
+            path!("/a/.zed/settings.json"),
+            r#"{
+                "tab_size": 6,
+                "context_server_timeout": 42,
+                "context_servers": {
+                    "project": { "command": "host-project", "args": [] },
+                    "user": { "command": "host-override", "args": [], "enabled": false }
+                }
+            }"#
+            .into(),
+        )
+        .await;
+    cx_b.run_until_parked();
+
+    assert_guest_mcp_isolation(6);
 }
 
 #[gpui::test]

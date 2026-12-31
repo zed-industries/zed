@@ -1,13 +1,14 @@
 use anyhow::{Result, anyhow};
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use language_model_core::{
     CompactedContext, CompactionUpdate, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
-    LanguageModelRequestToolInput, LanguageModelToolChoice, LanguageModelToolResultContent,
-    LanguageModelToolUse, LanguageModelToolUseInput, LanguageModelVendor, MessageContent,
-    ProviderCompactionState, Role, SharedString, StopReason, TokenUsage,
+    LanguageModelRequestTool, LanguageModelRequestToolInput, LanguageModelToolChoice,
+    LanguageModelToolResultContent, LanguageModelToolUse, LanguageModelToolUseInput,
+    LanguageModelVendor, MessageContent, ProviderCompactionState, Role, SharedString, StopReason,
+    TokenUsage, ToolSnapshot,
     util::{fix_streamed_json, parse_tool_arguments},
 };
 use std::pin::Pin;
@@ -129,7 +130,9 @@ pub enum AnthropicPromptCacheMode {
 
 fn set_cache_control(content: &mut RequestContent, cache_control: Option<CacheControl>) -> bool {
     match content {
-        RequestContent::RedactedThinking { .. } => false,
+        RequestContent::RedactedThinking { .. }
+        | RequestContent::ToolAddition { .. }
+        | RequestContent::ToolRemoval { .. } => false,
         RequestContent::Text {
             cache_control: target,
             ..
@@ -171,6 +174,7 @@ fn mark_last_cacheable_content(content: &mut [RequestContent], cache_control: Ca
 fn to_anthropic_content(
     content: MessageContent,
     compaction_state_owner: &LanguageModelProviderId,
+    deferred_tools: &HashSet<String>,
 ) -> Result<Option<RequestContent>> {
     match content {
         MessageContent::Text(text) => {
@@ -229,7 +233,20 @@ fn to_anthropic_content(
             )),
         },
         MessageContent::ToolResult(tool_result) => {
+            // A reference to a tool that is not deferred in this request is
+            // rejected, so references to removed or eager tools are skipped.
+            let tool_references: Vec<_> = tool_result
+                .loaded_tools
+                .iter()
+                .filter(|tool_name| deferred_tools.contains(&***tool_name))
+                .map(|tool_name| ToolResultPart::ToolReference {
+                    tool_name: tool_name.to_string(),
+                })
+                .collect();
             let content = match tool_result.content.as_slice() {
+                // Anthropic rejects a tool result that mixes `tool_reference`
+                // blocks with any other content.
+                _ if !tool_references.is_empty() => ToolResultContent::Multipart(tool_references),
                 [LanguageModelToolResultContent::Text(text)] => {
                     ToolResultContent::Plain(text.to_string())
                 }
@@ -277,12 +294,110 @@ fn to_anthropic_content(
             }))
         }
         MessageContent::Compaction(CompactedContext::ProviderState(_))
+        | MessageContent::ToolSet(_)
         | MessageContent::ReasoningEffort { .. } => Ok(None),
     }
 }
 
+fn request_tool(
+    tool: language_model_core::LanguageModelRequestTool,
+    defer_loading: bool,
+) -> Result<Tool> {
+    let LanguageModelRequestToolInput::Function {
+        input_schema,
+        use_input_streaming,
+    } = tool.input
+    else {
+        anyhow::bail!("Anthropic does not support custom tools")
+    };
+    Ok(Tool {
+        name: tool.name,
+        description: tool.description,
+        input_schema,
+        eager_input_streaming: use_input_streaming,
+        defer_loading,
+        cache_control: None,
+    })
+}
+
+fn inline_snapshots<'a>(request: &'a LanguageModelRequest, model: &str) -> Vec<ToolSnapshot<'a>> {
+    if !crate::supports_mid_conversation_system_messages(model) {
+        return Vec::new();
+    }
+    let snapshots = language_model_core::tool_snapshots(request);
+    if snapshots
+        .iter()
+        .flat_map(|snapshot| snapshot.tools)
+        .any(|tool| matches!(tool.input, LanguageModelRequestToolInput::Custom { .. }))
+    {
+        return Vec::new();
+    }
+    snapshots
+}
+
+/// The definitions in the cache prefix, before any inline updates.
+pub fn prefix_tools<'a>(
+    request: &'a LanguageModelRequest,
+    model: &str,
+) -> &'a [LanguageModelRequestTool] {
+    inline_snapshots(request, model)
+        .first()
+        .map_or(&request.tools, |initial| initial.tools)
+}
+
+fn inline_tools(
+    request: &mut LanguageModelRequest,
+    model: &str,
+) -> Result<HashMap<usize, Message>> {
+    use crate::ToolDeclaration::{ToolDefinition, ToolReference};
+    let snapshots = inline_snapshots(request, model);
+    let Some(initial) = snapshots.first() else {
+        return Ok(HashMap::default());
+    };
+
+    // A removed tool can be restored by reference until its definition changes.
+    let mut declared = initial.by_name.clone();
+    let mut updates = HashMap::default();
+    for [previous, snapshot] in snapshots.array_windows() {
+        let mut content = Vec::new();
+        for tool in previous.tools {
+            if !snapshot.by_name.contains_key(tool.name.as_str()) {
+                content.push(RequestContent::ToolRemoval {
+                    tool: ToolReference {
+                        name: tool.name.clone(),
+                    },
+                });
+            }
+        }
+        for tool in snapshot.additions_since(previous) {
+            let declaration = if declared.insert(&tool.name, tool) == Some(tool) {
+                ToolReference {
+                    name: tool.name.clone(),
+                }
+            } else {
+                ToolDefinition {
+                    definition: request_tool(tool.clone(), false)?,
+                }
+            };
+            content.push(RequestContent::ToolAddition { tool: declaration });
+        }
+        if !content.is_empty() {
+            updates.insert(
+                snapshot.before_message,
+                Message {
+                    role: crate::Role::System,
+                    content,
+                    output_config: None,
+                },
+            );
+        }
+    }
+    request.tools = initial.tools.to_vec();
+    Ok(updates)
+}
+
 pub fn into_anthropic(
-    request: LanguageModelRequest,
+    mut request: LanguageModelRequest,
     model: String,
     default_temperature: f32,
     max_output_tokens: u64,
@@ -345,16 +460,24 @@ pub fn into_anthropic(
         && matches!(mode, AnthropicModelMode::AdaptiveThinking);
     let mut baseline_effort = None;
     let mut effective_effort = None;
-    for message in request.messages {
+    let mut tool_updates = inline_tools(&mut request, &model)?;
+    let deferred_tools = request.deferred_tool_names();
+    let end = request.messages.len();
+    for (index, message) in request.messages.into_iter().enumerate() {
         match message.role {
             Role::User | Role::Assistant => {
+                if let Some(update) = tool_updates.remove(&index) {
+                    pending_system_updates.push(update);
+                }
                 if message.contents_empty() {
                     continue;
                 }
                 any_message_wants_cache |= message.cache;
                 let mut anthropic_message_content = Vec::new();
                 for content in message.content {
-                    if let Some(content) = to_anthropic_content(content, compaction_state_owner)? {
+                    if let Some(content) =
+                        to_anthropic_content(content, compaction_state_owner, &deferred_tools)?
+                    {
                         anthropic_message_content.push(content);
                     }
                 }
@@ -417,6 +540,7 @@ pub fn into_anthropic(
                 for block in message.content {
                     match block {
                         MessageContent::Text(block) => text.push_str(&block),
+                        MessageContent::ToolSet(_) => {}
                         MessageContent::ReasoningEffort {
                             model_vendor,
                             effort: value,
@@ -430,7 +554,7 @@ pub fn into_anthropic(
                             }
                         }
                         _ => anyhow::bail!(
-                            "Anthropic system updates must contain only text or effort"
+                            "Anthropic system updates must contain only text, tool sets or effort"
                         ),
                     }
                 }
@@ -466,6 +590,23 @@ pub fn into_anthropic(
         }
     }
     new_messages.append(&mut pending_system_updates);
+    new_messages.extend(tool_updates.remove(&end));
+    // A retry can select a different effort without rewriting the capture.
+    if let Some(previous) = effective_effort
+        && let Some(current) = request
+            .thinking_effort
+            .as_deref()
+            .and_then(|value| value.parse::<crate::Effort>().ok())
+        && current != previous
+    {
+        new_messages.push(Message {
+            role: crate::Role::System,
+            content: Vec::new(),
+            output_config: Some(crate::OutputConfig {
+                effort: Some(current),
+            }),
+        });
+    }
 
     // When caching is enabled, mark the static prefix (tools + system) with an
     // explicit long-TTL breakpoint, and let Anthropic's automatic top-level
@@ -494,24 +635,15 @@ pub fn into_anthropic(
     let mut tools: Vec<Tool> = request
         .tools
         .into_iter()
-        .map(|tool| match tool.input {
-            LanguageModelRequestToolInput::Function {
-                input_schema,
-                use_input_streaming,
-            } => Ok(Tool {
-                name: tool.name,
-                description: tool.description,
-                input_schema,
-                eager_input_streaming: use_input_streaming,
-                cache_control: None,
-            }),
-            LanguageModelRequestToolInput::Custom { .. } => {
-                Err(anyhow::anyhow!("Anthropic does not support custom tools"))
-            }
+        .map(|tool| {
+            let defer_loading = deferred_tools.contains(&tool.name);
+            request_tool(tool, defer_loading)
         })
         .collect::<Result<_>>()?;
+    // Deferred tools sit outside the cached prefix, and Anthropic rejects
+    // `cache_control` on them.
     if let Some(cache_control) = long_lived_cache
-        && let Some(last_tool) = tools.last_mut()
+        && let Some(last_tool) = tools.iter_mut().rfind(|tool| !tool.defer_loading)
     {
         last_tool.cache_control = Some(cache_control);
     }
@@ -949,7 +1081,8 @@ mod tests {
     use futures::executor::block_on;
     use language_model_core::{
         ANTHROPIC_PROVIDER_ID, ANTHROPIC_PROVIDER_NAME, LanguageModelCompletionEvent,
-        LanguageModelImage, LanguageModelRequestMessage, MessageContent, TokenUsage,
+        LanguageModelImage, LanguageModelRequestMessage, LanguageModelToolLoading, MessageContent,
+        TokenUsage,
     };
 
     #[test]
@@ -997,19 +1130,93 @@ mod tests {
         );
     }
 
-    #[test]
-    fn system_updates_combine_text_with_the_latest_effort() -> Result<()> {
-        let message = |role, content| LanguageModelRequestMessage {
+    fn message(role: Role, content: Vec<MessageContent>) -> LanguageModelRequestMessage {
+        LanguageModelRequestMessage {
             role,
             content,
             cache: false,
             reasoning_details: None,
+        }
+    }
+
+    fn convert_system_updates(request: LanguageModelRequest) -> Result<crate::Request> {
+        into_anthropic(
+            request,
+            "claude-sonnet-5-5".into(),
+            1.0,
+            4096,
+            AnthropicModelMode::AdaptiveThinking,
+            None,
+            true,
+            AnthropicPromptCacheMode::Automatic,
+            &ANTHROPIC_PROVIDER_ID,
+        )
+    }
+
+    #[test]
+    fn inline_declarations_survive_conversion_and_disable_calls_during_compaction() -> Result<()> {
+        use language_model_core::MessageContent::ToolSet;
+        let tool = LanguageModelRequestTool::function(
+            "read".into(),
+            "Read".into(),
+            serde_json::json!({"type":"object"}),
+            false,
+        );
+        let mut request = LanguageModelRequest {
+            messages: vec![
+                message(Role::User, vec!["Start".into()]),
+                message(Role::System, vec![ToolSet(vec![])]),
+                message(Role::Assistant, vec!["Ready".into()]),
+                message(Role::User, vec!["Read".into()]),
+                message(Role::System, vec![ToolSet(vec![tool.clone()])]),
+                message(Role::Assistant, vec!["Done".into()]),
+                message(Role::User, vec!["Stop".into()]),
+            ],
+            ..Default::default()
         };
+        let wire =
+            serde_json::to_value(convert_system_updates(request.clone())?.into_compact_request())?;
+        assert_eq!(
+            wire["messages"][3]["content"][0]["tool"]["definition"]["name"],
+            "read"
+        );
+        assert_eq!(
+            wire["messages"][6]["content"][0],
+            serde_json::json!({
+                "type":"tool_removal", "tool":{"type":"tool_reference", "name":"read"}
+            })
+        );
+        assert_eq!(wire["tool_choice"]["type"], "none");
+        let mut changed = tool;
+        changed.description = "Read a directory".into();
+        request.tools.push(changed);
+        assert!(prefix_tools(&request, "claude-sonnet-5-5").is_empty());
+        assert_eq!(prefix_tools(&request, "claude-sonnet-5"), request.tools);
+        let wire = serde_json::to_value(convert_system_updates(request.clone())?)?;
+        assert_eq!(
+            wire["messages"][6]["content"][0]["tool"]["definition"]["description"],
+            "Read a directory"
+        );
+
+        // Removing the user input leaves no legal slot for a replacement.
+        request.messages.pop();
+        let fallback = convert_system_updates(request)?;
+        assert_eq!(fallback.tools[0].description, "Read a directory");
+        assert!(
+            fallback
+                .messages
+                .iter()
+                .all(|message| message.role != crate::Role::System)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn system_updates_combine_text_with_the_latest_effort() -> Result<()> {
         let effort = |model_vendor, effort: &str| MessageContent::ReasoningEffort {
             model_vendor,
             effort: effort.into(),
         };
-        let sonnet = "claude-sonnet-5-5";
         let shared_request = LanguageModelRequest {
             thinking_allowed: true,
             thinking_effort: Some("medium".into()),
@@ -1046,20 +1253,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let convert = |request| {
-            into_anthropic(
-                request,
-                sonnet.into(),
-                1.0,
-                4096,
-                AnthropicModelMode::AdaptiveThinking,
-                None,
-                true,
-                AnthropicPromptCacheMode::Automatic,
-                &ANTHROPIC_PROVIDER_ID,
-            )
-        };
-        let request = convert(shared_request.clone())?;
+        let request = convert_system_updates(shared_request.clone())?;
         let wire = serde_json::to_value(request)?;
         assert_eq!(wire["output_config"], serde_json::json!({"effort":"low"}));
         assert_eq!(
@@ -1075,6 +1269,18 @@ mod tests {
             ])
         );
 
+        let mut retry = shared_request.clone();
+        retry.thinking_effort = Some("high".into());
+        let retry = convert_system_updates(retry)?;
+        assert_eq!(
+            retry
+                .messages
+                .last()
+                .and_then(|message| message.output_config.as_ref())
+                .and_then(|config| config.effort),
+            Some(crate::Effort::High)
+        );
+
         let mut between_tools = shared_request;
         between_tools.thinking_allowed = false;
         between_tools.thinking_effort = None;
@@ -1082,7 +1288,7 @@ mod tests {
             message(Role::Assistant, vec!["Sonnet answer".into()]),
             message(Role::User, vec!["Use a tool".into()]),
         ]);
-        let request = convert(between_tools)?;
+        let request = convert_system_updates(between_tools)?;
         assert!(matches!(request.thinking, Some(Thinking::BetweenTools)));
         let off_wire = serde_json::to_value(request)?;
         assert_eq!(off_wire["output_config"], wire["output_config"]);
@@ -1175,7 +1381,9 @@ mod tests {
                 | RequestContent::ToolUse { cache_control, .. }
                 | RequestContent::ToolResult { cache_control, .. }
                 | RequestContent::Compaction { cache_control, .. } => *cache_control,
-                RequestContent::RedactedThinking { .. } => None,
+                RequestContent::RedactedThinking { .. }
+                | RequestContent::ToolAddition { .. }
+                | RequestContent::ToolRemoval { .. } => None,
             };
             assert!(
                 cache_control.is_none(),
@@ -1253,12 +1461,6 @@ mod tests {
 
     #[test]
     fn system_updates_follow_joined_users_after_dropped_thinking() -> Result<()> {
-        let message = |role, content| LanguageModelRequestMessage {
-            role,
-            content,
-            cache: false,
-            reasoning_details: None,
-        };
         let text = |role, text: &str| message(role, vec![text.into()]);
         let interrupted = || {
             message(
@@ -1306,6 +1508,135 @@ mod tests {
             ])
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_tool_search_defers_tools_and_replays_tool_references() {
+        let request = LanguageModelRequest {
+            messages: vec![
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![MessageContent::Text("Search the web.".to_string())],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::Assistant,
+                    content: vec![MessageContent::ToolUse(LanguageModelToolUse {
+                        id: "toolu_01".into(),
+                        name: "tool_search".into(),
+                        raw_input: r#"{"query":"select:web_search"}"#.to_string(),
+                        input: LanguageModelToolUseInput::Json(
+                            serde_json::json!({"query": "select:web_search"}),
+                        ),
+                        is_input_complete: true,
+                        thought_signature: None,
+                    })],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![MessageContent::ToolResult(
+                        language_model_core::LanguageModelToolResult {
+                            tool_use_id: "toolu_01".into(),
+                            tool_name: "tool_search".into(),
+                            is_error: false,
+                            content: vec![LanguageModelToolResultContent::Text(
+                                "Loaded `web_search`.".into(),
+                            )],
+                            output: None,
+                            // `removed_tool` is no longer in the request.
+                            loaded_tools: vec!["web_search".into(), "removed_tool".into()],
+                        },
+                    )],
+                    cache: true,
+                    reasoning_details: None,
+                },
+            ],
+            thread_id: None,
+            prompt_cache_key: None,
+            prompt_id: None,
+            intent: None,
+            stop: vec![],
+            temperature: None,
+            tools: vec![
+                language_model_core::LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Search,
+                    ..language_model_core::LanguageModelRequestTool::function(
+                        "tool_search".into(),
+                        "Loads deferred tools.".into(),
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )
+                },
+                language_model_core::LanguageModelRequestTool {
+                    loading: LanguageModelToolLoading::Deferred,
+                    ..language_model_core::LanguageModelRequestTool::function(
+                        "web_search".into(),
+                        "Searches the web.".into(),
+                        serde_json::json!({"type": "object"}),
+                        false,
+                    )
+                },
+            ],
+            tool_choice: None,
+            thinking_allowed: false,
+            thinking_effort: None,
+            speed: None,
+            compact_at_tokens: None,
+            max_output_tokens: None,
+        };
+
+        let convert = |request: LanguageModelRequest| {
+            let anthropic_request = into_anthropic(
+                request,
+                "claude-opus-4-8".to_string(),
+                0.7,
+                4096,
+                AnthropicModelMode::Default,
+                None,
+                false,
+                AnthropicPromptCacheMode::Automatic,
+                &ANTHROPIC_PROVIDER_ID,
+            )
+            .unwrap();
+            serde_json::to_value(&anthropic_request).unwrap()
+        };
+
+        let serialized = convert(request.clone());
+        assert_eq!(
+            serialized["tools"],
+            serde_json::json!([
+                {
+                    "name": "tool_search",
+                    "description": "Loads deferred tools.",
+                    "input_schema": {"type": "object"},
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                },
+                {
+                    "name": "web_search",
+                    "description": "Searches the web.",
+                    "input_schema": {"type": "object"},
+                    "defer_loading": true
+                }
+            ])
+        );
+        assert_eq!(
+            serialized["messages"][2]["content"][0]["content"],
+            serde_json::json!([{"type": "tool_reference", "tool_name": "web_search"}])
+        );
+
+        // Without a search tool nothing could load deferred tools, so they are
+        // sent up front and the result's text replaces the references.
+        let mut without_search = request;
+        without_search.tools.remove(0);
+        let serialized = convert(without_search);
+        assert_eq!(serialized["tools"][0].get("defer_loading"), None);
+        assert_eq!(
+            serialized["messages"][2]["content"][0]["content"],
+            serde_json::json!("Loaded `web_search`.")
+        );
     }
 
     #[test]
@@ -2036,6 +2367,7 @@ mod tests {
             description: "Search the project.".to_string(),
             input_schema: serde_json::json!({"type": "object"}),
             eager_input_streaming: false,
+            defer_loading: false,
             cache_control: None,
         });
         request.tool_choice = Some(crate::ToolChoice::Auto);
@@ -2130,6 +2462,7 @@ mod tests {
         let owned = to_anthropic_content(
             summary_owned_by(ANTHROPIC_PROVIDER_ID),
             &ANTHROPIC_PROVIDER_ID,
+            &HashSet::default(),
         )
         .unwrap()
         .expect("compaction block should be produced");
@@ -2148,6 +2481,7 @@ mod tests {
         let foreign = to_anthropic_content(
             summary_owned_by(LanguageModelProviderId::new("other-anthropic-backend")),
             &ANTHROPIC_PROVIDER_ID,
+            &HashSet::default(),
         )
         .unwrap()
         .expect("compaction block should be produced");

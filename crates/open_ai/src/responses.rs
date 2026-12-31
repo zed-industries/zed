@@ -273,6 +273,10 @@ pub enum ResponseIncludable {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseInputItem {
     Message(ResponseMessageItem),
+    AdditionalTools {
+        role: Role,
+        tools: Vec<ToolDefinition>,
+    },
     FunctionCall(ResponseFunctionCallItem),
     FunctionCallOutput(ResponseFunctionCallOutputItem),
     CustomToolCall(ResponseCustomToolCallItem),
@@ -280,6 +284,71 @@ pub enum ResponseInputItem {
     Reasoning(ResponseReasoningInputItem),
     Compaction(ResponseCompactionItem),
     CompactionTrigger,
+    ToolSearchCall(ResponseToolSearchCallItem),
+    ToolSearchOutput(ResponseToolSearchOutputItem),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AllowedTools {
+    AllowedTools {
+        mode: AllowedToolsMode,
+        tools: Vec<AllowedTool>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AllowedToolsMode {
+    Auto,
+    Required,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AllowedTool {
+    Function { name: String },
+    Custom { name: String },
+}
+
+/// A model request to load deferred tools through the `tool_search` tool.
+///
+/// <https://developers.openai.com/api/docs/guides/tools-tool-search>
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseToolSearchCallItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Absent when the search runs on OpenAI's servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ToolSearchExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// A JSON object matching the search tool's parameters, not a string.
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+/// The tools a `tool_search_call` loaded for the rest of the conversation.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ResponseToolSearchOutputItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ToolSearchExecution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub tools: Vec<ToolDefinition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSearchExecution {
+    Server,
+    Client,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -302,6 +371,9 @@ pub struct ResponseFunctionCallItem {
     pub call_id: String,
     pub name: String,
     pub arguments: String,
+    /// Required when replaying a call to a tool introduced inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -317,6 +389,9 @@ pub struct ResponseCustomToolCallItem {
     pub call_id: String,
     pub name: String,
     pub input: String,
+    /// Required when replaying a call to a tool introduced inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -402,6 +477,19 @@ pub enum ToolDefinition {
         description: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         format: Option<CustomToolFormat>,
+    },
+    /// Lets the model load deferred tools. Supported from `gpt-5.4`.
+    ///
+    /// <https://developers.openai.com/api/docs/guides/tools-tool-search>
+    ToolSearch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution: Option<ToolSearchExecution>,
+        /// Shown to the model when the client executes the search.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// The JSON schema of the client-executed search's arguments.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters: Option<Value>,
     },
 }
 
@@ -689,6 +777,8 @@ pub struct ResponseUsage {
 pub struct ResponseInputTokensDetails {
     #[serde(default)]
     pub cached_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
@@ -703,6 +793,7 @@ pub enum ResponseOutputItem {
     Message(ResponseOutputMessage),
     FunctionCall(ResponseFunctionToolCall),
     CustomToolCall(ResponseCustomToolCall),
+    ToolSearchCall(ResponseToolSearchCallItem),
     Reasoning(ResponseReasoningItem),
     Compaction(ResponseCompactionItem),
     /// Deserialization-only catch-all; must never be serialized back to the API.
@@ -1047,7 +1138,8 @@ pub async fn stream_response(
                             }
                             // No synthesized deltas; the `OutputItemDone`
                             // event pushed below carries the full item.
-                            ResponseOutputItem::Compaction(_) => {}
+                            ResponseOutputItem::Compaction(_)
+                            | ResponseOutputItem::ToolSearchCall(_) => {}
                             ResponseOutputItem::Unknown => {}
                         }
 

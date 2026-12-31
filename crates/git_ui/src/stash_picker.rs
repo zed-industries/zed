@@ -402,12 +402,12 @@ impl PickerDelegate for StashListDelegate {
                     })
                     .collect::<Vec<StringMatchCandidate>>();
                 fuzzy::match_strings(
-                    &candidates,
+                    Arc::new(candidates),
                     &query,
                     false,
                     true,
                     10000,
-                    &Default::default(),
+                    Default::default(),
                     cx.background_executor().clone(),
                 )
                 .await

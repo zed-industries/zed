@@ -39,7 +39,6 @@ languages = { workspace = true, features = ["load-grammars"] }
 managed_resources.workspace = true
 paths.workspace = true
 project.workspace = true
-prompt_store.workspace = true
 release_channel.workspace = true
 reqwest_client.workspace = true
 serde.workspace = true

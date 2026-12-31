@@ -1,6 +1,6 @@
 ---
 title: Zed-Hosted Models - Zed
-description: AI models available via Zed Pro including Claude Fable 5.2, Claude Opus 5.5, GPT-6.2 Astra and Sol, and Gemini 4 Carbon, Neon, and Hydrogen. Pricing, context windows, and tool call support.
+description: AI models available via Zed Pro including Claude Fable 5.2, Claude Opus 5.5, GPT-6.3 Astra, GPT-6.2 Sol, and Gemini 4 Carbon, Neon, and Hydrogen. Pricing, context windows, and tool call support.
 ---
 
 # Zed-Hosted Models
@@ -71,6 +71,10 @@ Zed's plans offer hosted versions of major LLMs with higher rate limits than dir
 |                   | Anthropic | Output              | $5.00                        | $5.50                   |
 |                   | Anthropic | Input - Cache Write | $1.25                        | $1.375                  |
 |                   | Anthropic | Input - Cache Read  | $0.10                        | $0.11                   |
+| GPT-6.3 Astra     | OpenAI    | Input               | $8.00                        | $8.80                   |
+|                   | OpenAI    | Output              | $40.00                       | $44.00                  |
+|                   | OpenAI    | Input - Cache Write | $10.00                       | $11.00                  |
+|                   | OpenAI    | Cached Input        | $0.40                        | $0.44                   |
 | GPT-6.2 Astra     | OpenAI    | Input               | $8.00                        | $8.80                   |
 |                   | OpenAI    | Output              | $40.00                       | $44.00                  |
 |                   | OpenAI    | Input - Cache Write | $10.00                       | $11.00                  |
@@ -172,7 +176,7 @@ Any usage of a Zed-hosted model will be billed at the Zed Price (rightmost colum
 
 For Claude Fable 5.2, the cache-write rate above is for the 5-minute cache. The 1-hour cache costs $16.00 per 1M tokens from Anthropic, or $17.60 through Zed. Fast mode doubles all Fable 5.2 token rates, including cache writes and reads.
 
-Fast mode for GPT-6.2 Astra and Sol is available on Zed Pro and Zed Business. It doubles all token rates, including cache writes and reads.
+GPT-6.3 Astra is available on Zed Pro, Business, and VIP. On Pro and Business, you can use Fast mode with GPT-6.3 Astra, GPT-6.2 Astra, and GPT-6.2 Sol. Fast mode doubles all token rates, including cache writes and reads.
 
 Zed bills implicit cache hits for Gemini 4 at the cached-input rates above. Gemini 3 models do not use Google context caching and are billed only as input and output tokens, which preserves zero-data-retention behavior for those requests. For background, see Google's Vertex AI documentation on [context caching](https://cloud.google.com/vertex-ai/generative-ai/docs/context-cache/context-cache-overview) and [zero data retention](https://cloud.google.com/vertex-ai/generative-ai/docs/vertex-ai-zero-data-retention).
 
@@ -199,6 +203,7 @@ A context window is the maximum span of text and code an LLM can consider at onc
 | Claude Sonnet 4.6 | Anthropic | 1M                        |
 | Claude Haiku 5.5  | Anthropic | 100k                      |
 | Claude Haiku 4.5  | Anthropic | 200k                      |
+| GPT-6.3 Astra     | OpenAI    | 272k input / 400k total   |
 | GPT-6.2 Astra     | OpenAI    | 272k input / 400k total   |
 | GPT-6 Astra       | OpenAI    | 272k input / 400k total   |
 | GPT-6.2 Sol       | OpenAI    | 272k input / 400k total   |

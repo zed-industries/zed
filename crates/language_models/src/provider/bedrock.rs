@@ -2609,9 +2609,9 @@ pub fn into_bedrock(
                                 None
                             }
                         }
-                        MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => {
-                            None
-                        }
+                        MessageContent::Compaction(_)
+                        | MessageContent::ToolSet(_)
+                        | MessageContent::ReasoningEffort { .. } => None,
                         MessageContent::Thinking { text, signature } => {
                             if !replay_reasoning {
                                 return None;
@@ -3900,6 +3900,7 @@ mod tests {
                 is_error: false,
                 content: vec![],
                 output: None,
+                loaded_tools: Vec::new(),
             },
         )];
         let mut system = user_message("keep instructions");
@@ -3947,6 +3948,7 @@ mod tests {
                 },
             )],
             output: None,
+            loaded_tools: Vec::new(),
         });
         let tool_use = MessageContent::ToolUse(LanguageModelToolUse {
             id: "call".into(),
@@ -5612,6 +5614,7 @@ mod tests {
                     is_error: false,
                     content,
                     output: None,
+                    loaded_tools: Vec::new(),
                 })
             })
             .collect::<Vec<_>>();

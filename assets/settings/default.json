@@ -838,6 +838,8 @@
     "center_on_match": false,
     // Start searching as you type in project search, without pressing Enter.
     "search_on_type": true,
+    // Whether to move focus to the results when confirming a project search with Enter.
+    "focus_results_on_confirm": true,
   },
   // When to populate a new search's query based on the text under the cursor.
   // This setting can take the following three values:
@@ -1181,8 +1183,6 @@
     "commit_editor": "expanded",
   },
   "agent": {
-    // Whether the inline assistant should use streaming tools, when available
-    "inline_assistant_use_streaming_tools": true,
     // Whether to include project rules files (AGENTS.md, CLAUDE.md, .rules, etc.)
     // in the prompt when generating git commit messages.
     "commit_message_include_project_rules": true,
@@ -2036,7 +2036,7 @@
       "prediction_debounce": 75,
     },
     "codestral": {
-      "api_url": "https://codestral.mistral.ai",
+      "api_url": null,
       "model": "codestral-latest",
       "max_tokens": 150,
       "prediction_debounce": 150,
@@ -2056,9 +2056,6 @@
       "prediction_debounce": 0,
     },
     "zed": {
-      "prediction_debounce": 0,
-    },
-    "mercury": {
       "prediction_debounce": 0,
     },
     // Controls whether Zed may collect training data when using Zed's Edit Predictions.

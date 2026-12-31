@@ -1,8 +1,4 @@
-use std::{
-    ops::Range,
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
-};
+use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use editor::{
     Editor, RowHighlightOptions, SelectionEffects,
@@ -735,12 +731,12 @@ impl PickerDelegate for CallHierarchyDelegate {
         let executor = cx.background_executor().clone();
         cx.spawn(async move |picker, cx| {
             let matches = fuzzy::match_strings(
-                candidates.as_slice(),
+                candidates,
                 &query,
                 true,
                 true,
                 100,
-                &AtomicBool::new(false),
+                Default::default(),
                 executor,
             )
             .await;

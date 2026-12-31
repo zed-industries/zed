@@ -1,6 +1,9 @@
 use crate::{
     RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
-    command::{RemoteCommand, home_relative_path, home_stdio_launcher_command},
+    command::{
+        RemoteCommand, home_relative_path, home_staged_launcher_command,
+        home_stdio_launcher_command,
+    },
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
     transport::{HOME_DIR_ARGS, HOME_DIR_PROGRAM, parse_home_dir, parse_platform, parse_shell},
 };
@@ -135,10 +138,32 @@ fn escape_sftp_path(path: &str) -> String {
     escaped
 }
 
-fn sftp_put_command(source_path: &str, destination_path: &str) -> String {
+#[derive(Clone, Copy)]
+enum SftpUploadKind {
+    File,
+    Directory,
+}
+
+fn sftp_put_command(
+    source_path: &str,
+    destination_path: &str,
+    kind: SftpUploadKind,
+) -> Result<Option<String>> {
+    for (operand, path) in [("source", source_path), ("destination", destination_path)] {
+        anyhow::ensure!(
+            !path.contains(['\n', '\r', '\0']),
+            "SSH upload {operand} path must not contain newlines, carriage returns, or NUL"
+        );
+    }
+    let command = match kind {
+        SftpUploadKind::File => "put",
+        SftpUploadKind::Directory => "put -r",
+    };
     let source = escape_sftp_path(source_path);
     let destination = escape_sftp_path(destination_path);
-    format!("put {source} {destination}\n")
+    let batch = format!("{command} {source} {destination}\n");
+    const OPENSSH_BATCH_BUFFER_SIZE: usize = 2048;
+    Ok((batch.len() < OPENSSH_BATCH_BUFFER_SIZE).then_some(batch))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -301,7 +326,11 @@ impl RemoteEnvironment {
 }
 
 struct MasterProcess {
+    #[cfg(not(windows))]
     process: Child,
+    /// Runs in a job object, so it ends with Zed even if Zed crashes.
+    #[cfg(windows)]
+    process: util::process::Child,
 }
 
 #[cfg(not(windows))]
@@ -321,6 +350,9 @@ impl MasterProcess {
             "-o",
         ];
 
+        #[cfg(target_os = "linux")]
+        let mut master_process = util::command::new_command_tied_to_thread("ssh");
+        #[cfg(not(target_os = "linux"))]
         let mut master_process = util::command::new_command("ssh");
         master_process
             .kill_on_drop(true)
@@ -368,12 +400,8 @@ impl MasterProcess {
         // -N doesn't work with JumpHosts as windows openssh never closes stdin in that case
         let remote_command = format!("echo '{}'; exec $0", Self::CONNECTION_ESTABLISHED_MAGIC);
 
-        let mut master_process = util::command::new_command("ssh");
+        let mut master_process = util::command::new_std_command("ssh");
         master_process
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("SSH_ASKPASS", askpass_script_path)
             .env("ZED_ASKPASS_SOCKET", askpass_socket_path)
@@ -382,7 +410,12 @@ impl MasterProcess {
             .args(destination_args)
             .arg(remote_command);
 
-        let process = master_process.spawn()?;
+        let process = util::process::Child::spawn(
+            master_process,
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        )?;
 
         Ok(MasterProcess { process })
     }
@@ -544,6 +577,36 @@ impl RemoteConnection for SshRemoteConnection {
         Ok((template, command.encode()?))
     }
 
+    fn build_staged_command(
+        &self,
+        working_dir: Option<String>,
+        socket_path: &str,
+        token: &str,
+        interactive: Interactive,
+    ) -> Result<CommandTemplate> {
+        let remote_binary_path = self
+            .remote_binary_path
+            .as_ref()
+            .context("Remote binary path not set")?;
+        let mut exec =
+            posix_working_dir_prefix(working_dir, self.ssh_path_style, self.ssh_shell_kind)?;
+        exec.push_str(&home_staged_launcher_command(
+            self.ssh_shell_kind,
+            self.ssh_home_dir.as_deref(),
+            &remote_binary_path.display(PathStyle::Unix),
+            socket_path,
+            token,
+        )?);
+        Ok(ssh_command_template(
+            self.socket.ssh_command_options(),
+            None,
+            interactive,
+            self.socket.connection_options.ssh_destination_args(),
+            exec,
+            self.socket.envs.clone(),
+        ))
+    }
+
     fn build_forward_ports_command(
         &self,
         forwards: Vec<(u16, String, u16)>,
@@ -584,18 +647,24 @@ impl RemoteConnection for SshRemoteConnection {
         scp_command.kill_on_drop(true);
 
         cx.background_spawn(async move {
+            let sftp_batch = sftp_put_command(
+                &src_path_display,
+                &dest_path_str,
+                SftpUploadKind::Directory,
+            )?;
             // We will try SFTP first, and if that fails, we will fall back to SCP.
             // If SCP fails also, we give up and return an error.
             // The reason we allow a fallback from SFTP to SCP is that if the user has to specify a password,
             // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
             // This is for example the case on Windows as evidenced by this implementation snippet:
             // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-            if Self::is_sftp_available().await {
+            if let Some(sftp_batch) = sftp_batch
+                && Self::is_sftp_available().await
+            {
                 log::debug!("using SFTP for directory upload");
                 let mut child = sftp_command.spawn()?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use futures::AsyncWriteExt;
-                    let sftp_batch = format!("put -r \"{src_path_display}\" \"{dest_path_str}\"\n");
                     stdin.write_all(sftp_batch.as_bytes()).await?;
                     stdin.flush().await?;
                 }
@@ -1436,6 +1505,7 @@ impl SshRemoteConnection {
 
         let src_path_display = src_path.display().to_string();
         let dest_path_str = dest_path.display(self.path_style());
+        let sftp_batch = sftp_put_command(&src_path_display, &dest_path_str, SftpUploadKind::File)?;
 
         // We will try SFTP first, and if that fails, we will fall back to SCP.
         // If SCP fails also, we give up and return an error.
@@ -1443,10 +1513,11 @@ impl SshRemoteConnection {
         // depending on the implementation of SSH stack, SFTP may disable interactive password prompts in batch mode.
         // This is for example the case on Windows as evidenced by this implementation snippet:
         // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
-        if Self::is_sftp_available().await {
+        if let Some(sftp_batch) = sftp_batch
+            && Self::is_sftp_available().await
+        {
             log::debug!("using SFTP for file upload");
             let mut command = self.build_sftp_command();
-            let sftp_batch = sftp_put_command(&src_path_display, &dest_path_str);
 
             let mut child = command.spawn()?;
             if let Some(mut stdin) = child.stdin.take() {
@@ -1962,6 +2033,7 @@ impl SshConnectionOptions {
                 } else {
                     anyhow::bail!("Missing port forward format");
                 }
+                continue;
             }
 
             for a in ALLOWED_ARGS {
@@ -2493,6 +2565,36 @@ mod tests {
             assert_eq!(template.env, connection.socket.envs);
             assert_eq!(payload, expected_payload);
         }
+
+        connection.ssh_home_dir = Some(String::from("/home/user"));
+        connection.ssh_shell_kind = ShellKind::Posix;
+        let template = connection.build_staged_command(
+            Some(String::from("~/work dir")),
+            "/home/user/.local/share/zed/server_state/id 1/exec.sock",
+            "0123abcd",
+            Interactive::Yes,
+        )?;
+        assert_eq!(template.program, "ssh");
+        assert_eq!(
+            template.args,
+            [
+                "-p",
+                "2222",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/tmp/zed-test.sock",
+                "-o",
+                "LogLevel=ERROR",
+                "-t",
+                "-l",
+                "user",
+                "--",
+                "host",
+                "cd \"$HOME\"/'work dir' && exec '/home/user/.local/share/zed/remote server' exec --socket '/home/user/.local/share/zed/server_state/id 1/exec.sock' --token 0123abcd",
+            ]
+        );
+        assert_eq!(template.env, connection.socket.envs);
 
         connection.ssh_platform.os = RemoteOs::Windows;
         connection.ssh_path_style = PathStyle::Windows;
@@ -3116,55 +3218,110 @@ mod tests {
     }
 
     #[test]
-    fn test_sftp_put_command_quotes_paths() {
+    fn test_sftp_put_command_quotes_paths() -> Result<()> {
         assert_eq!(
             sftp_put_command(
                 "/tmp/Zed Repro/remote_server",
                 ".zed_server/downloaded server",
-            ),
+                SftpUploadKind::File,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/Zed Repro/remote_server\" \".zed_server/downloaded server\"\n"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sftp_put_command_escapes_quotes_in_paths() {
+    fn test_sftp_put_command_escapes_quotes_in_paths() -> Result<()> {
         assert_eq!(
             sftp_put_command(
                 r#"/tmp/Zed "Nightly"/remote_server"#,
                 ".zed_server/remote_server",
-            ),
+                SftpUploadKind::File,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/Zed \\\"Nightly\\\"/remote_server\" \".zed_server/remote_server\"\n"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sftp_put_command_doubles_trailing_destination_backslash_before_closing_quote() {
+    fn test_sftp_put_command_escapes_trailing_destination_backslash() -> Result<()> {
         assert_eq!(
-            sftp_put_command("/tmp/remote_server", r"C:\zed server\"),
+            sftp_put_command(
+                "/tmp/remote_server",
+                r"C:\zed server\",
+                SftpUploadKind::File,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/remote_server\" \"C:\\\\zed server\\\\\"\n"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sftp_put_command_doubles_source_backslashes_for_posix_glob() {
+    fn test_sftp_put_command_doubles_source_backslashes_for_posix_glob() -> Result<()> {
         assert_eq!(
             sftp_put_command(
                 r"/tmp/zed\server/remote_server",
                 ".zed_server/remote_server",
-            ),
+                SftpUploadKind::File,
+            )?
+            .context("expected SFTP command")?,
             "put \"/tmp/zed\\\\server/remote_server\" \".zed_server/remote_server\"\n"
         );
+        Ok(())
     }
 
     #[test]
-    fn test_sftp_put_command_doubles_windows_source_backslashes_on_all_platforms() {
+    fn test_sftp_put_command_doubles_windows_source_backslashes_on_all_platforms() -> Result<()> {
         assert_eq!(
             sftp_put_command(
                 r"C:\Users\Smit\Zed Repro\remote_server",
                 ".zed_server/remote_server",
-            ),
+                SftpUploadKind::File,
+            )?
+            .context("expected SFTP command")?,
             "put \"C:\\\\Users\\\\Smit\\\\Zed Repro\\\\remote_server\" \".zed_server/remote_server\"\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sftp_put_command_quotes_directory_paths() -> Result<()> {
+        assert_eq!(
+            sftp_put_command(r#"/tmp/a"b"#, r"/uploads/a\b", SftpUploadKind::Directory)?
+                .context("expected SFTP command")?,
+            "put -r \"/tmp/a\\\"b\" \"/uploads/a\\\\b\"\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sftp_put_command_rejects_invalid_paths() {
+        for kind in [SftpUploadKind::File, SftpUploadKind::Directory] {
+            for path in ["a\nb", "a\rb", "a\r\nb", "a\0b", "a\"\nb"] {
+                assert!(sftp_put_command(path, "destination", kind).is_err());
+                assert!(sftp_put_command("source", path, kind).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn test_oversized_sftp_commands_fall_back_to_scp() -> Result<()> {
+        for kind in [SftpUploadKind::File, SftpUploadKind::Directory] {
+            let overhead = sftp_put_command("source", "", kind)?
+                .context("expected SFTP command")?
+                .len();
+            let mut destination = "a".repeat(2047 - overhead);
+            assert!(sftp_put_command("source", &destination, kind)?.is_some());
+            destination.push('b');
+            assert!(sftp_put_command("source", &destination, kind)?.is_none());
+            assert!(sftp_put_command("source", &"\\".repeat(1024), kind)?.is_none());
+            destination.push('\n');
+            assert!(sftp_put_command("source", &destination, kind).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -3280,6 +3437,27 @@ mod tests {
         assert_eq!(opts.host, "ssh".into());
         assert_eq!(opts.username, Some("user".to_string()));
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_command_line_with_local_port_forward() -> Result<()> {
+        for command in [
+            "ssh -L 127.0.0.1:8888:localhost:80 localhost",
+            "ssh -L127.0.0.1:8888:localhost:80 localhost",
+        ] {
+            let options = SshConnectionOptions::parse_command_line(command)?;
+            assert_eq!(options.host, "localhost".into());
+            assert_eq!(
+                options.port_forwards,
+                Some(vec![SshPortForwardOption {
+                    local_host: Some("127.0.0.1".to_string()),
+                    local_port: 8888,
+                    remote_host: Some("localhost".to_string()),
+                    remote_port: 80,
+                }]),
+            );
+        }
         Ok(())
     }
 

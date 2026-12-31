@@ -1286,12 +1286,12 @@ fn snippet_completions(
 
                 matches.extend(
                     fuzzy::match_strings(
-                        &candidates,
+                        Arc::new(candidates),
                         &buffer_window,
                         buffer_window.chars().any(|c| c.is_uppercase()),
                         true,
                         MAX_RESULTS - matches.len(), // always prioritize longer snippets
-                        &Default::default(),
+                        Default::default(),
                         executor.clone(),
                     )
                     .await

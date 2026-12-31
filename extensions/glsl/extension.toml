@@ -11,5 +11,5 @@ name = "GLSL Analyzer LSP"
 language = "GLSL"
 
 [grammars.glsl]
-repository = "https://github.com/theHamsta/tree-sitter-glsl"
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-glsl"
 commit = "31064ce53385150f894a6c72d61b94076adf640a"

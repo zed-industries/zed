@@ -1,15 +1,17 @@
 use crate::{
     CharBag,
-    char_bag::simple_lowercase,
-    matcher::{MatchCandidate, Matcher},
+    matcher::{MatchCandidate, Matcher, Query},
 };
 use gpui::BackgroundExecutor;
 use std::{
     borrow::Borrow,
-    cmp::{self, Ordering},
+    cmp::Ordering,
     iter,
     ops::Range,
-    sync::atomic::{self, AtomicBool},
+    sync::{
+        Arc,
+        atomic::{self, AtomicBool},
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -114,92 +116,133 @@ impl Ord for StringMatch {
     }
 }
 
-pub async fn match_strings<T>(
+pub async fn match_strings<T: Borrow<StringMatchCandidate> + Send + Sync + 'static>(
+    candidates: Arc<Vec<T>>,
+    query: &str,
+    smart_case: bool,
+    penalize_length: bool,
+    max_results: usize,
+    cancel_flag: Arc<AtomicBool>,
+    executor: BackgroundExecutor,
+) -> Vec<StringMatch> {
+    if candidates.is_empty() || max_results == 0 {
+        return Default::default();
+    }
+    if query.is_empty() {
+        return empty_query_results(&candidates);
+    }
+    let query = Query::new(query.chars());
+    crate::match_segments(
+        executor,
+        candidates.len(),
+        max_results,
+        cancel_flag,
+        move |range, results, cancel_flag| {
+            let mut matcher = query.matcher(smart_case, penalize_length);
+            match_candidates(&mut matcher, &candidates[range], results, cancel_flag);
+        },
+    )
+    .await
+}
+
+/// Scores borrowed candidates on the calling thread.
+pub fn match_strings_sync<T: Borrow<StringMatchCandidate>>(
     candidates: &[T],
     query: &str,
     smart_case: bool,
     penalize_length: bool,
     max_results: usize,
     cancel_flag: &AtomicBool,
-    executor: BackgroundExecutor,
-) -> Vec<StringMatch>
-where
-    T: Borrow<StringMatchCandidate> + Sync,
-{
+) -> Vec<StringMatch> {
     if candidates.is_empty() || max_results == 0 {
-        return Default::default();
+        return Vec::new();
     }
-
     if query.is_empty() {
-        return candidates
-            .iter()
-            .map(|candidate| StringMatch {
-                candidate_id: candidate.borrow().id,
-                score: 0.,
-                positions: Default::default(),
-                string: candidate.borrow().string.clone(),
-            })
-            .collect();
+        return empty_query_results(candidates);
     }
-
-    let lowercase_query = query.chars().map(simple_lowercase).collect::<Vec<_>>();
-    let query = query.chars().collect::<Vec<_>>();
-
-    let lowercase_query = &lowercase_query;
-    let query = &query;
-    let query_char_bag = CharBag::from(&lowercase_query[..]);
-
-    let num_cpus = executor.num_cpus().min(candidates.len());
-    let segment_size = candidates.len().div_ceil(num_cpus);
-    let mut segment_results = (0..num_cpus)
-        .map(|_| Vec::with_capacity(max_results.min(candidates.len())))
-        .collect::<Vec<_>>();
-
-    executor
-        .scoped(|scope| {
-            for (segment_idx, results) in segment_results.iter_mut().enumerate() {
-                let cancel_flag = &cancel_flag;
-                scope.spawn(async move {
-                    let segment_start = cmp::min(segment_idx * segment_size, candidates.len());
-                    let segment_end = cmp::min(segment_start + segment_size, candidates.len());
-                    let mut matcher = Matcher::new(
-                        query,
-                        lowercase_query,
-                        query_char_bag,
-                        smart_case,
-                        penalize_length,
-                    );
-
-                    matcher.match_candidates(
-                        &[],
-                        &[],
-                        candidates[segment_start..segment_end]
-                            .iter()
-                            .map(|c| c.borrow()),
-                        results,
-                        cancel_flag,
-                        |candidate: &&StringMatchCandidate, score, positions| StringMatch {
-                            candidate_id: candidate.id,
-                            score,
-                            positions: positions.clone(),
-                            string: candidate.string.to_string(),
-                        },
-                    );
-                });
-            }
-        })
-        .await;
-
+    let query = Query::new(query.chars());
+    let mut matcher = query.matcher(smart_case, penalize_length);
+    let mut results = Vec::with_capacity(max_results.min(candidates.len()));
+    match_candidates(&mut matcher, candidates, &mut results, cancel_flag);
     if cancel_flag.load(atomic::Ordering::Acquire) {
         return Vec::new();
     }
-
-    let mut results = segment_results.into_iter().flatten().collect::<Vec<_>>();
-    rank_matches(&mut results, max_results);
+    gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
 
-#[inline(never)]
-fn rank_matches(results: &mut Vec<StringMatch>, max_results: usize) {
-    gpui_util::truncate_to_bottom_n_sorted_by(results, max_results, &|a, b| b.cmp(a));
+fn empty_query_results<T: Borrow<StringMatchCandidate>>(candidates: &[T]) -> Vec<StringMatch> {
+    candidates
+        .iter()
+        .map(|candidate| StringMatch {
+            candidate_id: candidate.borrow().id,
+            score: 0.,
+            positions: Vec::new(),
+            string: candidate.borrow().string.clone(),
+        })
+        .collect()
+}
+
+fn match_candidates<T: Borrow<StringMatchCandidate>>(
+    matcher: &mut Matcher<'_>,
+    candidates: &[T],
+    results: &mut Vec<StringMatch>,
+    cancel_flag: &AtomicBool,
+) {
+    matcher.match_candidates(
+        &[],
+        &[],
+        candidates.iter().map(|candidate| candidate.borrow()),
+        results,
+        cancel_flag,
+        |candidate: &&StringMatchCandidate, score, positions| StringMatch {
+            candidate_id: candidate.id,
+            score,
+            positions: positions.clone(),
+            string: candidate.string.clone(),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    async fn match_subsets_and_segments_agree(executor: BackgroundExecutor) {
+        executor.set_num_cpus(3);
+        let candidates = Arc::new(
+            ["café", "cab", "CAFE", "car", "cacao", "abc", "castle"]
+                .into_iter()
+                .enumerate()
+                .map(|(id, name)| StringMatchCandidate::new(id, name))
+                .collect::<Vec<_>>(),
+        );
+        let borrowed = candidates.iter().collect::<Vec<_>>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for query in ["", "c", "Ca", "fé", "xyz"] {
+            let expected = match_strings_sync(&borrowed, query, true, true, 3, &cancel);
+            let actual = match_strings(
+                candidates.clone(),
+                query,
+                true,
+                true,
+                3,
+                cancel.clone(),
+                executor.clone(),
+            )
+            .await;
+            assert_eq!(actual, expected);
+            for (actual, expected) in actual.iter().zip(expected) {
+                assert_eq!(actual.positions, expected.positions);
+                assert_eq!(actual.string, expected.string);
+            }
+        }
+        cancel.store(true, atomic::Ordering::Release);
+        assert!(
+            match_strings(candidates, "ca", true, true, 3, cancel, executor)
+                .await
+                .is_empty()
+        );
+    }
 }

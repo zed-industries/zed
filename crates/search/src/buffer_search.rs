@@ -4208,6 +4208,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4272,6 +4273,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4311,6 +4313,7 @@ mod tests {
                 regex: false,
                 center_on_match: false,
                 search_on_type: false,
+                focus_results_on_confirm: true,
             },
             cx,
         );
@@ -4924,6 +4927,7 @@ mod tests {
                         regex: Some(search_settings.regex),
                         center_on_match: Some(search_settings.center_on_match),
                         search_on_type: Some(search_settings.search_on_type),
+                        focus_results_on_confirm: Some(search_settings.focus_results_on_confirm),
                     });
                 });
             });

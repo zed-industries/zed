@@ -1060,9 +1060,14 @@ impl Database {
 
                     follower::Entity::delete_many()
                         .filter(
-                            Condition::all().add(
-                                follower::Column::FollowerConnectionId.eq(connection.id as i32),
-                            ),
+                            Condition::all()
+                                .add(
+                                    follower::Column::FollowerConnectionId.eq(connection.id as i32),
+                                )
+                                .add(
+                                    follower::Column::FollowerConnectionServerId
+                                        .eq(connection.owner_id as i32),
+                                ),
                         )
                         .exec(&*tx)
                         .await?;

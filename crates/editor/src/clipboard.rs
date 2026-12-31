@@ -293,7 +293,7 @@ impl Editor {
                         .read(cx)
                         .worktree_for_id(worktree_id, cx)?;
 
-                    let extension = image.format.extension();
+                    let extension = clipboard_image_extension(&image.format)?;
                     let snapshot = worktree.read(cx).snapshot();
                     let (filename, file_path) =
                         unused_image_path(&dir_rel_path, extension, |path| {
@@ -753,6 +753,24 @@ fn edit_for_markdown_paste<'a>(
         Cow::Owned(format!("[{old_text}]({to_insert})"))
     };
     (range, new_text)
+}
+
+fn clipboard_image_extension(format: &gpui::ImageFormat) -> Option<&'static str> {
+    use gpui::ImageFormat;
+
+    [
+        (ImageFormat::PNG, "png"),
+        (ImageFormat::JPEG, "jpg"),
+        (ImageFormat::WEBP, "webp"),
+        (ImageFormat::GIF, "gif"),
+        (ImageFormat::SVG, "svg"),
+        (ImageFormat::BMP, "bmp"),
+        (ImageFormat::TIFF, "tiff"),
+        (ImageFormat::ICO, "ico"),
+        (ImageFormat::PNM, "pnm"),
+    ]
+    .into_iter()
+    .find_map(|(known, extension)| (&known == format).then_some(extension))
 }
 
 /// Returns a filename of the form `image.{extension}` (or `image_{N}.{extension}`

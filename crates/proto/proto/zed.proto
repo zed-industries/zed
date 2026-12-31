@@ -528,7 +528,10 @@ message Envelope {
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
     ResourceApprovalRequest resource_approval_request = 505;
-    ResourceApprovalResponse resource_approval_response = 506; // current max
+    ResourceApprovalResponse resource_approval_response = 506;
+    StageRemoteCommand stage_remote_command = 507;
+    StageRemoteCommandResponse stage_remote_command_response = 508;
+    ReleaseStagedCommand release_staged_command = 509; // current max
   }
 
   reserved 87 to 88;

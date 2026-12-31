@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     str::Chars,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 use task::{HideStrategy, RevealStrategy, SaveStrategy, Shell, SpawnInTerminal, TaskId};
@@ -1978,12 +1978,12 @@ pub fn command_interceptor(
                 candidates.push(fuzzy::StringMatchCandidate::new(idx, &filename));
             }
             let filenames = fuzzy::match_strings(
-                &candidates,
+                Arc::new(candidates),
                 &parsed_query.args,
                 false,
                 true,
                 MAX_RESULTS,
-                &Default::default(),
+                Default::default(),
                 executor,
             )
             .await;

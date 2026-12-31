@@ -78,7 +78,7 @@ plist = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 sandbox = { workspace = true, optional = true }
-windows = { workspace = true, optional = true }
+windows = { workspace = true, optional = true, features = ["Win32_System_Pipes"] }
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[build-dependencies]
 windows_resources = { workspace = true, optional = true }

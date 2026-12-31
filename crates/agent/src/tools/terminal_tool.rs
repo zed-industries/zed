@@ -17,8 +17,8 @@ use std::{
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::SandboxFallbackDecision;
 use crate::sandboxing::{
-    NetworkRequest, sandbox_git_dirs, sandbox_worktree_writable_paths,
-    sandboxing_enabled_for_project,
+    NetworkRequest, SANDBOX_WRITE_EXCEPTIONS, sandbox_protected_paths,
+    sandbox_worktree_writable_paths, sandboxing_enabled_for_project,
 };
 use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
@@ -141,8 +141,9 @@ pub struct SandboxedTerminalToolInput {
     /// Provide absolute or worktree-relative paths; each
     /// directory grants write access to its whole subtree. Prefer this over
     /// `allow_fs_write_all` whenever you can enumerate the paths. Requesting
-    /// paths triggers a user approval prompt. Git metadata paths cannot be
-    /// requested and will never be made writable while sandboxed.
+    /// paths triggers a user approval prompt. Git metadata paths and project
+    /// `.zed` and `.agents/skills` folders cannot be requested and will never
+    /// be made writable while sandboxed.
     #[cfg_attr(
         target_os = "linux",
         doc = "\nOn Linux, every path here must be a directory that already exists. \
@@ -162,7 +163,8 @@ pub struct SandboxedTerminalToolInput {
     /// enumerated up front.
     ///
     /// This is a broad escape hatch — prefer `fs_write_paths` whenever the
-    /// set of paths is known. Protected Git metadata remains read-only.
+    /// set of paths is known. Protected Git metadata and project `.zed` and
+    /// `.agents/skills` folders remain read-only.
     /// Requesting it triggers a user approval prompt.
     #[serde(default, alias = "allow_fs_write")]
     pub allow_fs_write_all: Option<bool>,
@@ -173,7 +175,8 @@ pub struct SandboxedTerminalToolInput {
     /// First try the narrower options (`allow_hosts`, `fs_write_paths`, or
     /// `allow_fs_write_all`); use this only when the command
     /// needs behavior the sandbox can't grant on a per-permission basis,
-    /// including commands that must write Git metadata.
+    /// including commands that must write Git metadata or project `.zed` or
+    /// `.agents/skills` folders. Prefer file editing tools for those folders.
     /// Requesting it triggers a user approval prompt.
     #[serde(default)]
     pub unsandboxed: Option<bool>,
@@ -446,12 +449,12 @@ async fn run_terminal_tool(
                 && !want_fs_write_all
                 && !sandbox_input.fs_write_paths.is_empty()
             {
-                return Err(
+                return Err(format!(
                     "Unrestricted filesystem writes are enabled for this thread, so every command \
-                     can already write anywhere except protected Git metadata; `fs_write_paths` \
-                     cannot narrow that. Remove `fs_write_paths`."
-                        .to_string(),
-                );
+                     can already write anywhere except {}; `fs_write_paths` cannot narrow that. \
+                     Remove `fs_write_paths`.",
+                    SANDBOX_WRITE_EXCEPTIONS
+                ));
             }
             if net_unrestricted_floor && !want_all_hosts && !sandbox_input.allow_hosts.is_empty() {
                 return Err(
@@ -611,7 +614,7 @@ async fn run_terminal_tool(
             let (writable_paths, protected_paths) = cx.update(|cx| {
                 (
                     sandbox_worktree_writable_paths(project.read(cx), cx),
-                    sandbox_git_dirs(project.read(cx), cx),
+                    sandbox_protected_paths(project.read(cx), cx),
                 )
             });
             let wrap = acp_thread::SandboxWrap {

@@ -18,7 +18,6 @@ pub use path_range::{LineCol, PathWithRange};
 use settings::Settings as _;
 use smallvec::SmallVec;
 use theme_settings::ThemeSettings;
-use util::maybe;
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -507,7 +506,7 @@ pub struct Markdown {
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
-    parsed_markdown: ParsedMarkdown,
+    parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
     pending_parse: Option<Task<()>>,
@@ -730,7 +729,7 @@ impl Markdown {
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
-            parsed_markdown: ParsedMarkdown::default(),
+            parsed_markdown: Arc::default(),
             pending_parse: None,
             focus_handle,
             language_registry,
@@ -1006,12 +1005,21 @@ impl Markdown {
         &self.source
     }
 
+    pub fn options(&self) -> MarkdownOptions {
+        self.options
+    }
+
     pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         if self.source != self.parsed_markdown.source {
             return Vec::new();
         }
 
         self.parsed_markdown.non_rendered_source_ranges()
+    }
+
+    /// The last completed parse, which may not match the current source.
+    pub fn parsed_markdown_snapshot(&self) -> Arc<ParsedMarkdown> {
+        self.parsed_markdown.clone()
     }
 
     pub fn first_code_block_language(&self) -> Option<Arc<Language>> {
@@ -1261,10 +1269,10 @@ impl Markdown {
             self.pending_parse.take();
             self.pending_heading_scroll = None;
             self.pending_autoscroll = None;
-            self.parsed_markdown = ParsedMarkdown {
+            self.parsed_markdown = Arc::new(ParsedMarkdown {
                 source: self.source.clone(),
                 ..Default::default()
-            };
+            });
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
@@ -1413,7 +1421,7 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
-                this.parsed_markdown = parsed;
+                this.parsed_markdown = Arc::new(parsed);
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -1607,7 +1615,7 @@ impl ParsedMarkdown {
         0
     }
 
-    fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
+    pub fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
         let mut ranges = Vec::new();
         let mut active_link = None;
         let mut active_image: Option<Range<usize>> = None;
@@ -1712,6 +1720,52 @@ impl ParsedMarkdown {
             CodeBlockKind::Indented => None,
         }
     }
+}
+
+/// Like [`Markdown::non_rendered_source_ranges`], but parses `source` itself, so it also
+/// works for markdown that hasn't been parsed yet (see [`MarkdownOptions::defer_parsing`]).
+pub fn parse_non_rendered_source_ranges(
+    source: &str,
+    options: MarkdownOptions,
+) -> Vec<Range<usize>> {
+    let parsed = if options.parse_links_only {
+        ParsedMarkdown {
+            events: Arc::from(parse_links_only(source)),
+            ..Default::default()
+        }
+    } else {
+        let parsed = parse_markdown_with_options(
+            source,
+            options.parse_html,
+            options.parse_heading_slugs,
+            options.render_metadata_blocks,
+        );
+        ParsedMarkdown {
+            events: Arc::from(parsed.events),
+            link_definition_spans: Arc::from(parsed.link_definition_spans),
+            ..Default::default()
+        }
+    };
+    parsed.non_rendered_source_ranges()
+}
+
+/// `non_rendered_ranges` must be sorted by start and disjoint, as returned by
+/// [`Markdown::non_rendered_source_ranges`]. Matches may arrive in any order.
+pub fn filter_non_rendered_matches(
+    matches: Vec<Range<usize>>,
+    non_rendered_ranges: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    matches
+        .into_iter()
+        .filter(|match_range| {
+            let candidate =
+                non_rendered_ranges.partition_point(|range| range.end <= match_range.start);
+
+            !non_rendered_ranges
+                .get(candidate)
+                .is_some_and(|range| range.start < match_range.end)
+        })
+        .collect()
 }
 
 struct PendingCodeBlock<'a> {
@@ -1853,6 +1907,7 @@ pub struct MarkdownElement {
     code_block_renderer: CodeBlockRenderer,
     input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
+    can_open_image_fallback: Option<Rc<dyn Fn(&mut Window, &mut App) -> Task<bool>>>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
@@ -1880,6 +1935,7 @@ impl MarkdownElement {
             },
             input_focus_handle: None,
             on_url_click: None,
+            can_open_image_fallback: None,
             on_url_hover: None,
             code_span_link: None,
             on_source_click: None,
@@ -1937,6 +1993,15 @@ impl MarkdownElement {
         handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_url_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// Controls whether a standalone failed image can open its original URL.
+    pub fn can_open_image_fallback(
+        mut self,
+        check: impl Fn(&mut Window, &mut App) -> Task<bool> + 'static,
+    ) -> Self {
+        self.can_open_image_fallback = Some(Rc::new(check));
         self
     }
 
@@ -2102,6 +2167,7 @@ impl MarkdownElement {
             } else {
                 wrapper
             };
+            let can_open_image_fallback = self.can_open_image_fallback.clone();
             wrapper.child(
                 img(source)
                     .id(("markdown-image", range.start))
@@ -2117,6 +2183,7 @@ impl MarkdownElement {
                             dest_url.clone(),
                             alt_text.clone(),
                             fallback_opens_image_url,
+                            can_open_image_fallback.clone(),
                         )
                     }),
             )
@@ -2673,7 +2740,10 @@ impl MarkdownElement {
                 let text_style = self.style.base_text_style.clone();
                 let font_id = window.text_system().resolve_font(&text_style.font());
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
-                let em_width = window.text_system().em_width(font_id, font_size).unwrap();
+                let text_system = window.text_system();
+                let em_width = text_system
+                    .em_width(font_id, font_size)
+                    .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
                 window.request_autoscroll(Bounds::from_corners(
                     point(position.x - 3. * em_width, position.y - 3. * line_height),
                     point(position.x + 3. * em_width, position.y + 3. * line_height),
@@ -3655,6 +3725,7 @@ fn image_fallback_element(
     dest_url: SharedString,
     alt_text: Option<SharedString>,
     open_image_url_on_click: bool,
+    can_open: Option<Rc<dyn Fn(&mut Window, &mut App) -> Task<bool>>>,
 ) -> AnyElement {
     let link_label = alt_text
         .filter(|alt| !alt.is_empty())
@@ -3670,8 +3741,21 @@ fn image_fallback_element(
             "Image failed to load. Open `zed: log` for more details.",
         ))
         .when(open_image_url_on_click, |this| {
-            this.cursor_pointer()
-                .on_click(move |_, _, cx| cx.open_url(&dest_url))
+            this.cursor_pointer().on_click(move |_, window, cx| {
+                if let Some(check) = &can_open {
+                    let permission = check(window, cx);
+                    let dest_url = dest_url.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            if permission.await {
+                                cx.update(|_, cx| cx.open_url(&dest_url)).ok();
+                            }
+                        })
+                        .detach();
+                } else {
+                    cx.open_url(&dest_url);
+                }
+            })
         })
         .into_any_element()
 }
@@ -4931,54 +5015,9 @@ impl RenderedLine {
     }
 
     fn source_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
-        let adjusted_position = maybe!({
-            if self.text_align == TextAlign::Left {
-                return None;
-            }
-
-            let Some(wrapped_line) = self.layout.line_layout_for_index(0) else {
-                return None;
-            };
-
-            let bounds = self.layout.bounds();
-            let line_height = self.layout.line_height();
-            let relative_y = (position.y - bounds.top()).max(px(0.));
-            let wrapped_row_ix = (relative_y / line_height) as usize;
-            let boundaries = wrapped_line.wrap_boundaries();
-
-            let segment_start_x = if wrapped_row_ix == 0 {
-                px(0.)
-            } else {
-                boundaries
-                    .get(wrapped_row_ix - 1)
-                    .map(|b| {
-                        wrapped_line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
-                            .position
-                            .x
-                    })
-                    .unwrap_or(px(0.))
-            };
-            let segment_end_x = boundaries
-                .get(wrapped_row_ix)
-                .map(|b| {
-                    wrapped_line.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix]
-                        .position
-                        .x
-                })
-                .unwrap_or(wrapped_line.unwrapped_layout.width);
-
-            let alignment_offset = self.alignment_offset_for_segment(
-                bounds.size.width,
-                segment_start_x,
-                segment_end_x,
-            );
-            Some(point(position.x - alignment_offset, position.y))
-        })
-        .unwrap_or(position);
-
         let line_rendered_index;
         let out_of_bounds;
-        match self.layout.index_for_position(adjusted_position) {
+        match self.layout.index_for_position(position) {
             Ok(ix) => {
                 line_rendered_index = ix;
                 out_of_bounds = false;
@@ -5942,6 +5981,44 @@ mod tests {
             assert!(!markdown.is_parsing());
             assert_eq!(markdown.non_rendered_source_ranges(), vec![0..1, 3..25]);
         });
+    }
+
+    #[gpui::test]
+    fn test_parse_non_rendered_source_ranges_for_deferred_markdown(cx: &mut TestAppContext) {
+        let markdown = cx.new(|cx| Markdown::new_deferred("[a](https://example.com)", None, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            assert_eq!(
+                markdown.non_rendered_source_ranges(),
+                Vec::<Range<usize>>::new()
+            );
+            assert_eq!(
+                parse_non_rendered_source_ranges(markdown.source(), markdown.options()),
+                vec![0..1, 2..24]
+            );
+        });
+    }
+
+    #[test]
+    fn test_filter_non_rendered_matches() {
+        let matches = vec![1..9, 30..37, 58..65];
+        let non_rendered_ranges = vec![0..1, 9..38];
+
+        assert_eq!(
+            filter_non_rendered_matches(matches, &non_rendered_ranges),
+            vec![1..9, 58..65]
+        );
+    }
+
+    #[test]
+    fn test_filter_non_rendered_matches_regardless_of_match_order() {
+        let non_rendered_ranges = vec![0..1, 9..38];
+
+        assert_eq!(
+            filter_non_rendered_matches(vec![58..65, 1..9, 30..37], &non_rendered_ranges),
+            vec![58..65, 1..9]
+        );
     }
 
     #[gpui::test]
@@ -7933,18 +8010,31 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_clicking_image_fallback_opens_image_url(cx: &mut TestAppContext) {
+    fn test_clicking_image_fallback_opens_original_url_when_permitted(cx: &mut TestAppContext) {
+        let url = "https://example.com/diagram%23v2.png";
+        let permitted = Rc::new(Cell::new(false));
         let cx = open_markdown_image_test_window(
-            "![alt text](https://example.com/image.png)",
+            &format!("![alt text]({url})"),
             failing_image_source(),
+            {
+                let permitted = permitted.clone();
+                move |element| {
+                    let permitted = permitted.clone();
+                    element
+                        .on_url_click(|_, _, cx| cx.open_url("https://example.com/link"))
+                        .can_open_image_fallback(move |_, _| Task::ready(permitted.get()))
+                }
+            },
             cx,
         );
 
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
-        assert_eq!(
-            cx.opened_url(),
-            Some("https://example.com/image.png".to_string())
-        );
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+        permitted.set(true);
+        cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some(url));
     }
 
     #[gpui::test]
@@ -7952,6 +8042,7 @@ mod tests {
         let cx = open_markdown_image_test_window(
             "[![alt text](https://example.com/image.png)](https://example.com/link)",
             failing_image_source(),
+            |element| element.can_open_image_fallback(|_, _| Task::ready(false)),
             cx,
         );
 
@@ -7967,6 +8058,7 @@ mod tests {
         let cx = open_markdown_image_test_window(
             "[![alt text](https://example.com/image.png)](https://example.com/link)",
             loaded_image_source(),
+            |element| element,
             cx,
         );
 
@@ -9445,20 +9537,22 @@ mod tests {
     fn open_markdown_image_test_window<'a>(
         source: &str,
         image_source: ImageSource,
+        configure: impl Fn(MarkdownElement) -> MarkdownElement + 'static,
         cx: &'a mut TestAppContext,
     ) -> &'a mut gpui::VisualTestContext {
-        struct ImageTestView {
+        struct ImageTestView<F> {
             markdown: Entity<Markdown>,
             image_source: ImageSource,
+            configure: F,
         }
 
-        impl Render for ImageTestView {
+        impl<F: Fn(MarkdownElement) -> MarkdownElement + 'static> Render for ImageTestView<F> {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let image_source = self.image_source.clone();
-                div().size_full().child(
+                div().size_full().child((self.configure)(
                     MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
                         .image_resolver(move |_, _| Some(image_source.clone())),
-                )
+                ))
             }
         }
 
@@ -9468,6 +9562,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, cx| ImageTestView {
             markdown: cx.new(|cx| Markdown::new(source.into(), None, None, cx)),
             image_source,
+            configure,
         });
         cx.run_until_parked();
         cx

@@ -86,11 +86,9 @@ async fn test_handle_output_event(executor: BackgroundExecutor, cx: &mut TestApp
 
     cx.run_until_parked();
 
-    let running_state =
-        active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
-            cx.focus_self(window);
-            item.running_state().clone()
-        });
+    active_debug_session_panel(workspace, cx).update_in(cx, |_, window, cx| {
+        cx.focus_self(window);
+    });
 
     cx.run_until_parked();
 
@@ -137,10 +135,6 @@ async fn test_handle_output_event(executor: BackgroundExecutor, cx: &mut TestApp
         }))
         .await;
 
-    cx.run_until_parked();
-    running_state.update(cx, |_, cx| {
-        cx.refresh_windows();
-    });
     cx.run_until_parked();
 
     // assert we have output from before and after the thread stopped

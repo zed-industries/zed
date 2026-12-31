@@ -58,7 +58,7 @@ use settings::{
     AllLanguageSettingsContent, DelayMs, EditorSettingsContent, GlobalLspSettingsContent,
     GoToDefinitionScrollStrategy, IndentGuideBackgroundColoring, IndentGuideColoring,
     InlayHintSettingsContent, ProjectSettingsContent, ScrollBeyondLastLine, SearchSettingsContent,
-    SettingsContent, SettingsStore,
+    SettingsContent, SettingsStore, SnippetSortOrder,
 };
 use std::{
     borrow::Cow,
@@ -5405,6 +5405,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:ˇ
     hello: bye"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         ˇ
@@ -5414,6 +5415,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     cx.set_state(indoc! {"
     test:ˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         ˇ"});
@@ -5423,6 +5425,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:
         - foo: barˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5434,6 +5437,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
         - foo: bar
         - bar: # testˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5446,6 +5450,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
         - foo: bar
         - bar: fooˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo: bar
@@ -5457,6 +5462,7 @@ async fn test_newline_yaml(cx: &mut TestAppContext) {
     test:
         - fooˇ"});
     cx.update_editor(|e, window, cx| e.newline(&Newline, window, cx));
+    cx.wait_for_autoindent_applied().await;
     cx.assert_editor_state(indoc! {"
     test:
         - foo
@@ -26562,6 +26568,275 @@ async fn test_completion_page_up_down_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_preselect(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                [
+                    ("alpha", false),
+                    ("g_m", false),
+                    ("gamma", true),
+                    ("gam", false),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, preselect))| lsp::CompletionItem {
+                    label: String::from(label),
+                    sort_text: Some(index.to_string()),
+                    preselect: Some(preselect),
+                    ..lsp::CompletionItem::default()
+                })
+                .collect(),
+            )))
+        });
+    cx.set_state("variableˇ");
+    cx.simulate_keystroke(".");
+    cx.executor().run_until_parked();
+    assert_eq!(
+        completion_menu_state(&mut cx),
+        ["alpha", "g_m", "*gamma", "gam"]
+    );
+
+    cx.simulate_keystroke("g");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.simulate_keystroke("m");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*g_m", "gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.simulate_keystrokes("a m");
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*gam", "gamma"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.executor().run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["g_m", "*gamma", "gam"]);
+
+    cx.update_editor(|editor, window, cx| {
+        editor
+            .confirm_completion(&ConfirmCompletion::default(), window, cx)
+            .expect("confirm should start a completion task")
+    })
+    .await
+    .unwrap();
+    cx.assert_editor_state("variable.gammaˇ");
+}
+
+#[gpui::test]
+async fn test_completion_preselect_resolves_visible_neighbors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                resolve_provider: Some(true),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                (0..50)
+                    .flat_map(|index| {
+                        ["b", "c"].map(|prefix| lsp::CompletionItem {
+                            label: format!("{prefix}_{index:02}"),
+                            sort_text: Some(format!("{index:02}{prefix}")),
+                            preselect: Some(prefix == "b" && index == 40),
+                            ..lsp::CompletionItem::default()
+                        })
+                    })
+                    .collect(),
+            )))
+        });
+    let resolved_labels = Arc::new(Mutex::new(Vec::<String>::new()));
+    cx.lsp
+        .server
+        .on_request::<lsp::request::ResolveCompletionItem, _, _>({
+            let resolved_labels = resolved_labels.clone();
+            move |item_to_resolve, _| {
+                let resolved_labels = resolved_labels.clone();
+                async move {
+                    resolved_labels.lock().push(item_to_resolve.label.clone());
+                    Ok(lsp::CompletionItem {
+                        preselect: None,
+                        ..item_to_resolve
+                    })
+                }
+            }
+        })
+        .detach();
+    let selected_item = |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, _, _| {
+            let context_menu = editor.context_menu.borrow();
+            let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+                panic!("expected completion menu to be open");
+            };
+            menu.selected_item
+        })
+    };
+    let unresolved = |labels: Vec<String>| {
+        labels
+            .into_iter()
+            .filter(|label| !resolved_labels.lock().contains(label))
+            .collect::<Vec<_>>()
+    };
+
+    cx.set_state("variableˇ");
+    cx.simulate_keystroke(".");
+    cx.executor().run_until_parked();
+    assert_eq!(selected_item(&mut cx), 80);
+    assert_eq!(
+        resolved_labels.lock().first().map(String::as_str),
+        Some("b_40")
+    );
+    assert_eq!(
+        unresolved(
+            (74..=86)
+                .map(|index| {
+                    let prefix = if index % 2 == 0 { "b" } else { "c" };
+                    format!("{prefix}_{:02}", index / 2)
+                })
+                .collect()
+        ),
+        Vec::<String>::new()
+    );
+
+    cx.simulate_keystroke("b");
+    cx.executor().run_until_parked();
+    assert_eq!(selected_item(&mut cx), 40);
+    assert_eq!(
+        unresolved((34..=46).map(|index| format!("b_{index:02}")).collect()),
+        Vec::<String>::new()
+    );
+}
+
+#[gpui::test]
+async fn test_completion_preselect_with_snippet_sort_order(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+
+    for (snippet_sort_order, preselected_kind, other_kind) in [
+        (
+            SnippetSortOrder::Top,
+            lsp::CompletionItemKind::VARIABLE,
+            lsp::CompletionItemKind::SNIPPET,
+        ),
+        (
+            SnippetSortOrder::Bottom,
+            lsp::CompletionItemKind::SNIPPET,
+            lsp::CompletionItemKind::VARIABLE,
+        ),
+    ] {
+        update_test_editor_settings(&mut cx, &|settings| {
+            settings.snippet_sort_order = Some(snippet_sort_order);
+        });
+        cx.lsp
+            .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+                Ok(Some(lsp::CompletionResponse::Array(
+                    [
+                        ("first", "abx", other_kind, false),
+                        ("weaker", "a_b", other_kind, false),
+                        ("preferred", "abx", preselected_kind, true),
+                    ]
+                    .into_iter()
+                    .map(
+                        |(label, filter_text, kind, preselect)| lsp::CompletionItem {
+                            label: String::from(label),
+                            filter_text: Some(String::from(filter_text)),
+                            kind: Some(kind),
+                            preselect: Some(preselect),
+                            ..lsp::CompletionItem::default()
+                        },
+                    )
+                    .collect(),
+                )))
+            });
+
+        cx.set_state("variableˇ");
+        cx.simulate_keystrokes(". a b");
+        cx.executor().run_until_parked();
+        assert_eq!(
+            completion_menu_state(&mut cx),
+            ["first", "weaker", "*preferred"],
+            "{snippet_sort_order:?}"
+        );
+        cx.update_editor(|editor, window, cx| editor.cancel(&Cancel, window, cx));
+    }
+}
+
+#[gpui::test]
+async fn test_completion_preselect_beyond_match_limit(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..lsp::CompletionOptions::default()
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            Ok(Some(lsp::CompletionResponse::Array(
+                (0..=2000)
+                    .map(|index| lsp::CompletionItem {
+                        label: format!("item{index:04}"),
+                        filter_text: Some(String::from("x")),
+                        sort_text: Some(format!("{index:04}")),
+                        preselect: Some(index <= 1000),
+                        ..lsp::CompletionItem::default()
+                    })
+                    .collect(),
+            )))
+        });
+
+    cx.set_state("variableˇ");
+    cx.simulate_keystrokes(". x");
+    cx.executor().run_until_parked();
+    let menu_state = completion_menu_state(&mut cx);
+    assert_eq!(menu_state.len(), 1001);
+    assert_eq!(menu_state[..2], ["*item0000", "item1001"]);
+}
+
+#[gpui::test]
 async fn test_as_is_completions(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
@@ -27525,6 +27800,14 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
         .unindent(),
     );
 
+    // The space before the suffix is optional when removing a comment, also
+    // when the suffix directly follows a multi-byte character.
+    cx.set_state("<!-- <p>事件委托</p> -->\n<!-- 事件委托ˇ-->\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("<!-- <p>事件委托</p> -->\n事件委托ˇ\n");
+
     // Toggle comments when different languages are active for different
     // selections.
     cx.set_state(
@@ -27549,6 +27832,31 @@ async fn test_toggle_block_comment(cx: &mut TestAppContext) {
         "#
         .unindent(),
     );
+}
+
+#[gpui::test]
+async fn test_toggle_block_comment_after_multibyte_char(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    let markdown_language = markdown_lang();
+    cx.language_registry().add(markdown_language.clone());
+    cx.update_buffer(|buffer, cx| {
+        buffer.set_language(Some(markdown_language), cx);
+    });
+
+    // The comment suffix directly follows a three-byte character, so the
+    // column one byte before the suffix is inside of that character.
+    cx.set_state("Event Delegations => 事件委托ˇ\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("<!--Event Delegations => 事件委托ˇ-->\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.toggle_comments(&ToggleComments::default(), window, cx)
+    });
+    cx.assert_editor_state("Event Delegations => 事件委托ˇ\n");
 }
 
 #[gpui::test]
@@ -29676,6 +29984,49 @@ async fn test_on_type_formatting_after_newline_uses_autoindented_position(cx: &m
         cx.assert_editor_state("function foo() {\n    ˇ\nend\n}\n");
         assert!(request.next().await.is_some());
     }
+}
+
+#[gpui::test]
+async fn test_on_type_formatting_newline_preserves_blank_cursor_line_indent(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            document_on_type_formatting_provider: Some(lsp::DocumentOnTypeFormattingOptions {
+                first_trigger_character: String::from("\n"),
+                more_trigger_character: None,
+            }),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn f() {\n    let payslip=order_payslip(ˇ);\n}\n");
+
+    let mut request =
+        cx.set_request_handler::<lsp::request::OnTypeFormatting, _, _>(|_, params, _| async move {
+            assert_eq!(
+                params.text_document_position.position,
+                lsp::Position::new(2, 8)
+            );
+            Ok(Some(vec![
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 15), lsp::Position::new(1, 16)),
+                    new_text: String::from(" = "),
+                },
+                lsp::TextEdit {
+                    range: lsp::Range::new(lsp::Position::new(1, 30), lsp::Position::new(3, 4)),
+                    new_text: String::from("\n\n    "),
+                },
+            ]))
+        });
+
+    cx.update_editor(|editor, window, cx| editor.newline(&Newline, window, cx));
+    cx.run_until_parked();
+
+    cx.assert_editor_state("fn f() {\n    let payslip = order_payslip(\n        ˇ\n    );\n}\n");
+    assert!(request.next().await.is_some());
 }
 
 #[gpui::test]
@@ -45484,7 +45835,7 @@ async fn test_paste_image_in_markdown_saves_file_and_inserts_markdown(cx: &mut T
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     let png_bytes: Vec<u8> = vec![1, 2, 3, 4, 5];
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes.clone());
 
     cx.set_state("ˇ");
     cx.update_editor(|editor, window, cx| {
@@ -45554,9 +45905,9 @@ async fn test_paste_multiple_images_in_markdown_increments_filename(cx: &mut Tes
     let png_bytes_1: Vec<u8> = vec![1, 2, 3, 4, 5];
     let png_bytes_2: Vec<u8> = vec![6, 7, 8, 9, 10];
     let png_bytes_3: Vec<u8> = vec![11, 12, 13, 14, 15];
-    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_1.clone());
-    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_2.clone());
-    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes_3.clone());
+    let image_1 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_1.clone());
+    let image_2 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_2.clone());
+    let image_3 = gpui::Image::from_bytes(gpui::ImageFormat::PNG, png_bytes_3.clone());
 
     // Paste first image — should produce image.png
     cx.set_state("ˇ");
@@ -45615,7 +45966,7 @@ async fn test_paste_image_in_non_markdown_does_not_insert_markdown(cx: &mut Test
     cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_language), cx));
     cx.set_state("ˇ");
 
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -45648,7 +45999,7 @@ async fn test_paste_image_in_markdown_without_open_file_falls_through(cx: &mut T
     let mut cx = EditorTestContext::for_editor_in(editor, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -45697,7 +46048,7 @@ async fn test_paste_image_in_markdown_single_file_worktree_falls_through(cx: &mu
     let mut cx = EditorTestContext::for_editor(editor_window, cx).await;
 
     cx.set_state("ˇ");
-    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::PNG, vec![1, 2, 3]);
     cx.update_editor(|editor, window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_image(&image));
         editor.paste(&Paste, window, cx);
@@ -46748,6 +47099,80 @@ fn test_relative_line_numbers(cx: &mut TestAppContext) {
                     .unsigned_abs() as u32,
             );
         }
+
+        editor.fold_buffer(buffer_2.read(cx).remote_id(), cx);
+        let snapshot = editor.snapshot(window, cx);
+        let header = Point::new(3, 0).to_display_point(&snapshot).row().0;
+
+        for (count_wrapped_lines, row_after_caret) in [(false, 17), (true, 14)] {
+            for (start, caret, expected) in [
+                (6, 13, [Some(2), Some(1), None, Some(1)]),
+                (12, 13, [None, Some(1), None, Some(1)]),
+                (12, 6, [None, Some(2), Some(3), Some(4)]),
+                (6, header, [Some(1), Some(1), Some(2), Some(3)]),
+                (header + 1, header, [None, Some(1), Some(2), Some(3)]),
+                (12, header, [None, Some(1), Some(2), Some(3)]),
+                (13, header, [None, None, Some(2), Some(3)]),
+            ] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(18)),
+                    DisplayRow(caret),
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [7, 12, 13, row_after_caret].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected,
+                    "viewport starts at {start}, caret at {caret}, count wraps: {count_wrapped_lines}"
+                );
+            }
+        }
+
+        for (buffer, caret_row, start, expected) in
+            [(&buffer_1, 0, 0, [1, 2]), (&buffer_3, 6, 6, [2, 1])]
+        {
+            let buffer_id = buffer.read(cx).remote_id();
+            editor.fold_buffer(buffer_id, cx);
+            let snapshot = editor.snapshot(window, cx);
+            let caret = Point::new(caret_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(DisplayRow(start)..DisplayRow(8)),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(
+                    [6, 7].map(|row| numbers.get(&DisplayRow(row)).copied()),
+                    expected.map(Some),
+                    "caret at {caret:?}, count wraps: {count_wrapped_lines}"
+                );
+            }
+            editor.unfold_buffer(buffer_id, cx);
+        }
+
+        editor.set_wrap_width(None, cx);
+        let assert_number_across_fold = |snapshot: EditorSnapshot, next_file_row| {
+            let start = Point::new(1, 0).to_display_point(&snapshot).row();
+            let caret = Point::new(next_file_row, 0).to_display_point(&snapshot).row();
+            for count_wrapped_lines in [false, true] {
+                let numbers = snapshot.calculate_relative_line_numbers(
+                    &(start..caret),
+                    caret,
+                    count_wrapped_lines,
+                );
+                assert_eq!(numbers.get(&start), Some(&2));
+            }
+        };
+        assert_number_across_fold(editor.snapshot(window, cx), 6);
+        editor.buffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_excerpts_for_path(
+                PathKey::sorted(1),
+                buffer_2.clone(),
+                [Point::zero()..Point::new(0, 1)],
+                0,
+                cx,
+            );
+        });
+        assert_number_across_fold(editor.snapshot(window, cx), 4);
     });
 }
 
@@ -52873,4 +53298,27 @@ fn document_color_rows(
         .collect::<Vec<_>>();
     rows.sort();
     rows
+}
+
+fn completion_menu_state(cx: &mut EditorLspTestContext) -> Vec<String> {
+    cx.update_editor(|editor, _, _| {
+        let context_menu = editor.context_menu.borrow();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_ref() else {
+            panic!("expected completion menu to be open");
+        };
+        let completions = menu.completions.borrow();
+        menu.entries
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let label = &completions[entry.as_match()?.candidate_id].label.text;
+                Some(if index == menu.selected_item {
+                    format!("*{label}")
+                } else {
+                    label.clone()
+                })
+            })
+            .collect()
+    })
 }

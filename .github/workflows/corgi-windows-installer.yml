@@ -1,0 +1,161 @@
+name: Cross-build an unsigned Zed Dev installer
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'zed-industries/zed'
+    strategy: &architectures
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: namespace-profile-cloud-large
+    timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch }}
+      CORGI_STORE: /tmp/corgi-${{ github.run_id }}
+      RUSTUP_TOOLCHAIN: 1.100.0
+      RELEASE_CHANNEL: dev
+    steps:
+      - &checkout
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Prepare Corgi and the license generator
+        run: |
+          set -euo pipefail
+          test "$(cat crates/zed/RELEASE_CHANNEL)" = dev
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.139/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
+          echo '7e8fa2436d04e3fe855bf3fd72552ae82d7b69111c4bb91ab5b48dd35e10f983  corgi.tar.gz' | sha256sum -c -
+          tar -xf corgi.tar.gz corgi
+          curl -fsSL --retry 3 https://github.com/EmbarkStudios/cargo-about/releases/download/0.8.2/cargo-about-0.8.2-x86_64-unknown-linux-musl.tar.gz -o about.tar.gz
+          echo '3d0a79ce63391a9aa49504d347af03cb716ce9abe6a12673d005ccdf3d9a03f6  about.tar.gz' | sha256sum -c -
+          tar --strip-components=1 -xf about.tar.gz cargo-about-0.8.2-x86_64-unknown-linux-musl/cargo-about
+          echo "$PWD" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Generate embedded licenses and prepare Windows SDK
+        run: |
+          set -euo pipefail
+          RAYON_NUM_THREADS=1 corgi fetch --windows-sdk &
+          sdk=$!
+          ./script/generate-licenses
+          test -s assets/licenses.md
+          wait "$sdk"
+      - name: Cross-compile the Windows release binaries
+        env:
+          CXX_aarch64_pc_windows_msvc: clang-cl
+        run: |
+          set -euo pipefail
+          # Corgi has no --config. Apply the Windows-relevant profile overrides
+          # to this disposable checkout, preserving the workspace's thin LTO.
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("Cargo.toml")
+          source = manifest.read_text()
+          bundle = Path(".cargo/bundle-config.toml").read_text().split("[target.", 1)[0]
+          defaults, packages = bundle.split("[profile.release.package]")
+          before, release = source.split("[profile.release]\n")
+          common, rest = release.split("[profile.release.package]\n")
+          overrides, after = rest.split("[profile.release-fast]")
+          assert overrides.strip() == "zed = { codegen-units = 16 }"
+          manifest.write_text(before + defaults + common + "[profile.release.package]" +
+                              packages + "[profile.release-fast]" + after)
+          PY
+          target="$ARCH-pc-windows-msvc"
+          export RELEASE_VERSION
+          RELEASE_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/zed/Cargo.toml)
+          test -n "$RELEASE_VERSION"
+          corgi build --locked --release --no-incremental --target "$target" \
+            -p zed -p cli -p auto_update_helper -p remote_server \
+            --bin zed --bin cli --bin auto-update-helper --bin remote-server
+          cd "target/$target/release"
+          # Windows on ARM can run x64 binaries under emulation. Verify the PE machine directly.
+          python3 - <<'PY'
+          import os, struct
+          from pathlib import Path
+          expected = {"aarch64": 0xaa64, "x86_64": 0x8664}[os.environ["ARCH"]]
+          for name in ("zed", "cli", "auto-update-helper", "remote-server"):
+              with open(name + ".exe", "rb") as exe:
+                  assert exe.read(2) == b"MZ"
+                  exe.seek(0x3c)
+                  exe.seek(struct.unpack("<I", exe.read(4))[0])
+                  signature, machine = struct.unpack("<4sH", exe.read(6))
+                  assert signature == b"PE\0\0" and machine == expected, (name, hex(machine))
+              assert Path(name.replace("-", "_") + ".pdb").stat().st_size > 0
+              print(f"{name}.exe: PE machine {machine:#x}")
+          PY
+          printf '%s\n' "$RELEASE_VERSION" > version.txt
+          sha256sum zed.exe cli.exe auto-update-helper.exe remote-server.exe > SHA256SUMS
+      - uses: &upload actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: linux-built-windows-${{ env.ARCH }}
+          path: |
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.exe
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+          retention-days: 3
+          if-no-files-found: error
+      - uses: *upload
+        with:
+          name: linux-build-reference-${{ matrix.arch }}
+          path: |
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+            target/${{ env.ARCH }}-pc-windows-msvc/release/SHA256SUMS
+          retention-days: 3
+          if-no-files-found: error
+  package:
+    needs: build
+    strategy: *architectures
+    env:
+      ARCH: ${{ matrix.arch }}
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: &download actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: linux-built-windows-${{ env.ARCH }}
+          path: target/${{ env.ARCH }}-pc-windows-msvc/release
+      - name: Assemble unsigned installer without recompiling
+        shell: pwsh
+        run: ./script/bundle-windows.ps1 -Architecture $env:ARCH -PrebuiltDev
+      - uses: *upload
+        with:
+          name: Zed-Dev-unsigned-${{ env.ARCH }}
+          path: |
+            target/Zed-${{ env.ARCH }}.exe
+            target/zed-remote-server-windows-${{ env.ARCH }}.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  smoke:
+    needs: package
+    strategy: *architectures
+    env:
+      ARCH: ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'windows-11-arm' || 'windows-2025' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          sparse-checkout: script/smoke-windows-installer.ps1
+          sparse-checkout-cone-mode: false
+      - uses: *download
+        with:
+          name: Zed-Dev-unsigned-${{ env.ARCH }}
+          path: target
+      - uses: *download
+        with:
+          name: linux-build-reference-${{ matrix.arch }}
+          path: reference
+      - name: Install, verify, open a file, and uninstall
+        shell: pwsh
+        env:
+          SMOKE_RUNNER: ${{ runner.environment }}
+        working-directory: ${{ runner.temp }}
+        run: '& "$env:GITHUB_WORKSPACE/script/smoke-windows-installer.ps1"'

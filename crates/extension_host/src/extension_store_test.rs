@@ -16,9 +16,8 @@ use collections::{BTreeMap, HashMap, HashSet};
 use extension::{
     BuildTaskTemplate, CodeLabel, Command, Completion, ContextServerConfiguration,
     DebugAdapterBinary, DebugRequest, DebugScenario, DebugTaskDefinition, Extension,
-    ExtensionHostProxy, KeyValueStoreDelegate, LibManifestEntry, ProjectDelegate, SlashCommand,
-    SlashCommandArgumentCompletion, SlashCommandOutput, StartDebuggingRequestArgumentsRequest,
-    Symbol, WorktreeDelegate,
+    ExtensionHostProxy, KeyValueStoreDelegate, LibManifestEntry, ProjectDelegate,
+    StartDebuggingRequestArgumentsRequest, Symbol, WorktreeDelegate,
 };
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
@@ -4288,23 +4287,6 @@ impl Extension for FakeExtension {
         _language_server_id: LanguageServerName,
         _symbols: Vec<Symbol>,
     ) -> anyhow::Result<Vec<Option<CodeLabel>>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn complete_slash_command_argument(
-        &self,
-        _command: SlashCommand,
-        _arguments: Vec<String>,
-    ) -> anyhow::Result<Vec<SlashCommandArgumentCompletion>> {
-        anyhow::bail!("not supported by FakeExtension")
-    }
-
-    async fn run_slash_command(
-        &self,
-        _command: SlashCommand,
-        _arguments: Vec<String>,
-        _worktree: Option<Arc<dyn WorktreeDelegate>>,
-    ) -> anyhow::Result<SlashCommandOutput> {
         anyhow::bail!("not supported by FakeExtension")
     }
 

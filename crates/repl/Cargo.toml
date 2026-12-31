@@ -41,6 +41,7 @@ menu.workspace = true
 multi_buffer.workspace = true
 nbformat.workspace = true
 project.workspace = true
+regex.workspace = true
 remote.workspace = true
 jupyter-zmq-client.workspace = true
 serde.workspace = true
@@ -71,6 +72,7 @@ languages = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
 task.workspace = true
+tempfile.workspace = true
 terminal_view = { workspace = true, features = ["test-support"] }
 theme = { workspace = true, features = ["test-support"] }
 tree-sitter-md.workspace = true

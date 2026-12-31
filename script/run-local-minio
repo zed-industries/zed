@@ -2,14 +2,13 @@
 
 set -e
 
-if ! which minio > /dev/null; then
-    echo "minio not found - run script/bootstrap to install it and do other setup"
+if ! command -v minio > /dev/null; then
+    echo "minio not found on PATH; install MinIO before starting Foreman" >&2
     exit 1
 fi
 
 mkdir -p .blob_store/the-extensions-bucket
-mkdir -p .blob_store/zed-crash-reports
 
 export MINIO_ROOT_USER=the-blob-store-access-key
 export MINIO_ROOT_PASSWORD=the-blob-store-secret-key
-exec minio server --quiet .blob_store
+exec minio server --quiet --address 127.0.0.1:9000 --console-address 127.0.0.1:9001 .blob_store

@@ -72,10 +72,11 @@ use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use rope::Rope;
 use search::project_search::ProjectSearchBar;
 use settings::{
-    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource,
-    KeymapFile, KeymapFileLoadResult, MigrationStatus, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings,
-    SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
-    initial_project_settings_content, initial_tasks_content, update_settings_file,
+    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, HELIX_KEYMAP_PATH, InvalidSettingsError,
+    KeybindSource, KeymapFile, KeymapFileLoadResult, MigrationStatus,
+    SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings, SettingsFile, SettingsStore, VIM_KEYMAP_PATH,
+    initial_local_debug_tasks_content, initial_project_settings_content, initial_tasks_content,
+    update_settings_file,
 };
 use sidebar::Sidebar;
 #[cfg(debug_assertions)]
@@ -372,7 +373,7 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
     let use_system_window_tabs = WorkspaceSettings::get_global(cx).use_system_window_tabs;
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    static APP_ICON: std::sync::LazyLock<Option<std::sync::Arc<image::RgbaImage>>> =
+    static APP_ICON: std::sync::LazyLock<Option<std::sync::Arc<gpui::BgraImage>>> =
         std::sync::LazyLock::new(|| {
             // this shouldn't fail since decode is checked in build.rs
             const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app_icon.png"));
@@ -381,7 +382,7 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
                     .with_guessed_format()?
                     .decode()?
                     .into();
-                anyhow::Ok(Arc::new(image))
+                anyhow::Ok(Arc::new(gpui::BgraImage::from_rgba(image)?))
             })
             .log_err()
         });
@@ -900,8 +901,7 @@ async fn initialize_agent_panel(
             workspace
                 .register_action(agent_ui::AgentPanel::toggle_focus)
                 .register_action(agent_ui::AgentPanel::focus)
-                .register_action(agent_ui::AgentPanel::toggle)
-                .register_action(agent_ui::InlineAssistant::inline_assist);
+                .register_action(agent_ui::AgentPanel::toggle);
         }
     })?;
 
@@ -1552,7 +1552,7 @@ fn open_about_window(cx: &mut App) {
             ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
         };
 
-        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
+        Arc::new(Image::from_bytes(ImageFormat::PNG, bytes.to_vec()))
     }
 
     struct AboutWindow {
@@ -2225,51 +2225,65 @@ pub fn handle_keymap_file_changes(
 
     cx.spawn(async move |cx| {
         let _user_keymap_watcher = user_keymap_watcher;
-        let mut user_keymap_content = String::new();
-        let mut migrating_in_memory = false;
+        // Keep the source keymap so user bindings and defaults resolve against the same layout.
+        let mut user_keymap = KeymapFile::default();
         loop {
-            select_biased! {
-                _ = base_keymap_rx.next() => {},
-                _ = keyboard_layout_rx.next() => {},
-                content = user_keymap_file_rx.next() => {
-                    if let Some(content) = content {
-                        if let Ok(Some(migrated_content)) = migrate_keymap(&content) {
-                            user_keymap_content = migrated_content;
-                            migrating_in_memory = true;
-                        } else {
-                            user_keymap_content = content;
-                            migrating_in_memory = false;
-                        }
-                    }
-                }
+            let content = select_biased! {
+                _ = base_keymap_rx.select_next_some() => None,
+                _ = keyboard_layout_rx.select_next_some() => None,
+                content = user_keymap_file_rx.select_next_some() => Some(content),
+                complete => break,
             };
             cx.update(|cx| {
-                if let Some(notifier) = MigrationNotification::try_global(cx) {
-                    notifier.update(cx, |_, cx| {
-                        cx.emit(MigrationEvent::ContentChanged {
-                            migration_type: MigrationType::Keymap,
-                            migrating_in_memory,
+                let new_keymap = if let Some(content) = content {
+                    let migrated = migrate_keymap(&content).log_err().flatten();
+                    if let Some(notifier) = MigrationNotification::try_global(cx) {
+                        notifier.update(cx, |_, cx| {
+                            cx.emit(MigrationEvent::ContentChanged {
+                                migration_type: MigrationType::Keymap,
+                                migrating_in_memory: migrated.is_some(),
+                            });
                         });
-                    });
-                }
-                let load_result = KeymapFile::load(&user_keymap_content, cx);
-                match load_result {
+                    }
+                    match KeymapFile::parse(migrated.as_deref().unwrap_or(&content)) {
+                        Ok(keymap) => Some(keymap),
+                        Err(error) => {
+                            show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let keymap = new_keymap.as_ref().unwrap_or(&user_keymap);
+                let bindings = match keymap.load_keymap(cx) {
                     KeymapFileLoadResult::Success { key_bindings } => {
-                        reload_keymaps(cx, key_bindings);
-                        dismiss_app_notification(&notification_id, cx);
+                        if new_keymap.is_some() {
+                            dismiss_app_notification(&notification_id, cx);
+                        }
+                        key_bindings
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
                         key_bindings,
                         error_message,
                     } => {
-                        if !key_bindings.is_empty() {
-                            reload_keymaps(cx, key_bindings);
+                        if new_keymap.is_some() {
+                            show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                            if key_bindings.is_empty() {
+                                return;
+                            }
                         }
-                        show_keymap_file_load_error(notification_id.clone(), error_message, cx);
+                        key_bindings
                     }
                     KeymapFileLoadResult::JsonParseFailure { error } => {
-                        show_keymap_file_json_error(notification_id.clone(), &error, cx)
+                        show_keymap_file_json_error(notification_id.clone(), &error, cx);
+                        return;
                     }
+                };
+                reload_keymaps(cx, bindings);
+                if let Some(keymap) = new_keymap {
+                    user_keymap = keymap;
                 }
             });
         }
@@ -2396,6 +2410,13 @@ pub fn load_default_keymap(cx: &mut App) {
         ));
     }
 
+    if vim_mode_setting::HelixModeSetting::get_global(cx).0 {
+        cx.bind_keys(filter_disabled_ai_bindings(
+            KeymapFile::load_asset(HELIX_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
+            cx,
+        ));
+    }
+
     cx.bind_keys(
         KeymapFile::load_asset(
             SPECIFIC_OVERRIDES_KEYMAP_PATH,
@@ -2416,7 +2437,6 @@ const AI_ACTION_NAMESPACES: &[&str] = &[
     "agent::",
     "assistant::",
     "edit_prediction::",
-    "inline_assistant::",
     "zeta::",
 ];
 
@@ -2843,53 +2863,46 @@ pub(crate) fn eager_load_active_theme_and_icon_theme(fs: Arc<dyn Fs>, cx: &mut A
     }
 
     let executor = cx.background_executor();
-    let reload_tasks = parking_lot::Mutex::new(Vec::with_capacity(themes_to_load.len()));
-
     let mut themes_to_load = themes_to_load.into_iter().flatten().peekable();
 
     if themes_to_load.peek().is_none() {
         return;
     }
 
-    cx.foreground_executor().block_on(executor.scoped(|scope| {
-        for load_target in themes_to_load {
-            let theme_registry = &theme_registry;
-            let reload_tasks = &reload_tasks;
-            let fs = fs.clone();
+    let reload_tasks = themes_to_load.map(|load_target| {
+        let theme_registry = theme_registry.clone();
+        let fs = fs.clone();
 
-            scope.spawn(async move {
-                match load_target {
-                    LoadTarget::Theme(theme_path) => {
-                        if let Some(bytes) = fs
-                            .load_bytes(&theme_path)
-                            .await
-                            .with_context(|| format!("loading theme bytes from {theme_path:?}"))
-                            .log_err()
-                            && load_user_theme(theme_registry, &bytes).log_err().is_some()
-                        {
-                            reload_tasks.lock().push(ReloadTarget::Theme);
-                        }
-                    }
-                    LoadTarget::IconTheme((icon_theme_path, icons_root_path)) => {
-                        if let Some(bytes) = fs
-                            .load_bytes(&icon_theme_path)
-                            .await
-                            .with_context(|| format!("loading icon bytes from {icon_theme_path:?}"))
-                            .log_err()
-                            && theme_registry
-                                .load_icon_theme(&icon_theme_path, &icons_root_path, bytes)
-                                .log_err()
-                                .is_some()
-                        {
-                            reload_tasks.lock().push(ReloadTarget::IconTheme);
-                        }
-                    }
+        executor.spawn(async move {
+            match load_target {
+                LoadTarget::Theme(theme_path) => {
+                    let bytes = fs
+                        .load_bytes(&theme_path)
+                        .await
+                        .with_context(|| format!("loading theme bytes from {theme_path:?}"))
+                        .log_err()?;
+                    load_user_theme(&theme_registry, &bytes).log_err()?;
+                    Some(ReloadTarget::Theme)
                 }
-            });
-        }
-    }));
+                LoadTarget::IconTheme((icon_theme_path, icons_root_path)) => {
+                    let bytes = fs
+                        .load_bytes(&icon_theme_path)
+                        .await
+                        .with_context(|| format!("loading icon bytes from {icon_theme_path:?}"))
+                        .log_err()?;
+                    theme_registry
+                        .load_icon_theme(&icon_theme_path, &icons_root_path, bytes)
+                        .log_err()?;
+                    Some(ReloadTarget::IconTheme)
+                }
+            }
+        })
+    });
+    let reload_targets = cx
+        .foreground_executor()
+        .block_on(futures::future::join_all(reload_tasks));
 
-    for reload_target in reload_tasks.into_inner() {
+    for reload_target in reload_targets.into_iter().flatten() {
         match reload_target {
             ReloadTarget::Theme => theme_settings::reload_theme(cx),
             ReloadTarget::IconTheme => theme_settings::reload_icon_theme(cx),
@@ -2908,7 +2921,7 @@ mod tests {
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
     use gpui::{
-        Action, AnyWindowHandle, App, AssetSource, BorrowAppContext, Modifiers, OwnedMenuItem,
+        Action, AnyWindowHandle, App, AssetSource, BorrowAppContext, MenuItem, Modifiers,
         TestAppContext, UpdateGlobal, VisualTestContext, WindowHandle, actions, point, px,
     };
     use http_client::BlockedHttpClient;
@@ -2916,7 +2929,6 @@ mod tests {
     use languages::{markdown_lang, rust_lang};
     use pretty_assertions::{assert_eq, assert_ne};
     use project::{Project, ProjectPath};
-    use prompt_store::PromptBuilder;
     use remote::RemoteClient;
     use remote_server::{HeadlessAppState, HeadlessProject};
     use semver::Version;
@@ -5900,6 +5912,13 @@ mod tests {
         )
     }
 
+    fn parse_context_stack(context_stack: &str) -> Vec<gpui::KeyContext> {
+        context_stack
+            .split(" > ")
+            .map(|context| gpui::KeyContext::parse(context).unwrap())
+            .collect()
+    }
+
     /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
     /// `context_stack`, which lists contexts outermost first, separated by ` > `.
     fn base_keymap_bindings_for(
@@ -5922,20 +5941,152 @@ mod tests {
             }
             bindings.extend(base_bindings);
 
-            let contexts = context_stack
-                .split(" > ")
-                .map(|context| gpui::KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
             gpui::Keymap::new(bindings)
                 .bindings_for_input(
                     &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
+                    &parse_context_stack(context_stack),
                 )
                 .0
                 .iter()
                 .map(|binding| binding.action().name().to_string())
                 .collect()
         })
+    }
+
+    fn set_helix_or_vim(helix: bool, cx: &mut App) {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.helix_mode = Some(helix);
+                settings.vim_mode = Some(!helix);
+            });
+        });
+    }
+
+    fn bound_action(keys: &str, context_stack: &str, cx: &App) -> Option<&'static str> {
+        let keystrokes = keys
+            .split_whitespace()
+            .map(|key| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap())
+            .collect::<Vec<_>>();
+        cx.key_bindings()
+            .borrow()
+            .bindings_for_input(&keystrokes, &parse_context_stack(context_stack))
+            .0
+            .first()
+            .map(|binding| binding.action().name())
+    }
+
+    #[gpui::test]
+    fn test_helix_space_w_window_bindings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        let panel = "Workspace > Dock > ProjectPanel menu not_editing";
+        let helix_bindings = [
+            ("space w left", "workspace::ActivatePaneLeft"),
+            ("space w right", "workspace::ActivatePaneRight"),
+            ("space w up", "workspace::ActivatePaneUp"),
+            ("space w down", "workspace::ActivatePaneDown"),
+            ("space w shift-h", "workspace::SwapPaneLeft"),
+            ("space w shift-j", "workspace::SwapPaneDown"),
+            ("space w shift-k", "workspace::SwapPaneUp"),
+            ("space w shift-l", "workspace::SwapPaneRight"),
+            ("space w w", "workspace::ActivateNextPane"),
+            ("ctrl-w shift-h", "workspace::SwapPaneLeft"),
+            ("ctrl-w shift-j", "workspace::SwapPaneDown"),
+            ("ctrl-w shift-k", "workspace::SwapPaneUp"),
+            ("ctrl-w shift-l", "workspace::SwapPaneRight"),
+        ];
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            load_default_keymap(cx);
+            for context in [
+                "Workspace Pane Editor VimControl vim_mode=helix_normal",
+                panel,
+            ] {
+                for (keys, action) in helix_bindings {
+                    assert_eq!(
+                        bound_action(keys, context, cx),
+                        Some(action),
+                        "{keys} in {context}"
+                    );
+                }
+            }
+
+            let operator = "Workspace Pane Editor VimControl vim_mode=operator";
+            assert_eq!(
+                bound_action("ctrl-w shift-h", operator, cx),
+                Some("workspace::SwapPaneLeft")
+            );
+
+            set_helix_or_vim(false, cx);
+            cx.clear_key_bindings();
+            load_default_keymap(cx);
+            for context in ["Workspace Pane Editor VimControl vim_mode=normal", panel] {
+                assert_eq!(
+                    bound_action("ctrl-w shift-h", context, cx),
+                    Some("workspace::MovePaneLeft")
+                );
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", context, cx),
+                    Some("workspace::MovePaneRight")
+                );
+                assert_eq!(bound_action("space w shift-h", context, cx), None);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn test_switch_modes_with_malformed_keymap(cx: &mut TestAppContext) {
+        let _app_state = init_keymap_test(cx);
+        let (sender, receiver) = mpsc::unbounded();
+        cx.update(|cx| {
+            set_helix_or_vim(true, cx);
+            handle_keymap_file_changes(receiver, gpui::Task::ready(()), cx);
+            assert_eq!(
+                bound_action("secondary-/", "Editor", cx),
+                Some("editor::ToggleComments")
+            );
+        });
+
+        // GPUI's test platform has a fixed keyboard layout. Change the mapping of
+        // "secondary" to detect reuse of bindings resolved before the switch.
+        let platform = cx.read(|cx| cx.platform_info());
+        let mut other_platform = platform;
+        other_platform.os = if platform.os == gpui::OperatingSystem::Mac {
+            gpui::OperatingSystem::Linux
+        } else {
+            gpui::OperatingSystem::Mac
+        };
+        cx.set_platform_info(other_platform);
+        sender
+            .unbounded_send(
+                r#"[{
+                    "context": "Editor",
+                    "use_key_equivalents": true,
+                    "bindings": {"ctrl-w shift-l": "test_only::ActionA", "secondary-/": null}
+                }]"#
+                .into(),
+            )
+            .unwrap();
+        cx.run_until_parked();
+        sender.unbounded_send("[".into()).unwrap();
+        cx.run_until_parked();
+        cx.set_platform_info(platform);
+
+        for (helix, mode, action) in [
+            (false, "normal", "workspace::MovePaneLeft"),
+            (true, "helix_normal", "workspace::SwapPaneLeft"),
+        ] {
+            cx.update(|cx| set_helix_or_vim(helix, cx));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let editor = format!("Workspace Pane Editor VimControl vim_mode={mode}");
+                assert_eq!(bound_action("ctrl-w shift-h", &editor, cx), Some(action));
+                assert_eq!(bound_action("secondary-/", &editor, cx), None);
+                assert_eq!(
+                    bound_action("ctrl-w shift-l", &editor, cx),
+                    Some("test_only::ActionA")
+                );
+            });
+        }
     }
 
     /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
@@ -6359,7 +6510,6 @@ mod tests {
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
-                "inline_assistant",
                 "journal",
                 "keymap_editor",
                 "keystroke_input",
@@ -6623,7 +6773,6 @@ mod tests {
             language_models::init(app_state.user_store.clone(), app_state.client.clone(), cx);
             web_search::init(cx);
             web_search_providers::init(app_state.client.clone(), app_state.user_store.clone(), cx);
-            let prompt_builder = PromptBuilder::load(app_state.fs.clone(), false, cx);
             project::AgentRegistryStore::init_global(
                 cx,
                 app_state.fs.clone(),
@@ -6631,7 +6780,6 @@ mod tests {
             );
             agent_ui::init(
                 app_state.fs.clone(),
-                prompt_builder,
                 app_state.languages.clone(),
                 true,
                 false,
@@ -6907,8 +7055,6 @@ mod tests {
     async fn test_disable_ai_filters_keybindings(cx: &mut gpui::TestAppContext) {
         let _app_state = init_keymap_test(cx);
 
-        // With AI enabled, the default keymap should include the assistant
-        // bindings that intercept e.g. ctrl-enter in the editor.
         cx.update(load_default_keymap);
         cx.update(|cx| {
             let keymap = cx.key_bindings();
@@ -6946,11 +7092,8 @@ mod tests {
         });
 
         // User-defined bindings to AI actions should also be filtered.
-        let user_binding = KeyBinding::new(
-            "ctrl-enter",
-            zed_actions::assistant::InlineAssist { prompt: None },
-            None,
-        );
+        let user_binding =
+            KeyBinding::new("ctrl-enter", zed_actions::agent::AddSelectionToThread, None);
         cx.update(|cx| reload_keymaps(cx, vec![user_binding]));
         cx.update(|cx| {
             let keymap = cx.key_bindings();
@@ -10762,6 +10905,6 @@ mod tests {
             .expect("expected a View menu")
             .items
             .iter()
-            .any(|item| matches!(item, OwnedMenuItem::Action { name, .. } if name == item_name))
+            .any(|item| matches!(item, MenuItem::Action { name, .. } if name == item_name))
     }
 }

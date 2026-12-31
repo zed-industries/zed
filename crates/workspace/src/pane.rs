@@ -4063,6 +4063,14 @@ impl Pane {
                         .read(cx)
                         .path_for_entry(project_entry_id, cx)
                     {
+                        let is_directory = workspace
+                            .project()
+                            .read(cx)
+                            .entry_for_path(&project_path, cx)
+                            .is_some_and(|entry| entry.is_dir());
+                        if is_directory {
+                            return;
+                        }
                         let load_path_task = workspace.load_path(project_path.clone(), window, cx);
                         cx.spawn_in(window, async move |workspace, mut cx| {
                             if let Some((project_entry_id, build_item)) = load_path_task
@@ -9958,6 +9966,52 @@ mod tests {
                 harness.apply(operation).await;
                 harness.check_invariants(&oracle.current);
             }
+        }
+
+        #[gpui::test]
+        async fn test_dropping_worktree_root_onto_pane_opens_nothing(cx: &mut TestAppContext) {
+            let mut harness = PaneHarness::new(cx).await;
+
+            let root_entry_id = harness.workspace.read_with(&harness.cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .root_entry()
+                    .unwrap()
+                    .id
+            });
+
+            let initial_item_count = harness
+                .pane
+                .read_with(&harness.cx, |pane, _| pane.items_len());
+            let initial_notifications = harness.workspace.read_with(&harness.cx, |workspace, _| {
+                workspace.notification_ids().len()
+            });
+
+            harness
+                .pane
+                .clone()
+                .update_in(&mut harness.cx, |pane, window, cx| {
+                    pane.handle_project_entry_drop(&root_entry_id, None, window, cx);
+                });
+            harness.cx.run_until_parked();
+
+            assert_eq!(
+                harness
+                    .pane
+                    .read_with(&harness.cx, |pane, _| pane.items_len()),
+                initial_item_count
+            );
+            assert_eq!(
+                harness.workspace.read_with(&harness.cx, |workspace, _| {
+                    workspace.notification_ids().len()
+                }),
+                initial_notifications
+            );
         }
     }
 }

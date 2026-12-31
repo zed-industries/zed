@@ -139,7 +139,7 @@ struct RegisteredBuffer {
     uri: lsp::Uri,
     language_id: String,
     snapshot: BufferSnapshot,
-    snapshot_version: i32,
+    lsp_version: i32,
     _subscriptions: [gpui::Subscription; 2],
     pending_buffer_change: Task<Option<()>>,
 }
@@ -153,7 +153,7 @@ impl RegisteredBuffer {
         let (done_tx, done_rx) = oneshot::channel();
 
         if buffer.read(cx).version() == self.snapshot.version {
-            let _ = done_tx.send((self.snapshot_version, self.snapshot.clone()));
+            let _ = done_tx.send((self.lsp_version, self.snapshot.clone()));
         } else {
             let buffer = buffer.downgrade();
             let id = buffer.entity_id();
@@ -201,23 +201,25 @@ impl RegisteredBuffer {
                     .update(cx, |copilot, _| {
                         let server = copilot.server.as_authenticated().log_err()?;
                         let buffer = server.registered_buffers.get_mut(&id)?;
+                        // An insertion followed by a deletion can introduce new anchors
+                        // without changing the text at the current LSP version.
+                        buffer.snapshot = new_snapshot;
                         if !content_changes.is_empty() {
-                            buffer.snapshot_version += 1;
-                            buffer.snapshot = new_snapshot;
+                            buffer.lsp_version += 1;
                             server
                                 .lsp
                                 .notify::<lsp::notification::DidChangeTextDocument>(
                                     lsp::DidChangeTextDocumentParams {
                                         text_document: lsp::VersionedTextDocumentIdentifier::new(
                                             buffer.uri.clone(),
-                                            buffer.snapshot_version,
+                                            buffer.lsp_version,
                                         ),
                                         content_changes,
                                     },
                                 )
                                 .ok();
                         }
-                        let _ = done_tx.send((buffer.snapshot_version, buffer.snapshot.clone()));
+                        let _ = done_tx.send((buffer.lsp_version, buffer.snapshot.clone()));
                         Some(())
                     })
                     .ok()?;
@@ -921,7 +923,7 @@ impl Copilot {
                     uri,
                     language_id,
                     snapshot,
-                    snapshot_version: 0,
+                    lsp_version: 0,
                     pending_buffer_change: Task::ready(Some(())),
                     _subscriptions: [
                         cx.subscribe(buffer, |this, buffer, event, cx| {
@@ -989,7 +991,7 @@ impl Copilot {
                                     text_document: lsp::TextDocumentItem::new(
                                         registered_buffer.uri.clone(),
                                         registered_buffer.language_id.clone(),
-                                        registered_buffer.snapshot_version,
+                                        registered_buffer.lsp_version,
                                         registered_buffer.snapshot.text(),
                                     ),
                                 },
@@ -1057,6 +1059,10 @@ impl Copilot {
 
         cx.background_spawn(async move {
             let (version, snapshot) = pending_snapshot.await?;
+            anyhow::ensure!(
+                snapshot.can_resolve(&position),
+                "cannot resolve Copilot completion position in the reported snapshot"
+            );
             let lsp_position = point_to_lsp(position.to_point_utf16(&snapshot));
 
             let nes_fut = if nes_enabled {
@@ -1976,30 +1982,122 @@ esac
         });
     }
 
+    fn record_completion_positions(
+        server: &lsp::FakeLanguageServer,
+    ) -> Arc<Mutex<Vec<(i32, lsp::Position)>>> {
+        let positions = Arc::new(Mutex::new(Vec::new()));
+        server.set_request_handler::<NextEditSuggestions, _, _>({
+            let positions = positions.clone();
+            move |params, _| {
+                positions
+                    .lock()
+                    .push((params.text_document.version, params.position));
+                async { Ok(request::NextEditSuggestionsResult { edits: Vec::new() }) }
+            }
+        });
+        server.set_request_handler::<InlineCompletions, _, _>({
+            let positions = positions.clone();
+            move |params, _| {
+                positions
+                    .lock()
+                    .push((params.text_document.version, params.position));
+                async { Ok(request::InlineCompletionsResult { items: Vec::new() }) }
+            }
+        });
+        positions
+    }
+
+    #[gpui::test]
+    async fn test_completion_after_insert_then_delete(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, mut server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
+        let buffer = cx.new(|cx| Buffer::local("😀x", cx));
+        copilot.update(cx, |copilot, cx| copilot.register_buffer(&buffer, cx));
+        let opened = server
+            .receive_notification::<lsp::notification::DidOpenTextDocument>()
+            .await;
+
+        // Both edits happen in one update so no pending report can sample the insertion.
+        let offset = "😀".len();
+        let position = buffer.update(cx, |buffer, cx| {
+            buffer.edit([(offset..offset, "a")], None, cx);
+            let position = buffer.anchor_before(offset + 1);
+            buffer.edit([(offset..offset + 1, "")], None, cx);
+            assert!(buffer.can_resolve(&position));
+            assert!(!position.is_valid(buffer));
+            position
+        });
+        cx.run_until_parked();
+
+        copilot
+            .update(cx, |copilot, cx| copilot.completions(&buffer, position, cx))
+            .await
+            .expect("completions");
+        let point = lsp::Position::new(0, 2);
+        assert_eq!(*positions.lock(), vec![(0, point); 2]);
+        copilot.update(cx, |copilot, cx| {
+            let registered = copilot
+                .server
+                .as_authenticated()
+                .expect("authenticated server")
+                .registered_buffers
+                .get(&buffer.entity_id())
+                .expect("registered buffer");
+            assert_eq!(registered.snapshot.version, buffer.read(cx).version());
+        });
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(offset..offset + 1, "b")], None, cx)
+        });
+        assert_eq!(
+            server
+                .receive_notification::<lsp::notification::DidChangeTextDocument>()
+                .await,
+            lsp::DidChangeTextDocumentParams {
+                text_document: lsp::VersionedTextDocumentIdentifier::new(
+                    opened.text_document.uri,
+                    1
+                ),
+                content_changes: vec![lsp::TextDocumentContentChangeEvent {
+                    range: Some(lsp::Range::new(point, lsp::Position::new(0, 3))),
+                    range_length: None,
+                    text: "b".into(),
+                }],
+            }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_completions_reject_unresolvable_positions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (copilot, server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
+        let buffer = cx.new(|cx| Buffer::local("x", cx));
+        let other = cx.new(|cx| Buffer::local("x", cx));
+        let foreign = other.read_with(cx, |buffer, _| buffer.anchor_before(1));
+
+        // A branch shares the buffer ID, but its edits haven't been observed by the base.
+        let branch = buffer.update(cx, |buffer, cx| buffer.branch(cx));
+        let unobserved = branch.update(cx, |branch, cx| {
+            branch.edit([(0..0, "a")], None, cx);
+            branch.anchor_before(1)
+        });
+
+        for position in [foreign, unobserved] {
+            let result = copilot
+                .update(cx, |copilot, cx| copilot.completions(&buffer, position, cx))
+                .await;
+            assert!(result.is_err());
+        }
+        assert!(positions.lock().is_empty());
+    }
+
     #[gpui::test]
     async fn test_completion_position_tracks_reported_snapshot(cx: &mut TestAppContext) {
         init_test(cx);
-        let positions = Arc::new(Mutex::new(Vec::new()));
-        let (copilot, _server) = Copilot::fake_with_initializer(cx, |server| {
-            server.set_request_handler::<NextEditSuggestions, _, _>({
-                let positions = positions.clone();
-                move |params, _| {
-                    positions
-                        .lock()
-                        .push((params.text_document.version, params.position));
-                    async { Ok(request::NextEditSuggestionsResult { edits: Vec::new() }) }
-                }
-            });
-            server.set_request_handler::<InlineCompletions, _, _>({
-                let positions = positions.clone();
-                move |params, _| {
-                    positions
-                        .lock()
-                        .push((params.text_document.version, params.position));
-                    async { Ok(request::InlineCompletionsResult { items: Vec::new() }) }
-                }
-            });
-        });
+        let (copilot, server) = Copilot::fake(cx);
+        let positions = record_completion_positions(&server);
 
         for (replacement, expected_position) in [
             ("new\né\t", lsp::Position::new(1, 4)),
@@ -2040,9 +2138,12 @@ esac
         }
     }
 
-    fn init_test(cx: &mut TestAppContext) {
+    #[ctor::ctor(unsafe)]
+    fn init_logger() {
         zlog::init_test();
+    }
 
+    fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);

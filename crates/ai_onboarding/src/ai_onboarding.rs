@@ -292,7 +292,7 @@ impl ZedAiOnboarding {
         }
     }
 
-    fn render_delta_plan_state(&self) -> AnyElement {
+    fn render_plan_without_hosted_models_state(&self) -> AnyElement {
         v_flex()
             .w_full()
             .relative()
@@ -300,7 +300,7 @@ impl ZedAiOnboarding {
             .child(Headline::new("Welcome to Zed AI"))
             .child(
                 Label::new(
-                    "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.",
+                    "Your organization's plan doesn't have access to Zed's hosted models. Create a new organization to subscribe to a plan that does.",
                 )
                 .color(Color::Muted)
                 .mb_2(),
@@ -407,7 +407,9 @@ impl RenderOnce for ZedAiOnboarding {
             match self.plan {
                 None => self.render_free_plan_state(cx),
                 Some(Plan::ZedFree) => self.render_free_plan_state(cx),
-                Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => self.render_delta_plan_state(),
+                Some(Plan::ZedTrial | Plan::ZedPayAsYouGo) => {
+                    self.render_plan_without_hosted_models_state()
+                }
                 Some(Plan::ZedProTrial) => self.render_trial_state(cx),
                 Some(Plan::ZedPro) => self.render_pro_plan_state(cx),
                 Some(Plan::ZedBusiness) => self.render_business_plan_state(cx),

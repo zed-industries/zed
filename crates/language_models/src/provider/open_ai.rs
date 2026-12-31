@@ -678,9 +678,6 @@ fn language_model(model: &open_ai::Model) -> LanguageModel {
     use open_ai::Model;
     let supports_images = match model {
         Model::FourOmniMini
-        | Model::Five
-        | Model::FiveMini
-        | Model::FiveNano
         | Model::FivePointOne
         | Model::FivePointTwo
         | Model::FivePointThreeCodex
@@ -697,14 +694,15 @@ fn language_model(model: &open_ai::Model) -> LanguageModel {
         | Model::SixSol
         | Model::SixLuna
         | Model::SixPointOneSol
-        | Model::SixPointOneTerra
-        | Model::O3 => true,
-        Model::Four => false,
+        | Model::SixPointOneTerra => true,
         Model::Custom {
             supports_images, ..
         } => *supports_images,
     };
     LanguageModel {
+        supports_system_prompt_updates: model.uses_responses_api(),
+        supports_tool_updates: model.uses_responses_api()
+            && open_ai::supports_additional_tools(model.id()),
         supports_tools: true,
         supports_images,
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,

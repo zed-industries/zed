@@ -184,10 +184,13 @@ pub enum InboundSessionUpdate {
     AvailableCommands(acp_v2::AvailableCommandsUpdate),
     ConfigOptions(acp_v2::ConfigOptionUpdate),
     Usage(acp_v2::UsageUpdate),
+    TokenUsage(acp_v2::TokenUsage),
     State(acp_v2::StateUpdate),
     Notice(acp_v2::Notice),
     Compaction(acp_v2::CompactionUpdate),
     CompactionSummary(acp_v2::CompactionSummaryChunk),
+    Cursor(acp_v2::CursorUpdate),
+    SessionRewound(acp_v2::SessionRewound),
     /// Creates or patches a subagent session, so the connection applies it rather than
     /// the parent thread.
     Subagent(acp_v2::SubagentUpdate),
@@ -273,6 +276,7 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
                 InboundSessionUpdate::ConfigOptions(update)
             }
             acp_v2::SessionUpdate::UsageUpdate(update) => InboundSessionUpdate::Usage(update),
+            acp_v2::SessionUpdate::TokenUsage(update) => InboundSessionUpdate::TokenUsage(update),
             acp_v2::SessionUpdate::StateUpdate(update) => InboundSessionUpdate::State(update),
             acp_v2::SessionUpdate::Notice(notice) => InboundSessionUpdate::Notice(notice),
             acp_v2::SessionUpdate::CompactionUpdate(update) => {
@@ -280,6 +284,10 @@ impl TryFrom<acp_v2::UpdateSessionNotification> for InboundSessionNotification {
             }
             acp_v2::SessionUpdate::CompactionSummaryChunk(chunk) => {
                 InboundSessionUpdate::CompactionSummary(chunk)
+            }
+            acp_v2::SessionUpdate::CursorUpdate(update) => InboundSessionUpdate::Cursor(update),
+            acp_v2::SessionUpdate::SessionRewound(update) => {
+                InboundSessionUpdate::SessionRewound(update)
             }
             acp_v2::SessionUpdate::SubagentUpdate(update) => InboundSessionUpdate::Subagent(update),
             update => {
@@ -371,6 +379,10 @@ impl InboundSessionNotification {
                 thread.update_usage(update, cx);
                 Ok(())
             }
+            InboundSessionUpdate::TokenUsage(update) => {
+                thread.add_output_tokens(update.usage.output_tokens, cx);
+                Ok(())
+            }
             InboundSessionUpdate::State(update) => thread.update_session_state(update, cx),
             InboundSessionUpdate::Notice(notice) => {
                 thread.push_notice(notice, cx);
@@ -383,6 +395,13 @@ impl InboundSessionNotification {
             InboundSessionUpdate::CompactionSummary(chunk) => {
                 thread.append_context_compaction_summary(chunk, cx);
                 Ok(())
+            }
+            InboundSessionUpdate::Cursor(update) => {
+                thread.apply_cursor_update(update, cx);
+                Ok(())
+            }
+            InboundSessionUpdate::SessionRewound(update) => {
+                thread.apply_session_rewound(update.cursor_id, cx)
             }
             InboundSessionUpdate::Subagent(_) => {
                 anyhow::bail!("Subagent updates must be applied by the ACP connection")

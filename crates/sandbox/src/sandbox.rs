@@ -1054,6 +1054,21 @@ impl Sandbox {
         }
     }
 
+    /// The policy file passed to `sandbox-exec` by the last successful [`Self::wrap`].
+    ///
+    /// Returns `None` before wrapping a command or on platforms other than macOS.
+    /// The file is removed when the sandbox is dropped or wraps another command.
+    pub fn seatbelt_config_path(&self) -> Option<&Path> {
+        #[cfg(target_os = "macos")]
+        {
+            self.seatbelt_config.as_ref().map(|config| config.path())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+
     /// Run `command` inside the sandbox to completion and collect its output.
     /// Convenience for non-interactive callers; interactive callers (PTYs) use
     /// [`Sandbox::wrap`].
@@ -2264,6 +2279,31 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_config_path_tracks_the_wrapped_command() {
+        let mut sandbox =
+            Sandbox::with_ordered_paths(Vec::new(), SandboxNetPolicy::Blocked, Vec::new(), None)
+                .expect("create sandbox");
+        assert!(sandbox.seatbelt_config_path().is_none());
+        let wrapped = futures::executor::block_on(sandbox.wrap(&CommandAndArgs {
+            program: "/usr/bin/true".to_owned(),
+            ..Default::default()
+        }))
+        .expect("wrap command");
+        let path = sandbox
+            .seatbelt_config_path()
+            .expect("policy path")
+            .to_owned();
+        assert!(path.is_file());
+        assert_eq!(
+            wrapped.args,
+            ["-f", path.to_str().expect("UTF-8 path"), "/usr/bin/true"]
+        );
+        drop(sandbox);
+        assert!(!path.exists());
     }
 
     #[cfg(target_os = "macos")]

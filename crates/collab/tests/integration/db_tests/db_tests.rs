@@ -576,3 +576,153 @@ async fn test_rejected_decline_call_does_not_retain_room_locks(db: &Arc<Database
     }
     assert_eq!(db.room_lock_count(), 0);
 }
+
+test_both_dbs!(
+    test_project_access_ignores_same_connection_id_on_another_server,
+    test_project_access_ignores_same_connection_id_on_another_server_postgres,
+    test_project_access_ignores_same_connection_id_on_another_server_sqlite
+);
+
+async fn test_project_access_ignores_same_connection_id_on_another_server(db: &Arc<Database>) {
+    let host_user = super::new_test_user(db).await;
+    let guest_user = super::new_test_user(db).await;
+    let outsider_user = super::new_test_user(db).await;
+    let host = ConnectionId {
+        owner_id: db.create_server("test").await.expect("create server").0 as u32,
+        id: 1,
+    };
+    let outsider = ConnectionId {
+        owner_id: db
+            .create_server("test")
+            .await
+            .expect("create second server")
+            .0 as u32,
+        ..host
+    };
+    let guest = ConnectionId { id: 2, ..outsider };
+
+    let room_id = RoomId::from_proto(
+        db.create_room(host_user, host, "")
+            .await
+            .expect("create room")
+            .id,
+    );
+    db.call(room_id, host_user, host, guest_user, None)
+        .await
+        .expect("call guest");
+    db.join_room(room_id, guest_user, guest)
+        .await
+        .expect("guest joins room");
+    let (project_id, _) = db
+        .share_project(room_id, host, &[], false, false, &[])
+        .await
+        .expect("share project")
+        .into_inner();
+
+    assert!(
+        db.join_project(project_id, outsider, outsider_user, None, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.host_for_mutating_project_request(project_id, outsider)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.host_for_mutating_project_request(project_id, guest)
+            .await
+            .expect("guest edits project"),
+        host
+    );
+}
+
+test_both_dbs!(
+    test_connection_cleanup_ignores_same_connection_id_on_another_server,
+    test_connection_cleanup_ignores_same_connection_id_on_another_server_postgres,
+    test_connection_cleanup_ignores_same_connection_id_on_another_server_sqlite
+);
+
+async fn test_connection_cleanup_ignores_same_connection_id_on_another_server(db: &Arc<Database>) {
+    let leaving_user = super::new_test_user(db).await;
+    let staying_user = super::new_test_user(db).await;
+    let leaving = ConnectionId {
+        owner_id: db.create_server("test").await.expect("create server").0 as u32,
+        id: 1,
+    };
+    let staying = ConnectionId {
+        owner_id: db
+            .create_server("test")
+            .await
+            .expect("create second server")
+            .0 as u32,
+        ..leaving
+    };
+
+    let leaving_channel = db
+        .create_root_channel("leaving", leaving_user)
+        .await
+        .expect("create leaving channel");
+    let staying_channel = db
+        .create_root_channel("staying", staying_user)
+        .await
+        .expect("create staying channel");
+    db.join_channel_buffer(leaving_channel, leaving_user, leaving)
+        .await
+        .expect("join leaving channel buffer");
+    db.join_channel_buffer(staying_channel, staying_user, staying)
+        .await
+        .expect("join staying channel buffer");
+    let left_channel_buffers = db
+        .leave_channel_buffers(leaving)
+        .await
+        .expect("leave channel buffers");
+    assert_eq!(
+        left_channel_buffers
+            .iter()
+            .map(|left_channel_buffer| left_channel_buffer.channel_id)
+            .collect::<Vec<_>>(),
+        [leaving_channel]
+    );
+
+    let leader_user = super::new_test_user(db).await;
+    let leader = ConnectionId { id: 2, ..leaving };
+    let room_id = RoomId::from_proto(
+        db.create_room(leader_user, leader, "")
+            .await
+            .expect("create room")
+            .id,
+    );
+    for (user, connection) in [(leaving_user, leaving), (staying_user, staying)] {
+        db.call(room_id, leader_user, leader, user, None)
+            .await
+            .expect("call participant");
+        db.join_room(room_id, user, connection)
+            .await
+            .expect("participant joins room");
+    }
+    let (project_id, _) = db
+        .share_project(room_id, leader, &[], false, false, &[])
+        .await
+        .expect("share project")
+        .into_inner();
+    for follower in [leaving, staying] {
+        db.follow(room_id, project_id, leader, follower)
+            .await
+            .expect("follow leader");
+    }
+    let left_room = db
+        .leave_room(leaving)
+        .await
+        .expect("leave room")
+        .expect("left room")
+        .into_inner();
+    assert_eq!(
+        left_room.room.followers,
+        [proto::Follower {
+            leader_id: Some(proto::PeerId::from(leader)),
+            follower_id: Some(proto::PeerId::from(staying)),
+            project_id: project_id.to_proto(),
+        }]
+    );
+}

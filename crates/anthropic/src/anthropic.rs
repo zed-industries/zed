@@ -31,6 +31,7 @@ pub const COMPACTION_BETA_HEADER: &str = "compact-2026-01-12";
 
 /// <https://platform.claude.com/docs/en/build-with-claude/effort-per-message>
 pub const PER_MESSAGE_EFFORT_BETA_HEADER: &str = "mid-conversation-output-config-2026-07-01";
+const INLINE_TOOLS_BETA_HEADER: &str = "inline-tools-2026-09-15";
 
 /// The smallest input-token trigger Anthropic accepts for compaction.
 pub const MIN_COMPACTION_TRIGGER_TOKENS: u64 = 50_000;
@@ -333,10 +334,6 @@ impl Model {
         if binds_thinking_blocks_to_prefix(&entry.id) {
             extra_beta_headers.push(THINKING_BINDING_CONTROLS_BETA_HEADER.to_string());
         }
-        if supports_per_message_effort(&entry.id) {
-            extra_beta_headers.push(PER_MESSAGE_EFFORT_BETA_HEADER.to_string());
-        }
-
         Self {
             display_name: entry.display_name,
             id: entry.id,
@@ -356,13 +353,34 @@ impl Model {
         }
     }
 
-    pub fn beta_headers(&self) -> Option<String> {
-        let headers: Vec<&str> = self
+    /// Gateways may reject unrelated betas, so opt in only for updates actually sent.
+    pub fn beta_headers(&self, messages: &[Message]) -> Option<String> {
+        let mut headers: Vec<&str> = self
             .extra_beta_headers
             .iter()
             .map(|h| h.trim())
             .filter(|h| !h.is_empty())
             .collect();
+        if messages
+            .iter()
+            .any(|message| message.output_config.is_some())
+            && !headers.contains(&PER_MESSAGE_EFFORT_BETA_HEADER)
+        {
+            headers.push(PER_MESSAGE_EFFORT_BETA_HEADER);
+        }
+        if messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| {
+                matches!(
+                    block,
+                    RequestContent::ToolAddition { .. } | RequestContent::ToolRemoval { .. }
+                )
+            })
+            && !headers.contains(&INLINE_TOOLS_BETA_HEADER)
+        {
+            headers.push(INLINE_TOOLS_BETA_HEADER);
+        }
         if headers.is_empty() {
             None
         } else {
@@ -884,6 +902,10 @@ pub enum Role {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum RequestContent {
+    #[serde(rename = "tool_addition")]
+    ToolAddition { tool: ToolDeclaration },
+    #[serde(rename = "tool_removal")]
+    ToolRemoval { tool: ToolDeclaration },
     #[serde(rename = "text")]
     Text {
         text: String,
@@ -934,6 +956,13 @@ pub enum RequestContent {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolDeclaration {
+    ToolReference { name: String },
+    ToolDefinition { definition: Tool },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ToolResultContent {
     Plain(String),
@@ -943,8 +972,19 @@ pub enum ToolResultContent {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ToolResultPart {
-    Text { text: String },
-    Image { source: ImageSource },
+    Text {
+        text: String,
+    },
+    Image {
+        source: ImageSource,
+    },
+    /// Loads a deferred tool, which must be in the request's `tools`.
+    ///
+    /// <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>
+    #[serde(rename = "tool_reference")]
+    ToolReference {
+        tool_name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -989,6 +1029,10 @@ pub struct Tool {
     pub input_schema: serde_json::Value,
     #[serde(default, skip_serializing_if = "is_false")]
     pub eager_input_streaming: bool,
+    /// Keeps the tool out of the prompt until a `tool_reference` loads it.
+    /// Anthropic rejects `cache_control` on a deferred tool.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub defer_loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 }
@@ -1178,7 +1222,14 @@ impl Request {
     /// unsupported prefill, so completed conversations receive a final user
     /// turn that requests compaction.
     pub fn into_compact_request(mut self) -> Self {
-        self.tool_choice = (!self.tools.is_empty()).then_some(ToolChoice::None);
+        let has_tools = !self.tools.is_empty()
+            || self.messages.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, RequestContent::ToolAddition { .. }))
+            });
+        self.tool_choice = has_tools.then_some(ToolChoice::None);
         if self
             .messages
             .last()
@@ -2065,20 +2116,41 @@ mod tests {
     }
 
     #[test]
+    fn incremental_headers_follow_the_request_not_the_catalog() {
+        let model = Model::from_listed(listed_entry("claude-opus-5", compaction_capabilities()));
+        let ordinary = model.beta_headers(&[]).unwrap_or_default();
+        assert!(!ordinary.contains(INLINE_TOOLS_BETA_HEADER));
+        assert!(!ordinary.contains(PER_MESSAGE_EFFORT_BETA_HEADER));
+        let headers = model
+            .beta_headers(&[Message {
+                role: Role::System,
+                content: vec![RequestContent::ToolRemoval {
+                    tool: ToolDeclaration::ToolReference {
+                        name: "read".into(),
+                    },
+                }],
+                output_config: Some(OutputConfig {
+                    effort: Some(Effort::Low),
+                }),
+            }])
+            .expect("update headers");
+        assert!(headers.contains(INLINE_TOOLS_BETA_HEADER));
+        assert!(headers.contains(PER_MESSAGE_EFFORT_BETA_HEADER));
+    }
+
+    #[test]
     fn from_listed_enables_fast_mode_and_compaction_for_supported_opus_models() {
         for model_id in ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"] {
             let model = Model::from_listed(listed_entry(model_id, compaction_capabilities()));
 
             assert!(model.supports_speed);
             let beta_headers = model
-                .beta_headers()
+                .beta_headers(&[])
                 .expect("model should have beta headers");
             assert!(beta_headers.contains(FAST_MODE_BETA_HEADER));
             assert!(beta_headers.contains(COMPACTION_BETA_HEADER));
             assert_eq!(
-                beta_headers
-                    .split(',')
-                    .any(|header| header == PER_MESSAGE_EFFORT_BETA_HEADER),
+                supports_per_message_effort(model_id),
                 model_id != "claude-opus-4-8",
                 "{model_id}",
             );
@@ -2090,7 +2162,7 @@ mod tests {
         for model_id in ["claude-fable-5-1", "claude-mythos-5-1"] {
             let model = Model::from_listed(listed_entry(model_id, compaction_capabilities()));
             let beta_headers = model
-                .beta_headers()
+                .beta_headers(&[])
                 .expect("model should have beta headers");
             assert!(beta_headers.contains(COMPACTION_BETA_HEADER), "{model_id}");
             assert!(
@@ -2112,7 +2184,7 @@ mod tests {
                 "{model_id} rejects forced tool use"
             );
             let beta_headers = model
-                .beta_headers()
+                .beta_headers(&[])
                 .expect("model should have beta headers");
             assert!(beta_headers.contains(FAST_MODE_BETA_HEADER));
             assert!(beta_headers.contains(COMPACTION_BETA_HEADER));
@@ -2135,7 +2207,7 @@ mod tests {
         let model = Model::from_listed(listed_entry("new-model", compaction_capabilities()));
         assert!(model.supports_compaction);
         assert_eq!(
-            model.beta_headers().as_deref(),
+            model.beta_headers(&[]).as_deref(),
             Some(COMPACTION_BETA_HEADER)
         );
 
@@ -2158,7 +2230,7 @@ mod tests {
             assert!(!model.supports_compaction);
             assert!(
                 !model
-                    .beta_headers()
+                    .beta_headers(&[])
                     .unwrap_or_default()
                     .contains(COMPACTION_BETA_HEADER)
             );

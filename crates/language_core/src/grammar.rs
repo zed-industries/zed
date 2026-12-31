@@ -393,12 +393,12 @@ impl Grammar {
         queries: LanguageQueries,
         config: &mut LanguageConfig,
     ) -> Result<Self> {
-        self.with_pending_queries(queries.pending(), config)
+        self.with_pending_queries(queries.into_pending(), config)
     }
 
     pub fn with_pending_queries(
         mut self,
-        queries: Vec<PendingQuery<'_>>,
+        queries: Vec<PendingQuery>,
         config: &mut LanguageConfig,
     ) -> Result<Self> {
         for PendingQuery {
@@ -411,7 +411,7 @@ impl Grammar {
                 Some(query) => query.map_err(anyhow::Error::from),
                 None => self
                     .parseable_language()
-                    .and_then(|language| Ok(Query::new(&language, source)?)),
+                    .and_then(|language| Ok(Query::new(&language, &source)?)),
             }
             .and_then(|query| self.with_compiled_query(query_file, query, config))
             .with_context(|| format!("Error loading {}", query_file.file_name()))?;
