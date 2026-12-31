@@ -7,10 +7,10 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
+use jupyter_protocol::{JupyterMessage, JupyterMessageContent};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
-use runtimelib::{JupyterMessage, JupyterMessageContent};
 use settings::Settings as _;
 use ui::{CommonAnimationExt, IconButtonShape, prelude::*};
 use util::ResultExt;
@@ -337,7 +337,7 @@ pub trait RenderableCell: Render {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()
@@ -943,7 +943,7 @@ impl CodeCell {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()
@@ -1045,7 +1045,7 @@ impl RenderableCell for CodeCell {
 
         div()
             .relative()
-            .h_full()
+            .self_stretch()
             .w(px(GUTTER_WIDTH))
             .child(
                 div()

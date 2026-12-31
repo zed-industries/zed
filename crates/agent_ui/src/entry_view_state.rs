@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use acp_thread::{AcpThread, AgentThreadEntry, AssistantMessageChunk, ToolCall};
 use agent::ThreadStore;
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use agent_settings::AgentSettings;
 use collections::{HashMap, HashSet};
 use editor::{
@@ -313,15 +313,9 @@ impl EntryViewState {
 
         match thread_entry {
             AgentThreadEntry::UserMessage(message) => {
-                let can_rewind = thread
-                    .read(cx)
-                    .can_rewind_to(message.client_id.as_ref(), cx);
+                let is_editable = thread.read(cx).edit_target(index, cx).is_some();
                 let source_blocks = message.content.source_blocks();
                 let source_version = message.content.source_version();
-                let source_is_representable = source_blocks
-                    .iter()
-                    .all(acp_thread::content::can_convert_to_v1);
-                let is_editable = can_rewind && source_is_representable;
                 if let Some(Entry::UserMessage {
                     editor,
                     synced_source_version,
@@ -439,7 +433,7 @@ impl EntryViewState {
                                 let element = create_terminal(
                                     self.workspace.clone(),
                                     self.project.clone(),
-                                    terminal.clone(),
+                                    terminal,
                                     window,
                                     cx,
                                 )
@@ -932,7 +926,7 @@ mod tests {
     use std::sync::Arc;
 
     use acp_thread::{AgentConnection, StubAgentConnection};
-    use agent_client_protocol::schema::{v1 as acp_v1, v2 as acp_v2};
+    use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp_v2};
     use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
     use editor::RowInfo;
     use fs::FakeFs;

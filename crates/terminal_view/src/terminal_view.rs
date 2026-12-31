@@ -4,6 +4,7 @@ pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
+use agent_settings::AgentSettings;
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
@@ -14,7 +15,6 @@ use gpui::{
     MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollEvent, Styled, Subscription,
     Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
 };
-use menu;
 use persistence::TerminalDb;
 use project::{Project, ProjectEntryId, search::SearchQuery};
 use schemars::JsonSchema;
@@ -27,16 +27,15 @@ use std::{
     cmp,
     ops::Range as StdRange,
     path::{Path, PathBuf},
-    rc::Rc,
     sync::Arc,
     time::Duration,
 };
 use task::TaskId;
 use terminal::{
     Clear, Copy, Event, HoveredWord, MaybeNavigationTarget, Modes, MouseInputMode, Paste,
-    PasteText, Point, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp,
-    ScrollToBottom, ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal,
-    TerminalBounds, ToggleViMode,
+    PasteText, Range, ScrollLineDown, ScrollLineUp, ScrollPageDown, ScrollPageUp, ScrollToBottom,
+    ScrollToTop, Search, ShowCharacterPalette, TaskState, TaskStatus, Terminal, TerminalBounds,
+    ToggleViMode,
     terminal_settings::{CursorShape, TerminalSettings},
 };
 use terminal_element::TerminalElement;
@@ -60,27 +59,13 @@ use workspace::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
     },
 };
-use zed_actions::{agent::AddSelectionToThread, assistant::InlineAssist};
+use zed_actions::agent::AddSelectionToThread;
 
 struct ImeState {
     marked_text: String,
 }
 
-fn viewport_line_for_point(point: Point, display_offset: usize) -> Option<usize> {
-    let display_offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
-    let line = point.line.saturating_add(display_offset);
-    if line < 0 {
-        None
-    } else {
-        usize::try_from(line).ok()
-    }
-}
-
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
-
-/// Event to transmit the scroll from the element to the view
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScrollTerminal(pub i32);
 
 /// Sends the specified text directly to the terminal.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
@@ -97,6 +82,10 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Opens the terminal output in a new untitled buffer.
+        OpenOutputInEditor,
+        /// Opens the selected terminal text in a new untitled buffer.
+        OpenSelectionInEditor,
     ]
 );
 
@@ -114,17 +103,6 @@ pub fn init(cx: &mut App) {
         workspace.register_action(TerminalView::deploy);
     })
     .detach();
-}
-
-pub struct BlockProperties {
-    pub height: u8,
-    pub render: Box<dyn Send + Fn(&mut BlockContext) -> AnyElement>,
-}
-
-pub struct BlockContext<'a, 'b> {
-    pub window: &'a mut Window,
-    pub context: &'b mut App,
-    pub dimensions: TerminalBounds,
 }
 
 ///A terminal view, maintains the PTY's file handles and communicates with the terminal
@@ -158,8 +136,6 @@ pub struct TerminalView {
     hover_tooltip_update: Task<()>,
     workspace_id: Option<WorkspaceId>,
     show_breadcrumbs: bool,
-    block_below_cursor: Option<Rc<BlockProperties>>,
-    scroll_top: Pixels,
     scroll_handle: TerminalScrollHandle,
     ime_state: Option<ImeState>,
     self_handle: WeakEntity<Self>,
@@ -188,16 +164,6 @@ pub enum ContentMode {
 }
 
 impl ContentMode {
-    pub fn is_limited(&self) -> bool {
-        match self {
-            ContentMode::Scrollable => false,
-            ContentMode::Inline {
-                displayed_lines,
-                total_lines,
-            } => displayed_lines < total_lines,
-        }
-    }
-
     pub fn is_scrollable(&self) -> bool {
         matches!(self, ContentMode::Scrollable)
     }
@@ -306,8 +272,6 @@ impl TerminalView {
             show_workspace_actions: None,
             workspace_id,
             show_breadcrumbs: TerminalSettings::get_global(cx).toolbar.breadcrumbs,
-            block_below_cursor: None,
-            scroll_top: Pixels::ZERO,
             scroll_handle,
             needs_serialize: false,
             custom_title: None,
@@ -382,7 +346,7 @@ impl TerminalView {
     }
 
     /// Explicitly override whether workspace-specific context menu actions (e.g. creating or
-    /// closing terminal tabs, inline assist) are shown.
+    /// closing terminal tabs) are shown.
     ///
     /// This lets hosts that aren't workspace panes (such as the agent panel) hide these
     /// actions without `terminal_view` needing to know about those hosts. When never called,
@@ -591,12 +555,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let assistant_enabled = self
-            .workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
-            .is_some_and(|terminal_panel| terminal_panel.read(cx).assistant_enabled());
-        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+        let context_menu = ContextMenu::build(window, cx, |menu, _, cx| {
             menu.context(self.focus_handle.clone())
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.action("New Terminal", Box::new(NewTerminal::default()))
@@ -615,20 +574,22 @@ impl TerminalView {
                     },
                 )
                 .action("Select All", Box::new(SelectAll))
+                .action("Open Output in Editor", Box::new(OpenOutputInEditor))
+                .when(has_selection, |menu| {
+                    menu.action("Open Selection in Editor", Box::new(OpenSelectionInEditor))
+                })
                 .when(
                     !self.read_only && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| menu.action("Clear", Box::new(Clear)),
                 )
                 .when(
-                    assistant_enabled && !matches!(self.mode, TerminalMode::Embedded { .. }),
+                    has_selection
+                        && self.shows_workspace_actions()
+                        && !matches!(self.mode, TerminalMode::Embedded { .. })
+                        && AgentSettings::try_get(cx).is_some_and(|settings| settings.enabled(cx)),
                     |menu| {
                         menu.separator()
-                            .when(!self.read_only, |menu| {
-                                menu.action("Inline Assist", Box::new(InlineAssist::default()))
-                            })
-                            .when(has_selection && self.shows_workspace_actions(), |menu| {
-                                menu.action("Add to Agent Thread", Box::new(AddSelectionToThread))
-                            })
+                            .action("Add to Agent Thread", Box::new(AddSelectionToThread))
                     },
                 )
                 .when(self.shows_workspace_actions(), |menu| {
@@ -743,46 +704,19 @@ impl TerminalView {
         if self.read_only {
             return;
         }
-        self.scroll_top = px(0.);
         self.terminal.update(cx, |term, _| term.clear());
         cx.notify();
     }
 
-    fn max_scroll_top(&self, cx: &App) -> Pixels {
-        let terminal = self.terminal.read(cx);
-
-        let Some(block) = self.block_below_cursor.as_ref() else {
-            return Pixels::ZERO;
-        };
-
-        let line_height = terminal.last_content().terminal_bounds.line_height;
-        let viewport_lines = terminal.viewport_lines();
-        let cursor_line = viewport_line_for_point(
-            terminal.last_content.cursor.point,
-            terminal.last_content.display_offset,
-        )
-        .unwrap_or_default();
-        let max_scroll_top_in_lines =
-            (block.height as usize).saturating_sub(viewport_lines.saturating_sub(cursor_line + 1));
-
-        max_scroll_top_in_lines as f32 * line_height
-    }
-
     fn scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let terminal_content = self.terminal.read(cx).last_content();
-
-        if self.block_below_cursor.is_some() && terminal_content.display_offset == 0 {
-            let line_height = terminal_content.terminal_bounds.line_height;
-            let y_delta = event.delta.pixel_delta(line_height).y;
-            if y_delta < Pixels::ZERO || self.scroll_top > Pixels::ZERO {
-                self.scroll_top = cmp::max(
-                    Pixels::ZERO,
-                    cmp::min(self.scroll_top - y_delta, self.max_scroll_top(cx)),
-                );
-                cx.notify();
-                return;
-            }
+        if event.modifiers.secondary(cx)
+            && matches!(self.mode, TerminalMode::Standalone)
+            && EditorSettings::get_global(cx).mouse_wheel_zoom
+        {
+            theme_settings::adjust_buffer_font_size_for_scroll(event.delta, cx);
+            return cx.stop_propagation();
         }
+
         self.terminal.update(cx, |term, cx| {
             term.scroll_wheel(
                 event,
@@ -806,16 +740,6 @@ impl TerminalView {
             return;
         }
 
-        let terminal_content = self.terminal.read(cx).last_content();
-        if self.block_below_cursor.is_some()
-            && terminal_content.display_offset == 0
-            && self.scroll_top > Pixels::ZERO
-        {
-            let line_height = terminal_content.terminal_bounds.line_height;
-            self.scroll_top = cmp::max(self.scroll_top - line_height, Pixels::ZERO);
-            return;
-        }
-
         self.terminal.update(cx, |term, _| term.scroll_line_up());
         cx.notify();
     }
@@ -823,16 +747,6 @@ impl TerminalView {
     fn scroll_line_down(&mut self, _: &ScrollLineDown, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_alt_screen(cx) {
             cx.propagate();
-            return;
-        }
-
-        let terminal_content = self.terminal.read(cx).last_content();
-        if self.block_below_cursor.is_some() && terminal_content.display_offset == 0 {
-            let max_scroll_top = self.max_scroll_top(cx);
-            if self.scroll_top < max_scroll_top {
-                let line_height = terminal_content.terminal_bounds.line_height;
-                self.scroll_top = cmp::min(self.scroll_top + line_height, max_scroll_top);
-            }
             return;
         }
 
@@ -846,27 +760,7 @@ impl TerminalView {
             return;
         }
 
-        if self.scroll_top == Pixels::ZERO {
-            self.terminal.update(cx, |term, _| term.scroll_page_up());
-        } else {
-            let line_height = self
-                .terminal
-                .read(cx)
-                .last_content
-                .terminal_bounds
-                .line_height();
-            let visible_block_lines = (self.scroll_top / line_height) as usize;
-            let viewport_lines = self.terminal.read(cx).viewport_lines();
-            let visible_content_lines = viewport_lines - visible_block_lines;
-
-            if visible_block_lines >= viewport_lines {
-                self.scroll_top = ((visible_block_lines - viewport_lines) as f32) * line_height;
-            } else {
-                self.scroll_top = px(0.);
-                self.terminal
-                    .update(cx, |term, _| term.scroll_up_by(visible_content_lines));
-            }
-        }
+        self.terminal.update(cx, |term, _| term.scroll_page_up());
         cx.notify();
     }
 
@@ -877,10 +771,6 @@ impl TerminalView {
         }
 
         self.terminal.update(cx, |term, _| term.scroll_page_down());
-        let terminal = self.terminal.read(cx);
-        if terminal.last_content().display_offset < terminal.viewport_lines() {
-            self.scroll_top = self.max_scroll_top(cx);
-        }
         cx.notify();
     }
 
@@ -901,15 +791,72 @@ impl TerminalView {
         }
 
         self.terminal.update(cx, |term, _| term.scroll_to_bottom());
-        if self.block_below_cursor.is_some() {
-            self.scroll_top = self.max_scroll_top(cx);
-        }
         cx.notify();
     }
 
     fn toggle_vi_mode(&mut self, _: &ToggleViMode, _: &mut Window, cx: &mut Context<Self>) {
         self.terminal.update(cx, |term, _| term.toggle_vi_mode());
         cx.notify();
+    }
+
+    fn open_output_in_editor(
+        &mut self,
+        _: &OpenOutputInEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = self.terminal.read(cx).get_content();
+        self.open_text_in_editor(content, window, cx);
+    }
+
+    fn open_selection_in_editor(
+        &mut self,
+        _: &OpenSelectionInEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(content) = self.terminal.read(cx).selection_text().map(str::to_owned) else {
+            return;
+        };
+        self.open_text_in_editor(content, window, cx);
+    }
+
+    fn open_text_in_editor(
+        &mut self,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        let project = workspace.read(cx).project().clone();
+
+        window
+            .spawn(cx, async move |cx| {
+                let buffer = project
+                    .update(cx, |project, cx| project.create_buffer(None, true, cx))
+                    .await?;
+
+                buffer.update(cx, |buffer, cx| {
+                    buffer.set_text(content, cx);
+                });
+
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.add_item_to_active_pane(
+                        Box::new(cx.new(|cx| {
+                            Editor::for_buffer(buffer, Some(project.clone()), window, cx)
+                        })),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                })?;
+                anyhow::Ok(())
+            })
+            .detach_and_log_err(cx);
     }
 
     pub fn should_show_cursor(&self, focused: bool, cx: &mut Context<Self>) -> bool {
@@ -948,23 +895,6 @@ impl TerminalView {
 
     pub fn terminal(&self) -> &Entity<Terminal> {
         &self.terminal
-    }
-
-    pub fn set_block_below_cursor(
-        &mut self,
-        block: BlockProperties,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.block_below_cursor = Some(Rc::new(block));
-        self.scroll_to_bottom(&ScrollToBottom, window, cx);
-        cx.notify();
-    }
-
-    pub fn clear_block_below_cursor(&mut self, cx: &mut Context<Self>) {
-        self.block_below_cursor = None;
-        self.scroll_top = Pixels::ZERO;
-        cx.notify();
     }
 
     ///Attempt to paste the clipboard into the terminal
@@ -1234,10 +1164,8 @@ fn subscribe_for_terminal_events(
                 Event::OutputReplaced => {
                     terminal_view.hover = None;
                     terminal_view.hover_tooltip_update = Task::ready(());
-                    terminal_view.scroll_top = Pixels::ZERO;
                     terminal_view.scroll_handle.future_display_offset.set(None);
                     terminal_view.scroll_handle.update(terminal.read(cx));
-                    terminal_view.block_below_cursor = None;
                     window.invalidate_character_coordinates();
                     cx.emit(SearchEvent::MatchesInvalidated);
                     cx.emit(SearchEvent::ActiveMatchChanged);
@@ -1486,6 +1414,8 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::scroll_to_top))
             .on_action(cx.listener(TerminalView::scroll_to_bottom))
             .on_action(cx.listener(TerminalView::toggle_vi_mode))
+            .on_action(cx.listener(TerminalView::open_output_in_editor))
+            .on_action(cx.listener(TerminalView::open_selection_in_editor))
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
@@ -1509,9 +1439,7 @@ impl Render for TerminalView {
                             || this
                                 .terminal
                                 .read(cx)
-                                .last_content
-                                .selection_text
-                                .as_ref()
+                                .selection_text()
                                 .is_some_and(|text| !text.is_empty());
                         this.deploy_context_menu(event.position, has_selection, window, cx);
                         cx.notify();
@@ -1546,7 +1474,6 @@ impl Render for TerminalView {
                                 self.focus_handle.clone(),
                                 focused,
                                 self.should_show_cursor(focused, cx),
-                                self.block_below_cursor.clone(),
                                 self.mode.clone(),
                             )),
                     )
@@ -1788,9 +1715,9 @@ impl Item for TerminalView {
 
                 let workspace = workspace.downgrade();
                 let terminal_panel = terminal_panel.downgrade();
-                // Defer the split operation to avoid re-entrancy panic.
-                // The pane may be the one currently being updated, so we cannot
-                // call mark_positions (via split) synchronously.
+                // Defer the split and move to avoid a re-entrancy panic: the pane
+                // may be the one currently being updated, and moving the item
+                // updates it.
                 window
                     .spawn(cx, async move |cx| {
                         cx.update(|window, cx| {
@@ -1799,12 +1726,9 @@ impl Item for TerminalView {
                                     workspace, project, is_zoomed, window, cx,
                                 );
                                 terminal_panel.apply_tab_bar_buttons(&new_pane, cx);
-                                terminal_panel.center.split(
-                                    &this_pane,
-                                    &new_pane,
-                                    split_direction,
-                                    cx,
-                                );
+                                terminal_panel
+                                    .center
+                                    .split(&this_pane, &new_pane, split_direction);
                                 anyhow::Ok(new_pane)
                             }) else {
                                 return;
@@ -2142,10 +2066,9 @@ impl SearchableItem for TerminalView {
     ) -> String {
         self.terminal()
             .read(cx)
-            .last_content
-            .selection_text
-            .clone()
+            .selection_text()
             .unwrap_or_default()
+            .to_owned()
     }
 
     /// Focus match at given index into the Vec of matches
@@ -2276,7 +2199,7 @@ pub fn default_working_directory(workspace: &Workspace, cx: &App) -> Option<Path
         WorkingDirectory::AlwaysHome => None,
         WorkingDirectory::Always { directory } if !is_remote => shellexpand::full(directory)
             .ok()
-            .map(|dir| Path::new(&dir.to_string()).to_path_buf())
+            .map(|dir| PathBuf::from(dir.into_owned()))
             .filter(|dir| dir.is_dir()),
         WorkingDirectory::Always { .. } => None,
     };
@@ -2313,7 +2236,7 @@ fn first_project_directory(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{ScrollDelta, TestAppContext, UpdateGlobal, VisualTestContext};
     use project::{Entry, Project, ProjectPath, Worktree};
     use remote::RemoteClient;
     use std::path::{Path, PathBuf};
@@ -2370,13 +2293,12 @@ mod tests {
             add_display_only_terminal(&project, window_handle, false, true, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
         terminal.update(&mut cx, |terminal, cx| {
-            terminal.write_raw_output(b"\x1b[1 q", cx);
+            terminal.write_output(b"\x1b[1 q", cx);
         });
         cx.run_until_parked();
         assert!(terminal_view.read_with(&cx, |view, _| view.blinking_terminal_enabled));
         cx.update(|_, cx| {
             terminal_view.update(cx, |view, _| {
-                view.scroll_top = px(25.);
                 view.scroll_handle.future_display_offset.set(Some(3));
                 view.hover = Some(HoverTarget {
                     tooltip: "stale".into(),
@@ -2391,7 +2313,7 @@ mod tests {
                 });
             });
             terminal.update(cx, |terminal, cx| {
-                terminal.write_raw_output(b"old", cx);
+                terminal.write_output(b"old", cx);
                 terminal.matches.push(Range::new(
                     terminal::Point::new(0, 0),
                     terminal::Point::new(0, 3),
@@ -2404,13 +2326,211 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             let view = terminal_view.read(cx);
-            assert_eq!(view.scroll_top, Pixels::ZERO);
             assert!(view.scroll_handle.future_display_offset.get().is_none());
             assert!(view.hover.is_none());
             assert!(view.is_read_only());
             assert!(!view.blinking_terminal_enabled);
             assert!(terminal.read(cx).matches.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn open_output_in_editor_dumps_terminal_content(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, _terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        let expected = cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"hello\r\nworld\r\n", cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal.get_content()
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(OpenOutputInEditor), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = workspace
+                .read(cx)
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("terminal output should be open in an editor");
+            assert_eq!(
+                editor.read(cx).buffer().read(cx).snapshot(cx).text(),
+                expected
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn open_selection_in_editor_dumps_selected_text(cx: &mut TestAppContext) {
+        let (project, workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, terminal, _terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        let expected = cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"hello\r\nworld\r\n", cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal.select_all();
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                terminal
+                    .selection_text()
+                    .map(str::to_owned)
+                    .expect("select all should produce a selection")
+            })
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(OpenSelectionInEditor), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            let editor = workspace
+                .read(cx)
+                .active_item(cx)
+                .and_then(|item| item.downcast::<Editor>())
+                .expect("terminal selection should be open in an editor");
+            assert_eq!(
+                editor.read(cx).buffer().read(cx).snapshot(cx).text(),
+                expected
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn add_to_agent_thread_menu_requires_selection_and_enabled_agent(
+        cx: &mut TestAppContext,
+    ) {
+        use settings::SaturatingBool;
+
+        let (project, _, window_handle) = init_test_with_window(cx).await;
+        cx.update(|cx| {
+            project::DisableAiSettings::register(cx);
+            AgentSettings::register(cx);
+        });
+        let (_, _, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, true, cx);
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        let mut open_menu = |has_selection, agent_enabled, disable_ai| {
+            cx.update(|window, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.agent.get_or_insert_default().enabled = Some(agent_enabled);
+                        settings.project.disable_ai = Some(SaturatingBool(disable_ai));
+                    });
+                });
+                terminal_view.update(cx, |view, cx| {
+                    view.deploy_context_menu(
+                        gpui::point(px(10.), px(10.)),
+                        has_selection,
+                        window,
+                        cx,
+                    );
+                });
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("MENU_ITEM-Copy").is_some());
+            cx.debug_bounds("MENU_ITEM-Add to Agent Thread").is_some()
+        };
+
+        assert!(open_menu(true, true, false));
+        assert!(!open_menu(false, true, false));
+        assert!(!open_menu(true, false, false));
+        assert!(!open_menu(true, true, true));
+    }
+
+    #[gpui::test]
+    async fn test_mouse_wheel_zoom(cx: &mut TestAppContext) {
+        let (project, _workspace, window_handle) = init_test_with_window(cx).await;
+        let (_pane, _terminal, terminal_view) =
+            add_display_only_terminal(&project, window_handle, true, false, cx);
+
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+
+        let set_mouse_wheel_zoom = |enabled: bool, cx: &mut VisualTestContext| {
+            cx.update(|_window, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.mouse_wheel_zoom = Some(enabled);
+                    });
+                });
+            });
+        };
+
+        let buffer_font_size = |cx: &VisualTestContext| {
+            cx.read(|cx| theme_settings::ThemeSettings::get_global(cx).buffer_font_size(cx))
+        };
+
+        let zoom_scroll =
+            |position: gpui::Point<Pixels>, lines: f32, cx: &mut VisualTestContext| {
+                let modifiers = cx.read(|cx| gpui::Modifiers::secondary_key(cx));
+
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(gpui::point(0., lines)),
+                    modifiers,
+                    ..Default::default()
+                });
+            };
+
+        cx.simulate_resize(gpui::size(px(400.), px(200.)));
+        cx.draw(
+            gpui::Point::default(),
+            gpui::size(px(400.), px(200.)),
+            |_, _| terminal_view.clone().into_any_element(),
+        );
+        cx.run_until_parked();
+
+        let position =
+            terminal_view.read_with(&cx, |view, cx| view.terminal_bounds(cx).bounds.center());
+
+        set_mouse_wheel_zoom(true, &mut cx);
+        let initial_font_size = buffer_font_size(&cx);
+        zoom_scroll(position, 1., &mut cx);
+        assert!(buffer_font_size(&cx) > initial_font_size);
+        zoom_scroll(position, -1., &mut cx);
+        assert_eq!(buffer_font_size(&cx), initial_font_size);
+        zoom_scroll(position, -1., &mut cx);
+        assert!(buffer_font_size(&cx) < initial_font_size);
+
+        set_mouse_wheel_zoom(false, &mut cx);
+        let initial_font_size = buffer_font_size(&cx);
+        zoom_scroll(position, 1., &mut cx);
+        assert_eq!(buffer_font_size(&cx), initial_font_size);
+
+        set_mouse_wheel_zoom(true, &mut cx);
+        cx.update(|window, cx| {
+            terminal_view.update(cx, |terminal_view, cx| {
+                terminal_view.set_embedded_mode(None, cx);
+
+                // Embedded terminals ignore scroll events unless focused.
+                window.focus(&terminal_view.focus_handle, cx)
+            });
+        });
+
+        cx.draw(
+            gpui::Point::default(),
+            gpui::size(px(400.), px(200.)),
+            |_, _| terminal_view.clone().into_any_element(),
+        );
+        cx.run_until_parked();
+
+        let position =
+            terminal_view.read_with(&cx, |view, cx| view.terminal_bounds(cx).bounds.center());
+
+        let initial_font_size = buffer_font_size(&cx);
+        zoom_scroll(position, 1., &mut cx);
+        assert_eq!(buffer_font_size(&cx), initial_font_size);
     }
 
     #[gpui::test]
@@ -2443,7 +2563,7 @@ mod tests {
     async fn read_only_blocks_input_actions_and_preserves_output(cx: &mut TestAppContext) {
         let (project, _workspace, window_handle) = init_test_with_window(cx).await;
         cx.update(load_default_keymap);
-        let rerun_count = Rc::new(std::cell::Cell::new(0));
+        let rerun_count = std::rc::Rc::new(std::cell::Cell::new(0));
         cx.update(|cx| {
             cx.on_action({
                 let rerun_count = rerun_count.clone();
@@ -2461,7 +2581,7 @@ mod tests {
             let content = cx.update(|window, cx| {
                 terminal.update(cx, |terminal, cx| {
                     terminal.write_output(output, cx);
-                    terminal.sync(window, cx);
+                    terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
                     terminal.get_content()
                 })
             });
@@ -2493,7 +2613,7 @@ mod tests {
                     view.add_paths_to_terminal(paths.paths(), window, cx);
                 });
                 terminal.update(cx, |terminal, cx| {
-                    terminal.sync(window, cx);
+                    terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
                     assert!(terminal.take_input_log().is_empty());
                     assert!(terminal.take_pty_write_log().is_empty());
                     assert_eq!(terminal.get_content(), content);
@@ -2512,7 +2632,7 @@ mod tests {
         cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
                 terminal.write_output(b"first line\nsecond line\n", cx);
-                terminal.sync(window, cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             });
             window.dispatch_action(Box::new(ToggleViMode), cx);
         });
@@ -2533,9 +2653,8 @@ mod tests {
         assert!(
             terminal
                 .read_with(&cx, |terminal, _| terminal
-                    .last_content
-                    .selection_text
-                    .clone())
+                    .selection_text()
+                    .map(str::to_owned))
                 .is_some_and(|text| !text.is_empty()),
         );
         cx.simulate_keystrokes("y");
@@ -2566,7 +2685,7 @@ mod tests {
         cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
                 terminal.write_output(b"\x1b[?1003h\x1b[?1006h\x1b[?1004hhello world\n", cx);
-                terminal.sync(window, cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
                 terminal.take_pty_write_log();
             });
             window.blur(cx);
@@ -2615,7 +2734,7 @@ mod tests {
         cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
                 terminal.write_output(output.as_bytes(), cx);
-                terminal.sync(window, cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             });
         });
         terminal.read_with(&cx, |terminal, _| {
@@ -2625,7 +2744,9 @@ mod tests {
 
         cx.simulate_keystrokes("shift-up");
         cx.update(|window, cx| {
-            terminal.update(cx, |terminal, cx| terminal.sync(window, cx));
+            terminal.update(cx, |terminal, cx| {
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx)
+            });
         });
 
         assert_eq!(
@@ -2657,7 +2778,7 @@ mod tests {
         cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
                 terminal.write_output(ENTER_ALT_SCREEN, cx);
-                terminal.sync(window, cx);
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
             });
         });
         terminal.read_with(&cx, |terminal, _| {
@@ -3045,7 +3166,7 @@ mod tests {
             Project::remote(
                 remote_client,
                 params.client.clone(),
-                params.node_runtime.clone(),
+                params.managed_resources.clone(),
                 params.user_store.clone(),
                 params.languages.clone(),
                 params.fs.clone(),

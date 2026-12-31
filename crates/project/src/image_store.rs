@@ -9,7 +9,7 @@ use gpui::{
     App, Asset, AssetLogger, AsyncApp, Context, Entity, EventEmitter, ImageCacheError, ImageSource,
     Img, RenderImage, Subscription, Task, WeakEntity, prelude::*,
 };
-pub use image::ImageFormat;
+pub use image::ImageFormat as RasterImageFormat;
 use image::{ExtendedColorType, GenericImageView, ImageReader};
 use language::{DiskState, File};
 use rpc::{AnyProtoClient, ErrorExt as _, TypedEnvelope, proto};
@@ -56,6 +56,12 @@ pub enum ImageStoreEvent {
 }
 
 impl EventEmitter<ImageStoreEvent> for ImageStore {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Raster(RasterImageFormat),
+    Svg,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ImageMetadata {
@@ -150,7 +156,24 @@ pub fn project_image_source(project: WeakEntity<Project>, path: ProjectPath) -> 
 
 impl ImageItem {
     pub fn compute_metadata_from_bytes(image_bytes: &[u8]) -> Result<ImageMetadata> {
-        let image_format = image::guess_format(image_bytes)?;
+        let image_format = match image::guess_format(image_bytes) {
+            Ok(format) => format,
+            Err(_) => {
+                let svg = usvg::Tree::from_data(
+                    image_bytes,
+                    &usvg::Options::default(),
+                    &usvg::Resolvers::default(),
+                )?;
+                let size = svg.size().to_int_size();
+                return Ok(ImageMetadata {
+                    width: size.width(),
+                    height: size.height(),
+                    file_size: image_bytes.len() as u64,
+                    format: ImageFormat::Svg,
+                    colors: None,
+                });
+            }
+        };
 
         let mut image_reader = ImageReader::new(std::io::Cursor::new(image_bytes));
         image_reader.set_format(image_format);
@@ -162,7 +185,7 @@ impl ImageItem {
             width,
             height,
             file_size: image_bytes.len() as u64,
-            format: image_format,
+            format: ImageFormat::Raster(image_format),
             colors: ImageColorInfo::from_color_type(image.color()),
         })
     }
@@ -258,7 +281,7 @@ pub fn is_image_file(project: &Entity<Project>, path: &ProjectPath, cx: &App) ->
     });
 
     match ext {
-        Some(ext) => Img::extensions().contains(&ext.as_str()) && !ext.contains("svg"),
+        Some(ext) => Img::extensions_for(cx).any(|known| known == ext) && !ext.contains("svg"),
         None => false,
     }
 }
@@ -341,7 +364,6 @@ pub struct ImageStore {
     state: Box<dyn ImageStoreImpl>,
     opened_images: HashMap<ImageId, WeakEntity<ImageItem>>,
     worktree_store: Entity<WorktreeStore>,
-    #[allow(clippy::type_complexity)]
     loading_images_by_path: HashMap<
         ProjectPath,
         postage::watch::Receiver<Option<Result<Entity<ImageItem>, Arc<anyhow::Error>>>>,
@@ -932,18 +954,31 @@ impl LocalImageStore {
 }
 
 fn create_gpui_image(content: Vec<u8>) -> anyhow::Result<Arc<gpui::Image>> {
-    let format = image::guess_format(&content)?;
+    let format = match image::guess_format(&content) {
+        Ok(format) => format,
+        Err(_) => {
+            usvg::Tree::from_data(
+                &content,
+                &usvg::Options::default(),
+                &usvg::Resolvers::default(),
+            )?;
+            return Ok(Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::SVG,
+                content,
+            )));
+        }
+    };
 
     Ok(Arc::new(gpui::Image::from_bytes(
         match format {
-            image::ImageFormat::Png => gpui::ImageFormat::Png,
-            image::ImageFormat::Jpeg => gpui::ImageFormat::Jpeg,
-            image::ImageFormat::WebP => gpui::ImageFormat::Webp,
-            image::ImageFormat::Gif => gpui::ImageFormat::Gif,
-            image::ImageFormat::Bmp => gpui::ImageFormat::Bmp,
-            image::ImageFormat::Tiff => gpui::ImageFormat::Tiff,
-            image::ImageFormat::Ico => gpui::ImageFormat::Ico,
-            image::ImageFormat::Pnm => gpui::ImageFormat::Pnm,
+            image::ImageFormat::Png => gpui::ImageFormat::PNG,
+            image::ImageFormat::Jpeg => gpui::ImageFormat::JPEG,
+            image::ImageFormat::WebP => gpui::ImageFormat::WEBP,
+            image::ImageFormat::Gif => gpui::ImageFormat::GIF,
+            image::ImageFormat::Bmp => gpui::ImageFormat::BMP,
+            image::ImageFormat::Tiff => gpui::ImageFormat::TIFF,
+            image::ImageFormat::Ico => gpui::ImageFormat::ICO,
+            image::ImageFormat::Pnm => gpui::ImageFormat::PNM,
             format => anyhow::bail!("Image format {format:?} not supported"),
         },
         content,

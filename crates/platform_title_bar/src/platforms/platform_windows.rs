@@ -41,8 +41,7 @@ impl RenderOnce for WindowsWindowControls {
             .flex_row()
             .justify_center()
             .content_stretch()
-            .max_h(self.button_height)
-            .min_h(self.button_height)
+            .h(self.button_height)
             .child(WindowsCaptionButton::Minimize)
             .map(|this| {
                 this.child(if window.is_maximized() {

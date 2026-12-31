@@ -16,6 +16,7 @@ use fs::{Fs, ReadSeek};
 use futures::FutureExt as _;
 use futures::{SinkExt, StreamExt, select_biased, stream::FuturesOrdered};
 use gpui::{App, AppContext, AsyncApp, BackgroundExecutor, Entity, Priority, Task};
+use itertools::Either;
 use language::{Buffer, BufferSnapshot, Point};
 use parking_lot::Mutex;
 use postage::oneshot;
@@ -186,6 +187,13 @@ impl Search {
             } else if let Some(entry_id) = buffer.entry_id(cx) {
                 open_buffers.insert(entry_id, buffer.as_rope().clone());
             } else if searches_all_unnamed_buffers {
+                // Even when the file has no entry, the scan may identify a symlink in its path.
+                if query.skip_symlinks()
+                    && let Some(file) = worktree::File::from_dyn(buffer.file())
+                    && file.worktree.read(cx).path_has_symlink(&file.path)
+                {
+                    continue;
+                }
                 match (&self.kind, buffer.file()) {
                     (SearchKind::Local { .. }, Some(file)) => {
                         self.limit = self.limit.saturating_sub(1);
@@ -368,28 +376,31 @@ impl Search {
 
                 let should_find_all_matches = !tx.is_closed();
 
-                let _executor = executor.clone();
-                let worker_pool = executor.spawn(async move {
-                    let num_cpus = _executor.num_cpus();
+                let worker_pool = executor.spawn({
+                    let executor = executor.clone();
+                    async move {
+                        let num_cpus = executor.num_cpus();
+                        assert!(num_cpus > 0);
 
-                    assert!(num_cpus > 0);
-                    _executor
-                        .scoped(|scope| {
-                            let worker_count = (num_cpus - 1).max(1);
-                            for _ in 0..worker_count {
+                        let worker_count = (num_cpus - 1).max(1);
+                        let workers = (0..worker_count)
+                            .map(|_| {
                                 let worker = Worker {
                                     query: query.clone(),
                                     open_buffers: open_buffers.clone(),
                                     candidates: candidate_searcher.clone(),
                                     find_all_matches_rx: find_all_matches_rx.clone(),
                                 };
-                                scope.spawn(worker.run());
-                            }
+                                executor.spawn(worker.run())
+                            })
+                            .collect::<Vec<_>>();
 
-                            drop(find_all_matches_rx);
-                            drop(candidate_searcher);
-                        })
-                        .await;
+                        drop(find_all_matches_rx);
+                        drop(candidate_searcher);
+                        for worker in workers {
+                            worker.await;
+                        }
+                    }
                 });
 
                 let (sorted_matches_tx, sorted_matches_rx) = unbounded();
@@ -453,6 +464,7 @@ impl Search {
             _ = maybe!(async move {
                 let gitignored_tracker = PathInclusionMatcher::new(query.clone());
                 let include_ignored = query.include_ignored();
+                let skip_symlinks = query.skip_symlinks();
                 for worktree in worktrees {
                     let scan_complete = worktree.read_with(cx, |worktree, _| {
                         worktree.as_local().map(|local| local.scan_complete())
@@ -503,7 +515,12 @@ impl Search {
 
                     cx.background_executor()
                         .spawn(async move {
-                            for entry in snapshot.files(include_ignored, 0) {
+                            let files = if skip_symlinks {
+                                Either::Left(snapshot.files_without_symlinks(include_ignored))
+                            } else {
+                                Either::Right(snapshot.files(include_ignored, 0))
+                            };
+                            for entry in files {
                                 let (should_scan_tx, should_scan_rx) = oneshot::channel();
 
                                 let Ok(_) = tx
@@ -655,7 +672,13 @@ impl Search {
                 matched_buffers += 1;
                 matches += ranges.len();
 
-                _ = tx.send(SearchResult::Buffer { buffer, ranges }).await?;
+                // This buffer may have been cut short, and no other buffer may follow to report it.
+                let truncated = ranges.len() > Search::MAX_SEARCH_RESULT_RANGES;
+                tx.send(SearchResult::Buffer { buffer, ranges }).await?;
+                if truncated {
+                    tx.send(SearchResult::LimitReached).await?;
+                    break;
+                }
             }
             anyhow::Ok(())
         })
@@ -815,9 +838,11 @@ impl RequestHandler<'_> {
         };
 
         let subrange = (range_offset > 0).then(|| range_offset..snapshot.len());
+        // One over the limit, so the results stream can detect that it was exceeded.
+        let max_matches = Search::MAX_SEARCH_RESULT_RANGES + 1;
         let ranges = self
             .query
-            .search(&snapshot, subrange)
+            .search_with_limit(&snapshot, subrange, max_matches)
             .await
             .iter()
             .map(|range| {
@@ -1029,6 +1054,9 @@ impl PathInclusionMatcher {
             return false;
         }
         if !self.query.include_ignored() {
+            return false;
+        }
+        if self.query.skip_symlinks() && snapshot.path_has_symlink(&entry.path) {
             return false;
         }
         if worktree_settings.is_path_excluded(&entry.path) {

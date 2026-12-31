@@ -1,0 +1,24 @@
+[package]
+name = "sandbox_linux"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/sandbox_linux.rs"
+doctest = false
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+libc.workspace = true
+log.workspace = true
+nix = { workspace = true, features = ["net", "socket", "uio"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+proptest.workspace = true

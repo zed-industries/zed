@@ -14,7 +14,7 @@ use yawc::frame::Frame;
 use yawc::{TcpWebSocket, WebSocket};
 
 use super::{MessageStream, forward_frame};
-use crate::CloudApiClient;
+use crate::{CloudApiClient, CloudUrlExt as _};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -66,9 +66,7 @@ impl Connection {
 
 impl CloudApiClient {
     pub fn connect(self: &std::sync::Arc<Self>, cx: &App) -> Result<Task<Result<Connection>>> {
-        let mut connect_url = self
-            .http_client
-            .build_zed_cloud_url("/client/users/connect")?;
+        let mut connect_url = self.http_client.build_cloud_url("/client/users/connect")?;
         connect_url
             .set_scheme(match connect_url.scheme() {
                 "https" => "wss",

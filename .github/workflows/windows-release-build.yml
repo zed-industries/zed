@@ -1,0 +1,145 @@
+name: Prepare Windows release binaries
+on:
+  workflow_call:
+    inputs:
+      builder:
+        required: true
+        type: string
+    secrets:
+      ZED_CLIENT_CHECKSUM_SEED:
+        required: true
+      ZED_SENTRY_MINIDUMP_ENDPOINT:
+        required: true
+    outputs:
+      builder:
+        value: ${{ jobs.prepare.outputs.builder }}
+      x86_64:
+        value: ${{ jobs.x86_64.outputs.artifact }}
+      aarch64:
+        value: ${{ jobs.aarch64.outputs.artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      builder: ${{ steps.select.outputs.builder }}
+      attempt: ${{ github.run_attempt }}
+      routes: ${{ steps.fleet.outputs.routes || '{}' }}
+    steps:
+      - name: Validate the caller before reserving a release VM
+        id: select
+        shell: bash
+        env:
+          BUILDER: ${{ inputs.builder }}
+          CALLER: ${{ github.workflow_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$BUILDER" in
+            native) echo 'builder=native' >> "$GITHUB_OUTPUT"; exit 0 ;;
+            shadow|cross) ;;
+            *) exit 1 ;;
+          esac
+          [[ "$GITHUB_REPOSITORY" == zed-industries/zed && "$GITHUB_REF_PROTECTED" == true ]] || exit 1
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            [[ "$CALLER" == "$GITHUB_REPOSITORY/.github/workflows/release_nightly.yml@$GITHUB_REF" ]] || exit 1
+            [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || exit 1
+          else
+            [[ "$CALLER" == "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" ]] || exit 1
+            [[ "$GITHUB_EVENT_NAME" == push && "$BUILDER" == cross ]] || exit 1
+            [[ "$GITHUB_REF" =~ ^refs/tags/v([0-9])\.([0-9]+)\.([0-9]+)(-pre)?$ ]] || exit 1
+            branch="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.x"
+            version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+            channel=stable
+            if [[ "$GITHUB_REF" == *-pre ]]; then channel=preview; fi
+            repo="repos/$GITHUB_REPOSITORY"
+            # Never execute code from the tag to decide whether it can access a release cache.
+            tip=$(gh api "$repo/branches/$branch" --jq 'select(.protected) | .commit.sha')
+            [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            [[ "$(gh api "$repo/compare/$GITHUB_SHA...$tip" --jq .merge_base_commit.sha)" == "$GITHUB_SHA" ]] || exit 1
+            [[ "$(gh api "$repo/commits/$GITHUB_REF_NAME" --jq .sha)" == "$GITHUB_SHA" ]] || exit 1
+            [[ "$(gh api "$repo/contents/crates/zed/RELEASE_CHANNEL?ref=$GITHUB_SHA" --jq .content | base64 -d)" == "$channel" ]] || exit 1
+            gh api "$repo/contents/crates/zed/Cargo.toml?ref=$GITHUB_SHA" --jq .content | base64 -d |
+              python3 -c 'import sys,tomllib; sys.exit(tomllib.load(sys.stdin.buffer)["package"]["version"] != sys.argv[1])' "$version"
+          fi
+          echo "builder=$BUILDER" >> "$GITHUB_OUTPUT"
+      - name: Reserve single-use release runners
+        id: fleet
+        if: steps.select.outputs.builder != 'native' && vars.BUILD_FLEET_RELEASE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          controller=https://build-fleet.zed.dev
+          jobs='["x86_64-pc-windows-msvc","aarch64-pc-windows-msvc"]'
+          if token=$(curl -fsS --max-time 4 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$controller" | jq -er .value) &&
+            echo "::add-mask::$token" &&
+            routes=$(curl -fsS --max-time 8 -H "Authorization: Bearer $token" \
+              -H 'Content-Type: application/json' -d "{\"jobs\":$jobs}" "$controller/placements" |
+              jq -ces --argjson jobs "$jobs" '
+                select(length == 1) | .[0] | select(type == "object" and (keys - $jobs == []))
+                | select(all(.[]; type == "string" and test("^zed-fleet-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z")))
+                | select(length == ([.[]] | unique | length))
+                | map_values({group:"Zed Release", labels:.})'); then
+            echo "routes=$routes" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Could not reserve release runners; using Namespace"
+          fi
+
+  # Separate outputs bind each package job to one artifact, including on partial retries.
+  x86_64:
+    needs: prepare
+    if: needs.prepare.outputs.builder != 'native'
+    continue-on-error: ${{ inputs.builder == 'shadow' }}
+    timeout-minutes: 90
+    runs-on: ${{ github.run_attempt == needs.prepare.outputs.attempt && fromJSON(needs.prepare.outputs.routes)['x86_64-pc-windows-msvc'] || 'namespace-profile-cloud-large' }}
+    env:
+      ARCH: x86_64
+    outputs: &outputs
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps: &build
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Prepare Windows SDK and licenses
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then echo nightly > crates/zed/RELEASE_CHANNEL; fi
+          bash script/build-windows-cross prepare
+      - name: Cross-compile and verify release binaries and symbols
+        shell: bash
+        env:
+          ZED_CLIENT_CHECKSUM_SEED: ${{ secrets.ZED_CLIENT_CHECKSUM_SEED }}
+          ZED_MINIDUMP_ENDPOINT: ${{ secrets.ZED_SENTRY_MINIDUMP_ENDPOINT }}
+          CORGI_LOG_METRICS: '1'
+        run: bash script/build-windows-cross "$ARCH"
+      - id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: windows-cross-${{ env.ARCH }}-${{ github.run_attempt }}
+          path: |
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.exe
+            target/${{ env.ARCH }}-pc-windows-msvc/release/explorer_command.dll
+            target/${{ env.ARCH }}-pc-windows-msvc/release/*.pdb
+            target/${{ env.ARCH }}-pc-windows-msvc/release/version.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+  aarch64:
+    needs: prepare
+    if: needs.prepare.outputs.builder != 'native'
+    continue-on-error: ${{ inputs.builder == 'shadow' }}
+    timeout-minutes: 90
+    runs-on: ${{ github.run_attempt == needs.prepare.outputs.attempt && fromJSON(needs.prepare.outputs.routes)['aarch64-pc-windows-msvc'] || 'namespace-profile-cloud-large' }}
+    env:
+      ARCH: aarch64
+    outputs: *outputs
+    steps: *build

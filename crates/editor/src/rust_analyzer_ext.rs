@@ -27,23 +27,25 @@ fn is_rust_language(language: &Language) -> bool {
 }
 
 pub fn apply_related_actions(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
-    if editor.read(cx).project().is_some_and(|project| {
+    let editor_ref = editor.read(cx);
+    let rust_analyzer_running = editor_ref.project().is_some_and(|project| {
         project
             .read(cx)
             .language_server_statuses(cx)
             .any(|(_, status)| status.name == RUST_ANALYZER_NAME)
-    }) {
-        register_action(editor, window, cancel_flycheck_action);
-        register_action(editor, window, run_flycheck_action);
-        register_action(editor, window, clear_flycheck_action);
+    });
+    if !rust_analyzer_running {
+        return;
     }
 
-    if editor
-        .read(cx)
+    register_action(editor, window, cancel_flycheck_action);
+    register_action(editor, window, run_flycheck_action);
+    register_action(editor, window, clear_flycheck_action);
+
+    if editor_ref
         .buffer()
         .read(cx)
-        .all_buffers()
-        .into_iter()
+        .all_buffers_iter()
         .filter_map(|buffer| buffer.read(cx).language())
         .any(|language| is_rust_language(language))
     {

@@ -43,6 +43,8 @@ Quickly finds files by matching glob patterns (like "\*_/_.js"), returning match
 
 Searches file contents across the project using regular expressions, preferred for finding symbols in code without knowing exact file paths.
 
+Below each project root, `grep` skips files and folders that Zed's latest scan identified as symlinks, even when `scan_symlinks` is set to `"always"`. To search a linked folder, use its original path in the project or open the target folder as a project root.
+
 **Example:** To find every call site of a function before renaming it, search for `parse_config\(` — the regex matches the function name followed by an opening parenthesis, filtering out comments or variable names that happen to contain the string.
 
 ### `list_directory`

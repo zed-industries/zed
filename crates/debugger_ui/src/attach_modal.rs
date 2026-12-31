@@ -175,28 +175,29 @@ impl PickerDelegate for AttachModalDelegate {
                 return;
             };
 
-            let matches = fuzzy::match_strings(
-                &processes
-                    .iter()
-                    .enumerate()
-                    .map(|(id, candidate)| {
-                        StringMatchCandidate::new(
-                            id,
-                            format!(
-                                "{} {} {}",
-                                candidate.command.join(" "),
-                                candidate.pid,
-                                candidate.name
-                            )
-                            .as_str(),
+            let candidates = processes
+                .iter()
+                .enumerate()
+                .map(|(id, candidate)| {
+                    StringMatchCandidate::new(
+                        id,
+                        format!(
+                            "{} {} {}",
+                            candidate.command.join(" "),
+                            candidate.pid,
+                            candidate.name
                         )
-                    })
-                    .collect::<Vec<_>>(),
+                        .as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let matches = fuzzy::match_strings(
+                Arc::new(candidates),
                 &query,
                 true,
                 true,
                 100,
-                &Default::default(),
+                Default::default(),
                 cx.background_executor().clone(),
             )
             .await;

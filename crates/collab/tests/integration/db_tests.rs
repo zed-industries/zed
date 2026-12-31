@@ -25,7 +25,9 @@ pub struct TestDb {
 
 impl TestDb {
     pub fn sqlite(executor: BackgroundExecutor) -> Self {
-        let url = "sqlite::memory:";
+        let mut rng = StdRng::from_os_rng();
+        let test_id = rng.random::<u128>();
+        let url = format!("sqlite:file:zed-test-{test_id}?mode=memory&cache=shared");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -34,7 +36,7 @@ impl TestDb {
 
         let mut db = runtime.block_on(async {
             let mut options = ConnectOptions::new(url);
-            options.max_connections(5);
+            options.max_connections(5).min_connections(1);
             let mut db = Database::new(options).await.unwrap();
             let sql = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -55,6 +57,8 @@ impl TestDb {
             executor,
             runtime,
             query_failure_probability: parking_lot::Mutex::new(0.0),
+            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
+            before_optional_room_lock: parking_lot::Mutex::new(None),
         });
 
         Self {
@@ -99,6 +103,8 @@ impl TestDb {
             executor,
             runtime,
             query_failure_probability: parking_lot::Mutex::new(0.0),
+            before_language_server_capabilities_update: parking_lot::Mutex::new(None),
+            before_optional_room_lock: parking_lot::Mutex::new(None),
         });
 
         Self {

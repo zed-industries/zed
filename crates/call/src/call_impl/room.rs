@@ -13,8 +13,8 @@ use feature_flags::FeatureFlagAppExt;
 use fs::Fs;
 use futures::StreamExt;
 use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _,
-    ScreenCaptureSource, ScreenCaptureStream, Task, TaskExt, Timeout, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FutureExt as _, Task, TaskExt,
+    Timeout, WeakEntity,
 };
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
@@ -22,6 +22,7 @@ use livekit::{LocalTrackPublication, ParticipantIdentity, RoomEvent};
 use livekit_client::{self as livekit, AudioStream, TrackSid};
 use postage::{sink::Sink, stream::Stream, watch};
 use project::{CURRENT_PROJECT_FEATURES, Project};
+use screen_capture::{ScreenCaptureSource, ScreenCaptureStream};
 use settings::Settings as _;
 use std::sync::atomic::AtomicU64;
 use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration, time::Instant};
@@ -502,6 +503,7 @@ impl Room {
             id: self.id,
             reshared_projects,
             rejoined_projects,
+            resends_worktree_settings: true,
         });
 
         cx.spawn(async move |this, cx| {
@@ -612,18 +614,6 @@ impl Room {
             .map(|participant| participant.role)
     }
 
-    pub fn contains_guests(&self) -> bool {
-        self.local_participant.role == proto::ChannelRole::Guest
-            || self
-                .remote_participants
-                .values()
-                .any(|p| p.role == proto::ChannelRole::Guest)
-    }
-
-    pub fn local_participant_is_admin(&self) -> bool {
-        self.local_participant.role == proto::ChannelRole::Admin
-    }
-
     pub fn local_participant_is_guest(&self) -> bool {
         self.local_participant.role == proto::ChannelRole::Guest
     }
@@ -651,10 +641,6 @@ impl Room {
 
     pub fn pending_participants(&self) -> &[Arc<User>] {
         &self.pending_participants
-    }
-
-    pub fn contains_participant(&self, user_id: u64) -> bool {
-        self.participant_user_ids.contains(&user_id)
     }
 
     pub fn followers_for(&self, leader_id: PeerId, project_id: u64) -> &[PeerId] {
@@ -1348,12 +1334,6 @@ impl Room {
             }
             _ => None,
         })
-    }
-
-    pub fn is_sharing_mic(&self) -> bool {
-        self.live_kit
-            .as_ref()
-            .is_some_and(|live_kit| !matches!(live_kit.microphone_track, LocalTrack::None))
     }
 
     pub fn is_muted(&self) -> bool {

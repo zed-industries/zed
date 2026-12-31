@@ -239,6 +239,24 @@ Search terminal content with `Cmd+F` (macOS) or `Ctrl+Shift+F` (Linux/Windows). 
 
 Toggle vi-style navigation in the terminal with `Ctrl+Shift+Space`. This allows you to navigate and select text using vi keybindings.
 
+## Open Output in Editor
+
+Two terminal context menu entries move text into a new editor buffer, where your normal keybindings and vi mode work:
+
+- **Open Output in Editor** copies the whole terminal buffer, including scrollback.
+- **Open Selection in Editor** copies just the selected text. It only appears when something is selected.
+
+Neither action has a default keybinding. To add one:
+
+```json [keymap]
+{
+  "context": "Terminal",
+  "bindings": {
+    "ctrl-shift-o": "terminal::OpenOutputInEditor"
+  }
+}
+```
+
 ## Clear Terminal
 
 Clear the terminal screen:
@@ -354,12 +372,7 @@ The terminal integrates with Zed's [task system](./tasks.md). When you run a tas
 
 ## AI Assistance
 
-Get help with terminal commands using the [Inline Assistant](./ai/inline-assistant.md):
-
-- macOS: `Ctrl+Enter`
-- Linux/Windows: `Ctrl+Enter` or `Ctrl+I`
-
-This opens the Inline Assistant to help explain errors, suggest commands, or troubleshoot issues. AI agents in the [Agent Panel](./ai/agent-panel.md) can also run terminal commands as part of their workflow.
+Select terminal output and run {#action agent::AddSelectionToThread} to ask about it in the [Agent Panel](./ai/agent-panel.md). Agents can also run terminal commands.
 
 ## Sending Text and Keystrokes
 
