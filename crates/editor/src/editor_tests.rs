@@ -25889,52 +25889,101 @@ async fn test_completion_requeries_on_trigger_that_is_also_query_character(
     assert_eq!(counter.load(atomic::Ordering::Acquire), 2);
     check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
 
-    // Typing before the server replies to the trigger character sends a new request as well.
-    cx.set_state("repoˇ");
-    cx.simulate_keystroke("s");
-    handle_completion_request(
-        "<repos|>",
-        vec!["repos", "repos.cached"],
-        is_incomplete,
-        counter.clone(),
-        &mut cx,
+    // Typing before the server replies to the trigger character sends a new request as well,
+    // even when the input is not a completion trigger, like multiple characters at once.
+    for (input, column) in [("c", 7), ("ca", 8)] {
+        cx.set_state("repoˇ");
+        cx.simulate_keystroke("s");
+        handle_completion_request(
+            "<repos|>",
+            vec!["repos", "repos.cached"],
+            is_incomplete,
+            counter.clone(),
+            &mut cx,
+        )
+        .await;
+        cx.run_until_parked();
+        check_displayed_completions(vec!["repos", "repos.cached"], &mut cx);
+
+        let (release_response, response_released) = oneshot::channel::<()>();
+        let mut response_released = Some(response_released);
+        let (request_received, mut requests) = mpsc::unbounded();
+        cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, params, _| {
+            let position = params.text_document_position.position;
+            request_received.unbounded_send(position).ok();
+            let response_released = response_released.take();
+            async move {
+                if let Some(response_released) = response_released {
+                    response_released.await.ok();
+                }
+                let label = if position.character == 6 {
+                    "repos.cafe_repo"
+                } else {
+                    "repos.cart_repo"
+                };
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: label.to_string(),
+                        ..lsp::CompletionItem::default()
+                    },
+                ])))
+            }
+        });
+        cx.simulate_keystroke(".");
+        assert_eq!(requests.next().await, Some(lsp::Position::new(0, 6)));
+        cx.dispatch_action(HandleInput(input.to_string()));
+        release_response.send(()).ok();
+        cx.run_until_parked();
+        cx.assert_editor_state(&format!("repos.{input}ˇ"));
+        check_displayed_completions(vec!["repos.cart_repo"], &mut cx);
+        assert_eq!(requests.next().await, Some(lsp::Position::new(0, column)));
+    }
+}
+
+#[gpui::test]
+async fn test_completion_trigger_keeps_snippet_choices(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
     )
     .await;
-    cx.run_until_parked();
-    check_displayed_completions(vec!["repos", "repos.cached"], &mut cx);
 
-    let (release_response, response_released) = oneshot::channel::<()>();
-    let mut response_released = Some(response_released);
     let (request_received, mut requests) = mpsc::unbounded();
-    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, params, _| {
-        let position = params.text_document_position.position;
-        request_received.unbounded_send(position).ok();
-        let response_released = response_released.take();
+    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, _, _| {
+        request_received.unbounded_send(()).ok();
         async move {
-            if let Some(response_released) = response_released {
-                response_released.await.ok();
-            }
-            let label = if position.character == 6 {
-                "repos.cafe_repo"
-            } else {
-                "repos.cart_repo"
-            };
-            Ok(Some(lsp::CompletionResponse::Array(vec![
-                lsp::CompletionItem {
-                    label: label.to_string(),
-                    ..lsp::CompletionItem::default()
-                },
-            ])))
+            std::future::pending::<()>().await;
+            Ok(None)
         }
     });
+
+    cx.set_state("ˇ");
+    cx.update_editor(|editor, window, cx| {
+        let snippet = Snippet::parse("${1|one,two|}").unwrap();
+        editor
+            .insert_snippet(
+                &[MultiBufferOffset(0)..MultiBufferOffset(0)],
+                snippet,
+                window,
+                cx,
+            )
+            .unwrap();
+    });
     cx.simulate_keystroke(".");
-    assert_eq!(requests.next().await, Some(lsp::Position::new(0, 6)));
-    cx.simulate_keystroke("c");
-    release_response.send(()).ok();
+    assert_eq!(requests.next().await, Some(()));
+
+    // Deleting the trigger character before the server replies must not replace the choices.
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
     cx.run_until_parked();
-    cx.assert_editor_state("repos.cˇ");
-    check_displayed_completions(vec!["repos.cart_repo"], &mut cx);
-    assert_eq!(requests.next().await, Some(lsp::Position::new(0, 7)));
+    assert!(requests.try_recv().is_err(), "expected no further requests");
 }
 
 #[gpui::test]

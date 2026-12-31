@@ -354,7 +354,7 @@ impl Editor {
             Some(CompletionsMenuSource::SnippetsOnly)
         );
 
-        let load_provider_completions = provider.as_ref().is_some_and(|provider| {
+        let mut load_provider_completions = provider.as_ref().is_some_and(|provider| {
             trigger.as_ref().is_none_or(|trigger| {
                 provider.is_completion_trigger(
                     &buffer,
@@ -392,8 +392,8 @@ impl Editor {
             }
             // Trigger characters can also be part of the query (e.g. `.` in Ruby strings), where the
             // previous completions no longer apply. Re-query until a new menu replaces this one.
-            if is_lsp_trigger {
-                menu.is_incomplete = true;
+            if is_lsp_trigger && !is_showing_snippet_choices {
+                menu.is_stale = true;
             }
             // When `is_incomplete` is false, no need to re-query completions when the current query
             // is a suffix of the initial query.
@@ -416,8 +416,13 @@ impl Editor {
                         menu.initial_position.to_offset(&snapshot) == position.to_offset(&snapshot)
                     };
                     if position_matches {
-                        self.completion_tasks.clear();
-                        return;
+                        if !menu.is_stale {
+                            self.completion_tasks.clear();
+                            return;
+                        }
+                        // Not every input queries the provider (e.g. multiple characters at
+                        // once), but a stale menu still has to be replaced.
+                        load_provider_completions = true;
                     }
                 }
             }

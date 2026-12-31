@@ -252,6 +252,8 @@ pub struct CompletionsMenu {
     pub initial_position: Anchor,
     pub initial_query: Option<Arc<String>>,
     pub is_incomplete: bool,
+    /// Whether a trigger character was typed after these completions were requested.
+    pub is_stale: bool,
     pub buffer: Entity<Buffer>,
     pub completions: Rc<RefCell<Box<[Completion]>>>,
     /// String match candidate for each completion, grouped by `match_start`.
@@ -400,6 +402,7 @@ impl CompletionsMenu {
             initial_position,
             initial_query,
             is_incomplete,
+            is_stale: false,
             buffer,
             show_completion_documentation,
             completions: RefCell::new(completions).into(),
@@ -484,6 +487,7 @@ impl CompletionsMenu {
             initial_position,
             initial_query: None,
             is_incomplete: false,
+            is_stale: false,
             buffer,
             completions: RefCell::new(completions).into(),
             match_candidates,
