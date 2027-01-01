@@ -1,6 +1,8 @@
 use crate::{CharClassifier, CharKind, CharScopeContext, LanguageScope};
 use anyhow::{Context, anyhow};
-use imara_diff::{Algorithm, Diff, InternedInput, Interner, Token, sources::lines};
+use imara_diff::{
+    Algorithm, Diff, Hunk, IndentLevel, InternedInput, Interner, Token, sources::lines,
+};
 use settings::WhitespaceDiffMode;
 use std::{fmt::Write, iter, ops::Range, sync::Arc};
 
@@ -239,10 +241,14 @@ pub fn word_diff_ranges(
     input.update_after(new_tokens.iter().map(|(token, _)| *token));
 
     let diff = Diff::compute(Algorithm::Histogram, &input);
+    let mut hunks: Vec<Hunk> = diff.hunks().collect();
+    if options.whitespace_diff_mode == WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines {
+        move_token_hunks_to_whole_lines(&mut hunks, old_text, &old_tokens, new_text, &new_tokens);
+    }
     let mut old_ranges = Vec::new();
     let mut new_ranges = Vec::new();
 
-    for hunk in diff.hunks() {
+    for hunk in hunks {
         push_token_byte_ranges(
             &old_tokens[hunk.before.start as usize..hunk.before.end as usize],
             &mut old_ranges,
@@ -528,6 +534,135 @@ pub fn ignore_whitespace_and_empty_lines_tokens(
     let mut tokens = ignore_whitespace_tokens(text, language_scope);
     tokens.retain(|(token, _)| *token != "\n");
     tokens
+}
+
+/// Moves each hunk that only adds or only removes tokens to an equal position where it holds whole
+/// lines, if it has one. The tokens of `ignore_whitespace_and_empty_lines_tokens` carry no line
+/// breaks, so a diff of them cannot tell such positions apart: a line removed above another that
+/// opens with the same token can be removed from either of the two, and the later one leaves the
+/// line's own first token behind and takes the next line's instead.
+pub fn move_token_hunks_to_whole_lines(
+    hunks: &mut [Hunk],
+    old_text: &str,
+    old_tokens: &[(&str, Range<usize>)],
+    new_text: &str,
+    new_tokens: &[(&str, Range<usize>)],
+) {
+    let old = TokenizedText {
+        text: old_text,
+        tokens: old_tokens,
+    };
+    let new = TokenizedText {
+        text: new_text,
+        tokens: new_tokens,
+    };
+    let (mut previous_old_end, mut previous_new_end) = (0, 0);
+    for index in 0..hunks.len() {
+        let (next_old_start, next_new_start) = hunks
+            .get(index + 1)
+            .map_or((old_tokens.len() as u32, new_tokens.len() as u32), |next| {
+                (next.before.start, next.after.start)
+            });
+        let Some(hunk) = hunks.get_mut(index) else {
+            break;
+        };
+        if hunk.after.is_empty() {
+            let bounds = previous_old_end..next_old_start;
+            let start = old.whole_line_start(&hunk.before, bounds, &new, hunk.after.start);
+            hunk.after = shifted(&hunk.after, hunk.before.start, start);
+            hunk.before = shifted(&hunk.before, hunk.before.start, start);
+        } else if hunk.before.is_empty() {
+            let bounds = previous_new_end..next_new_start;
+            let start = new.whole_line_start(&hunk.after, bounds, &old, hunk.before.start);
+            hunk.before = shifted(&hunk.before, hunk.after.start, start);
+            hunk.after = shifted(&hunk.after, hunk.after.start, start);
+        }
+        previous_old_end = hunk.before.end;
+        previous_new_end = hunk.after.end;
+    }
+}
+
+fn shifted(range: &Range<u32>, from: u32, to: u32) -> Range<u32> {
+    range.start + to - from..range.end + to - from
+}
+
+struct TokenizedText<'a> {
+    text: &'a str,
+    tokens: &'a [(&'a str, Range<usize>)],
+}
+
+impl TokenizedText<'_> {
+    /// Where `tokens` starts once moved to whole lines, or where it starts now if it fits none. It
+    /// can move within `bounds` as long as it drops a token at one end and takes an equal one at
+    /// the other. `other_index` is where the other text lacks these tokens, which has to lie
+    /// between two lines too. Of several such places this takes the one a line diff would: the
+    /// least indented first line, then one below an empty line, then the last.
+    fn whole_line_start(
+        &self,
+        tokens: &Range<u32>,
+        bounds: Range<u32>,
+        other: &TokenizedText,
+        other_index: u32,
+    ) -> u32 {
+        let token_count = tokens.end - tokens.start;
+        let mut first_start = tokens.start;
+        while first_start > bounds.start
+            && self.is_same_token(first_start - 1, first_start + token_count - 1)
+        {
+            first_start -= 1;
+        }
+        let mut last_start = tokens.start;
+        while last_start + token_count < bounds.end
+            && self.is_same_token(last_start, last_start + token_count)
+        {
+            last_start += 1;
+        }
+
+        let mut best = None;
+        for start in first_start..=last_start {
+            if self.is_between_lines(start)
+                && self.is_between_lines(start + token_count)
+                && other.is_between_lines(other_index + start - tokens.start)
+            {
+                let gap = self.gap_before(start);
+                let line_start = self.text[..gap.end]
+                    .rfind('\n')
+                    .map_or(0, |line_break| line_break + 1);
+                let indent = IndentLevel::for_ascii_line(self.text[line_start..].bytes(), 8);
+                let is_below_empty_line = self.text[gap].matches('\n').count() > 1;
+                let rank = (indent, !is_below_empty_line);
+                if best.is_none_or(|(best_rank, _)| rank <= best_rank) {
+                    best = Some((rank, start));
+                }
+            }
+        }
+        best.map_or(tokens.start, |(_, start)| start)
+    }
+
+    fn is_same_token(&self, first: u32, second: u32) -> bool {
+        let text = |index: u32| self.tokens.get(index as usize).map(|(text, _)| *text);
+        text(first) == text(second)
+    }
+
+    fn is_between_lines(&self, index: u32) -> bool {
+        index == 0
+            || index as usize >= self.tokens.len()
+            || self.text[self.gap_before(index)].contains('\n')
+    }
+
+    /// The bytes between the token at `index` and the one before it.
+    fn gap_before(&self, index: u32) -> Range<usize> {
+        let index = index as usize;
+        let start = index
+            .checked_sub(1)
+            .and_then(|previous| self.tokens.get(previous))
+            .map_or(0, |(_, range)| range.end);
+        let end = self
+            .tokens
+            .get(index)
+            .map_or(self.text.len(), |(_, range)| range.start);
+        start..end
+    }
 }
 
 fn tokenize_internal(
@@ -848,6 +983,16 @@ mod tests {
                 WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
             ),
             (vec![28..32], vec![37..42])
+        );
+
+        // A removed line above an edited one that opens with the same token is highlighted whole
+        assert_eq!(
+            diff(
+                "  \"a\": 1,\n  \"b\": 2,\n",
+                "  \"b\": 3,\n",
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            ),
+            (vec![2..6, 7..9, 17..18], vec![7..8])
         );
 
         // Case 10: re-indented block containing one edited line

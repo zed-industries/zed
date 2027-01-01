@@ -1,7 +1,10 @@
-use imara_diff::{Algorithm, Diff, IndentHeuristic, IndentLevel, InternedInput, sources::lines};
+use imara_diff::{
+    Algorithm, Diff, Hunk, IndentHeuristic, IndentLevel, InternedInput, sources::lines,
+};
 use language::{
     HORIZONTAL_WHITESPACE, LanguageScope, ignore_whitespace_and_empty_lines_tokens,
     ignore_whitespace_tokens, language_settings::WhitespaceDiffMode,
+    move_token_hunks_to_whole_lines,
 };
 use std::{collections::HashSet, ops::Range};
 
@@ -228,23 +231,23 @@ struct IndexedToken<'a> {
     row: u32,
 }
 
-fn collect_indexed_tokens<'a>(
-    text: &'a str,
+fn index_tokens<'a>(
+    tokens: &[(&'a str, Range<usize>)],
     line_offsets: &[usize],
-    language_scope: Option<LanguageScope>,
 ) -> Vec<IndexedToken<'a>> {
-    let mut tokens = Vec::new();
     let mut row = 0usize;
-    for (token, byte_range) in ignore_whitespace_and_empty_lines_tokens(text, language_scope) {
-        while row + 2 < line_offsets.len() && byte_range.start >= line_offsets[row + 1] {
-            row += 1;
-        }
-        tokens.push(IndexedToken {
-            text: token,
-            row: row as u32,
-        });
-    }
     tokens
+        .iter()
+        .map(|(token, byte_range)| {
+            while row + 2 < line_offsets.len() && byte_range.start >= line_offsets[row + 1] {
+                row += 1;
+            }
+            IndexedToken {
+                text: token,
+                row: row as u32,
+            }
+        })
+        .collect()
 }
 
 fn push_equivalent_rows(
@@ -533,9 +536,10 @@ fn align_rows_ignoring_empty_lines(
     let old_line_count = old_line_offsets.len().saturating_sub(1) as u32;
     let new_line_count = new_line_offsets.len().saturating_sub(1) as u32;
 
-    let before_tokens =
-        collect_indexed_tokens(base_text, &old_line_offsets, language_scope.clone());
-    let after_tokens = collect_indexed_tokens(buffer_text, &new_line_offsets, language_scope);
+    let old_tokens = ignore_whitespace_and_empty_lines_tokens(base_text, language_scope.clone());
+    let new_tokens = ignore_whitespace_and_empty_lines_tokens(buffer_text, language_scope);
+    let before_tokens = index_tokens(&old_tokens, &old_line_offsets);
+    let after_tokens = index_tokens(&new_tokens, &new_line_offsets);
 
     let (visible_row_hunks, matched_pairs): (Vec<(Range<u32>, Range<u32>)>, Vec<(usize, usize)>) =
         if before_tokens.len() == after_tokens.len()
@@ -556,12 +560,21 @@ fn align_rows_ignoring_empty_lines(
             token_input.update_after(after_tokens.iter().map(|token| token.text));
             let mut token_diff = Diff::compute(Algorithm::Histogram, &token_input);
             // Among repeated tokens a change has several valid positions. Sliding each one to
-            // its last position puts it in the same place in the uncommitted and the unstaged
-            // diff, which the staged status of a hunk compares by position.
+            // its last position, or to whole lines where it fits them, puts it in the same place
+            // in the uncommitted and the unstaged diff, which the staged status of a hunk compares
+            // by position.
             token_diff.postprocess_no_heuristic(&token_input);
 
-            let raw_token_hunks: Vec<_> = token_diff
-                .hunks()
+            let mut token_hunks: Vec<Hunk> = token_diff.hunks().collect();
+            move_token_hunks_to_whole_lines(
+                &mut token_hunks,
+                base_text,
+                &old_tokens,
+                buffer_text,
+                &new_tokens,
+            );
+            let raw_token_hunks: Vec<_> = token_hunks
+                .into_iter()
                 .map(|hunk| (hunk.before, hunk.after))
                 .collect();
 

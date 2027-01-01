@@ -4192,6 +4192,200 @@ async fn test_ignore_whitespace_shows_only_the_changed_row_of_a_reindented_block
     assert_eq!(rows, vec![1..2]);
 }
 
+/// What a hunk shows: its base and buffer rows, then the text of its word highlights on each side.
+type ShownHunk = (Range<u32>, Range<u32>, Vec<String>, Vec<String>);
+
+/// The hunks a view shows for `base` against `worktree`, in the mode the settings currently name.
+fn shown_hunks(base: &str, worktree: &str, cx: &mut gpui::TestAppContext) -> Vec<ShownHunk> {
+    let buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        worktree.to_string(),
+    );
+    let snapshot = buffer.snapshot();
+    let diff = cx.new(|cx| BufferDiff::new_with_base_text(base, &snapshot, cx));
+    let _view = open_settings_view(&diff, cx);
+    cx.run_until_parked();
+    let diff_snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+    let base_rope = Rope::from(base);
+    diff_snapshot
+        .view(WhitespaceDiffFilter::FollowSettings)
+        .hunks(&snapshot)
+        .map(|hunk| {
+            let base_range = hunk.diff_base_byte_range.clone();
+            let base_hunk_text = &base[base_range.clone()];
+            (
+                base_rope.offset_to_point(base_range.start).row
+                    ..base_rope.offset_to_point(base_range.end).row,
+                hunk.range.start.row..hunk.range.end.row,
+                hunk.base_word_diffs
+                    .iter()
+                    .map(|range| base_hunk_text[range.clone()].to_string())
+                    .collect(),
+                hunk.buffer_word_diffs
+                    .iter()
+                    .map(|range| snapshot.text_for_range(range.clone()).collect())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that `modes` show `longer` against `shorter` as the removed rows in `expected`, and the
+/// other way round as the same rows added, with no row of either text highlighted in part.
+fn assert_whole_lines_change(
+    name: &str,
+    longer: &str,
+    shorter: &str,
+    expected: &[(Range<u32>, Range<u32>)],
+    modes: &[WhitespaceDiffMode],
+    cx: &mut gpui::TestAppContext,
+) {
+    for &mode in modes {
+        set_guardrail_mode(mode, cx);
+        let removed: Vec<ShownHunk> = expected
+            .iter()
+            .map(|(rows, place)| (rows.clone(), place.clone(), Vec::new(), Vec::new()))
+            .collect();
+        assert_eq!(
+            shown_hunks(longer, shorter, cx),
+            removed,
+            "mode {}, removed: {name}",
+            guardrail_mode_name(mode)
+        );
+        let added: Vec<ShownHunk> = expected
+            .iter()
+            .map(|(rows, place)| (place.clone(), rows.clone(), Vec::new(), Vec::new()))
+            .collect();
+        assert_eq!(
+            shown_hunks(shorter, longer, cx),
+            added,
+            "mode {}, added: {name}",
+            guardrail_mode_name(mode)
+        );
+    }
+}
+
+/// A line removed above another that opens with the same token can be read as removed from either
+/// of the two equal tokens, since the mode that ignores empty lines compares tokens without their
+/// line breaks. The change has to hold the whole line, from its own first token, and leave the next
+/// line out, as every other mode shows it.
+#[gpui::test]
+async fn test_added_and_removed_lines_stay_whole_in_every_mode(cx: &mut gpui::TestAppContext) {
+    override_test_settings(cx);
+    let ignore_patterns = concat!(
+        r#"  "ignorePatterns": "examples/compare.html\nexamples/external/outputs/**","#,
+        "\n"
+    );
+    let rules = "  \"rules\": [\n";
+    let brace = "    {\n";
+    for (name, longer, shorter, expected) in [
+        (
+            "line above one that opens with the same quote",
+            format!("{ignore_patterns}{rules}{brace}"),
+            format!("{rules}{brace}"),
+            vec![(0..1, 0..0)],
+        ),
+        (
+            "the same line, and the line below the next one",
+            format!("{ignore_patterns}{rules}{brace}"),
+            rules.to_string(),
+            vec![(0..1, 0..0), (2..3, 1..1)],
+        ),
+        (
+            "line between two that start with the same characters",
+            "use crate::a::One;\nuse crate::a::Two;\nuse crate::a::Three;\n".to_string(),
+            "use crate::a::One;\nuse crate::a::Three;\n".to_string(),
+            vec![(1..2, 1..1)],
+        ),
+        (
+            "last line, which ends like the one above it",
+            "call(1);\ncall(2);\n".to_string(),
+            "call(1);\n".to_string(),
+            vec![(1..2, 1..1)],
+        ),
+    ] {
+        assert_whole_lines_change(name, &longer, &shorter, &expected, GUARDRAIL_MODES, cx);
+    }
+}
+
+/// Some changes fit whole lines in more than one place. The mode that ignores empty lines then takes
+/// the one `ignore_whitespace` takes: an object from its opening brace, and a function from the
+/// attribute below the empty line, rather than from a line inside either. It leaves out the empty
+/// line that goes with the function.
+#[gpui::test]
+async fn test_added_and_removed_lines_take_the_place_a_line_diff_takes(
+    cx: &mut gpui::TestAppContext,
+) {
+    override_test_settings(cx);
+    for (name, longer, shorter, with_empty_lines, without_empty_lines) in [
+        (
+            "object between two alike",
+            "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 2\n  },\n  {\n    \"id\": 3\n  }\n]\n",
+            "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 3\n  }\n]\n",
+            4..7,
+            4..7,
+        ),
+        (
+            "function between two with the same attribute",
+            "#[test]\nfn one() {}\n\n#[test]\nfn two() {}\n\n#[test]\nfn three() {}\n",
+            "#[test]\nfn one() {}\n\n#[test]\nfn three() {}\n",
+            3..6,
+            3..5,
+        ),
+    ] {
+        for (mode, rows) in [
+            (WhitespaceDiffMode::IgnoreWhitespace, with_empty_lines),
+            (
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+                without_empty_lines,
+            ),
+        ] {
+            let place = rows.start..rows.start;
+            assert_whole_lines_change(name, longer, shorter, &[(rows, place)], &[mode], cx);
+        }
+    }
+}
+
+/// A change that does not fit whole lines keeps its tokens: the removed line joins the edited line
+/// after it in one change, whose highlights still cover the whole removed line, and an argument
+/// edited in a call that was wrapped over several lines shows as that argument alone.
+#[gpui::test]
+async fn test_changes_that_cross_lines_highlight_whole_lines_where_they_can(
+    cx: &mut gpui::TestAppContext,
+) {
+    override_test_settings(cx);
+    set_guardrail_mode(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, cx);
+    let strings =
+        |texts: &[&str]| -> Vec<String> { texts.iter().map(|text| (*text).to_string()).collect() };
+    assert_eq!(
+        shown_hunks(
+            "  \"ignore\": \"docs\",\n  \"rules\": [\n",
+            "  \"rules\": {\n",
+            cx
+        ),
+        vec![(
+            0..2,
+            0..1,
+            strings(&["\"ignore\":", "\"docs\",", "["]),
+            strings(&["{"])
+        )]
+    );
+    assert_eq!(
+        shown_hunks(
+            "call(alpha, beta, gamma);\nnext();\n",
+            "call(\n    alpha,\n    delta,\n    gamma);\nnext();\n",
+            cx
+        ),
+        vec![(0..1, 0..4, strings(&["beta"]), strings(&["delta"]))]
+    );
+    // `b` and the line break after it moved, so no whole line holds the change.
+    assert_eq!(
+        shown_hunks("a b\nc d\n", "a\nx c d\n", cx),
+        vec![(0..2, 0..2, strings(&["b"]), strings(&["x"]))]
+    );
+}
+
 /// A line holding a single space is not a change under the whitespace-ignoring
 /// modes, matching `git diff --ignore-all-space`.
 #[gpui::test]
