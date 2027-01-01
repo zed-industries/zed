@@ -3681,6 +3681,64 @@ mod test {
     }
 
     #[gpui::test]
+    async fn test_sort_in_helix_select_mode(cx: &mut TestAppContext) {
+        let mut cx = VimTestContext::new(cx, true).await;
+        cx.enable_helix();
+
+        // In Helix select mode, `:sort` should only sort the selected lines.
+        cx.set_state(
+            indoc! {"
+                zebra
+                «quirrel
+                elderbug
+                corniferˇ»
+                apple
+            "},
+            Mode::HelixSelect,
+        );
+
+        cx.simulate_keystrokes(": sort");
+        cx.simulate_keystrokes("enter");
+
+        cx.assert_state(
+            indoc! {"
+                zebra
+                ˇcornifer
+                elderbug
+                quirrel
+                apple
+            "},
+            Mode::HelixSelect,
+        );
+
+        // In Helix normal mode, `:sort` still sorts the whole buffer.
+        cx.set_state(
+            indoc! {"
+                «zˇ»ebra
+                quirrel
+                elderbug
+                cornifer
+                apple
+            "},
+            Mode::HelixNormal,
+        );
+
+        cx.simulate_keystrokes(": sort");
+        cx.simulate_keystrokes("enter");
+
+        cx.assert_state(
+            indoc! {"
+                ˇapple
+                cornifer
+                elderbug
+                quirrel
+                zebra
+            "},
+            Mode::HelixNormal,
+        );
+    }
+
+    #[gpui::test]
     async fn test_reflow(cx: &mut TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
 
