@@ -1,7 +1,7 @@
 name: Check lightweight runner caches
 on:
   push:
-    branches: [nathan/zed-cache-check]
+    branches: [nathan-zed-cache-check]
 permissions:
   contents: read
 jobs:
