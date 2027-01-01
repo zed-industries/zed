@@ -16,7 +16,7 @@ Remote development requires two computers, your local machine that runs the Zed 
 
 ![Architectural overview of Zed Remote Development](https://zed.dev/img/remote-development/diagram.png)
 
-On your local machine, Zed runs its UI, talks to language models, uses Tree-sitter to parse and syntax-highlight code, and stores unsaved changes and recent projects. The source code, language servers, tasks, and the terminal all run on the remote server. [AI features](./ai/overview.md) work in remote sessions, including the Agent Panel.
+On your local machine, Zed runs its UI, talks to language models, uses Tree-sitter to parse and syntax-highlight code, and stores unsaved changes and recent projects. The source code, language servers, tasks, and the terminal all run on the remote server. [AI features](./ai/overview.md) work in remote sessions, including the Agent Panel. See [what runs where](#ai-features).
 
 > **Note:** The original version of remote development sent traffic via Zed's servers. As of Zed v0.157 you can no longer use that mode.
 
@@ -172,6 +172,38 @@ These ports also default to the `localhost` interface on the remote host. If you
 }
 ```
 
+## AI features {#ai-features}
+
+In a remote project, AI features are split between your local machine and the server. This also decides what `localhost` in a URL refers to.
+
+With the [Zed Agent](./ai/zed-agent.md):
+
+| Feature                                                                                                                    | Runs on or connects from                                | `localhost` refers to   |
+| -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- | ----------------------- |
+| [LLM](./ai/llm-providers.md) and [edit prediction](./ai/edit-prediction.md) providers, including local ones such as Ollama | Your local machine                                      | Your local machine      |
+| [MCP servers](./ai/mcp.md) configured with a `url`                                                                         | Your local machine                                      | Your local machine      |
+| MCP servers started by a command, including extensions                                                                     | Your local machine, or the server with `"remote": true` | The machine they run on |
+| [`fetch`](./ai/tools.md#fetch) tool                                                                                        | Your local machine                                      | Your local machine      |
+| [`terminal`](./ai/tools.md#terminal) tool                                                                                  | The server                                              | The server              |
+
+[External Agents](./ai/external-agents.md) run on the server. Of your MCP servers, Zed only forwards those with a `url` or `"remote": true` to them, and a `localhost` URL then refers to the server.
+
+MCP servers started by a command run on your local machine by default. To run one on the server instead, add `"remote": true` to its entry in your settings file:
+
+```json [settings]
+{
+  "context_servers": {
+    "some-mcp-server": {
+      "command": "some-command",
+      "args": [],
+      "remote": true
+    }
+  }
+}
+```
+
+To connect over SSH to a service that listens on the server's `localhost`, such as a model server, add a [port forward](#port-forwarding) and use the forwarded local port.
+
 ## Zed settings
 
 When opening a remote project there are three relevant settings locations:
@@ -201,7 +233,7 @@ In addition any extensions you have installed locally will be propagated to the 
 
 The remote server will not use your local machine's proxy configuration because they may be under different network policies. If your remote server requires a proxy to access the internet, you must configure it on the remote server itself.
 
-In most cases, your remote server will already have proxy environment variables configured. Zed will automatically use them when downloading language servers, communicating with LLM models, etc.
+In most cases, your remote server will already have proxy environment variables configured. Zed will automatically use them on the server, for example when downloading language servers. Zed's own LLM providers connect from your local machine, so they use your local proxy configuration instead.
 
 If needed, you can set these environment variables in the server's shell configuration (e.g., `~/.bashrc`):
 
