@@ -1,0 +1,34 @@
+name: Measure Windows cross-build storage
+on:
+  push:
+    branches: [nathan-windows-cache-probe]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: namespace-profile-cloud-large
+    timeout-minutes: 50
+    env:
+      CORGI_STORE: /cache/corgi
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: |
+          echo nightly > crates/zed/RELEASE_CHANNEL
+          sed -i 's/^export CORGI_STORE_MIN_FREE_SPACE=30G/export CORGI_STORE_MIN_FREE_SPACE=5G/' script/build-windows-cross
+          bash script/build-windows-cross prepare
+          df -h /cache
+      - name: Measure both architectures and repeat x86
+        env:
+          ZED_CLIENT_CHECKSUM_SEED: windows-rehearsal
+          ZED_MINIDUMP_ENDPOINT: http://127.0.0.1:1/minidump
+          ZED_WINDOWS_CRASH_REHEARSAL: '1'
+        run: |
+          for arch in x86_64 aarch64 x86_64; do
+            git restore Cargo.toml
+            bash script/build-windows-cross "$arch"
+            df -h /cache
+          done
+      - if: always()
+        run: du -sh /cache/corgi/*; df -h /cache
