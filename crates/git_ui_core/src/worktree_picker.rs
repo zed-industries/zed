@@ -1470,6 +1470,15 @@ impl WorktreePickerDelegate {
         else {
             return;
         };
+        self.remove_workspace_from_window(workspace_to_remove, window, cx);
+    }
+
+    fn remove_workspace_from_window(
+        &mut self,
+        workspace_to_remove: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
         let Some(window_handle) = window.window_handle().downcast::<MultiWorkspace>() else {
             return;
         };
@@ -1477,6 +1486,13 @@ impl WorktreePickerDelegate {
         cx.spawn_in(window, async move |picker, cx| {
             let removed = window_handle
                 .update(cx, |multi_workspace, window, cx| {
+                    // The picker's rows can outlive the workspace's membership in this window.
+                    if !multi_workspace
+                        .workspaces()
+                        .any(|workspace| workspace == &workspace_to_remove)
+                    {
+                        return Task::ready(Ok(false));
+                    }
                     multi_workspace.remove(
                         [workspace_to_remove.clone()],
                         RemovalIntent::CloseProject,
@@ -2155,28 +2171,50 @@ impl PickerDelegate for WorktreePickerDelegate {
                 open_workspace,
                 positions,
                 branch_positions,
-            } => Some(render_workspace_row(
-                SharedString::from(format!("open-workspace-{ix}")),
-                open_workspace.name.clone(),
-                positions.clone(),
-                open_workspace.branch.clone(),
-                branch_positions.clone(),
-                open_workspace.paths.clone(),
-                selected,
-            )),
+            } => {
+                let workspace = open_workspace.workspace.clone();
+                Some(
+                    render_workspace_row(
+                        SharedString::from(format!("open-workspace-{ix}")),
+                        open_workspace.name.clone(),
+                        positions.clone(),
+                        open_workspace.branch.clone(),
+                        branch_positions.clone(),
+                        open_workspace.paths.clone(),
+                        selected,
+                    )
+                    .end_slot(
+                        IconButton::new(("remove-workspace-from-window", ix), IconName::Close)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text("Remove Workspace from Window"))
+                            .on_click(cx.listener(move |picker, _, window, cx| {
+                                if let Some(workspace) = workspace.upgrade() {
+                                    picker
+                                        .delegate
+                                        .remove_workspace_from_window(workspace, window, cx);
+                                }
+                            })),
+                    )
+                    .show_end_slot_on_hover()
+                    .into_any_element(),
+                )
+            }
             WorktreeEntry::ClosedCheckout {
                 checkout,
                 positions,
                 branch_positions,
-            } => Some(render_workspace_row(
-                SharedString::from(format!("closed-checkout-{ix}")),
-                checkout.name.clone(),
-                positions.clone(),
-                checkout.branch.clone(),
-                branch_positions.clone(),
-                checkout.path.compact().to_string_lossy().into_owned(),
-                selected,
-            )),
+            } => Some(
+                render_workspace_row(
+                    SharedString::from(format!("closed-checkout-{ix}")),
+                    checkout.name.clone(),
+                    positions.clone(),
+                    checkout.branch.clone(),
+                    branch_positions.clone(),
+                    checkout.path.compact().to_string_lossy().into_owned(),
+                    selected,
+                )
+                .into_any_element(),
+            ),
             WorktreeEntry::Worktree {
                 worktree,
                 positions,
@@ -2604,7 +2642,7 @@ fn render_workspace_row(
     branch_positions: Vec<usize>,
     paths: String,
     selected: bool,
-) -> AnyElement {
+) -> ListItem {
     ListItem::new(id)
         .inset(true)
         .spacing(ListItemSpacing::Sparse)
@@ -2651,7 +2689,6 @@ fn render_workspace_row(
                         ),
                 ),
         )
-        .into_any_element()
 }
 
 fn create_new_list_item(
@@ -3632,6 +3669,101 @@ mod tests {
         assert!(
             repo_contains_worktree(&repository, &worktree_path, &mut cx).await,
             "removing the worktree from the window should not delete the git worktree"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_remove_workspace_of_externally_deleted_worktree_from_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "project": {
+                    ".git": {},
+                    "file.txt": "buffer_text",
+                },
+                "worktrees": {},
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(
+            path!("/root/project/.git").as_ref(),
+            &[("file.txt", "buffer_text".to_string())],
+            "deadbeef",
+        );
+
+        let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
+        cx.executor().run_until_parked();
+
+        let repository = project.read_with(cx, |project, cx| {
+            project.repositories(cx).values().next().unwrap().clone()
+        });
+        let worktree_path = PathBuf::from(path!("/root/worktrees/deleted-wt"));
+        cx.update(|cx| {
+            repository.update(cx, |repository, _| {
+                repository.create_worktree(
+                    git::repository::CreateWorktreeTarget::NewBranch {
+                        branch_name: "deleted-wt".to_string(),
+                        base_sha: Some("deadbeef".to_string()),
+                    },
+                    worktree_path.clone(),
+                )
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let worktree_project = Project::test(fs.clone(), [worktree_path.as_path()], cx).await;
+        let (worktree_picker, window_handle, deleted_workspace, mut cx) =
+            init_worktree_picker_with_open_workspace(project, worktree_project, cx).await;
+
+        // Simulates `git worktree remove` run outside of Zed: both the checkout and
+        // its administrative directory are gone, so Git no longer lists the worktree.
+        fs.remove_worktree_for_repo(
+            path!("/root/project/.git").as_ref(),
+            true,
+            "refs/heads/deleted-wt",
+        )
+        .await;
+        cx.run_until_parked();
+
+        assert_eq!(
+            open_workspace_rows(&worktree_picker, &mut cx),
+            vec![deleted_workspace.entity_id()],
+            "the workspace of the deleted worktree should still be listed as open"
+        );
+        assert!(
+            !picker_rows(&worktree_picker, &mut cx)
+                .contains(&format!("git: {}", worktree_path.display())),
+            "Git should no longer list the deleted worktree"
+        );
+
+        worktree_picker.update_in(&mut cx, |worktree_picker, window, cx| {
+            worktree_picker.picker.update(cx, |picker, cx| {
+                picker
+                    .delegate
+                    .remove_workspace_from_window(deleted_workspace.clone(), window, cx);
+            })
+        });
+        cx.run_until_parked();
+
+        window_handle
+            .read_with(&cx, |multi_workspace, _| {
+                assert!(
+                    multi_workspace
+                        .workspaces()
+                        .all(|workspace| *workspace != deleted_workspace),
+                    "the workspace of the deleted worktree should be removed from the window"
+                );
+            })
+            .unwrap();
+        assert!(
+            open_workspace_rows(&worktree_picker, &mut cx).is_empty(),
+            "the picker should no longer list the removed workspace"
         );
     }
 
