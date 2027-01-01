@@ -23,6 +23,11 @@ sandbox?](#trust) for more details.
 Sandboxing applies only to Zed Agent. It does not sandbox Zed itself, language servers, extensions, tasks, your normal
 terminal tabs, [External Agents](./external-agents.md), or [Terminal Threads](./terminal-threads.md).
 
+Sandboxing is only available in local projects. In [remote projects](../remote-development.md), such as SSH, WSL,
+and Dev Container projects, the `terminal` tool runs commands on the remote machine without an OS sandbox, even when
+sandboxing is enabled. The host restrictions of the `fetch` tool and [Tool Permissions](./tool-permissions.md) still
+apply.
+
 ## Sandboxed Tools {#sandboxed-tools}
 
 Zed Agent sandboxing currently applies to the `terminal` and `fetch` tools.
