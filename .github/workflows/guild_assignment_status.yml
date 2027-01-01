@@ -23,7 +23,7 @@ jobs:
     if: >-
       github.repository == 'zed-industries/zed' &&
       (github.event_name != 'issue_comment' || github.event.issue.pull_request == null)
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     timeout-minutes: 5
 
     steps:

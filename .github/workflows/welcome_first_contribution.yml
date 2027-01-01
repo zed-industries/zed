@@ -34,7 +34,7 @@ jobs:
     concurrency:
       group: welcome-first-contribution-${{ github.event.pull_request.user.login || inputs.pr_number }}
       cancel-in-progress: false
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     timeout-minutes: 5
 
     steps:

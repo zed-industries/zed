@@ -1,10 +1,17 @@
 pub const DANGERBOT: Runner = Runner("namespace-profile-dangerbot");
 
-pub const LINUX_SMALL: Runner = Runner("namespace-profile-2x4-ubuntu-2404");
+pub const LINUX_SMALL: Runner = Runner("namespace-profile-zed-small-uncached");
+pub const LINUX_MEDIUM: Runner = Runner("namespace-profile-zed-medium-uncached");
+
+// Explicit tags are shared across repositories. Only Zed jobs should use these runners.
+pub const ZED_CHECKS_SMALL: Runner =
+    Runner("namespace-profile-zed-small-30gb;overrides.cache-tag=zed-linux-checks");
+pub const ZED_CHECKS_MEDIUM: Runner =
+    Runner("namespace-profile-zed-medium-30gb;overrides.cache-tag=zed-linux-checks");
+
 pub const LINUX_DEFAULT: Runner = LINUX_XL;
 pub const LINUX_XL: Runner = Runner("namespace-profile-16x32-ubuntu-2204");
 pub const LINUX_LARGE: Runner = Runner("namespace-profile-8x16-ubuntu-2204");
-pub const LINUX_MEDIUM: Runner = Runner("namespace-profile-4x8-ubuntu-2204");
 
 // Using Ubuntu 20.04 for minimal glibc version
 pub const LINUX_X86_BUNDLER: Runner = Runner("namespace-profile-32x64-ubuntu-2004");
@@ -15,7 +22,7 @@ pub const LINUX_LARGE_RAM: Runner = Runner("namespace-profile-8x32-ubuntu-2404")
 
 pub const MAC_DEFAULT: Runner = Runner("namespace-profile-mac-large");
 pub const MAC_BUNDLER: Runner = Runner("namespace-profile-mac-large-xcode26");
-pub const MAC_SMALL: Runner = Runner("namespace-profile-mac-small");
+pub const MAC_SMALL: Runner = Runner("namespace-profile-mac-small-50gb");
 pub const WINDOWS_DEFAULT: Runner = Runner("self-32vcpu-windows-2022");
 // GitHub-hosted. The only runner whose Windows build has the Process Security
 // Environment API that the Windows sandbox is built on.

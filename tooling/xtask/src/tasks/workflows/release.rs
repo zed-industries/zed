@@ -339,7 +339,7 @@ pub(crate) fn add_compliance_steps(
 
 fn compliance_check() -> (NamedJob, JobOutput) {
     let job = release_job(&[])
-        .runs_on(runners::LINUX_SMALL)
+        .runs_on(runners::ZED_CHECKS_SMALL)
         .add_step(
             steps::checkout_repo()
                 .with_full_history()

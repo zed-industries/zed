@@ -36,7 +36,7 @@ fn scheduled_compliance_check() -> steps::NamedJob {
 
     let job = Job::default()
         .with_repository_owner_guard()
-        .runs_on(runners::LINUX_SMALL)
+        .runs_on(runners::ZED_CHECKS_SMALL)
         .add_step(steps::checkout_repo().with_full_history())
         .add_step(steps::cache_rust_dependencies_namespace())
         .add_step(determine_version_step);

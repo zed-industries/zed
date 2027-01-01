@@ -119,7 +119,7 @@ jobs:
     needs:
     - publish_job
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && github.ref == 'refs/heads/main'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - id: generate-token
       name: steps::generate_token

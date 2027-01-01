@@ -19,12 +19,14 @@ self-hosted-runner:
     - namespace-profile-16x32-ubuntu-2004-arm
     - namespace-profile-32x64-ubuntu-2004-arm
     # Namespace Ubuntu 22.04 (Everything else)
-    - namespace-profile-4x8-ubuntu-2204
+    - namespace-profile-zed-medium-uncached
+    - namespace-profile-zed-medium-30gb;overrides.cache-tag=zed-linux-checks
     - namespace-profile-8x16-ubuntu-2204
     - namespace-profile-16x32-ubuntu-2204
     - namespace-profile-32x64-ubuntu-2204
     # Namespace Ubuntu 24.04 (like ubuntu-latest)
-    - namespace-profile-2x4-ubuntu-2404
+    - namespace-profile-zed-small-uncached
+    - namespace-profile-zed-small-30gb;overrides.cache-tag=zed-linux-checks
     - namespace-profile-8x32-ubuntu-2404
     - namespace-profile-cloud-large
     - namespace-profile-dangerbot
@@ -34,7 +36,7 @@ self-hosted-runner:
     # Namespace mac
     - namespace-profile-mac-large
     - namespace-profile-mac-large-xcode26
-    - namespace-profile-mac-small
+    - namespace-profile-mac-small-50gb
     # Self Hosted Runners
     - self-mini-macos
     - self-32vcpu-windows-2022

@@ -19,7 +19,7 @@ permissions:
 jobs:
   orchestrate:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - name: steps::harden_runner
       uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
@@ -141,7 +141,7 @@ jobs:
       changed_extensions: ${{ steps.filter.outputs.changed_extensions }}
   check_style:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: namespace-profile-zed-medium-30gb;overrides.cache-tag=zed-linux-checks
     steps:
     - name: steps::harden_runner
       uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
@@ -265,7 +265,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_tests == 'true' && github.event_name != 'merge_group'
-    runs-on: namespace-profile-mac-small
+    runs-on: namespace-profile-mac-small-50gb
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -297,7 +297,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_tests == 'true' && github.event_name != 'merge_group'
-    runs-on: namespace-profile-mac-small
+    runs-on: namespace-profile-mac-small-50gb
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -680,7 +680,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_tests == 'true'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-30gb;overrides.cache-tag=zed-linux-checks
     env:
       CC: clang
       CXX: clang++
@@ -778,7 +778,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_licenses == 'true' && github.event_name != 'merge_group'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-30gb;overrides.cache-tag=zed-linux-checks
     steps:
     - name: steps::harden_runner
       uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411
@@ -887,7 +887,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_tests == 'true' && github.event_name != 'merge_group'
-    runs-on: namespace-profile-mac-small
+    runs-on: namespace-profile-mac-small-50gb
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -955,7 +955,7 @@ jobs:
     - orchestrate
     - check_style
     if: needs.orchestrate.outputs.run_tests == 'true'
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: namespace-profile-zed-medium-uncached
     env:
       GIT_AUTHOR_NAME: Protobuf Action
       GIT_AUTHOR_EMAIL: ci@zed.dev
@@ -1035,7 +1035,7 @@ jobs:
     - check_remote_server_windows_x86_64
     - extension_tests
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions') && always()
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - name: run_tests::tests_pass
       run: |
