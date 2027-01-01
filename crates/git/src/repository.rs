@@ -766,6 +766,27 @@ impl LogSource {
 pub struct SearchCommitArgs {
     pub query: SharedString,
     pub case_sensitive: bool,
+    pub filters: SearchCommitFilters,
+}
+
+/// Additional `git log` limits applied on top of the message or hash query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchCommitFilters {
+    /// Matched against the author name and email.
+    pub author: Option<SharedString>,
+    /// A pathspec relative to the repository root. Ignored for [`LogSource::Path`],
+    /// which already limits the log to a single followed path.
+    pub path: Option<SharedString>,
+    /// Any date format accepted by `git log --since`.
+    pub since: Option<SharedString>,
+    /// Any date format accepted by `git log --until`.
+    pub until: Option<SharedString>,
+}
+
+impl SearchCommitFilters {
+    pub fn is_empty(&self) -> bool {
+        self.author.is_none() && self.path.is_none() && self.since.is_none() && self.until.is_none()
+    }
 }
 
 pub fn commit_hash_search_query(query: &str) -> Option<&str> {
@@ -3439,30 +3460,47 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args()?;
-            // Git parses a few `log` options before `--grep`, so it would read a separate
-            // query like `-q` as one of them.
-            let grep_argument = format!("--grep={}", search_args.query);
-            let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
-            let hash_query = commit_hash_search_query(search_args.query.as_str())
-                .map(|query| query.to_ascii_lowercase());
+            let filters = &search_args.filters;
+            let query = search_args.query.as_str();
+            let hash_query =
+                commit_hash_search_query(query).map(|query| query.to_ascii_lowercase());
 
-            if hash_query.is_none() {
-                args.push("--fixed-strings");
-
-                if !search_args.case_sensitive {
-                    args.push("--regexp-ignore-case");
-                }
-
-                args.push(&grep_argument);
+            // Every user-provided value is attached to its option with `=`, because git
+            // would otherwise parse a separate value like `-q` as another option.
+            let mut limit_args = Vec::new();
+            if hash_query.is_none() && !query.is_empty() {
+                limit_args.push(format!("--grep={query}"));
+            }
+            if let Some(author) = &filters.author {
+                limit_args.push(format!("--author={author}"));
+            }
+            if let Some(since) = &filters.since {
+                limit_args.push(format!("--since={since}"));
+            }
+            if let Some(until) = &filters.until {
+                limit_args.push(format!("--until={until}"));
             }
 
+            let mut args = vec!["log", SEARCH_COMMIT_FORMAT, "--fixed-strings"];
+            if !search_args.case_sensitive {
+                args.push("--regexp-ignore-case");
+            }
+            args.extend(limit_args.iter().map(String::as_str));
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
+            // Every other log source ends its arguments with `--`. `--follow` accepts a
+            // single pathspec only, so file history keeps its own path.
+            if let Some(path) = &filters.path
+                && !matches!(log_source, LogSource::Path(_))
+            {
+                args.push(path.as_str());
+            }
             let mut command = git.build_command(&args);
             command.stdout(Stdio::piped());
-            command.stderr(Stdio::null());
+            command.stderr(Stdio::piped());
 
             let mut child = command.spawn()?;
             let stdout = child.stdout.take().context("failed to get stdout")?;
+            let mut stderr = child.stderr.take().context("failed to get stderr")?;
             let mut reader = BufReader::new(stdout);
 
             let mut line_buffer = String::new();
@@ -3485,11 +3523,20 @@ impl GitRepository for RealGitRepository {
                 if let Ok(oid) = Oid::from_str(sha)
                     && request_tx.send(oid).await.is_err()
                 {
-                    break;
+                    // Closing the pipes lets git exit instead of blocking on a full pipe.
+                    drop(reader);
+                    drop(stderr);
+                    child.status().await?;
+                    return Ok(());
                 }
             }
 
-            child.status().await?;
+            // Git reports invalid filters, such as a malformed pathspec, only through its
+            // exit status and stderr, without printing any commit.
+            let mut error_output = String::new();
+            stderr.read_to_string(&mut error_output).await?;
+            let status = child.status().await?;
+            anyhow::ensure!(status.success(), "git log failed: {}", error_output.trim());
             Ok(())
         }
         .boxed()
@@ -4988,6 +5035,7 @@ mod tests {
                     SearchCommitArgs {
                         query: "initial".into(),
                         case_sensitive: false,
+                        filters: SearchCommitFilters::default(),
                     },
                     search_tx,
                 )
@@ -5036,6 +5084,7 @@ mod tests {
                     SearchCommitArgs {
                         query: query.into(),
                         case_sensitive: false,
+                        filters: SearchCommitFilters::default(),
                     },
                     search_tx,
                 )
@@ -5048,6 +5097,246 @@ mod tests {
             }
             assert_eq!(found, vec![commit_sha], "query {query:?}");
         }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    #[track_caller]
+    fn commit_file_as(
+        working_directory: &Path,
+        relative_path: &str,
+        contents: &str,
+        message: &str,
+        (author_name, author_email): (&str, &str),
+        date: &str,
+    ) -> Oid {
+        let file_path = working_directory.join(relative_path);
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent).expect("failed to create parent directory");
+        }
+        fs::write(&file_path, contents).expect("failed to write file");
+        git_command(working_directory, ["add", relative_path]);
+        let output = std::process::Command::new("git")
+            .args(["commit", "-m", message])
+            .current_dir(working_directory)
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_CONFIG_SYSTEM", "")
+            .env("GIT_AUTHOR_NAME", author_name)
+            .env("GIT_AUTHOR_EMAIL", author_email)
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_NAME", author_name)
+            .env("GIT_COMMITTER_EMAIL", author_email)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .expect("failed to run git commit");
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        git_command_output(working_directory, ["rev-parse", "HEAD"])
+            .parse()
+            .expect("failed to parse commit sha")
+    }
+
+    async fn search_commits_for_test(
+        repository: &RealGitRepository,
+        log_source: LogSource,
+        query: &str,
+        filters: SearchCommitFilters,
+    ) -> Vec<Oid> {
+        let (search_tx, search_rx) = async_channel::unbounded();
+        repository
+            .search_commits(
+                log_source,
+                SearchCommitArgs {
+                    query: query.to_string().into(),
+                    case_sensitive: false,
+                    filters,
+                },
+                search_tx,
+            )
+            .await
+            .expect("failed to search commits");
+        let mut found = Vec::new();
+        while let Ok(oid) = search_rx.try_recv() {
+            found.push(oid);
+        }
+        found
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_with_filters(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        let path = repo_dir.path();
+        git_init_repo(path);
+        let alice = ("Alice", "alice@example.com");
+        let bob = ("Bob", "bob@example.com");
+        let first_sha = commit_file_as(
+            path,
+            "src/a.txt",
+            "a\n",
+            "feat: add a",
+            alice,
+            "2024-01-10T12:00:00Z",
+        );
+        let second_sha = commit_file_as(
+            path,
+            "docs/b.md",
+            "b\n",
+            "docs: add b",
+            bob,
+            "2024-02-10T12:00:00Z",
+        );
+        let third_sha = commit_file_as(
+            path,
+            "docs/b.md",
+            "b2\n",
+            "feat: update b",
+            alice,
+            "2024-03-10T12:00:00Z",
+        );
+
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("failed to open repository");
+
+        let author = |author: &str| SearchCommitFilters {
+            author: Some(author.to_string().into()),
+            ..SearchCommitFilters::default()
+        };
+
+        assert_eq!(
+            search_commits_for_test(&repository, LogSource::All, "", author("ALICE")).await,
+            vec![third_sha, first_sha],
+            "an empty query with an author filter lists every commit by that author"
+        );
+        assert_eq!(
+            search_commits_for_test(&repository, LogSource::All, "feat", author("bob")).await,
+            Vec::<Oid>::new(),
+            "the author filter narrows message matches"
+        );
+        assert_eq!(
+            search_commits_for_test(&repository, LogSource::All, "", author("alice@example.com"))
+                .await,
+            vec![third_sha, first_sha],
+            "the author filter matches the author email"
+        );
+        assert_eq!(
+            search_commits_for_test(
+                &repository,
+                LogSource::All,
+                "",
+                SearchCommitFilters {
+                    path: Some("docs".into()),
+                    ..SearchCommitFilters::default()
+                }
+            )
+            .await,
+            vec![third_sha, second_sha],
+            "the path filter limits the log to commits touching the path"
+        );
+        assert_eq!(
+            search_commits_for_test(
+                &repository,
+                LogSource::All,
+                "",
+                SearchCommitFilters {
+                    since: Some("2024-02-01".into()),
+                    until: Some("2024-02-28".into()),
+                    ..SearchCommitFilters::default()
+                }
+            )
+            .await,
+            vec![second_sha],
+            "since and until bound the commit date"
+        );
+        let first_prefix = first_sha.to_string()[..10].to_string();
+        assert_eq!(
+            search_commits_for_test(&repository, LogSource::All, &first_prefix, author("alice"))
+                .await,
+            vec![first_sha],
+            "hash queries still work together with filters"
+        );
+        assert_eq!(
+            search_commits_for_test(&repository, LogSource::All, &first_prefix, author("bob"))
+                .await,
+            Vec::<Oid>::new(),
+            "filters also apply to hash queries"
+        );
+        assert_eq!(
+            search_commits_for_test(
+                &repository,
+                LogSource::Path(RepoPath::new("docs/b.md").expect("valid repo path")),
+                "",
+                SearchCommitFilters {
+                    path: Some("src".into()),
+                    author: Some("alice".into()),
+                    ..SearchCommitFilters::default()
+                }
+            )
+            .await,
+            vec![third_sha],
+            "file history keeps following its own path and ignores the path filter"
+        );
+        assert_eq!(
+            search_commits_for_test(
+                &repository,
+                LogSource::All,
+                "",
+                author("--output=/tmp/should-not-exist")
+            )
+            .await,
+            Vec::<Oid>::new(),
+            "option-like filter values are passed as values, not options"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_search_commits_reports_git_failures(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().expect("failed to create temporary repository");
+        git_init_repo(repo_dir.path());
+        commit_file_as(
+            repo_dir.path(),
+            "file.txt",
+            "contents\n",
+            "initial",
+            ("Alice", "alice@example.com"),
+            "2024-01-10T12:00:00Z",
+        );
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("failed to open repository");
+
+        let (search_tx, _search_rx) = async_channel::unbounded();
+        let error = repository
+            .search_commits(
+                LogSource::All,
+                SearchCommitArgs {
+                    query: SharedString::default(),
+                    case_sensitive: false,
+                    filters: SearchCommitFilters {
+                        path: Some(":(bogus)file.txt".into()),
+                        ..SearchCommitFilters::default()
+                    },
+                },
+                search_tx,
+            )
+            .await
+            .expect_err("an invalid pathspec should fail the search");
+        assert!(
+            error.to_string().contains("pathspec"),
+            "the error should carry git's message: {error:#}"
+        );
     }
 
     #[gpui::test]

@@ -1661,6 +1661,18 @@ impl GitRepository for FakeGitRepository {
             } else {
                 search_args.query.to_lowercase()
             };
+            let normalize = |text: &str| {
+                if search_args.case_sensitive {
+                    text.to_string()
+                } else {
+                    text.to_lowercase()
+                }
+            };
+            let author_query = search_args
+                .filters
+                .author
+                .as_ref()
+                .map(|author| normalize(author));
 
             let matching_shas = self.fs.with_git_state(&self.dot_git_path, false, |state| {
                 state
@@ -1670,6 +1682,15 @@ impl GitRepository for FakeGitRepository {
                         let FakeCommitDataEntry::Success(commit_data) = entry else {
                             return None;
                         };
+                        if let Some(author_query) = author_query.as_ref() {
+                            let author = normalize(&format!(
+                                "{} <{}>",
+                                commit_data.author_name, commit_data.author_email
+                            ));
+                            if !author.contains(author_query) {
+                                return None;
+                            }
+                        }
                         if let Some(hash_query) = hash_query.as_ref() {
                             return sha
                                 .to_string()

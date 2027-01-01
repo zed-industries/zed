@@ -4795,6 +4795,7 @@ async fn test_remote_search_commits_streams_proto_chunks(
             }),
             query: "needle".to_string(),
             case_sensitive: true,
+            ..Default::default()
         })
         .await
         .expect("search commits stream should start");
@@ -4817,6 +4818,38 @@ async fn test_remote_search_commits_streams_proto_chunks(
 
     let actual_shas = chunks.into_iter().flatten().collect::<HashSet<_>>();
     assert_eq!(actual_shas, expected_shas);
+
+    for (author, expected_shas) in [
+        ("author@example.com", expected_shas.clone()),
+        ("nobody", HashSet::default()),
+    ] {
+        let mut stream = proto_client
+            .request_stream(proto::SearchCommits {
+                project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                repository_id: repository_id.to_proto(),
+                log_source: Some(proto::GitLogSource {
+                    source: Some(proto::git_log_source::Source::All(
+                        proto::GitLogSourceAll {},
+                    )),
+                }),
+                query: String::new(),
+                case_sensitive: false,
+                author: Some(author.to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered search commits stream should start");
+        let mut actual_shas = HashSet::default();
+        while let Some(response) = futures::StreamExt::next(&mut stream).await {
+            let response = response.expect("search commits chunk should succeed");
+            assert!(
+                response.filters_applied,
+                "the server acknowledges the filters it applied"
+            );
+            actual_shas.extend(response.shas);
+        }
+        assert_eq!(actual_shas, expected_shas, "author filter {author:?}");
+    }
 }
 
 #[gpui::test]

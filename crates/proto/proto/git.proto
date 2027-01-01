@@ -794,8 +794,15 @@ message SearchCommits {
   GitLogSource log_source = 3;
   string query = 4;
   bool case_sensitive = 5;
+  // Servers that predate these filters ignore them; see `filters_applied`.
+  optional string author = 6;
+  optional string path = 7;
+  optional string since = 8;
+  optional string until = 9;
 }
 
 message SearchCommitsResponse {
   repeated string shas = 1;
+  // Set when the server applied the requested filters. Older servers never set it.
+  bool filters_applied = 2;
 }
