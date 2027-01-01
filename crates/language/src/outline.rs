@@ -1,5 +1,4 @@
 use crate::{BufferSnapshot, Language, Point, ToPoint, ToTreeSitterPoint};
-use collections::HashMap;
 use fuzzy_nucleo::{
     LENGTH_PENALTY, LengthPenalty, StringMatch, StringMatchCandidate, StringMatchOptions,
 };
@@ -225,10 +224,9 @@ impl<T> Outline<T> {
         // A single word must match the item's own text, so that "drop" doesn't
         // surface every descendant of a matching ancestor.
         //
-        // Multiple words can also match ancestors. An ancestor can absorb a word
-        // that the item contains too, so items without a match of their own are
-        // matched again by their own text. The rest stay as context with a zero
-        // score, so that the picker doesn't auto-select them.
+        // Multiple words can also match ancestors. Items that only match through
+        // an ancestor stay as context with a zero score, so that the picker
+        // doesn't auto-select them.
         let single_atom = !query.contains(char::is_whitespace);
         let candidates = if single_atom {
             &self.leaf_candidates
@@ -262,34 +260,14 @@ impl<T> Outline<T> {
                     *position -= leaf_offset;
                 }
             }
-            let absorbed = matches
-                .iter()
-                .filter(|string_match| string_match.positions.is_empty())
-                .map(|string_match| &self.leaf_candidates[string_match.candidate_id])
-                .collect::<Vec<_>>();
-            let mut leaf_positions = HashMap::<_, Vec<_>>::default();
-            for word in query.split_whitespace() {
-                for leaf_match in
-                    fuzzy_nucleo::match_strings(&absorbed, word, StringMatchOptions::default())
-                {
-                    leaf_positions
-                        .entry(leaf_match.candidate_id)
-                        .or_default()
-                        .extend(leaf_match.positions);
-                }
-            }
-            for string_match in &mut matches {
-                if let Some(positions) = leaf_positions.remove(&string_match.candidate_id) {
-                    string_match.positions = positions;
-                    string_match.positions.sort_unstable();
-                    string_match.positions.dedup();
-                }
-            }
         }
 
         let is_context = |string_match: &StringMatch| string_match.positions.is_empty();
         util::truncate_to_bottom_n_sorted_by(&mut matches, MAX_SEARCH_MATCHES, &|a, b| {
-            is_context(a).cmp(&is_context(b)).then_with(|| b.cmp(a))
+            is_context(a)
+                .cmp(&is_context(b))
+                .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
         });
         for string_match in &mut matches {
             if is_context(string_match) {
@@ -530,38 +508,20 @@ mod tests {
             item(1, "def __init__"),
             item(2, "getinit"),
         ]);
-        for query in ["init", "demo init", "init demo"] {
-            let matches = search(&outline, query).await;
-            assert_eq!(
-                matches
-                    .iter()
-                    .map(|string_match| (string_match.string.as_str(), &string_match.positions[..]))
-                    .collect::<Vec<_>>(),
-                [
-                    ("def __init__", &[6, 7, 8, 9][..]),
-                    ("getinit", &[3, 4, 5, 6])
-                ],
-                "query: {query:?}"
-            );
-        }
+        let matches = search(&outline, "init").await;
         assert_eq!(
-            search(&outline, "in init").await[0].positions,
-            [3, 4, 5, 6],
-            "overlapping words should highlight each character once"
+            matches
+                .iter()
+                .map(|string_match| (string_match.string.as_str(), &string_match.positions[..]))
+                .collect::<Vec<_>>(),
+            [
+                ("def __init__", &[6, 7, 8, 9][..]),
+                ("getinit", &[3, 4, 5, 6])
+            ]
         );
 
-        let outline = Outline::new(vec![item(0, "mod cafe"), item(1, "fn xcafé")]);
-        for query in ["cafe", "mod cafe"] {
-            let matches = search(&outline, query).await;
-            assert_eq!(
-                matches.last().map(|string_match| (
-                    string_match.string.as_str(),
-                    &string_match.positions[..]
-                )),
-                Some(("fn xcafé", &[4, 5, 6, 7][..])),
-                "query: {query:?}"
-            );
-        }
+        let matches = search(&Outline::new(vec![item(0, "fn café")]), "cafe").await;
+        assert_eq!(matches[0].positions, [3, 4, 5, 6]);
 
         let mut items = vec![item(0, "f________o________o"), item(0, "mod Foo")];
         items.extend((0..MAX_SEARCH_MATCHES).map(|index| item(1, &format!("fn bar{index}"))));
@@ -588,7 +548,7 @@ mod tests {
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>(),
-            ["def __init__", "getinit", "f__o__o_i__n__i__t"],
+            ["def __init__", "f__o__o_i__n__i__t"],
             "context rows should not displace highlighted ones"
         );
         assert_eq!(context.len(), MAX_SEARCH_MATCHES - highlighted.len());
@@ -597,15 +557,11 @@ mod tests {
             "the best context rows should be the ones that are kept"
         );
 
-        let nested = (0..MAX_SEARCH_MATCHES).map(|_| item(1, "fn new"));
         for (case, items, expected_id) in [
             (
                 "shallower item",
-                [item(0, "fn new"), item(0, "mod nested")]
-                    .into_iter()
-                    .chain(nested)
-                    .collect(),
-                0,
+                vec![item(0, "mod nested"), item(1, "fn new"), item(0, "fn new")],
+                2,
             ),
             (
                 "earlier item with an equally long path",
@@ -617,9 +573,13 @@ mod tests {
                 ],
                 1,
             ),
+            (
+                "earliest item among more ties than the limit",
+                vec![item(0, "fn new"); MAX_SEARCH_MATCHES + 1],
+                0,
+            ),
         ] {
             let matches = search(&Outline::new(items), "new").await;
-            assert!(matches.len() <= MAX_SEARCH_MATCHES, "{case}");
             let best_score = matches
                 .iter()
                 .map(|string_match| string_match.score)

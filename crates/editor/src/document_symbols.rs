@@ -8,7 +8,7 @@ use multi_buffer::{
     Anchor, AnchorRangeExt as _, MultiBufferOffset, MultiBufferRow, MultiBufferSnapshot,
     ToOffset as _,
 };
-use text::{AnchorRangeExt as _, BufferId, ToPoint as _};
+use text::{AnchorRangeExt as _, BufferId};
 use theme::{ActiveTheme as _, SyntaxTheme};
 use unicode_segmentation::UnicodeSegmentation as _;
 use util::maybe;
@@ -94,11 +94,7 @@ impl Editor {
             |range: &Range<text::Anchor>| range.contains_anchor(cursor_text_anchor, buffer);
         // Servers can report a whole symbol as its selection range, always in flat responses.
         let is_name_at_cursor = |item: &OutlineItem<text::Anchor>| {
-            let name = &item.selection_range;
-            contains_cursor(name)
-                && (*name != item.range
-                    || (item.depth > 0
-                        && name.start.to_point(buffer).row == name.end.to_point(buffer).row))
+            item.selection_range != item.range && contains_cursor(&item.selection_range)
         };
         let innermost = all_items
             .iter()
@@ -1539,20 +1535,8 @@ mod tests {
                             children,
                         )
                     };
-                    let whole_range_symbol = |name: &str, start_row, end_row| {
-                        let range = lsp_range(start_row, 0, end_row, 1);
-                        nested_symbol(name, lsp::SymbolKind::MODULE, range, range, Vec::new())
-                    };
                     Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
-                        symbol(
-                            "a",
-                            0,
-                            9,
-                            vec![
-                                symbol("a_child", 5, 6, Vec::new()),
-                                symbol("a_name_only", 7, 7, Vec::new()),
-                            ],
-                        ),
+                        symbol("a", 0, 9, vec![symbol("a_child", 5, 6, Vec::new())]),
                         symbol("b", 2, 8, vec![symbol("b_child", 4, 7, Vec::new())]),
                         symbol(
                             "c",
@@ -1560,36 +1544,47 @@ mod tests {
                             11,
                             vec![
                                 symbol("detached", 12, 12, Vec::new()),
-                                symbol("d", 13, 15, Vec::new()),
-                                whole_range_symbol("nested region", 14, 16),
+                                nested_symbol(
+                                    "f",
+                                    lsp::SymbolKind::FUNCTION,
+                                    lsp_range(13, 0, 13, 9),
+                                    lsp_range(13, 3, 13, 4),
+                                    Vec::new(),
+                                ),
+                                nested_symbol(
+                                    "f region",
+                                    lsp::SymbolKind::MODULE,
+                                    lsp_range(13, 0, 13, 9),
+                                    lsp_range(13, 0, 13, 9),
+                                    Vec::new(),
+                                ),
                             ],
                         ),
-                        whole_range_symbol("one-line region", 1, 1),
-                        whole_range_symbol("region", 11, 12),
+                        symbol("region", 11, 12, Vec::new()),
                     ])))
                 },
             );
 
-        cx.set_state(&format!("ˇ{}", "-\n".repeat(17)));
+        cx.set_state(&format!("ˇ{}fn f() {{}}", "-\n".repeat(13)));
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked();
 
-        for (row, expected) in [
-            (1, vec!["a"]),
-            (2, vec!["b"]),
-            (3, vec!["a"]),
-            (5, vec!["a", "a_child"]),
-            (6, vec!["b", "b_child"]),
-            (7, vec!["a", "a_name_only"]),
-            (11, vec!["c"]),
-            (12, vec!["detached"]),
-            (14, vec!["d"]),
+        for (row, column, expected) in [
+            (2, 0, vec!["b"]),
+            (5, 0, vec!["a", "a_child"]),
+            (6, 0, vec!["b", "b_child"]),
+            (12, 0, vec!["detached"]),
+            (13, 7, vec!["fn f"]),
         ] {
             cx.update_editor(|editor, window, cx| {
                 editor.change_selections(Default::default(), window, cx, |selections| {
-                    selections.select_ranges([Point::new(row, 0)..Point::new(row, 0)]);
+                    selections.select_ranges([Point::new(row, column)..Point::new(row, column)]);
                 });
-                assert_eq!(outline_symbol_names(editor), expected, "row {row}");
+                assert_eq!(
+                    outline_symbol_names(editor),
+                    expected,
+                    "caret at {row}:{column}"
+                );
             });
         }
 

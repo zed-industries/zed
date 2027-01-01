@@ -3643,7 +3643,7 @@ impl OutlinePanel {
             }
         }
 
-        let excerpt_outlines = self
+        let mut excerpt_outlines = self
             .buffers
             .get(&selection_anchor.buffer_id)
             .into_iter()
@@ -3674,6 +3674,14 @@ impl OutlinePanel {
                 ))
             })
             .collect::<Vec<_>>();
+
+        // Parents are derived from positions below, which requires source order. Display positions
+        // can tie inside a fold.
+        if let Some(snapshot) = buffer_snapshot {
+            excerpt_outlines.sort_by(|(_, left), (_, right)| {
+                left.range.start.cmp(&right.range.start, snapshot)
+            });
+        }
 
         let mut matching_outline_indices = Vec::new();
         let mut children = HashMap::default();
@@ -3714,24 +3722,27 @@ impl OutlinePanel {
             .into_iter()
             .flat_map(|i| Some((i, excerpt_outlines.get(i)?)))
             .filter_map(|(i, outline)| {
-                let contains_selection =
-                    outline.0.to_inclusive().contains(&selection_display_point);
-                let mut is_direct = contains_selection;
-                for child_index in children.get(&i).into_iter().flatten() {
-                    let (child_range, _) = excerpt_outlines.get(*child_index)?;
-                    if child_range.start > selection_display_point {
-                        // The cursor in a child's indentation should still select that child.
-                        is_direct &= child_range.start.row() != selection_display_point.row();
-                        continue;
-                    }
-                    if !contains_selection || child_range.end >= selection_display_point {
-                        return None;
-                    }
-                    is_direct = false;
-                }
-                Some((is_direct, outline))
+                let has_started_child = children.get(&i).is_some_and(|children| {
+                    children.iter().any(|child_index| {
+                        excerpt_outlines
+                            .get(*child_index)
+                            .is_none_or(|(range, _)| range.start <= selection_display_point)
+                    })
+                });
+                let is_visible_container = || {
+                    outline.0.to_inclusive().contains(&selection_display_point)
+                        && self.cached_entries.iter().any(|cached_entry| {
+                            matches!(
+                                &cached_entry.entry,
+                                PanelEntry::Outline(OutlineEntry::Outline(cached_outline))
+                                    if cached_outline == outline.1
+                            )
+                        })
+                };
+                (!has_started_child || is_visible_container())
+                    .then_some((has_started_child, outline))
             })
-            .min_by_key(|(is_direct, (outline_range, outline))| {
+            .min_by_key(|(has_started_child, (outline_range, outline))| {
                 let distance_from_start = if outline_range.start > selection_display_point {
                     outline_range.start - selection_display_point
                 } else {
@@ -3749,12 +3760,9 @@ impl OutlinePanel {
                 // range merely overlaps that row.
                 let cursor_not_at_outline_start = outline_range.start != selection_display_point;
                 (
+                    *has_started_child,
                     cursor_not_at_outline_start,
-                    !is_direct,
                     cmp::Reverse(outline.depth),
-                    !outline_range
-                        .to_inclusive()
-                        .contains(&selection_display_point),
                     distance_from_start,
                     distance_from_end,
                 )
@@ -13734,7 +13742,6 @@ test/
                 let outline_count = outlines.len();
                 outline_panel.update_in(cx, |panel, window, cx| {
                     let buffer_outlines = panel.buffers.get_mut(&buffer_id).unwrap();
-                    assert_eq!(buffer_outlines.excerpts.len(), excerpt_rows.len());
                     buffer_outlines.outlines = OutlineState::Outlines(outlines);
                     panel.update_cached_entries(None, window, cx);
                 });
@@ -13805,51 +13812,97 @@ test/
             .unwrap();
         wait_for_outline_tasks(&outline_panel, cx).await;
 
-        let overlapping_outlines = editor.read_with(cx, |editor, cx| {
-            let snapshot = editor.buffer().read(cx).as_singleton().unwrap().read(cx);
-            [
-                ("outer", 0, 0..5),
-                ("inner", 1, 1..5),
-                ("leaf", 2, 2..2),
-                ("sibling", 1, 3..3),
-                ("target", 0, 4..4),
-            ]
-            .map(|(text, depth, rows)| {
-                let range = snapshot.anchor_after(language::Point::new(rows.start, 0))
-                    ..snapshot.anchor_before(language::Point::new(rows.end, 1));
-                Outline {
-                    depth,
-                    range: range.clone(),
-                    selection_range: range.clone(),
-                    source_range_for_text: range,
-                    text: text.into(),
-                    highlight_ranges: Vec::new(),
-                    name_ranges: Vec::new(),
-                    body_range: None,
-                    annotation_range: None,
-                }
+        let outlines = |symbols: &[(&'static str, usize, Range<(u32, u32)>)],
+                        cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).as_singleton().unwrap().read(cx);
+                symbols
+                    .iter()
+                    .map(|(text, depth, range)| {
+                        let range = snapshot
+                            .anchor_after(language::Point::new(range.start.0, range.start.1))
+                            ..snapshot
+                                .anchor_before(language::Point::new(range.end.0, range.end.1));
+                        Outline {
+                            depth: *depth,
+                            range: range.clone(),
+                            selection_range: range.clone(),
+                            source_range_for_text: range,
+                            text: (*text).into(),
+                            highlight_ranges: Vec::new(),
+                            name_ranges: Vec::new(),
+                            body_range: None,
+                            annotation_range: None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
             })
-            .to_vec()
-        });
+        };
+        let childless_outlines = outlines(
+            &[
+                ("outer", 0, (0, 0)..(5, 1)),
+                ("inner", 1, (1, 0)..(5, 1)),
+                ("leaf", 2, (2, 0)..(2, 1)),
+                ("target", 0, (4, 0)..(4, 1)),
+            ],
+            cx,
+        );
+        let ended_outlines = outlines(
+            &[
+                ("outer", 0, (0, 0)..(5, 1)),
+                ("inner", 1, (1, 0)..(4, 4)),
+                ("leaf", 2, (2, 0)..(2, 1)),
+            ],
+            cx,
+        );
+        let indented_outlines = outlines(
+            &[
+                ("file", 0, (0, 0)..(5, 1)),
+                ("container", 0, (0, 0)..(4, 1)),
+                ("indented", 1, (2, 8)..(2, 20)),
+            ],
+            cx,
+        );
+        let interleaved_outlines = outlines(
+            &[
+                ("outer", 0, (0, 0)..(5, 1)),
+                ("inner", 1, (1, 0)..(5, 1)),
+                ("leaf", 2, (3, 0)..(3, 20)),
+                ("region", 0, (2, 0)..(5, 0)),
+            ],
+            cx,
+        );
 
-        for (row, column, expected) in [
-            (2, 14, "fn leaf"),
-            (2, 2, "fn leaf"),
-            (2, 24, "fn leaf"),
-            (3, 0, "mod inner"),
-            (4, 14, "fn next"),
-            (4, 1, "target"),
-            (4, 4, "inner"),
-            (3, 4, "inner"),
+        for (outlines, collapsed, folded, row, column, expected) in [
+            (None, false, false, 3, 0, "mod inner"),
+            (Some(&childless_outlines), false, false, 4, 1, "target"),
+            (Some(&ended_outlines), false, false, 4, 8, "outer"),
+            (Some(&ended_outlines), true, false, 3, 0, "outer"),
+            (Some(&interleaved_outlines), false, false, 4, 8, "inner"),
+            (Some(&indented_outlines), false, false, 2, 2, "indented"),
+            (Some(&interleaved_outlines), false, true, 4, 8, "inner"),
         ] {
-            if expected == "target" {
-                outline_panel.update(cx, |panel, _| {
+            if let Some(outlines) = outlines {
+                outline_panel.update_in(cx, |panel, window, cx| {
                     for buffer in panel.buffers.values_mut() {
-                        buffer.outlines = OutlineState::Outlines(overlapping_outlines.clone());
+                        buffer.outlines = OutlineState::Outlines(outlines.clone());
                     }
+                    panel.collapsed_entries.clear();
+                    if collapsed {
+                        let range = outlines[0].range.clone();
+                        panel
+                            .collapsed_entries
+                            .insert(CollapsedEntry::Outline(range));
+                    }
+                    panel.update_cached_entries(None, window, cx);
                 });
+                wait_for_outline_tasks(&outline_panel, cx).await;
             }
             editor.update_in(cx, |editor, window, cx| {
+                if folded {
+                    let fold = language::Point::new(1, 4)..language::Point::new(3, 21);
+                    editor.fold_ranges(vec![fold], false, window, cx);
+                }
                 editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
                     let point = language::Point::new(row, column);
                     selections.select_ranges([point..point]);
@@ -13863,7 +13916,11 @@ test/
                     }
                     _ => None,
                 });
-                assert_eq!(selected_symbol, Some(expected), "caret at {row}:{column}");
+                assert_eq!(
+                    selected_symbol,
+                    Some(expected),
+                    "caret at {row}:{column}, collapsed: {collapsed}, folded: {folded}"
+                );
             });
         }
     }

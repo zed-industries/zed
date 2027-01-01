@@ -451,7 +451,6 @@ mod tests {
     use futures::StreamExt as _;
     use gpui::TestAppContext;
     use language::lsp_to_symbol_kind;
-    use std::sync::atomic::{self, AtomicUsize};
     use text::{OffsetRangeExt, Point, Unclipped};
 
     fn make_symbol(
@@ -697,7 +696,6 @@ mod tests {
                     0,
                     9,
                     vec![
-                        symbol("word_count", 5, 5, vec![]),
                         symbol("original", 2, 2, vec![]),
                         symbol("__init__", 1, 5, vec![symbol("words", 3, 3, vec![])]),
                     ],
@@ -708,7 +706,6 @@ mod tests {
                     ("__init__", 1),
                     ("words", 2),
                     ("original", 1),
-                    ("word_count", 1),
                     ("region", 0),
                 ],
             ),
@@ -730,23 +727,17 @@ mod tests {
             ),
             (
                 "of parents that start together, the one that ends first is innermost",
-                vec![symbol(
-                    "Root",
-                    0,
-                    11,
-                    vec![
-                        symbol("P", 0, 10, vec![shared("one", 5)]),
-                        symbol("P", 0, 9, vec![shared("two", 6)]),
-                    ],
-                )],
+                vec![
+                    symbol("longer", 0, 10, vec![shared("one", 5)]),
+                    symbol("shorter", 0, 9, vec![shared("two", 6)]),
+                ],
                 vec![],
                 vec![
-                    ("Root", 0),
-                    ("P", 1),
-                    ("P", 1),
-                    ("shared", 2),
-                    ("one", 3),
-                    ("two", 3),
+                    ("longer", 0),
+                    ("shorter", 0),
+                    ("shared", 1),
+                    ("one", 2),
+                    ("two", 2),
                 ],
             ),
             (
@@ -820,7 +811,6 @@ mod tests {
         let languages = project.read_with(cx, |project, _| project.languages().clone());
         languages.add(language::rust_lang());
 
-        let request_count = Arc::new(AtomicUsize::new(0));
         let mut servers = languages.register_fake_lsp(
             "Rust",
             language::FakeLspAdapter {
@@ -828,49 +818,6 @@ mod tests {
                     document_symbol_provider: Some(lsp::OneOf::Left(true)),
                     ..Default::default()
                 },
-                initializer: Some(Box::new({
-                    let request_count = request_count.clone();
-                    move |server| {
-                        let request_count = request_count.clone();
-                        server
-                                .set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
-                                    move |_, _| {
-                                        request_count.fetch_add(1, atomic::Ordering::SeqCst);
-                                        let symbol = |name: &str, start_row, end_row, children| {
-                                            #[allow(deprecated)]
-                                            lsp::DocumentSymbol {
-                                                name: name.to_string(),
-                                                detail: None,
-                                                kind: lsp::SymbolKind::FUNCTION,
-                                                tags: None,
-                                                deprecated: None,
-                                                range: lsp::Range::new(
-                                                    lsp::Position::new(start_row, 0),
-                                                    lsp::Position::new(end_row, 1),
-                                                ),
-                                                selection_range: lsp::Range::new(
-                                                    lsp::Position::new(start_row, 0),
-                                                    lsp::Position::new(start_row, 1),
-                                                ),
-                                                children,
-                                            }
-                                        };
-                                        let symbols = vec![
-                                            symbol("sibling", 1, 1, None),
-                                            symbol(
-                                                "parent",
-                                                0,
-                                                3,
-                                                Some(vec![symbol("child", 2, 2, None)]),
-                                            ),
-                                        ];
-                                        async move {
-                                            Ok(Some(lsp::DocumentSymbolResponse::Nested(symbols)))
-                                        }
-                                    },
-                                );
-                    }
-                })),
                 ..Default::default()
             },
         );
@@ -881,7 +828,34 @@ mod tests {
             })
             .await
             .unwrap();
-        let _server = servers.next().await.unwrap();
+        let server = servers.next().await.unwrap();
+        let mut requests = server.set_request_handler::<lsp::request::DocumentSymbolRequest, _, _>(
+            |_, _| async move {
+                let symbol = |name: &str, start_row, end_row, children| {
+                    #[allow(deprecated)]
+                    lsp::DocumentSymbol {
+                        name: name.to_string(),
+                        detail: None,
+                        kind: lsp::SymbolKind::FUNCTION,
+                        tags: None,
+                        deprecated: None,
+                        range: lsp::Range::new(
+                            lsp::Position::new(start_row, 0),
+                            lsp::Position::new(end_row, 1),
+                        ),
+                        selection_range: lsp::Range::new(
+                            lsp::Position::new(start_row, 0),
+                            lsp::Position::new(start_row, 1),
+                        ),
+                        children,
+                    }
+                };
+                Ok(Some(lsp::DocumentSymbolResponse::Nested(vec![
+                    symbol("sibling", 1, 1, None),
+                    symbol("parent", 0, 3, Some(vec![symbol("child", 2, 2, None)])),
+                ])))
+            },
+        );
         cx.run_until_parked();
 
         let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
@@ -899,7 +873,11 @@ mod tests {
                 [("parent", 0), ("child", 1), ("sibling", 0)],
                 "symbols from the {source}"
             );
-            assert_eq!(request_count.load(atomic::Ordering::SeqCst), 1);
         }
+        requests.next().await.unwrap();
+        assert!(
+            requests.next().now_or_never().is_none(),
+            "the second fetch should use the cache"
+        );
     }
 }

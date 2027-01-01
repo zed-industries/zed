@@ -384,18 +384,28 @@ impl PickerDelegate for OutlineViewDelegate {
                         .map(|(_, cmp::Reverse((_, ix)))| ix)
                         .unwrap_or(0)
                 } else {
+                    let buffer = this
+                        .delegate
+                        .active_editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .snapshot(cx);
                     this.delegate
                         .matches
                         .iter()
                         .enumerate()
                         .filter_map(|(ix, entry)| {
+                            let item = &this.delegate.outline.items[entry.candidate_id()];
                             entry
                                 .as_match()
                                 .filter(|m| !m.positions.is_empty())
-                                .map(|m| (ix, m.score))
+                                .map(|m| (m.score, (item.range.to_offset(&buffer).start, ix)))
                         })
-                        .max_by(|(ix_a, a), (ix_b, b)| a.total_cmp(b).then(ix_b.cmp(ix_a)))
-                        .map(|(ix, _)| ix)
+                        .max_by(|(score_a, position_a), (score_b, position_b)| {
+                            score_a.total_cmp(score_b).then(position_b.cmp(position_a))
+                        })
+                        .map(|(_, (_, ix))| ix)
                         .unwrap_or(0)
                 };
 
@@ -1240,7 +1250,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_outline_empty_query_prefers_earliest_of_equally_deep_symbols(cx: &mut TestAppContext) {
+    async fn test_outline_prefers_earliest_of_equally_good_symbols(cx: &mut TestAppContext) {
         init_test(cx);
 
         let (editor, cx) = cx.add_window_view(|window, cx| {
@@ -1280,13 +1290,24 @@ mod tests {
         });
         cx.run_until_parked();
 
-        outline_view.read_with(cx, |outline_view, cx| {
-            let delegate = &outline_view.picker.read(cx).delegate;
-            let selected_match = &delegate.matches[delegate.selected_match_index];
-            assert_eq!(
-                delegate.outline.items[selected_match.candidate_id()].text,
-                "b_child"
-            );
-        });
+        let picker = outline_view.read_with(cx, |outline_view, _| outline_view.picker.clone());
+        for query in ["", "child"] {
+            picker
+                .update_in(cx, |picker, window, cx| {
+                    picker
+                        .delegate
+                        .update_matches(query.to_string(), window, cx)
+                })
+                .await;
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                let selected_match = &delegate.matches[delegate.selected_match_index];
+                assert_eq!(
+                    delegate.outline.items[selected_match.candidate_id()].text,
+                    "b_child",
+                    "query: {query:?}"
+                );
+            });
+        }
     }
 }
