@@ -7571,6 +7571,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_incremental"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "gpui",
+]
+
+[[package]]
 name = "gpui_platform"
 version = "0.3.0"
 source = "git+https://github.com/zed-industries/gpui?rev=ae352876787d0f3ec39592b7ba8fc6186eb4700e#ae352876787d0f3ec39592b7ba8fc6186eb4700e"
