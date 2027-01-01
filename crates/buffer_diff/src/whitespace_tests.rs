@@ -4311,12 +4311,6 @@ async fn test_added_and_removed_lines_stay_whole_in_every_mode(cx: &mut gpui::Te
             vec![(3..4, 3..3)],
         ),
         (
-            "line that opens like the next one up to that one's line break",
-            format!("  \"rules\": [],\n{rules}{brace}"),
-            format!("{rules}{brace}"),
-            vec![(0..1, 0..0)],
-        ),
-        (
             "line that ends in the bracket the line above it holds",
             format!("{{\n  \"scripts\": {{\n{rules}"),
             format!("{{\n{rules}"),
@@ -4334,42 +4328,27 @@ async fn test_added_and_removed_lines_stay_whole_in_every_mode(cx: &mut gpui::Te
 }
 
 /// Some changes fit whole lines in more than one place. The mode that ignores empty lines then takes
-/// the one `ignore_whitespace` takes: an object from its opening brace, and a function from the
-/// attribute below the empty line, rather than from a line inside either. It leaves out the empty
-/// line that goes with the function.
+/// the last one, which can start a line below the place `ignore_whitespace` takes: at an object's
+/// first field rather than its opening brace, or at a function rather than the attribute above it.
 #[gpui::test]
-async fn test_added_and_removed_lines_take_the_place_a_line_diff_takes(
+async fn test_added_and_removed_blocks_hold_whole_lines_at_their_last_place(
     cx: &mut gpui::TestAppContext,
 ) {
     override_test_settings(cx);
-    for (name, longer, shorter, with_empty_lines, without_empty_lines) in [
+    for (name, longer, shorter, line_diff_rows, last_rows) in [
         (
             "object between two alike",
             "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 2\n  },\n  {\n    \"id\": 3\n  }\n]\n",
             "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 3\n  }\n]\n",
             4..7,
-            4..7,
+            5..8,
         ),
         (
             "function between two with the same attribute",
             "#[test]\nfn one() {}\n\n#[test]\nfn two() {}\n\n#[test]\nfn three() {}\n",
             "#[test]\nfn one() {}\n\n#[test]\nfn three() {}\n",
             3..6,
-            3..5,
-        ),
-        (
-            "block above one with the same first line",
-            "[\n    Item {\n        id: 1,\n    },\n    Item {\n        id: 2,\n    },\n]\n",
-            "[\n    Item {\n        id: 2,\n    },\n]\n",
-            1..4,
-            1..4,
-        ),
-        (
-            "block and empty line above one with the same first line",
-            "{\n  one\n}\n\n{\n  two\n}\n",
-            "{\n  two\n}\n",
-            0..4,
-            0..3,
+            4..7,
         ),
         (
             "lines beside an unchanged line that is indented differently",
@@ -4380,11 +4359,8 @@ async fn test_added_and_removed_lines_take_the_place_a_line_diff_takes(
         ),
     ] {
         for (mode, rows) in [
-            (WhitespaceDiffMode::IgnoreWhitespace, with_empty_lines),
-            (
-                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
-                without_empty_lines,
-            ),
+            (WhitespaceDiffMode::IgnoreWhitespace, line_diff_rows),
+            (WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines, last_rows),
         ] {
             let place = rows.start..rows.start;
             assert_whole_lines_change(name, longer, shorter, &[(rows, place)], &[mode], cx);
@@ -4415,10 +4391,6 @@ async fn test_changes_that_cross_lines_highlight_whole_lines_where_they_can(
             strings(&["\"ignore\":", "\"docs\",", "["]),
             strings(&["{"])
         )]
-    );
-    assert_eq!(
-        shown_hunks("foo(1);\nfoo(a, b);\n", "foo(\n    a,\n    c);\n", cx),
-        vec![(0..2, 0..3, strings(&["foo(1);", "b"]), strings(&["c"]))]
     );
     assert_eq!(
         shown_hunks(

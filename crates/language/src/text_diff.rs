@@ -598,16 +598,11 @@ impl TokenizedText<'_> {
     ///
     /// The staged status of a hunk compares where two diffs of one buffer, `new`, put a change.
     /// Their old texts can space and wrap the same tokens differently, so only `new` decides which
-    /// positions fit and which of them is best. Removed tokens can therefore still share a line of
-    /// the old text with tokens that stay. The diffs can also hold more or fewer tokens in the
-    /// change, so only positions that still cover the first token of the last position count: lines
-    /// added to the buffer overlap at any two of them.
-    ///
-    /// Of these positions this takes the one before the least indented line, then one below an
-    /// empty line, then the last. Added lines that are whole at the last position only trade a line
-    /// for an equal one with the same indent, so that an unchanged line keeps its own. Removed
-    /// tokens that end in a bracket they leave open at the last of these positions take that one,
-    /// as `"a": {` removed below a line `{` only ends like that line.
+    /// positions fit. Removed tokens can therefore still share a line of the old text with tokens
+    /// that stay. The diffs can also hold more or fewer tokens in the change, so only positions that
+    /// still cover the first token of the last position count: lines added to the buffer overlap at
+    /// any two of them. Of these positions this takes the last, so a change that lies between two
+    /// lines there stays.
     fn whole_line_start(
         &self,
         tokens: &Range<u32>,
@@ -616,44 +611,25 @@ impl TokenizedText<'_> {
         new_tokens: &Range<u32>,
     ) -> u32 {
         let token_count = tokens.end - tokens.start;
-        let new_tokens_at = |start: u32| shifted(new_tokens, tokens.start, start);
-        let fits = |start: u32| {
-            let new_tokens = new_tokens_at(start);
-            new.is_between_lines(new_tokens.start) && new.is_between_lines(new_tokens.end)
-        };
-
         let mut last_start = tokens.start;
         while last_start + token_count < bounds.end
             && self.is_same_token(last_start, last_start + token_count)
         {
             last_start += 1;
         }
-        let adds_whole_lines = !new_tokens.is_empty() && fits(last_start);
         let mut first_start = last_start;
         while first_start > bounds.start
             && last_start - first_start + 1 < token_count
             && self.is_same_token(first_start - 1, first_start + token_count - 1)
-            && (!adds_whole_lines
-                || self.is_indented_alike(first_start - 1, first_start + token_count - 1))
         {
             first_start -= 1;
         }
 
-        let mut fitting_starts = (first_start..=last_start)
+        (first_start..=last_start)
             .rev()
-            .filter(|start| fits(*start))
-            .peekable();
-        if let Some(&last_fitting_start) = fitting_starts.peek()
-            && new_tokens.is_empty()
-            && self.ends_in_open_bracket(last_fitting_start..last_fitting_start + token_count)
-        {
-            return last_fitting_start;
-        }
-        fitting_starts
-            .min_by_key(|start| {
-                let index = new_tokens_at(*start).start;
-                let is_below_empty_line = new.text[new.gap_before(index)].matches('\n').count() > 1;
-                (new.indent_before(index).len(), !is_below_empty_line)
+            .find(|start| {
+                let new_tokens = shifted(new_tokens, tokens.start, *start);
+                new.is_between_lines(new_tokens.start) && new.is_between_lines(new_tokens.end)
             })
             .unwrap_or(tokens.start)
     }
@@ -663,56 +639,15 @@ impl TokenizedText<'_> {
         text(first) == text(second)
     }
 
-    /// Whether both tokens start a line with the same indent, or both follow the same spaces.
-    fn is_indented_alike(&self, first: u32, second: u32) -> bool {
-        self.is_between_lines(first) == self.is_between_lines(second)
-            && self.indent_before(first) == self.indent_before(second)
-    }
-
-    /// Whether the last of `tokens` is an opening bracket and they open more than they close.
-    fn ends_in_open_bracket(&self, tokens: Range<u32>) -> bool {
-        let Some(tokens) = self.tokens.get(tokens.start as usize..tokens.end as usize) else {
-            return false;
-        };
-        let (opening, closing) = (["(", "[", "{"], [")", "]", "}"]);
-        let count = |brackets: [&str; 3]| {
-            let is_bracket = |(text, _): &&(&str, Range<usize>)| brackets.contains(text);
-            tokens.iter().filter(is_bracket).count()
-        };
-        tokens
-            .last()
-            .is_some_and(|(text, _)| opening.contains(text))
-            && count(opening) > count(closing)
-    }
-
     fn is_between_lines(&self, index: u32) -> bool {
-        index == 0
-            || index as usize >= self.tokens.len()
-            || self.text[self.gap_before(index)].contains('\n')
-    }
-
-    /// The part of `gap_before` that is on the same line as the token at `index`, or nothing at the
-    /// end of the text, where spaces can follow the last line break.
-    fn indent_before(&self, index: u32) -> &str {
-        if index as usize >= self.tokens.len() {
-            return "";
-        }
-        let gap = &self.text[self.gap_before(index)];
-        gap.rsplit_once('\n').map_or(gap, |(_, indent)| indent)
-    }
-
-    /// The bytes between the token at `index` and the one before it.
-    fn gap_before(&self, index: u32) -> Range<usize> {
         let index = index as usize;
-        let start = index
+        let previous = index
             .checked_sub(1)
-            .and_then(|previous| self.tokens.get(previous))
-            .map_or(0, |(_, range)| range.end);
-        let end = self
-            .tokens
-            .get(index)
-            .map_or(self.text.len(), |(_, range)| range.start);
-        start..end
+            .and_then(|previous| self.tokens.get(previous));
+        let (Some((_, previous)), Some((_, next))) = (previous, self.tokens.get(index)) else {
+            return true;
+        };
+        self.text[previous.end..next.start].contains('\n')
     }
 }
 
@@ -971,6 +906,8 @@ mod tests {
                 "p\nq\nr\np\nq s\n",
                 (1..1, 1..4),
             ),
+            // At its last place the added `y x` would start in the middle of a line.
+            (["x\n", "  x\n"], "x y\nx\n", (0..0, 0..2)),
         ] {
             for old_text in old_texts {
                 assert_eq!(
@@ -1097,6 +1034,16 @@ mod tests {
                 WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
             ),
             (vec![2..6, 7..9, 17..18], vec![7..8])
+        );
+
+        // A removed line that repeats the end of the one above it is highlighted instead of that end
+        assert_eq!(
+            diff(
+                "b c\nc\n",
+                "a b c\n",
+                WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+            ),
+            (vec![4..5], vec![0..1])
         );
 
         // Case 10: re-indented block containing one edited line
