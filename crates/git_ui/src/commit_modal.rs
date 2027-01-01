@@ -209,9 +209,13 @@ impl CommitModal {
         let focus_handle = commit_editor.focus_handle(cx);
 
         cx.on_focus_out(&focus_handle, window, |this, _, window, cx| {
-            if !this.branch_list_handle.is_focused(window, cx)
-                && !this.commit_menu_handle.is_focused(window, cx)
-            {
+            // A native prompt deactivates the window and a GPUI-rendered prompt takes focus.
+            // Neither means that the user moved on from the commit message.
+            let focus_moved_elsewhere = window.is_window_active()
+                && !window.has_active_prompt()
+                && !this.branch_list_handle.is_focused(window, cx)
+                && !this.commit_menu_handle.is_focused(window, cx);
+            if focus_moved_elsewhere {
                 cx.emit(DismissEvent);
             }
         })
