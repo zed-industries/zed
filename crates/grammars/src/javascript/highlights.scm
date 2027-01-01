@@ -108,6 +108,20 @@
     (assignment_pattern
       left: (identifier) @variable.parameter)))
 
+(required_parameter
+  (_
+    (pair_pattern
+      value: [
+        (identifier) @variable.parameter
+        (assignment_pattern
+          left: (identifier) @variable.parameter)
+      ])))
+
+(required_parameter
+  (_
+    (rest_pattern
+      (identifier) @variable.parameter)))
+
 (optional_parameter
   (_
     (object_assignment_pattern
@@ -117,6 +131,20 @@
   (_
     (assignment_pattern
       left: (identifier) @variable.parameter)))
+
+(optional_parameter
+  (_
+    (pair_pattern
+      value: [
+        (identifier) @variable.parameter
+        (assignment_pattern
+          left: (identifier) @variable.parameter)
+      ])))
+
+(optional_parameter
+  (_
+    (rest_pattern
+      (identifier) @variable.parameter)))
 
 (optional_parameter
   (identifier) @variable.parameter)
