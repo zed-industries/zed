@@ -8096,10 +8096,10 @@ impl ThreadView {
                 }
             }
             AgentThreadEntry::ToolCall(tool_call) => {
-                // A canceled tool call that produced visible output is still worth
-                // showing, but one that was canceled before producing anything just
-                // renders as a useless "Canceled" card — hide those entirely.
-                if matches!(tool_call.status(), ToolCallStatus::Canceled) {
+                // Even an empty canceled call can link to a subagent's history.
+                if matches!(tool_call.status(), ToolCallStatus::Canceled)
+                    && tool_call.subagent_session_info.is_none()
+                {
                     let has_visible_content =
                         tool_call.content().iter().any(|content| match content {
                             ToolCallContent::ContentBlock { block, .. } => {
@@ -12632,6 +12632,11 @@ impl ThreadView {
 
         let state = SubagentCardState::for_subagent_tool_call(
             tool_call,
+            self.thread
+                .read(cx)
+                .entries()
+                .get(entry_ix + 1..)
+                .unwrap_or_default(),
             subagent_thread_view.map(|view| view.read(cx).thread.read(cx)),
             cx,
         );
@@ -12800,6 +12805,7 @@ impl ThreadView {
                     .child(
                         h_flex()
                             .id(format!("subagent-title-{}", entry_ix))
+                            .debug_selector(move || format!("subagent-title-{entry_ix}"))
                             .px_1()
                             .min_w_0()
                             .size_full()

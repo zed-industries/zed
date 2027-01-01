@@ -1946,10 +1946,7 @@ impl NativeAgent {
             return;
         }
 
-        session
-            .thread
-            .update(cx, |thread, cx| thread.cancel(cx))
-            .detach();
+        session.thread.update(cx, Thread::cancel_and_flush);
         self.enqueue_save(session_id, draft_prompt, cx);
         let Some(session) = self.sessions.remove(session_id) else {
             return;
@@ -2080,6 +2077,7 @@ impl NativeAgent {
 
         let mut saves = Vec::new();
         for session in self.sessions.values() {
+            session.thread.update(cx, Thread::cancel_and_flush);
             let draft_prompt = session.draft_prompt(cx);
             saves.extend(self.thread_save_payload(session, draft_prompt, cx));
         }
@@ -2671,6 +2669,7 @@ impl NativeAgentConnection {
         cx.spawn(async move |cx| {
             let execution = cx.spawn({
                 let agent = agent.clone();
+                let message_id = message_id.clone();
                 async move |cx| {
                     let task = cx.update(|cx| -> Result<_> {
                         let connection = NativeAgentConnection(
@@ -2752,19 +2751,23 @@ impl NativeAgentConnection {
             };
             // Save a subagent's outcome on its thread too, so reopening it shows the latest
             // run, including a retry from the subagent's own view. When the parent's tool
-            // call drives the run, `NativeSubagentHandle::send` replaces this with its verdict.
+            // call drives the run, `NativeSubagentHandle::send` can override it on error.
             if thread.read_with(cx, |thread, _| thread.is_subagent()) {
                 let outcome = acp_thread
-                    .read_with(cx, |acp_thread, _| match acp_thread.foreground_state() {
+                    .read_with(cx, |acp_thread, cx| match acp_thread.foreground_state() {
                         Some(acp_v2::StateUpdate::Idle(idle)) => Some(SubagentOutcome {
-                            entry_count: acp_thread.entries().len(),
+                            entry_count: thread.read(cx).saved_subagent_entry_count(),
                             stop_reason: idle.stop_reason.clone()?,
                         }),
                         _ => None,
                     })
                     .ok()
                     .flatten();
-                if let Some(outcome) = outcome {
+                // A refusal removes a new prompt from history, but a retry keeps the original.
+                if let Some(outcome) = outcome
+                    && (outcome.stop_reason != acp_v2::StopReason::Refusal
+                        || thread.read_with(cx, |thread, _| thread.has_user_message(&message_id)))
+                {
                     thread.update(cx, |thread, cx| thread.record_subagent_outcome(outcome, cx));
                 }
             }
@@ -3964,6 +3967,10 @@ impl SubagentHandle for NativeSubagentHandle {
         self.acp_thread.read(cx).entries().len()
     }
 
+    fn saved_entry_count(&self, cx: &App) -> usize {
+        self.subagent_thread.read(cx).saved_subagent_entry_count()
+    }
+
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>> {
         let thread = self.subagent_thread.clone();
         let acp_thread = self.acp_thread.clone();
@@ -4086,28 +4093,26 @@ impl SubagentHandle for NativeSubagentHandle {
 
             // The run's own idle state only says how the model stopped. Report the verdict
             // the parent's tool call gets, so the subagent's cards agree with it.
+            // Only tool-specific errors need to override the recorded outcome.
             let stop_reason = match (&result, response_stop_reason) {
-                (Ok(_), Some(reason))
+                (Ok(_), _)
                 | (
                     Err(_),
                     Some(
-                        reason @ (acp_v2::StopReason::Cancelled
+                        acp_v2::StopReason::Cancelled
                         | acp_v2::StopReason::MaxTokens
                         | acp_v2::StopReason::MaxTurnRequests
-                        | acp_v2::StopReason::Refusal),
+                        | acp_v2::StopReason::Refusal,
                     ),
-                ) => reason,
-                (result, _) => {
+                ) => return result,
+                (Err(cause), _) => {
                     let mut error = acp_v2::Error::internal_error();
-                    error.message = match result {
-                        Ok(_) => "The subagent stopped without a reason".to_string(),
-                        Err(error) => error.to_string(),
-                    };
+                    error.message = cause.to_string();
                     acp_v2::StopReason::Error(acp_v2::ErrorStopReason::new().error(error))
                 }
             };
             cx.update(|cx| {
-                let entry_count = acp_thread.read(cx).entries().len();
+                let entry_count = thread.read(cx).saved_subagent_entry_count();
                 thread.update(cx, |thread, cx| {
                     thread.record_subagent_outcome(
                         SubagentOutcome {
@@ -4678,6 +4683,144 @@ mod internal_tests {
             .skip(1)
             .map(language_model::LanguageModelRequestMessage::string_contents)
             .collect()
+    }
+
+    enum SubagentShutdown {
+        CloseAfterStop,
+        CloseBeforeStopCompletes,
+        QuitAfterStop,
+    }
+
+    #[gpui::test]
+    async fn test_subagent_link_survives_close_before_stop_completes(cx: &mut TestAppContext) {
+        assert_subagent_link_survives_shutdown(SubagentShutdown::CloseBeforeStopCompletes, cx)
+            .await;
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_subagent_link_survives_close_while_another_tool_runs(
+        cx: &mut TestAppContext,
+    ) {
+        assert_subagent_link_survives_shutdown(SubagentShutdown::CloseAfterStop, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_subagent_link_survives_quit_while_another_tool_runs(
+        cx: &mut TestAppContext,
+    ) {
+        assert_subagent_link_survives_shutdown(SubagentShutdown::QuitAfterStop, cx).await;
+    }
+
+    async fn assert_subagent_link_survives_shutdown(
+        shutdown: SubagentShutdown,
+        cx: &mut TestAppContext,
+    ) {
+        use crate::tests::test_tools::DelayTool;
+        use feature_flags::FeatureFlagAppExt as _;
+        use language_model::{LanguageModelToolUse, LanguageModelToolUseInput};
+
+        let fake = init_test(cx);
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["subagents".to_string()]);
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            for profile in settings.profiles.values_mut() {
+                profile.tools.insert(DelayTool::NAME.into(), true);
+            }
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+        let (connection, agent, project, parent) = setup_native_agent_session(cx).await;
+        let parent_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
+        let model = fake.model("thread");
+        let send = cx.update(|cx| {
+            native_thread_for_session(&agent, &parent_id, cx).update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                thread.add_tool(DelayTool);
+            });
+            connection.send_and_wait_for_completion(parent.clone(), vec!["Start both".into()], cx)
+        });
+        cx.run_until_parked();
+        let request = fake
+            .pending_completions_for(&model)
+            .pop()
+            .expect("parent request");
+        for (name, input) in [
+            (DelayTool::NAME, json!({"ms": 10000})),
+            (
+                SpawnAgentTool::NAME,
+                json!({"label": "Child", "message": "Start work"}),
+            ),
+        ] {
+            fake.send_event(
+                &model,
+                &request,
+                LanguageModelCompletionEvent::ToolUse(LanguageModelToolUse {
+                    id: name.into(),
+                    name: name.into(),
+                    raw_input: input.to_string(),
+                    input: LanguageModelToolUseInput::Json(input),
+                    is_input_complete: true,
+                    thought_signature: None,
+                }),
+            );
+        }
+        fake.end_stream(&model, &request);
+        cx.run_until_parked();
+        let child_id = parent.read_with(cx, |thread, cx| {
+            let (_, delay) = thread
+                .tool_call(&acp_v2::ToolCallId::new("1:delay"))
+                .expect("delay");
+            assert_eq!(delay.status(), acp_thread::ToolCallStatus::InProgress);
+            thread
+                .subagents()
+                .next()
+                .expect("child")
+                .read(cx)
+                .session_id()
+                .clone()
+        });
+        let stop = parent.update(cx, |thread, cx| thread.cancel(cx));
+        if matches!(shutdown, SubagentShutdown::CloseBeforeStopCompletes) {
+            drop(stop);
+            drop(send);
+        } else {
+            stop.await.expect("cancel parent");
+            assert_eq!(send.await.expect("stop"), acp_v2::StopReason::Cancelled);
+        }
+        if matches!(shutdown, SubagentShutdown::QuitAfterStop) {
+            let database = cx
+                .update(|cx| ThreadsDatabase::connect(cx))
+                .await
+                .expect("connect to database");
+            cx.update(|cx| cx.shutdown());
+            let snapshot = database
+                .load_thread(parent_id)
+                .await
+                .expect("load parent")
+                .expect("saved parent");
+            let tool_use_id: language_model::LanguageModelToolUseId = SpawnAgentTool::NAME.into();
+            let result = snapshot
+                .messages
+                .iter()
+                .find_map(|message| message.as_agent_message()?.tool_results.get(&tool_use_id))
+                .expect("saved spawn result");
+            let output: serde_json::Value =
+                serde_json::from_str(&result.text_contents()).expect("structured spawn result");
+            assert_eq!(output["session_id"], json!(child_id));
+            return;
+        }
+        let weak_parent = parent.downgrade();
+        drop(parent);
+        release_dropped_entities(cx);
+        assert!(!weak_parent.is_upgradable());
+        let reopened = cx
+            .update(|cx| connection.load_session(parent_id, project, PathList::default(), None, cx))
+            .await
+            .expect("reopen parent");
+        assert!(reopened.read_with(cx, |thread, _| {
+            thread.tool_call_for_subagent(&child_id).is_some()
+        }));
+        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
     }
 
     #[gpui::test]
