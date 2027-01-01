@@ -967,20 +967,26 @@ pub fn open_markdown_in_workspace(
 }
 
 impl ThreadView {
-    pub(super) fn snapshot_recovery(&self, cx: &App) -> Option<ThreadRecovery> {
-        let thread = self.thread.read(cx);
-        if !thread.uses_reported_activity() || !thread.is_observation_closed() {
-            return None;
-        }
+    pub(super) fn draft_content_blocks(&self, cx: &App) -> Vec<acp_v2::ContentBlock> {
         let editor = self.message_editor.read(cx);
-        let draft = if editor.editor().read(cx).read_only(cx) {
-            thread
+        if editor.editor().read(cx).read_only(cx) {
+            // The editor only shows a placeholder for content it doesn't support.
+            self.thread
+                .read(cx)
                 .draft_prompt()
                 .map(<[_]>::to_vec)
                 .unwrap_or_else(|| editor.draft_content_blocks_snapshot(cx))
         } else {
             editor.draft_content_blocks_snapshot(cx)
-        };
+        }
+    }
+
+    pub(super) fn snapshot_recovery(&self, cx: &App) -> Option<ThreadRecovery> {
+        let thread = self.thread.read(cx);
+        if !thread.uses_reported_activity() || !thread.is_observation_closed() {
+            return None;
+        }
+        let draft = self.draft_content_blocks(cx);
         Some(ThreadRecovery {
             session_id: thread.session_id().clone(),
             work_dirs: thread.work_dirs().cloned(),

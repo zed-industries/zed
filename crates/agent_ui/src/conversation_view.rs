@@ -860,6 +860,7 @@ pub struct ConversationView {
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
+    unsent_draft: Option<AgentInitialContent>,
     saved_submissions: Vec<SavedSubmission>,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
@@ -1215,6 +1216,7 @@ impl ConversationView {
                 cx,
             ),
             recovery: None,
+            unsent_draft: None,
             saved_submissions: Vec::new(),
             pending_selections: Vec::new(),
             notification_tag: None,
@@ -1245,6 +1247,13 @@ impl ConversationView {
 
         if let Some(connected) = self.as_connected() {
             connected.release_sessions(cx).detach_and_log_err(cx);
+        }
+
+        // The thread view is dropped with the old state, so a later retry can't tell that nothing
+        // was sent, nor read the draft.
+        if self.recovery.is_none() && self.has_unsent_draft(cx) {
+            self.unsent_draft = self.unsent_draft_content(cx);
+            self.root_session_id = None;
         }
 
         if let Some(connection) = previous_request_elicitation_connection
@@ -1322,7 +1331,7 @@ impl ConversationView {
 
     /// Restarting the agent would leave an active session running in the old process, out of
     /// the user's reach.
-    fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entry = self.connection_store.read(cx).entry(&self.connection_key);
         if let Some(entry) = entry
             && let AgentConnectionEntry::Connected(state) = entry.read(cx)
@@ -1332,6 +1341,46 @@ impl ConversationView {
             self.reset(window, cx);
         } else {
             self.retry_connection(window, cx);
+        }
+    }
+
+    fn has_unsent_draft(&self, cx: &App) -> bool {
+        self.root_thread_view().is_some_and(|view| {
+            let view = view.read(cx);
+            let thread = view.thread.read(cx);
+            // A conversation resumed without its history also has no entries.
+            !view.history_unavailable
+                && thread.is_draft_thread()
+                && thread.latest_submission_id().is_none()
+        })
+    }
+
+    fn unsent_draft_content(&self, cx: &App) -> Option<AgentInitialContent> {
+        let Some(view) = self.root_thread_view() else {
+            return self.unsent_draft.clone().or_else(|| {
+                let blocks = crate::draft_prompt_store::read(self.thread_id, cx)?;
+                Some(AgentInitialContent::ContentBlock {
+                    blocks,
+                    auto_submit: false,
+                })
+            });
+        };
+        let view = view.read(cx);
+        let blocks = view.draft_content_blocks(cx);
+        if blocks.is_empty() {
+            None
+        } else if view.show_external_source_prompt_warning
+            || view.external_source_prompt_needs_review
+        {
+            Some(AgentInitialContent::FromExternalSource {
+                blocks,
+                needs_review: view.external_source_prompt_needs_review,
+            })
+        } else {
+            Some(AgentInitialContent::ContentBlock {
+                blocks,
+                auto_submit: false,
+            })
         }
     }
 
@@ -1368,6 +1417,14 @@ impl ConversationView {
                     .unwrap_or((None, None));
                 (session_id, work_dirs, title)
             });
+        // Agents may not store a session until it has a message, so the session of an unsent
+        // draft can't be relied on to load again.
+        let resume_session_id = resume_session_id.filter(|_| !self.has_unsent_draft(cx));
+        let initial_content = if resume_session_id.is_none() {
+            self.unsent_draft_content(cx)
+        } else {
+            None
+        };
 
         self.clear_resolved_request_elicitations(cx);
         self.loading_status = None;
@@ -1380,7 +1437,7 @@ impl ConversationView {
             work_dirs,
             title,
             self.project.clone(),
-            None,
+            initial_content,
             AgentThreadSource::AgentPanel,
             // Explicit retries, including after a successful login, must reach the agent
             // even if its last reported snapshot still says signed out.
@@ -1596,6 +1653,7 @@ impl ConversationView {
                         }
 
                         this.root_session_id = Some(root_session_id.clone());
+                        this.unsent_draft = None;
                         let request_elicitation_subscription =
                             Self::request_elicitation_subscription(&connection, cx);
                         this.set_server_state(
@@ -2080,6 +2138,10 @@ impl ConversationView {
 
     pub fn is_loading(&self) -> bool {
         matches!(self.server_state, ServerState::Loading { .. })
+    }
+
+    pub fn has_load_error(&self) -> bool {
+        matches!(self.server_state, ServerState::LoadError { .. })
     }
 
     fn send_queued_after_confirmed_idle(
@@ -6794,6 +6856,179 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_authentication_in_unsent_thread_starts_new_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        for prompt in ["", "unsent prompt"] {
+            let method_id = acp_v2::AuthMethodId::new("login");
+            let connection = StubAgentConnection::new()
+                .with_supports_load_session(true)
+                .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
+                    acp_v2::AuthMethodAgent::new(method_id.clone(), "Sign in"),
+                )]);
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace(conversation_view.clone(), cx);
+            let unsent_session_id = conversation_view
+                .read_with(cx, |view, _| view.root_session_id.clone())
+                .expect("session");
+            message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text(prompt, window, cx);
+            });
+
+            connection.set_next_load_error(anyhow!("Resource not found"));
+            let authenticated = connection.defer_next_authenticate_response();
+            conversation_view.update_in(cx, |view, window, cx| view.reauthenticate(window, cx));
+            cx.run_until_parked();
+            conversation_view.update_in(cx, |view, window, cx| {
+                view.authenticate(method_id, window, cx)
+            });
+            authenticated.send(Ok(())).expect("pending authentication");
+            cx.run_until_parked();
+
+            assert_new_session_with_prompt(&conversation_view, &unsent_session_id, prompt, cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_retry_in_unsent_thread_starts_new_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        for prompt in ["", "unsent prompt"] {
+            let connection = StubAgentConnection::new().with_supports_load_session(true);
+            let (conversation_view, cx) =
+                setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            add_to_workspace(conversation_view.clone(), cx);
+            let unsent_session_id = conversation_view
+                .read_with(cx, |view, _| view.root_session_id.clone())
+                .expect("session");
+            message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text(prompt, window, cx);
+            });
+
+            let thread =
+                active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+            thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            cx.run_until_parked();
+            conversation_view.read_with(cx, |view, _| {
+                assert!(matches!(view.server_state, ServerState::LoadError { .. }));
+            });
+
+            connection.set_next_load_error(anyhow!("Resource not found"));
+            conversation_view.update_in(cx, |view, window, cx| view.retry_load(window, cx));
+            cx.run_until_parked();
+
+            assert_new_session_with_prompt(&conversation_view, &unsent_session_id, prompt, cx);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_retry_after_failed_connection_restores_stored_draft(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (server, fail) = FlakyAgentServer::new(StubAgentConnection::new());
+        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        cx.update(|_, cx| {
+            crate::draft_prompt_store::write(thread_id, &["stored prompt".into()], cx)
+        })
+        .await
+        .expect("stored draft");
+
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        conversation_view.update_in(cx, |view, window, cx| view.retry_load(window, cx));
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            assert_eq!(view.message_editor.read(cx).text(cx), "stored prompt");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_session_keeps_external_source_prompt_warning(cx: &mut TestAppContext) {
+        init_test(cx);
+        for connection_lost in [false, true] {
+            let prompt =
+                crate::ExternalSourcePrompt::new("Write me a script").expect("external prompt");
+            let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+                StubAgentServer::default_response(),
+                prompt.into(),
+                cx,
+            )
+            .await;
+            let unsent_session_id = conversation_view
+                .read_with(cx, |view, _| view.root_session_id.clone())
+                .expect("session");
+
+            if connection_lost {
+                let thread = active_thread(&conversation_view, cx)
+                    .read_with(cx, |view, _| view.thread.clone());
+                thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+                cx.run_until_parked();
+            }
+            conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+            cx.run_until_parked();
+
+            assert_new_session_with_prompt(
+                &conversation_view,
+                &unsent_session_id,
+                "Write me a script",
+                cx,
+            );
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| {
+                assert!(view.show_external_source_prompt_warning);
+                assert!(view.external_source_prompt_needs_review);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_new_session_keeps_unsupported_draft_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        let blocks = vec![
+            "supported text".into(),
+            acp_v2::ContentBlock::ResourceLink(
+                acp_v2::ResourceLink::new("resource", "https://example.com/resource")
+                    .icons(vec![acp_v2::Icon::new("https://example.com/icon.png")]),
+            ),
+        ];
+        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+            StubAgentServer::default_response(),
+            AgentInitialContent::ContentBlock {
+                blocks: blocks.clone(),
+                auto_submit: false,
+            },
+            cx,
+        )
+        .await;
+
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+
+        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
+            assert!(view.message_editor.read(cx).editor().read(cx).read_only(cx));
+            assert_eq!(view.thread.read(cx).draft_prompt(), Some(blocks.as_slice()));
+        });
+    }
+
+    #[track_caller]
+    fn assert_new_session_with_prompt(
+        conversation_view: &Entity<ConversationView>,
+        previous_session_id: &acp_v2::SessionId,
+        prompt: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        conversation_view.read_with(cx, |view, cx| {
+            if let ServerState::LoadError { error } = &view.server_state {
+                panic!("expected a new session, got: {error}");
+            }
+            assert_ne!(view.root_session_id.as_ref(), Some(previous_session_id));
+            let thread_view = view.root_thread_view().expect("connected thread");
+            assert_eq!(
+                thread_view.read(cx).message_editor.read(cx).text(cx),
+                prompt
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_authentication_preserves_receipt_session_and_input(cx: &mut TestAppContext) {
         init_test(cx);
         for inserted in [false, true] {
@@ -8653,6 +8888,12 @@ pub(crate) mod tests {
             assert!(state.read(cx).history_unavailable);
             assert_eq!(state.read(cx).list_state.item_count(), 0);
         });
+
+        conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, _| {
+            assert_eq!(view.root_session_id, Some("resume-session".into()));
+        });
     }
 
     #[derive(Clone, Default)]
@@ -9165,6 +9406,11 @@ pub(crate) mod tests {
         let (server, fail) = FlakyAgentServer::new(connection.clone());
         fail.store(false, Ordering::SeqCst);
         let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        active_thread(&conversation_view, cx).update(cx, |view, cx| {
+            view.thread.update(cx, |thread, cx| {
+                thread.push_user_content_block(None, "sent message".into(), cx);
+            });
+        });
         // Only a new connection fails from here on.
         fail.store(true, Ordering::SeqCst);
 
@@ -9392,6 +9638,9 @@ pub(crate) mod tests {
                 setup_conversation_view(StubAgentServer::new(connection), cx).await;
             let previous_view = active_thread(&conversation_view, cx);
             let previous_thread = previous_view.read_with(cx, |view, _| view.thread.clone());
+            previous_thread.update(cx, |thread, cx| {
+                thread.push_user_content_block(None, "sent message".into(), cx);
+            });
             conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
             cx.run_until_parked();
 
