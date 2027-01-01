@@ -336,6 +336,7 @@ impl PickerDelegate for OutlineViewDelegate {
         }
 
         let outline = self.outline.clone();
+        let buffer = self.active_editor.read(cx).buffer().read(cx).snapshot(cx);
         cx.spawn_in(window, async move |this, cx| {
             let matches = if is_query_empty {
                 outline
@@ -353,8 +354,16 @@ impl PickerDelegate for OutlineViewDelegate {
                     .collect()
             } else {
                 let executor = cx.background_executor().clone();
-                cx.background_spawn(async move { outline.search(&query, executor).await })
-                    .await
+                cx.background_spawn(async move {
+                    outline
+                        .search(
+                            &query,
+                            |item| item.range.to_offset(&buffer).start.0,
+                            executor,
+                        )
+                        .await
+                })
+                .await
             };
 
             let _ = this.update(cx, |this, cx| {
@@ -1262,28 +1271,28 @@ mod tests {
 
         let items = editor.read_with(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
-            [
-                ("a", 0, 0, 9),
-                ("a_child", 1, 5, 6),
-                ("b", 0, 2, 8),
-                ("b_child", 1, 4, 7),
-            ]
-            .map(|(text, depth, start_row, end_row)| {
-                let range = snapshot.anchor_after(rope::Point::new(start_row, 0))
-                    ..snapshot.anchor_before(rope::Point::new(end_row, 1));
-                OutlineItem {
-                    depth,
-                    range: range.clone(),
-                    selection_range: range.clone(),
-                    source_range_for_text: range,
-                    text: text.into(),
-                    highlight_ranges: Vec::new(),
-                    name_ranges: Vec::new(),
-                    body_range: None,
-                    annotation_range: None,
-                }
-            })
-            .to_vec()
+            let mut symbols = vec![("a", 0, 0, 9)];
+            // More ties than the search keeps.
+            symbols.extend([("a_child", 1, 5, 6); 100]);
+            symbols.extend([("b", 0, 2, 8), ("b_child", 1, 4, 7)]);
+            symbols
+                .into_iter()
+                .map(|(text, depth, start_row, end_row)| {
+                    let range = snapshot.anchor_after(rope::Point::new(start_row, 0))
+                        ..snapshot.anchor_before(rope::Point::new(end_row, 1));
+                    OutlineItem {
+                        depth,
+                        range: range.clone(),
+                        selection_range: range.clone(),
+                        source_range_for_text: range,
+                        text: text.into(),
+                        highlight_ranges: Vec::new(),
+                        name_ranges: Vec::new(),
+                        body_range: None,
+                        annotation_range: None,
+                    }
+                })
+                .collect::<Vec<_>>()
         });
         let outline_view = cx.update(|window, cx| {
             cx.new(|cx| OutlineView::new(Outline::new(items), editor, window, cx))

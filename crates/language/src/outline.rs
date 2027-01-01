@@ -215,6 +215,7 @@ impl<T> Outline<T> {
     pub async fn search(
         &self,
         query: &str,
+        source_position: impl Fn(&OutlineItem<T>) -> usize,
         executor: BackgroundExecutor,
     ) -> Vec<OutlineSearchEntry> {
         let query = query.trim_start();
@@ -267,6 +268,10 @@ impl<T> Outline<T> {
             is_context(a)
                 .cmp(&is_context(b))
                 .then_with(|| b.score.total_cmp(&a.score))
+                .then_with(|| {
+                    source_position(&self.items[a.candidate_id])
+                        .cmp(&source_position(&self.items[b.candidate_id]))
+                })
                 .then_with(|| a.candidate_id.cmp(&b.candidate_id))
         });
         for string_match in &mut matches {
@@ -389,12 +394,12 @@ mod tests {
             },
         ]);
         assert!(
-            outline.search("", cx.executor()).await.is_empty(),
+            outline.search("", |_| 0, cx.executor()).await.is_empty(),
             "empty queries return no matches; the picker handles 'show all' itself",
         );
         assert_eq!(
             outline
-                .search("foo", cx.executor())
+                .search("foo", |_| 0, cx.executor())
                 .await
                 .into_iter()
                 .filter_map(OutlineSearchEntry::into_match)
@@ -496,7 +501,7 @@ mod tests {
         };
         let search = async |outline: &Outline<Point>, query| {
             outline
-                .search(query, cx.executor())
+                .search(query, |_| 0, cx.executor())
                 .await
                 .into_iter()
                 .filter_map(OutlineSearchEntry::into_match)

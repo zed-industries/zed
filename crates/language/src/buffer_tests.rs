@@ -1088,7 +1088,7 @@ async fn test_outline(cx: &mut gpui::TestAppContext) {
         cx: &'a gpui::TestAppContext,
     ) -> Vec<(&'a str, Vec<usize>)> {
         let entries = cx
-            .update(|cx| outline.search(query, cx.background_executor().clone()))
+            .update(|cx| outline.search(query, |_| 0, cx.background_executor().clone()))
             .await;
         entries
             .into_iter()

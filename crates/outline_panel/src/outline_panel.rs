@@ -3721,28 +3721,20 @@ impl OutlinePanel {
         let outline_item = matching_outline_indices
             .into_iter()
             .flat_map(|i| Some((i, excerpt_outlines.get(i)?)))
-            .filter_map(|(i, outline)| {
-                let has_started_child = children.get(&i).is_some_and(|children| {
-                    children.iter().any(|child_index| {
-                        excerpt_outlines
-                            .get(*child_index)
-                            .is_none_or(|(range, _)| range.start <= selection_display_point)
-                    })
-                });
-                let is_visible_container = || {
-                    outline.0.to_inclusive().contains(&selection_display_point)
-                        && self.cached_entries.iter().any(|cached_entry| {
-                            matches!(
-                                &cached_entry.entry,
-                                PanelEntry::Outline(OutlineEntry::Outline(cached_outline))
-                                    if cached_outline == outline.1
-                            )
+            .filter(|(i, _)| {
+                children
+                    .get(i)
+                    .map(|children| {
+                        children.iter().all(|child_index| {
+                            excerpt_outlines
+                                .get(*child_index)
+                                .map(|(child_range, _)| child_range.start > selection_display_point)
+                                .unwrap_or(false)
                         })
-                };
-                (!has_started_child || is_visible_container())
-                    .then_some((has_started_child, outline))
+                    })
+                    .unwrap_or(true)
             })
-            .min_by_key(|(has_started_child, (outline_range, outline))| {
+            .min_by_key(|(_, (outline_range, outline))| {
                 let distance_from_start = if outline_range.start > selection_display_point {
                     outline_range.start - selection_display_point
                 } else {
@@ -3760,7 +3752,6 @@ impl OutlinePanel {
                 // range merely overlaps that row.
                 let cursor_not_at_outline_start = outline_range.start != selection_display_point;
                 (
-                    *has_started_child,
                     cursor_not_at_outline_start,
                     cmp::Reverse(outline.depth),
                     distance_from_start,
@@ -3768,6 +3759,26 @@ impl OutlinePanel {
                 )
             })
             .map(|(_, (_, outline))| *outline)
+            .or_else(|| {
+                let snapshot = buffer_snapshot?;
+                self.cached_entries
+                    .iter()
+                    .filter_map(|cached_entry| match &cached_entry.entry {
+                        PanelEntry::Outline(OutlineEntry::Outline(outline))
+                            if outline.range.start.buffer_id == selection_anchor.buffer_id
+                                && outline.range.start.cmp(&selection_anchor, snapshot).is_le()
+                                && outline.range.end.cmp(&selection_anchor, snapshot).is_ge() =>
+                        {
+                            Some(outline)
+                        }
+                        _ => None,
+                    })
+                    .max_by(|left, right| {
+                        left.depth
+                            .cmp(&right.depth)
+                            .then_with(|| left.range.start.cmp(&right.range.start, snapshot))
+                    })
+            })
             .cloned();
 
         let closest_container = match outline_item {
