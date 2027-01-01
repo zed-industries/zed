@@ -157,7 +157,7 @@ pub struct ProjectPanel {
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
-    diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
+    diagnostics: HashMap<WorktreeId, HashMap<Arc<RelPath>, DiagnosticSeverity>>,
     diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
     diagnostic_summary_update: Task<()>,
     // We keep track of the mouse down state on entries so we don't flash the UI
@@ -1039,73 +1039,50 @@ impl ProjectPanel {
     }
 
     fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let mut diagnostics: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity> =
-            Default::default();
-        let show_diagnostics_setting = ProjectPanelSettings::get_global(cx).show_diagnostics;
-
-        if show_diagnostics_setting != ShowDiagnostics::Off {
-            self.project
-                .read(cx)
-                .diagnostic_summaries(false, cx)
-                .filter_map(|(path, _, diagnostic_summary)| {
-                    if diagnostic_summary.error_count > 0 {
-                        Some((path, DiagnosticSeverity::ERROR))
-                    } else if show_diagnostics_setting == ShowDiagnostics::All
-                        && diagnostic_summary.warning_count > 0
-                    {
-                        Some((path, DiagnosticSeverity::WARNING))
-                    } else {
-                        None
-                    }
-                })
-                .for_each(|(project_path, diagnostic_severity)| {
-                    let ancestors = project_path.path.ancestors().collect::<Vec<_>>();
-                    for path in ancestors.into_iter().rev() {
-                        Self::update_strongest_diagnostic_severity(
-                            &mut diagnostics,
-                            &project_path,
-                            path.into(),
-                            diagnostic_severity,
-                        );
-                    }
-                });
+        self.diagnostics.clear();
+        self.diagnostic_counts.clear();
+        let settings = ProjectPanelSettings::get_global(cx);
+        if settings.show_diagnostics == ShowDiagnostics::Off {
+            return;
         }
-        self.diagnostics = diagnostics;
 
-        let diagnostic_badges = ProjectPanelSettings::get_global(cx).diagnostic_badges;
-        self.diagnostic_counts =
-            if diagnostic_badges && show_diagnostics_setting != ShowDiagnostics::Off {
-                self.project.read(cx).diagnostic_summaries(false, cx).fold(
-                    HashMap::default(),
-                    |mut counts, (project_path, _, summary)| {
-                        let entry = counts
-                            .entry((project_path.worktree_id, project_path.path))
-                            .or_default();
-                        entry.error_count += summary.error_count;
-                        if show_diagnostics_setting == ShowDiagnostics::All {
-                            entry.warning_count += summary.warning_count;
-                        }
-                        counts
-                    },
-                )
+        let show_warnings = settings.show_diagnostics == ShowDiagnostics::All;
+        for (path, _, summary) in self.project.read(cx).diagnostic_summaries(false, cx) {
+            if settings.diagnostic_badges {
+                let count = self
+                    .diagnostic_counts
+                    .entry((path.worktree_id, path.path.clone()))
+                    .or_default();
+                count.error_count += summary.error_count;
+                if show_warnings {
+                    count.warning_count += summary.warning_count;
+                }
+            }
+
+            let severity = if summary.error_count > 0 {
+                DiagnosticSeverity::ERROR
+            } else if show_warnings && summary.warning_count > 0 {
+                DiagnosticSeverity::WARNING
             } else {
-                Default::default()
+                continue;
             };
-    }
-
-    fn update_strongest_diagnostic_severity(
-        diagnostics: &mut HashMap<(WorktreeId, Arc<RelPath>), DiagnosticSeverity>,
-        project_path: &ProjectPath,
-        path_buffer: Arc<RelPath>,
-        diagnostic_severity: DiagnosticSeverity,
-    ) {
-        diagnostics
-            .entry((project_path.worktree_id, path_buffer))
-            .and_modify(|strongest_diagnostic_severity| {
-                *strongest_diagnostic_severity =
-                    cmp::min(*strongest_diagnostic_severity, diagnostic_severity);
-            })
-            .or_insert(diagnostic_severity);
+            let tree = self.diagnostics.entry(path.worktree_id).or_default();
+            for ancestor in path.path.ancestors() {
+                if let Some(current) = tree.get_mut(ancestor) {
+                    if *current <= severity {
+                        break;
+                    }
+                    *current = severity;
+                } else {
+                    let key = if ancestor == path.path.as_ref() {
+                        path.path.clone()
+                    } else {
+                        ancestor.into()
+                    };
+                    tree.insert(key, severity);
+                }
+            }
+        }
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3330,7 +3307,8 @@ impl ProjectPanel {
                 }) && entry.is_file()
                     && self
                         .diagnostics
-                        .get(&(worktree_id, entry.path.clone()))
+                        .get(&worktree_id)
+                        .and_then(|tree| tree.get(entry.path.as_ref()))
                         .is_some_and(|severity| action.severity.matches(*severity))
             },
             cx,
@@ -3369,7 +3347,8 @@ impl ProjectPanel {
                 }) && entry.is_file()
                     && self
                         .diagnostics
-                        .get(&(worktree_id, entry.path.clone()))
+                        .get(&worktree_id)
+                        .and_then(|tree| tree.get(entry.path.as_ref()))
                         .is_some_and(|severity| action.severity.matches(*severity))
             },
             cx,
@@ -7206,7 +7185,8 @@ impl ProjectPanel {
 
         let diagnostic_severity = self
             .diagnostics
-            .get(&(worktree_id, entry.path.clone()))
+            .get(&worktree_id)
+            .and_then(|tree| tree.get(entry.path.as_ref()))
             .cloned();
 
         let diagnostic_count = self
