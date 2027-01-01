@@ -4304,6 +4304,12 @@ async fn test_added_and_removed_lines_stay_whole_in_every_mode(cx: &mut gpui::Te
             "call(1);\n".to_string(),
             vec![(1..2, 1..1)],
         ),
+        (
+            "line that holds the same tokens as the two unchanged lines above it",
+            "p\n    x\n    y\n        x y\nq\n".to_string(),
+            "p\n    x\n    y\nq\n".to_string(),
+            vec![(3..4, 3..3)],
+        ),
     ] {
         assert_whole_lines_change(name, &longer, &shorter, &expected, GUARDRAIL_MODES, cx);
     }
@@ -4345,6 +4351,17 @@ async fn test_added_and_removed_lines_take_the_place_a_line_diff_takes(
             assert_whole_lines_change(name, longer, shorter, &[(rows, place)], &[mode], cx);
         }
     }
+
+    // `ignore_whitespace` takes the less indented rows 1 to 3 here. This mode keeps the `p` that is
+    // indented alike in both texts, so that Restore gives back its exact line.
+    assert_whole_lines_change(
+        "lines beside an unchanged line that is indented differently",
+        "  p\nq\nr\np\nq s\n",
+        "p\nq s\n",
+        &[(0..3, 0..0)],
+        &[WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines],
+        cx,
+    );
 }
 
 /// A change that does not fit whole lines keeps its tokens: the removed line joins the edited line

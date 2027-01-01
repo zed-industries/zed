@@ -26423,6 +26423,70 @@ async fn test_git_actions_on_two_hunks_whose_index_ranges_touch(cx: &mut gpui::T
     );
 }
 
+/// With empty lines ignored, a change that could sit at more than one equal place reads as not
+/// staged until it is staged, and Stage and both ways to unstage write only the lines it shows,
+/// also where HEAD and the index space or wrap the same tokens differently.
+#[gpui::test]
+async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui::TestAppContext) {
+    use DiffHunkSecondaryStatus::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let filter = WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines);
+    // Each case: HEAD, index, worktree, the status before Stage, and the index text after Stage
+    // and after Unstage.
+    let cases = [
+        // Either `copy` can be the added one, and only HEAD has a line break before the first.
+        (
+            "left\ncopy right\n",
+            "left copy\nright\n",
+            "left\ncopy\ncopy\nright\n",
+            OverlapsWithSecondaryHunk,
+            "left copy\ncopy\nright\n",
+            "left\ncopy right\n",
+        ),
+        // Any two of the three lines can be the removed ones, and only HEAD indents the first.
+        (
+            "  y\ny\ny\n",
+            "y\ny\ny\n",
+            "y\n",
+            HasSecondaryHunk,
+            "y\n",
+            "y\ny\ny\n",
+        ),
+        // The added line holds the same tokens as the two unchanged lines above it.
+        (
+            "p\n    x\n    y\nq\n",
+            "p\n    x\n    y\nq\n",
+            "p\n    x\n    y\n        x y\nq\n",
+            HasSecondaryHunk,
+            "p\n    x\n    y\n        x y\nq\n",
+            "p\n    x\n    y\nq\n",
+        ),
+    ];
+    for (head, index, worktree, status, staged_index, unstaged_index) in cases {
+        for unstage in [GitAction::Unstage, GitAction::UnstageFromStagedDiff] {
+            let states = index_after_git_actions(
+                head,
+                index,
+                worktree,
+                filter,
+                &[(GitAction::Stage, None), (unstage, None)],
+                cx,
+            )
+            .await;
+            assert_eq!(
+                states,
+                [
+                    (Some(index.to_string()), vec![status]),
+                    (Some(staged_index.to_string()), vec![NoSecondaryHunk]),
+                    (Some(unstaged_index.to_string()), vec![HasSecondaryHunk]),
+                ],
+                "{unstage:?}, HEAD {head:?}, index {index:?}, worktree {worktree:?}"
+            );
+        }
+    }
+}
+
 /// With empty lines ignored, a line that Unstage puts back keeps as many blank rows before it as
 /// it has in HEAD, so the index gets HEAD's text back.
 #[gpui::test]

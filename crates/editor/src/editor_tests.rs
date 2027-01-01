@@ -54908,3 +54908,28 @@ async fn test_deletion_after_a_blank_line_gives_head_back_in_mode_4(cx: &mut Tes
         );
     }
 }
+
+/// With empty lines ignored, Restore of a change that could sit at more than one equal place takes
+/// out the added lines, and leaves the lines beside them that HEAD holds byte for byte.
+#[gpui::test]
+async fn test_restore_keeps_unchanged_lines_beside_equal_added_ones_in_mode_4(
+    cx: &mut TestAppContext,
+) {
+    use buffer_diff::WhitespaceDiffMode;
+
+    init_test(cx, |_| {});
+    for (head, worktree) in [
+        ("p\n    x\n    y\nq\n", "p\n    x\n    y\n        x y\nq\n"),
+        ("p\nq s\n", "  p\nq\nr\np\nq s\n"),
+        ("left\ncopy right\n", "left\ncopy\ncopy\nright\n"),
+    ] {
+        let restored_worktree = guardrail_restore_all(
+            head,
+            worktree,
+            WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines,
+            cx,
+        )
+        .await;
+        assert_eq!(restored_worktree, head, "worktree {worktree:?}");
+    }
+}
