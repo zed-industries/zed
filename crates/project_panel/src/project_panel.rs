@@ -27,14 +27,16 @@ use gpui::{
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
     linear_color_stop, linear_gradient, point, px, size, transparent_white, uniform_list,
 };
+use gpui_incremental::ContextExt;
 use itertools::Itertools;
 use language::DiagnosticSeverity;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use notifications::status_toast::StatusToast;
 use project::{
-    Entry, EntryKind, Fs, GitEntry, GitEntryRef, GitTraversal, Project, ProjectEntryId,
-    ProjectPath, Worktree, WorktreeId,
+    CountsOnlyChanged, DiagnosticSummary, Entry, EntryKind, Fs, GitEntry, GitEntryRef,
+    GitTraversal, Project, ProjectDiagnostics, ProjectEntryId, ProjectPath, SeverityChanged,
+    Worktree, WorktreeId,
     git_store::{GitStoreEvent, RepositoryEvent, git_traversal::ChildEntriesGitIter},
     project_settings::GoToDiagnosticSeverityFilter,
 };
@@ -157,9 +159,7 @@ pub struct ProjectPanel {
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
-    diagnostics: HashMap<WorktreeId, HashMap<Arc<RelPath>, DiagnosticSeverity>>,
-    diagnostic_counts: HashMap<(WorktreeId, Arc<RelPath>), DiagnosticCount>,
-    diagnostic_summary_update: Task<()>,
+    diagnostics: Option<PanelDiagnostics>,
     // We keep track of the mouse down state on entries so we don't flash the UI
     // in case a user clicks to open a file.
     mouse_down: bool,
@@ -278,7 +278,205 @@ struct DiagnosticCount {
     warning_count: usize,
 }
 
+// A parent counts one vote for the highest severity among a child directory's descendants.
+// If two files there have errors, fixing one leaves that vote unchanged.
+// Diagnostics on the child directory itself count separately.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DiagnosticVotes {
+    errors: isize,
+    warnings: isize,
+}
+
+impl DiagnosticVotes {
+    fn change(old: Option<DiagnosticSeverity>, new: Option<DiagnosticSeverity>) -> Self {
+        let difference =
+            |severity| isize::from(new == Some(severity)) - isize::from(old == Some(severity));
+        Self {
+            errors: difference(DiagnosticSeverity::ERROR),
+            warnings: difference(DiagnosticSeverity::WARNING),
+        }
+    }
+
+    fn severity(self) -> Option<DiagnosticSeverity> {
+        if self.errors > 0 {
+            Some(DiagnosticSeverity::ERROR)
+        } else if self.warnings > 0 {
+            Some(DiagnosticSeverity::WARNING)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::ops::AddAssign for DiagnosticVotes {
+    fn add_assign(&mut self, other: Self) {
+        self.errors += other.errors;
+        self.warnings += other.warnings;
+    }
+}
+
+struct PanelDiagnostics {
+    project: Entity<ProjectDiagnostics>,
+    directories: HashMap<WorktreeId, HashMap<Arc<RelPath>, DiagnosticVotes>>,
+    _severity_subscription: Subscription,
+    badge_subscription: Option<Subscription>,
+}
+
+impl PanelDiagnostics {
+    fn new(project: &Entity<Project>, cx: &mut Context<ProjectPanel>) -> Self {
+        let project = project.update(cx, Project::diagnostics);
+        let severity_subscription =
+            cx.subscribe(&project, |panel, _, event: &SeverityChanged, cx| {
+                let Some(diagnostics) = &mut panel.diagnostics else {
+                    return;
+                };
+                diagnostics.update_directories(event.severities.as_slice());
+                let settings = ProjectPanelSettings::get_global(cx);
+                if settings.show_diagnostics == ShowDiagnostics::All
+                    || event.severities.any_changed(|severity| {
+                        (*severity == DiagnosticSeverity::ERROR).then_some(())
+                    })
+                    || (settings.diagnostic_badges
+                        && event
+                            .summaries
+                            .any_changed(|summary| DiagnosticCount::badge(summary, cx)))
+                {
+                    cx.notify();
+                }
+            });
+
+        let mut diagnostics = Self {
+            project: project.clone(),
+            directories: HashMap::default(),
+            _severity_subscription: severity_subscription,
+            badge_subscription: None,
+        };
+        for (file, severity) in project.read(cx).severities() {
+            diagnostics.update_ancestors(file, DiagnosticVotes::change(None, Some(severity)));
+        }
+        diagnostics
+    }
+
+    fn update_badge_subscription(&mut self, enabled: bool, cx: &mut Context<ProjectPanel>) {
+        if !enabled {
+            self.badge_subscription = None;
+        } else if self.badge_subscription.is_none() {
+            self.badge_subscription = Some(cx.subscribe_with_selector(
+                &self.project,
+                |event: &CountsOnlyChanged| &event.0,
+                DiagnosticCount::badge,
+                |_, cx| cx.notify(),
+            ));
+        }
+    }
+
+    fn update_directories(
+        &mut self,
+        changes: &[gpui_incremental::Change<ProjectPath, DiagnosticSeverity>],
+    ) {
+        if let [change] = changes {
+            self.update_ancestors(&change.key, DiagnosticVotes::change(change.old, change.new));
+            return;
+        }
+
+        let mut levels = Vec::<HashMap<(WorktreeId, &RelPath), DiagnosticVotes>>::new();
+        for change in changes {
+            let Some(parent) = change.key.path.parent() else {
+                continue;
+            };
+            let depth = parent.components().count();
+            if levels.len() <= depth {
+                levels.resize_with(depth + 1, HashMap::default);
+            }
+            *levels[depth]
+                .entry((change.key.worktree_id, parent))
+                .or_default() += DiagnosticVotes::change(change.old, change.new);
+        }
+
+        while let Some(level) = levels.pop() {
+            for ((worktree_id, path), delta) in level {
+                if delta == DiagnosticVotes::default() {
+                    continue;
+                }
+                let change = self.update_directory(worktree_id, path, delta);
+                if change != DiagnosticVotes::default()
+                    && let Some(parent) = path.parent()
+                    && let Some(parents) = levels.last_mut()
+                {
+                    *parents.entry((worktree_id, parent)).or_default() += change;
+                }
+            }
+        }
+    }
+
+    fn update_ancestors(&mut self, file: &ProjectPath, mut delta: DiagnosticVotes) {
+        for path in file.path.ancestors().skip(1) {
+            delta = self.update_directory(file.worktree_id, path, delta);
+            if delta == DiagnosticVotes::default() {
+                break;
+            }
+        }
+    }
+
+    fn update_directory(
+        &mut self,
+        worktree_id: WorktreeId,
+        path: &RelPath,
+        delta: DiagnosticVotes,
+    ) -> DiagnosticVotes {
+        let tree = self.directories.entry(worktree_id).or_default();
+        let Some(votes) = tree.get_mut(path) else {
+            tree.insert(path.into(), delta);
+            return DiagnosticVotes::change(None, delta.severity());
+        };
+        let old = votes.severity();
+        *votes += delta;
+        let new = votes.severity();
+        if new.is_none() {
+            tree.remove(path);
+            if tree.is_empty() {
+                self.directories.remove(&worktree_id);
+            }
+        }
+        DiagnosticVotes::change(old, new)
+    }
+
+    fn severity(&self, path: &ProjectPath, is_file: bool, cx: &App) -> Option<DiagnosticSeverity> {
+        let direct = self.project.read(cx).severity(path);
+        let severity = if is_file {
+            direct?
+        } else {
+            let descendants = self
+                .directories
+                .get(&path.worktree_id)
+                .and_then(|tree| tree.get(path.path.as_ref()))
+                .and_then(|votes| votes.severity());
+            direct.into_iter().chain(descendants).min()?
+        };
+        (severity == DiagnosticSeverity::ERROR
+            || ProjectPanelSettings::get_global(cx).show_diagnostics == ShowDiagnostics::All)
+            .then_some(severity)
+    }
+}
+
 impl DiagnosticCount {
+    fn badge(summary: &DiagnosticSummary, cx: &App) -> Option<Self> {
+        let settings = ProjectPanelSettings::get_global(cx);
+        if !settings.diagnostic_badges || settings.show_diagnostics == ShowDiagnostics::Off {
+            return None;
+        }
+        let error_count = summary.error_count.min(100);
+        let warning_count = if settings.show_diagnostics == ShowDiagnostics::All {
+            summary.warning_count.min(100)
+        } else {
+            0
+        };
+        (error_count > 0 || warning_count > 0).then_some(Self {
+            error_count,
+            warning_count,
+        })
+    }
+
     fn capped_error_count(&self) -> String {
         Self::capped_count(self.error_count)
     }
@@ -776,23 +974,6 @@ impl ProjectPanel {
                     project::Event::ActivateProjectPanel => {
                         cx.emit(PanelEvent::Activate);
                     }
-                    project::Event::DiskBasedDiagnosticsFinished { .. }
-                    | project::Event::DiagnosticsUpdated { .. } => {
-                        if ProjectPanelSettings::get_global(cx).show_diagnostics
-                            != ShowDiagnostics::Off
-                        {
-                            this.diagnostic_summary_update = cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(30))
-                                    .await;
-                                this.update(cx, |this, cx| {
-                                    this.update_diagnostics(cx);
-                                    cx.notify();
-                                })
-                                .log_err();
-                            });
-                        }
-                    }
                     project::Event::WorktreeRemoved(id) => {
                         this.state.expanded_dir_ids.remove(id);
                         this.update_visible_entries(None, false, false, window, cx);
@@ -883,8 +1064,13 @@ impl ProjectPanel {
                     if project_panel_settings.sticky_scroll && !new_settings.sticky_scroll {
                         this.sticky_items_count = 0;
                     }
+                    if project_panel_settings.show_diagnostics != new_settings.show_diagnostics
+                        || project_panel_settings.diagnostic_badges
+                            != new_settings.diagnostic_badges
+                    {
+                        this.update_diagnostics(cx);
+                    }
                     project_panel_settings = new_settings;
-                    this.update_diagnostics(cx);
                     cx.notify();
                 }
             })
@@ -907,9 +1093,7 @@ impl ProjectPanel {
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
-                diagnostics: Default::default(),
-                diagnostic_counts: Default::default(),
-                diagnostic_summary_update: Task::ready(()),
+                diagnostics: None,
                 scroll_handle,
                 mouse_down: false,
                 hover_expand_task: None,
@@ -935,6 +1119,7 @@ impl ProjectPanel {
                     &cx,
                 ),
             };
+            this.update_diagnostics(cx);
             this.update_visible_entries(None, false, false, window, cx);
 
             this
@@ -1039,57 +1224,15 @@ impl ProjectPanel {
     }
 
     fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.diagnostics.clear();
-        self.diagnostic_counts.clear();
-        let settings = ProjectPanelSettings::get_global(cx);
+        let settings = *ProjectPanelSettings::get_global(cx);
         if settings.show_diagnostics == ShowDiagnostics::Off {
+            self.diagnostics = None;
             return;
         }
-
-        let show_warnings = settings.show_diagnostics == ShowDiagnostics::All;
-        for (path, summary) in self
-            .project
-            .read(cx)
-            .diagnostic_summaries_by_path(false, cx)
-        {
-            if settings.diagnostic_badges {
-                self.diagnostic_counts.insert(
-                    (path.worktree_id, path.path.clone()),
-                    DiagnosticCount {
-                        error_count: summary.error_count,
-                        warning_count: if show_warnings {
-                            summary.warning_count
-                        } else {
-                            0
-                        },
-                    },
-                );
-            }
-
-            let severity = if summary.error_count > 0 {
-                DiagnosticSeverity::ERROR
-            } else if show_warnings && summary.warning_count > 0 {
-                DiagnosticSeverity::WARNING
-            } else {
-                continue;
-            };
-            let tree = self.diagnostics.entry(path.worktree_id).or_default();
-            for ancestor in path.path.ancestors() {
-                if let Some(current) = tree.get_mut(ancestor) {
-                    if *current <= severity {
-                        break;
-                    }
-                    *current = severity;
-                } else {
-                    let key = if ancestor == path.path.as_ref() {
-                        path.path.clone()
-                    } else {
-                        ancestor.into()
-                    };
-                    tree.insert(key, severity);
-                }
-            }
-        }
+        let diagnostics = self
+            .diagnostics
+            .get_or_insert_with(|| PanelDiagnostics::new(&self.project, cx));
+        diagnostics.update_badge_subscription(settings.diagnostic_badges, cx);
     }
 
     fn focus_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3301,38 +3444,7 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.find_entry(
-            self.selection.as_ref(),
-            true,
-            &|entry: GitEntryRef, worktree_id: WorktreeId| {
-                self.selection.is_none_or(|selection| {
-                    if selection.worktree_id == worktree_id {
-                        selection.entry_id != entry.id
-                    } else {
-                        true
-                    }
-                }) && entry.is_file()
-                    && self
-                        .diagnostics
-                        .get(&worktree_id)
-                        .and_then(|tree| tree.get(entry.path.as_ref()))
-                        .is_some_and(|severity| action.severity.matches(*severity))
-            },
-            cx,
-        );
-
-        if let Some(selection) = selection {
-            self.selection = Some(selection);
-            self.expand_entry(selection.worktree_id, selection.entry_id, cx);
-            self.update_visible_entries(
-                Some((selection.worktree_id, selection.entry_id)),
-                false,
-                true,
-                window,
-                cx,
-            );
-            cx.notify();
-        }
+        self.select_diagnostic(action.severity, true, window, cx);
     }
 
     fn select_next_diagnostic(
@@ -3341,22 +3453,30 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_diagnostic(action.severity, false, window, cx);
+    }
+
+    fn select_diagnostic(
+        &mut self,
+        filter: GoToDiagnosticSeverityFilter,
+        reverse_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diagnostics) = &self.diagnostics else {
+            return;
+        };
         let selection = self.find_entry(
             self.selection.as_ref(),
-            false,
-            &|entry: GitEntryRef, worktree_id: WorktreeId| {
-                self.selection.is_none_or(|selection| {
-                    if selection.worktree_id == worktree_id {
-                        selection.entry_id != entry.id
-                    } else {
-                        true
-                    }
-                }) && entry.is_file()
-                    && self
-                        .diagnostics
-                        .get(&worktree_id)
-                        .and_then(|tree| tree.get(entry.path.as_ref()))
-                        .is_some_and(|severity| action.severity.matches(*severity))
+            reverse_search,
+            &|entry, worktree_id| {
+                entry.is_file()
+                    && self.selection.is_none_or(|selection| {
+                        selection.worktree_id != worktree_id || selection.entry_id != entry.id
+                    })
+                    && diagnostics
+                        .severity(&(worktree_id, entry.path.clone()).into(), true, cx)
+                        .is_some_and(|severity| filter.matches(severity))
             },
             cx,
         );
@@ -5750,7 +5870,7 @@ impl ProjectPanel {
         reverse_search: bool,
         only_visible_entries: bool,
         predicate: &dyn Fn(GitEntryRef, WorktreeId) -> bool,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> Option<GitEntry> {
         if only_visible_entries {
             let entries = self
@@ -5793,7 +5913,7 @@ impl ProjectPanel {
         start: Option<&SelectedEntry>,
         reverse_search: bool,
         predicate: &dyn Fn(GitEntryRef, WorktreeId) -> bool,
-        cx: &mut Context<Self>,
+        cx: &App,
     ) -> Option<SelectedEntry> {
         let mut worktree_ids: Vec<_> = self
             .state
@@ -7190,16 +7310,22 @@ impl ProjectPanel {
         let is_marked = self.marked_entries.contains(&selection);
         let is_selected = self.selection == Some(selection);
 
-        let diagnostic_severity = self
-            .diagnostics
-            .get(&worktree_id)
-            .and_then(|tree| tree.get(entry.path.as_ref()))
-            .cloned();
-
-        let diagnostic_count = self
-            .diagnostic_counts
-            .get(&(worktree_id, entry.path.clone()))
-            .copied();
+        let (diagnostic_severity, diagnostic_count) = if let Some(diagnostics) = &self.diagnostics {
+            let path = ProjectPath::from((worktree_id, entry.path.clone()));
+            let severity = diagnostics.severity(&path, entry.is_file(), cx);
+            let badge = if ProjectPanelSettings::get_global(cx).diagnostic_badges {
+                diagnostics
+                    .project
+                    .read(cx)
+                    .summary(&path)
+                    .and_then(|summary| DiagnosticCount::badge(summary, cx))
+            } else {
+                None
+            };
+            (severity, badge)
+        } else {
+            (None, None)
+        };
 
         let diagnostic_mark = if icon.is_some() || chevron.is_some() {
             entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity).map(
