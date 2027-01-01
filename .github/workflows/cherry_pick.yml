@@ -25,7 +25,7 @@ permissions:
   contents: read
 jobs:
   run_cherry_pick:
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - id: generate-token
       name: steps::authenticate_as_zippy

@@ -96,7 +96,7 @@ jobs:
     needs:
     - run_autofix
     if: needs.run_autofix.outputs.has_changes == 'true'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - id: generate-token
       name: steps::authenticate_as_zippy

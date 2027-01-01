@@ -174,7 +174,7 @@ jobs:
     continue-on-error: true
   check_nightly_tag:
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - name: steps::checkout_repo
       uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
@@ -836,7 +836,7 @@ jobs:
     - bundle_windows_aarch64
     - bundle_windows_x86_64
     if: (github.repository_owner == 'zed-industries' || github.repository_owner == 'zed-extensions')
-    runs-on: namespace-profile-4x8-ubuntu-2204
+    runs-on: namespace-profile-zed-medium-uncached
     steps:
     - id: generate-token
       name: steps::authenticate_as_zippy
@@ -972,7 +972,7 @@ jobs:
     - publish_snap_x86_64
     - publish_snap_aarch64
     if: failure()
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     steps:
     - name: release::send_slack_message
       run: 'curl -X POST -H ''Content-type: application/json'' --data "$(jq -n --arg text "$SLACK_MESSAGE" ''{"text": $text}'')" "$SLACK_WEBHOOK"'

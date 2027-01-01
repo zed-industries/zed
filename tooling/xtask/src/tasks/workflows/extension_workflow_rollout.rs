@@ -159,7 +159,7 @@ fn fetch_extension_repos(filter_repos_input: &WorkflowInput) -> (NamedJob, JobOu
     let job = Job::default()
         .cond(Expression::new(format!(
             "{DEFAULT_REPOSITORY_OWNER_GUARD} && (github.ref == 'refs/tags/{ROLLOUT_TAG_NAME}' || github.ref == 'refs/heads/main')")))
-        .runs_on(runners::LINUX_SMALL)
+        .runs_on(runners::ZED_CHECKS_SMALL)
         .timeout_minutes(10u32)
         .outputs([
             ("repos".to_owned(), list_repos_output.to_string()),

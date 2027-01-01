@@ -23,7 +23,7 @@ permissions:
 jobs:
   check-authorship-and-label:
     if: github.repository == 'zed-industries/zed'
-    runs-on: namespace-profile-2x4-ubuntu-2404
+    runs-on: namespace-profile-zed-small-uncached
     timeout-minutes: 5
     steps:
       - id: get-app-token

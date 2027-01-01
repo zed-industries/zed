@@ -447,7 +447,7 @@ fn check_style() -> NamedJob {
 
     named::job(
         release_job(&[])
-            .runs_on(runners::LINUX_MEDIUM)
+            .runs_on(runners::ZED_CHECKS_MEDIUM)
             .add_step(steps::harden_runner())
             .add_step(steps::checkout_repo())
             .add_step(steps::cache_rust_dependencies_namespace())
@@ -491,7 +491,7 @@ fn check_dependencies() -> NamedJob {
 
     named::job(use_clang(
         release_job(&[])
-            .runs_on(runners::LINUX_SMALL)
+            .runs_on(runners::ZED_CHECKS_SMALL)
             .add_step(steps::harden_runner())
             .add_step(steps::checkout_repo())
             .add_step(steps::cache_rust_dependencies_namespace())
@@ -856,7 +856,7 @@ fn doctests() -> NamedJob {
 fn check_licenses() -> NamedJob {
     named::job(
         Job::default()
-            .runs_on(runners::LINUX_SMALL)
+            .runs_on(runners::ZED_CHECKS_SMALL)
             .add_step(steps::harden_runner())
             .add_step(steps::checkout_repo())
             .add_step(steps::cache_rust_dependencies_namespace())
