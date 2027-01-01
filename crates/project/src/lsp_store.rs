@@ -10040,28 +10040,11 @@ impl LspStore {
         project_path: &ProjectPath,
         _: &App,
     ) -> DiagnosticSummary {
-        if let Some(summaries) = self
-            .diagnostic_summaries
+        self.diagnostic_summaries
             .get(&project_path.worktree_id)
             .and_then(|map| map.get(&project_path.path))
-        {
-            let (error_count, warning_count) = summaries.iter().fold(
-                (0, 0),
-                |(error_count, warning_count), (_language_server_id, summary)| {
-                    (
-                        error_count + summary.error_count,
-                        warning_count + summary.warning_count,
-                    )
-                },
-            );
-
-            DiagnosticSummary {
-                error_count,
-                warning_count,
-            }
-        } else {
-            DiagnosticSummary::default()
-        }
+            .map(DiagnosticSummary::from_servers)
+            .unwrap_or_default()
     }
 
     pub fn diagnostic_summaries<'a>(
@@ -10069,6 +10052,52 @@ impl LspStore {
         include_ignored: bool,
         cx: &'a App,
     ) -> impl Iterator<Item = (ProjectPath, LanguageServerId, DiagnosticSummary)> + 'a {
+        self.diagnostic_summary_groups(include_ignored, cx)
+            .flat_map(|(worktree_id, path, summaries)| {
+                summaries.iter().map(move |(server_id, summary)| {
+                    (
+                        ProjectPath {
+                            worktree_id,
+                            path: path.clone(),
+                        },
+                        *server_id,
+                        *summary,
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn diagnostic_summaries_by_path<'a>(
+        &'a self,
+        include_ignored: bool,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (ProjectPath, DiagnosticSummary)> + 'a {
+        self.diagnostic_summary_groups(include_ignored, cx)
+            .filter_map(|(worktree_id, path, summaries)| {
+                let summary = DiagnosticSummary::from_servers(summaries);
+                (!summary.is_empty()).then(|| {
+                    (
+                        ProjectPath {
+                            worktree_id,
+                            path: path.clone(),
+                        },
+                        summary,
+                    )
+                })
+            })
+    }
+
+    fn diagnostic_summary_groups<'a>(
+        &'a self,
+        include_ignored: bool,
+        cx: &'a App,
+    ) -> impl Iterator<
+        Item = (
+            WorktreeId,
+            &'a Arc<RelPath>,
+            &'a HashMap<LanguageServerId, DiagnosticSummary>,
+        ),
+    > + 'a {
         self.worktree_store
             .read(cx)
             .visible_worktrees(cx)
@@ -10086,18 +10115,7 @@ impl LspStore {
                                 .entry_for_path(path.as_ref())
                                 .is_some_and(|entry| !entry.is_ignored)
                     })
-                    .flat_map(move |(path, summaries)| {
-                        summaries.iter().map(move |(server_id, summary)| {
-                            (
-                                ProjectPath {
-                                    worktree_id,
-                                    path: path.clone(),
-                                },
-                                *server_id,
-                                *summary,
-                            )
-                        })
-                    })
+                    .map(move |(path, summaries)| (worktree_id, path, summaries))
             })
     }
 
@@ -17240,6 +17258,15 @@ pub struct DiagnosticSummary {
 }
 
 impl DiagnosticSummary {
+    fn from_servers(summaries: &HashMap<LanguageServerId, Self>) -> Self {
+        let mut total = Self::default();
+        for summary in summaries.values() {
+            total.error_count += summary.error_count;
+            total.warning_count += summary.warning_count;
+        }
+        total
+    }
+
     pub fn new<'a, T: 'a>(diagnostics: impl IntoIterator<Item = &'a DiagnosticEntry<T>>) -> Self {
         let mut this = Self {
             error_count: 0,

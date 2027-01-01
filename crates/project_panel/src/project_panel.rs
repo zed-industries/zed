@@ -1047,16 +1047,23 @@ impl ProjectPanel {
         }
 
         let show_warnings = settings.show_diagnostics == ShowDiagnostics::All;
-        for (path, _, summary) in self.project.read(cx).diagnostic_summaries(false, cx) {
+        for (path, summary) in self
+            .project
+            .read(cx)
+            .diagnostic_summaries_by_path(false, cx)
+        {
             if settings.diagnostic_badges {
-                let count = self
-                    .diagnostic_counts
-                    .entry((path.worktree_id, path.path.clone()))
-                    .or_default();
-                count.error_count += summary.error_count;
-                if show_warnings {
-                    count.warning_count += summary.warning_count;
-                }
+                self.diagnostic_counts.insert(
+                    (path.worktree_id, path.path.clone()),
+                    DiagnosticCount {
+                        error_count: summary.error_count,
+                        warning_count: if show_warnings {
+                            summary.warning_count
+                        } else {
+                            0
+                        },
+                    },
+                );
             }
 
             let severity = if summary.error_count > 0 {

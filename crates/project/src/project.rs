@@ -5547,6 +5547,16 @@ impl Project {
             .diagnostic_summaries(include_ignored, cx)
     }
 
+    pub fn diagnostic_summaries_by_path<'a>(
+        &'a self,
+        include_ignored: bool,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (ProjectPath, DiagnosticSummary)> + 'a {
+        self.lsp_store
+            .read(cx)
+            .diagnostic_summaries_by_path(include_ignored, cx)
+    }
+
     pub fn active_entry(&self) -> Option<ProjectEntryId> {
         self.active_entry
     }

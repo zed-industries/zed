@@ -764,8 +764,8 @@ impl Pane {
         self.diagnostics = if show_diagnostics != ShowDiagnostics::Off {
             project
                 .read(cx)
-                .diagnostic_summaries(false, cx)
-                .filter_map(|(project_path, _, diagnostic_summary)| {
+                .diagnostic_summaries_by_path(false, cx)
+                .filter_map(|(project_path, diagnostic_summary)| {
                     if diagnostic_summary.error_count > 0 {
                         Some((project_path, DiagnosticSeverity::ERROR))
                     } else if diagnostic_summary.warning_count > 0

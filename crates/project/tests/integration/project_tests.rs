@@ -5556,6 +5556,13 @@ async fn test_diagnostics_from_multiple_language_servers(cx: &mut gpui::TestAppC
             }
         );
     });
+    project.read_with(cx, |project, cx| {
+        let mut summaries = project.diagnostic_summaries_by_path(false, cx);
+        let (path, summary) = summaries.next().unwrap();
+        assert_eq!(path.path.as_ref(), rel_path("a.rs"));
+        assert_eq!(summary.error_count, 2);
+        assert!(summaries.next().is_none());
+    });
 }
 
 #[gpui::test]
