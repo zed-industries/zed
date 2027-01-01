@@ -8,7 +8,7 @@ use std::{
     ops::DerefMut,
     path::Path,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::{Duration, Instant},
 };
 use util::{ResultExt, paths::SanitizedPath};
@@ -16,9 +16,11 @@ use util::{ResultExt, paths::SanitizedPath};
 use crate::{Fs, PathEvent, PathEventKind, Watcher};
 
 mod diagnostics;
+mod directory;
 pub use diagnostics::{
     WatchDiagnosticEvent, WatchRecording, WatchRoot, WatchSnapshot, WatcherSnapshot,
 };
+pub(crate) use directory::watch_directory;
 
 const MAX_DISPATCH_BATCH_SIZE: usize = 256;
 
@@ -547,7 +549,7 @@ fn path_is_under(path: &SanitizedPath, root: &SanitizedPath, case_insensitive: b
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum WatchKey {
     Exact(Arc<Path>),
-    Folded(Arc<str>),
+    Folded(Arc<Path>),
 }
 
 impl WatchKey {
@@ -556,7 +558,7 @@ impl WatchKey {
     }
 
     fn folded(path: &SanitizedPath) -> Self {
-        Self::Folded(Self::folded_path(path).into())
+        Self::Folded(Path::new(&Self::folded_path(path)).into())
     }
 
     fn folded_path(path: &SanitizedPath) -> String {
@@ -587,6 +589,14 @@ impl WatchKey {
             Self::folded(path)
         } else {
             Self::exact(path)
+        }
+    }
+
+    fn starts_with(&self, ancestor: &Self) -> bool {
+        match (self, ancestor) {
+            (Self::Exact(path), Self::Exact(prefix))
+            | (Self::Folded(path), Self::Folded(prefix)) => path.starts_with(prefix),
+            _ => false,
         }
     }
 }
@@ -815,6 +825,7 @@ pub struct WatcherRegistrationId(u32);
 
 struct WatcherRegistrationState {
     callback: Arc<dyn Fn(&notify::Event) + Send + Sync>,
+    notify_on_ancestor_removal: bool,
     key: WatchKey,
 }
 
@@ -843,6 +854,9 @@ enum Coverage {
 #[derive(Default)]
 struct WatchPaths {
     entries: FxHashMap<WatchKey, PathRegistrationState>,
+    // An ancestor can move without a watch of its own. The lookup in dispatch relies on
+    // component ordering so `pkg-backup` can't sort between `pkg` and `pkg/child`.
+    explicit_roots: BTreeMap<WatchKey, usize>,
     exact_depths: BTreeMap<usize, usize>,
     folded_depths: BTreeMap<usize, usize>,
 }
@@ -851,10 +865,7 @@ impl WatchPaths {
     fn insert(&mut self, key: WatchKey, registration: PathRegistrationState) {
         let (depth, depths) = match &key {
             WatchKey::Exact(path) => (path.components().count(), &mut self.exact_depths),
-            WatchKey::Folded(path) => (
-                Path::new(path.as_ref()).components().count(),
-                &mut self.folded_depths,
-            ),
+            WatchKey::Folded(path) => (path.components().count(), &mut self.folded_depths),
         };
         if self.entries.insert(key, registration).is_none() {
             *depths.entry(depth).or_default() += 1;
@@ -865,10 +876,7 @@ impl WatchPaths {
         let registration = self.entries.remove(key)?;
         let (depth, depths) = match key {
             WatchKey::Exact(path) => (path.components().count(), &mut self.exact_depths),
-            WatchKey::Folded(path) => (
-                Path::new(path.as_ref()).components().count(),
-                &mut self.folded_depths,
-            ),
+            WatchKey::Folded(path) => (path.components().count(), &mut self.folded_depths),
         };
         if let Entry::Occupied(mut entry) = depths.entry(depth) {
             *entry.get_mut() -= 1;
@@ -937,7 +945,7 @@ impl WatchPaths {
         if let Some(ancestor) = ancestors_at_depths(path.as_path(), &self.folded_depths).next() {
             let folded_path = WatchKey::folded_path(SanitizedPath::unchecked_new(ancestor));
             for ancestor in ancestors_at_depths(Path::new(&folded_path), &self.folded_depths) {
-                let key = WatchKey::Folded(Arc::from(ancestor.to_string_lossy().as_ref()));
+                let key = WatchKey::Folded(ancestor.into());
                 if let Some(registration) = self.entries.get(&key) {
                     ids.extend_from_slice(&registration.watcher_ids);
                 }
@@ -1005,6 +1013,50 @@ impl<T: notify::Watcher + Send> WatchBackend for T {
     }
 }
 
+pub(super) struct Watchers {
+    pub(super) native: Arc<OsWatcher>,
+    pub(super) poll: Arc<OsWatcher>,
+    shallow_native: OnceLock<Arc<OsWatcher>>,
+    shallow_poll: OnceLock<Arc<OsWatcher>>,
+}
+
+impl Watchers {
+    pub(super) fn new(executor: BackgroundExecutor) -> Self {
+        Self {
+            native: OsWatcher::new(OsWatcherKind::Native, executor.clone()),
+            poll: OsWatcher::new(OsWatcherKind::Poll, executor),
+            shallow_native: OnceLock::new(),
+            shallow_poll: OnceLock::new(),
+        }
+    }
+
+    fn get(&self, mode: notify::RecursiveMode, poll: bool) -> &Arc<OsWatcher> {
+        let (watcher, shallow) = if poll {
+            (&self.poll, &self.shallow_poll)
+        } else if mode == notify::RecursiveMode::NonRecursive && self.native.is_recursive() {
+            (&self.native, &self.shallow_native)
+        } else {
+            return &self.native;
+        };
+        shallow
+            .get_or_init(|| OsWatcher::non_recursive(watcher.kind, watcher.executor.clone(), None))
+    }
+
+    pub(super) fn record_diagnostics(&self) -> WatchRecording {
+        // Record shallow watches even if the first one starts after recording begins.
+        // The OS backends still start on demand.
+        let mut watchers = vec![
+            self.native.clone(),
+            self.poll.clone(),
+            self.get(notify::RecursiveMode::NonRecursive, true).clone(),
+        ];
+        if self.native.is_recursive() {
+            watchers.push(self.get(notify::RecursiveMode::NonRecursive, false).clone());
+        }
+        WatchRecording::new(watchers)
+    }
+}
+
 pub struct OsWatcher {
     kind: OsWatcherKind,
     recursive: bool,
@@ -1018,7 +1070,7 @@ pub struct OsWatcher {
     diagnostics: Arc<diagnostics::DiagnosticRecorder>,
     // Closing the event channel can wake the dispatch task. Keep its scheduler
     // alive through channel and task teardown, even when our owner drops first.
-    _executor: BackgroundExecutor,
+    executor: BackgroundExecutor,
 }
 
 impl OsWatcher {
@@ -1035,6 +1087,23 @@ impl OsWatcher {
         executor: BackgroundExecutor,
         backend: Option<Box<dyn WatchBackend>>,
     ) -> Arc<Self> {
+        Self::with_recursion(kind, executor, backend, kind.is_recursive())
+    }
+
+    pub(crate) fn non_recursive(
+        kind: OsWatcherKind,
+        executor: BackgroundExecutor,
+        backend: Option<Box<dyn WatchBackend>>,
+    ) -> Arc<Self> {
+        Self::with_recursion(kind, executor, backend, false)
+    }
+
+    fn with_recursion(
+        kind: OsWatcherKind,
+        executor: BackgroundExecutor,
+        backend: Option<Box<dyn WatchBackend>>,
+        recursive: bool,
+    ) -> Arc<Self> {
         let (event_tx, event_rx) = async_channel::unbounded();
         let state = Arc::new(Mutex::new(WatcherState {
             watchers: Default::default(),
@@ -1047,20 +1116,27 @@ impl OsWatcher {
             async move {
                 let mut rescan_history = diagnostics::RescanHistory::default();
                 while let Ok(first) = event_rx.recv().await {
-                    dispatch_batch(kind, &state, &mut rescan_history, first, &event_rx);
+                    dispatch_batch(
+                        kind,
+                        recursive,
+                        &state,
+                        &mut rescan_history,
+                        first,
+                        &event_rx,
+                    );
                     smol::future::yield_now().await;
                 }
             }
         });
         Arc::new(Self {
             kind,
-            recursive: kind.is_recursive(),
+            recursive,
             state,
             backend: Mutex::new(backend),
             event_tx,
             _dispatch_task: dispatch_task,
             diagnostics: Default::default(),
-            _executor: executor,
+            executor,
         })
     }
 
@@ -1096,6 +1172,16 @@ impl OsWatcher {
         &self,
         path: Arc<std::path::Path>,
         case_insensitive: bool,
+        cb: impl Fn(&notify::Event) + Send + Sync + 'static,
+    ) -> anyhow::Result<Option<WatcherRegistrationId>> {
+        self.add_registration(path, case_insensitive, false, cb)
+    }
+
+    fn add_registration(
+        &self,
+        path: Arc<Path>,
+        case_insensitive: bool,
+        notify_on_ancestor_removal: bool,
         cb: impl Fn(&notify::Event) + Send + Sync + 'static,
     ) -> anyhow::Result<Option<WatcherRegistrationId>> {
         let path = SanitizedPath::from_arc(path);
@@ -1139,8 +1225,13 @@ impl OsWatcher {
         let id = state.last_registration;
         state.last_registration = WatcherRegistrationId(id.0 + 1);
 
+        if notify_on_ancestor_removal {
+            *state.paths.explicit_roots.entry(key.clone()).or_default() += 1;
+        }
+
         let registration_state = WatcherRegistrationState {
             callback: Arc::new(cb),
+            notify_on_ancestor_removal,
             key: key.clone(),
         };
         state.watchers.insert(id, registration_state);
@@ -1195,7 +1286,7 @@ impl OsWatcher {
 
     #[cfg(test)]
     fn dispatch(&self, event: notify::Result<notify::Event>) {
-        dispatch(self.kind, &self.state, event);
+        dispatch(self.kind, self.recursive, &self.state, event);
     }
 
     #[cfg(test)]
@@ -1206,11 +1297,25 @@ impl OsWatcher {
     ) {
         dispatch_batch(
             self.kind,
+            self.recursive,
             &self.state,
             &mut diagnostics::RescanHistory::default(),
             first,
             event_rx,
         );
+    }
+
+    fn mark_stale(&self, id: WatcherRegistrationId) {
+        let mut state = self.state.lock();
+        let WatcherState {
+            watchers, paths, ..
+        } = &mut *state;
+        if let Some(registration) = watchers.get(&id)
+            && let Some(path) = paths.get_mut(&registration.key)
+            && matches!(path.coverage, Coverage::Watched { .. })
+        {
+            path.stale = true;
+        }
     }
 
     pub fn remove(&self, id: WatcherRegistrationId) {
@@ -1219,6 +1324,14 @@ impl OsWatcher {
             return;
         };
         let key = registration.key;
+        if registration.notify_on_ancestor_removal
+            && let Entry::Occupied(mut entry) = state.paths.explicit_roots.entry(key.clone())
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
         let Some(path_state) = state.paths.get_mut(&key) else {
             return;
         };
@@ -1419,7 +1532,9 @@ impl OsWatcher {
                     )
                 }
                 OsWatcherKind::Poll => {
-                    let config = notify::Config::default().with_poll_interval(*POLL_INTERVAL);
+                    let config = notify::Config::default()
+                        .with_follow_symlinks(self.recursive)
+                        .with_poll_interval(*POLL_INTERVAL);
                     Box::new(
                         notify::PollWatcher::new(self.event_sink(), config)
                             .inspect_err(|error| self.record_backend_error(error))?,
@@ -1445,6 +1560,7 @@ impl OsWatcher {
 
 fn dispatch(
     kind: OsWatcherKind,
+    recursive: bool,
     state: &Mutex<WatcherState>,
     event: notify::Result<notify::Event>,
 ) {
@@ -1460,13 +1576,14 @@ fn dispatch(
 
     let callbacks = {
         let mut state = state.lock();
+        let mut ids = Vec::new();
         // Invalidate before callbacks can trigger a scan.
-        if !kind.is_recursive() && event.need_rescan() {
+        if !recursive && event.need_rescan() {
             // Overflow may have dropped removal events.
             for path_state in state.paths.entries.values_mut() {
                 path_state.stale = true;
             }
-        } else if !kind.is_recursive()
+        } else if (!recursive || !state.paths.explicit_roots.is_empty())
             && matches!(
                 event.kind,
                 EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
@@ -1475,30 +1592,49 @@ fn dispatch(
             for path in &event.paths {
                 let path = SanitizedPath::new(path);
                 for event_key in [WatchKey::exact(path), WatchKey::folded(path)] {
-                    let Some(path_state) = state.paths.get_mut(&event_key) else {
+                    if recursive {
+                        for (key, _) in state.paths.explicit_roots.range(event_key.clone()..) {
+                            if !key.starts_with(&event_key) {
+                                break;
+                            }
+                            if let Some(entry) = state.paths.entries.get(key) {
+                                ids.extend_from_slice(&entry.watcher_ids);
+                            }
+                        }
                         continue;
-                    };
-                    path_state.stale = true;
-                    if !matches!(event.kind, EventKind::Modify(_)) {
+                    }
+                    if let Some(path_state) = state.paths.get_mut(&event_key) {
+                        path_state.stale = true;
+                    } else if !state
+                        .paths
+                        .explicit_roots
+                        .range(event_key.clone()..)
+                        .next()
+                        .is_some_and(|(root, _)| root.starts_with(&event_key))
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        event.kind,
+                        EventKind::Remove(notify::event::RemoveKind::File)
+                    ) {
                         continue;
                     }
                     // Descendant watches follow the directory without their own rename events.
                     for (key, path_state) in &mut state.paths.entries {
-                        let descendant = match (key, &event_key) {
-                            (WatchKey::Exact(key), WatchKey::Exact(event_key)) => {
-                                key.starts_with(event_key)
-                            }
-                            (WatchKey::Folded(key), WatchKey::Folded(event_key)) => {
-                                Path::new(key.as_ref()).starts_with(Path::new(event_key.as_ref()))
-                            }
-                            _ => false,
-                        };
-                        if descendant {
+                        if key.starts_with(&event_key) {
                             path_state.stale = true;
+                            ids.extend_from_slice(&path_state.watcher_ids);
                         }
                     }
                 }
             }
+            ids.retain(|id| {
+                state
+                    .watchers
+                    .get(id)
+                    .is_some_and(|registration| registration.notify_on_ancestor_removal)
+            });
         }
         if event.need_rescan() {
             state
@@ -1507,7 +1643,6 @@ fn dispatch(
                 .map(|registration| registration.callback.clone())
                 .collect::<Vec<_>>()
         } else {
-            let mut ids = Vec::new();
             for path in &event.paths {
                 let sanitized = SanitizedPath::new(path);
                 state.paths.watcher_ids_covering(sanitized, &mut ids);
@@ -1528,6 +1663,7 @@ fn dispatch(
 
 fn dispatch_batch(
     kind: OsWatcherKind,
+    recursive: bool,
     state: &Mutex<WatcherState>,
     rescan_history: &mut diagnostics::RescanHistory,
     first: notify::Result<notify::Event>,
@@ -1561,7 +1697,7 @@ fn dispatch_batch(
         {
             log::error!("{kind:?} filesystem watcher requested rescan: {report}");
         }
-        dispatch(kind, state, event);
+        dispatch(kind, recursive, state, event);
     }
 }
 
@@ -1716,7 +1852,7 @@ mod tests {
             event_tx,
             _dispatch_task: Task::ready(()),
             diagnostics: Default::default(),
-            _executor: gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
+            executor: gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
                 .background_executor(),
         }
     }
@@ -2119,6 +2255,31 @@ mod tests {
                 .expect("watch registered");
         }
         (watcher, fired)
+    }
+
+    #[test]
+    fn recursive_watch_notifies_explicit_descendants_when_an_ancestor_is_removed() {
+        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
+        let watcher = test_os_watcher(OsWatcherKind::Poll, Some(backend));
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        for (dir, explicit) in [
+            ("/repo", false),
+            ("/repo/pkg/out", true),
+            ("/repo/pkg/other", false),
+        ] {
+            let fired = fired.clone();
+            watcher
+                .add_registration(Path::new(dir).into(), false, explicit, move |_| {
+                    fired.lock().push(dir);
+                })
+                .expect("test backend accepts the watch")
+                .expect("watch capacity is available");
+        }
+        watcher.dispatch(Ok(Event::new(EventKind::Remove(
+            notify::event::RemoveKind::Folder,
+        ))
+        .add_path("/repo/pkg".into())));
+        assert_eq!(*fired.lock(), ["/repo", "/repo/pkg/out"]);
     }
 
     #[test]

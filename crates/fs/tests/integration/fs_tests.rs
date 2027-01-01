@@ -1370,6 +1370,546 @@ async fn watcher_delivered_event(
     }
 }
 
+async fn watch_directory(
+    fs: &dyn Fs,
+    path: &Path,
+    scope: WatchScope,
+) -> futures::stream::BoxStream<'static, Vec<PathEvent>> {
+    fs.watch_directory(
+        path,
+        WatchOptions {
+            scope,
+            is_excluded: Arc::new(|_| false),
+            latency: Duration::from_millis(10),
+        },
+    )
+    .await
+    .expect("directory watch should start")
+}
+
+fn drain_directory_events(
+    executor: &BackgroundExecutor,
+    events: &mut futures::stream::BoxStream<'static, Vec<PathEvent>>,
+) -> Vec<PathEvent> {
+    let mut actual = Vec::new();
+    loop {
+        executor.run_until_parked();
+        match events.next().now_or_never() {
+            Some(Some(batch)) => actual.extend(batch),
+            Some(None) => panic!("watch ended unexpectedly after {actual:?}"),
+            None => return actual,
+        }
+    }
+}
+
+fn assert_directory_events(
+    executor: &BackgroundExecutor,
+    events: &mut futures::stream::BoxStream<'static, Vec<PathEvent>>,
+    expected: &[(PathBuf, PathEventKind)],
+) {
+    let mut actual = drain_directory_events(executor, events);
+    actual.sort();
+    let mut expected = expected
+        .iter()
+        .map(|(path, kind)| PathEvent {
+            path: path.clone(),
+            kind: Some(*kind),
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[gpui::test]
+async fn test_watch_directory_prunes_exclusions_and_only_follows_an_explicit_symlink_root(
+    executor: BackgroundExecutor,
+) {
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    let target = Path::new(path!("/target"));
+    let link = root.join("link");
+    fs.insert_tree(
+        root,
+        json!({"src": {"a": "", "b": "", "c": "", "d": ""}, "excluded": {}}),
+    )
+    .await;
+    fs.insert_tree(target, json!({"src": {}, "excluded": {}}))
+        .await;
+    fs.insert_symlink(&link, target.to_owned()).await;
+    let options = |path: &Path| {
+        let excluded = path.join("excluded");
+        WatchOptions {
+            scope: WatchScope::Unbounded,
+            is_excluded: Arc::new(move |path| path.starts_with(&excluded)),
+            latency: Duration::ZERO,
+        }
+    };
+    let metadata = fs.metadata_call_count();
+    let mut tree = fs
+        .watch_directory(root, options(root))
+        .await
+        .expect("repository exists");
+    assert!(fs.metadata_call_count() - metadata <= 2);
+    assert_eq!(
+        fs.registered_watch_paths(),
+        [root.to_owned(), root.join("src")]
+    );
+    let mut alias = fs
+        .watch_directory(&link, options(&link))
+        .await
+        .expect("the explicit link resolves to a directory");
+
+    fs.insert_file(target.join("src/new"), Vec::new()).await;
+    fs.insert_file(link.join("src/a.rs"), Vec::new()).await;
+    fs.insert_file(target.join("excluded/hidden"), Vec::new())
+        .await;
+    fs.insert_file(root.join("excluded/hidden"), Vec::new())
+        .await;
+    fs.insert_file(root.join("src/a"), Vec::new()).await;
+    assert_directory_events(
+        &executor,
+        &mut tree,
+        &[(root.join("src/a"), PathEventKind::Changed)],
+    );
+    assert_directory_events(
+        &executor,
+        &mut alias,
+        &[
+            (link.join("src/new"), PathEventKind::Created),
+            (link.join("src/a.rs"), PathEventKind::Created),
+        ],
+    );
+    drop(tree);
+    drop(alias);
+    executor.run_until_parked();
+    assert!(fs.registered_watch_paths().is_empty());
+}
+
+#[gpui::test]
+async fn test_watch_directory_skips_pending_scans_below_a_new_symlink(
+    executor: BackgroundExecutor,
+) {
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    let sub = root.join("sub");
+    let outside = Path::new(path!("/outside"));
+    fs.insert_tree(&sub, json!({})).await;
+    fs.insert_tree(outside, json!({"b": {"secret": ""}})).await;
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+
+    fs.pause_events();
+    fs.create_dir(&sub.join("b")).await.expect("parent exists");
+    fs.rename(&sub, Path::new(path!("/moved")), Default::default())
+        .await
+        .expect("destination is unused");
+    fs.insert_symlink(&sub, outside.to_owned()).await;
+    fs.unpause_events_and_flush();
+
+    let changes = drain_directory_events(&executor, &mut events);
+    assert!(
+        !changes.iter().any(|event| event.path.ends_with("secret")),
+        "{changes:?}"
+    );
+    assert_eq!(fs.registered_watch_paths(), [root.to_owned()]);
+}
+
+#[gpui::test]
+async fn test_watch_directory_reports_a_file_recreated_with_its_parent_as_changed(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    let sub = root.join("sub");
+    let file = sub.join("a.rs");
+    fs.insert_tree(&sub, json!({"a.rs": "old"})).await;
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+    let mut explicit = watch_directory(fs.as_ref(), &sub, WatchScope::Unbounded).await;
+
+    fs.pause_events();
+    fs.remove_file(&file, Default::default())
+        .await
+        .expect("file exists");
+    fs.remove_dir(&sub, Default::default())
+        .await
+        .expect("directory is empty");
+    fs.insert_tree(&sub, json!({"a.rs": "new"})).await;
+    fs.unpause_events_and_flush();
+    let expected = [(sub, Changed), (file, Changed)];
+    assert_directory_events(&executor, &mut events, &expected);
+    assert_directory_events(&executor, &mut explicit, &expected);
+}
+
+#[gpui::test]
+async fn test_watch_directory_reports_and_watches_contents_moved_over_an_existing_directory(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    let sub = root.join("sub");
+    let outside = Path::new(path!("/outside"));
+    fs.insert_tree(&sub, json!({})).await;
+    fs.insert_tree(outside, json!({"b": {"secret": ""}})).await;
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+
+    fs.rename(
+        outside,
+        &sub,
+        RenameOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("destination is an empty directory");
+    let nested = sub.join("b");
+    let file = nested.join("secret");
+    assert_directory_events(
+        &executor,
+        &mut events,
+        &[(sub, Created), (nested, Created), (file.clone(), Created)],
+    );
+    fs.insert_file(&file, b"new".to_vec()).await;
+    assert_directory_events(&executor, &mut events, &[(file, Changed)]);
+}
+
+#[gpui::test]
+async fn test_watch_directory_restores_a_nested_watch_after_an_ancestor_overflows(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    let sub = root.join("sub");
+    fs.insert_tree(&sub, json!({})).await;
+    let _ancestor = watch_directory(fs.as_ref(), root, WatchScope::CHILDREN).await;
+    let mut events = watch_directory(fs.as_ref(), &sub, WatchScope::Unbounded).await;
+
+    fs.pause_events();
+    let generated = sub.join("generated");
+    fs.create_dir(&generated).await.expect("parent exists");
+    fs.simulate_watcher_overflow(root);
+    fs.unpause_events_and_flush();
+    assert_directory_events(&executor, &mut events, &[(sub, Rescan)]);
+    let file = generated.join("a.rs");
+    fs.insert_file(&file, Vec::new()).await;
+    assert_directory_events(&executor, &mut events, &[(file, Created)]);
+}
+
+#[gpui::test]
+async fn test_watch_directory_stops_at_the_depth_limit_for_existing_and_incoming_directories(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/packages"));
+    let package = json!({"package.json": "", "src": {"lib": {"file.rs": ""}}});
+    fs.insert_tree(root, json!({"a": package, "b": package}))
+        .await;
+    let staging = Path::new(path!("/staging"));
+    fs.insert_tree(staging, package).await;
+    let reads = fs.read_dir_call_count();
+    let mut events = watch_directory(
+        fs.as_ref(),
+        root,
+        WatchScope::UpTo(2usize.try_into().expect("depth is positive")),
+    )
+    .await;
+    let mut watched = fs.registered_watch_paths();
+    watched.sort();
+    assert_eq!(watched, [root.to_owned(), root.join("a"), root.join("b")]);
+    assert_eq!(fs.read_dir_call_count() - reads, 1);
+
+    let incoming = root.join("c");
+    fs.rename(staging, &incoming, Default::default())
+        .await
+        .expect("package can be moved");
+    assert_directory_events(
+        &executor,
+        &mut events,
+        &[
+            (incoming.clone(), Created),
+            (incoming.join("package.json"), Created),
+            (incoming.join("src"), Created),
+        ],
+    );
+    assert_eq!(fs.read_dir_call_count() - reads, 2);
+    fs.simulate_watcher_overflow(root);
+    assert_directory_events(&executor, &mut events, &[(root.to_owned(), Rescan)]);
+    let mut watched = fs.registered_watch_paths();
+    watched.sort();
+    assert_eq!(
+        watched,
+        [
+            root.to_owned(),
+            root.join("a"),
+            root.join("b"),
+            incoming.clone()
+        ]
+    );
+    let manifest = incoming.join("package.json");
+    fs.insert_file(&manifest, Vec::new()).await;
+    fs.insert_file(incoming.join("src/lib/file.rs"), Vec::new())
+        .await;
+    assert_directory_events(&executor, &mut events, &[(manifest, Changed)]);
+}
+
+#[gpui::test]
+async fn test_watch_directory_rebinds_explicit_descendants_when_an_ancestor_moves(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    for (watched, case_sensitive) in [
+        (None, true),
+        (Some(path!("/repo")), true),
+        (Some(path!("/repo")), false),
+        (Some(path!("/repo/pkg")), true),
+    ] {
+        let fs = FakeFs::new(executor.clone());
+        fs.set_case_sensitive(case_sensitive);
+        let parent = Path::new(path!("/repo/pkg"));
+        let root = parent.join("out");
+        fs.create_dir(&root).await.expect("fixture is writable");
+        let ancestor = if let Some(watched) = watched {
+            Some(watch_directory(fs.as_ref(), Path::new(watched), WatchScope::CHILDREN).await)
+        } else {
+            None
+        };
+        let mut events = watch_directory(fs.as_ref(), &root, WatchScope::Unbounded).await;
+
+        fs.rename(parent, Path::new(path!("/repo/moved")), Default::default())
+            .await
+            .expect("package can be moved");
+        assert_directory_events(&executor, &mut events, &[(root.clone(), Removed)]);
+        drop(ancestor);
+        fs.create_dir(&root)
+            .await
+            .expect("output directory can be recreated");
+        assert_directory_events(&executor, &mut events, &[(root.clone(), Created)]);
+        let file = root.join("new.rs");
+        fs.insert_file(&file, Vec::new()).await;
+        assert_directory_events(&executor, &mut events, &[(file, Created)]);
+    }
+}
+
+#[gpui::test]
+async fn test_watch_directory_catches_up_new_subtrees_and_restores_coverage_after_overflow(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let root = Path::new(path!("/repo"));
+    fs.insert_tree(root, json!({})).await;
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+    let new = root.join("new");
+    let file = new.join("file");
+    fs.create_file_before_next_watch_add(&new, &file);
+    fs.create_dir(&new).await.expect("parent exists");
+    assert_directory_events(
+        &executor,
+        &mut events,
+        &[(new.clone(), Created), (file, Created)],
+    );
+
+    fs.pause_events();
+    let nested = new.join("nested");
+    fs.create_dir(&nested).await.expect("parent exists");
+    fs.simulate_watcher_overflow(&new);
+    let sibling = root.join("sibling");
+    let moved = sibling.join("file");
+    fs.create_dir(&sibling).await.expect("parent exists");
+    fs.insert_file(&moved, Vec::new()).await;
+    let previous_calls = fs.watch_calls().len();
+    let during_rebind = sibling.join("during-rebind");
+    fs.create_file_before_next_watch_add(root, &during_rebind);
+    fs.unpause_events_and_flush();
+    assert_directory_events(
+        &executor,
+        &mut events,
+        &[
+            (new.clone(), Rescan),
+            (sibling.clone(), Created),
+            (moved, Created),
+            (during_rebind, Created),
+        ],
+    );
+    let restored = fs
+        .watch_calls()
+        .into_iter()
+        .skip(previous_calls)
+        .filter(|path| path == &new || path == &sibling)
+        .collect::<Vec<_>>();
+    assert_eq!(restored, [new.clone(), sibling.clone()]);
+    let file = nested.join("file");
+    fs.insert_file(&file, Vec::new()).await;
+    assert_directory_events(&executor, &mut events, &[(file, Created)]);
+    fs.rename(&new, Path::new(path!("/moved")), Default::default())
+        .await
+        .expect("destination is outside the watch");
+    assert_directory_events(&executor, &mut events, &[(new, Removed)]);
+    assert_eq!(fs.registered_watch_paths(), [root.to_owned(), sibling]);
+}
+
+#[gpui::test]
+async fn test_watch_directory_resumes_a_missing_shallow_root_without_reporting_descendants(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::*;
+    let fs = FakeFs::new(executor.clone());
+    let repo = Path::new(path!("/repo"));
+    let parent = repo.join("pkg");
+    let root = Path::new(path!("/repo/pkg/build"));
+    fs.insert_tree(repo, json!({})).await;
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::CHILDREN).await;
+    executor.run_until_parked();
+    let calls = fs.watch_calls();
+    executor.advance_clock(fs_watcher::poll_interval() * 3);
+    assert_eq!(fs.watch_calls(), calls);
+    fs.create_dir(&parent).await.expect("parent can be created");
+    executor.run_until_parked();
+    assert_eq!(fs.registered_watch_paths(), [parent.clone()]);
+    fs.remove_dir(&parent, Default::default())
+        .await
+        .expect("parent is empty");
+    executor.run_until_parked();
+    assert_eq!(fs.registered_watch_paths(), [repo.to_owned()]);
+    for overflow in [false, true] {
+        fs.create_dir(root).await.expect("parent exists");
+        assert_directory_events(&executor, &mut events, &[(root.to_owned(), Created)]);
+        let nested = root.join("nested");
+        fs.create_dir(&nested).await.expect("parent exists");
+        fs.insert_file(nested.join("hidden"), Vec::new()).await;
+        let file = root.join("file");
+        fs.insert_file(&file, Vec::new()).await;
+        assert_directory_events(
+            &executor,
+            &mut events,
+            &[(nested, Created), (file, Created)],
+        );
+        fs.pause_events();
+        fs.remove_dir(
+            root,
+            RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("root exists");
+        if overflow {
+            fs.simulate_watcher_overflow(root);
+        }
+        fs.unpause_events_and_flush();
+        let kind = if overflow { Rescan } else { Removed };
+        assert_directory_events(&executor, &mut events, &[(root.to_owned(), kind)]);
+        assert_eq!(fs.registered_watch_paths(), [parent.clone()]);
+    }
+    drop(events);
+    executor.run_until_parked();
+    assert!(fs.registered_watch_paths().is_empty());
+}
+
+async fn expect_directory_events(
+    events: &mut (impl futures::Stream<Item = Vec<PathEvent>> + Unpin),
+    executor: &BackgroundExecutor,
+    expected: &[(&Path, PathEventKind)],
+) {
+    let timeout = executor.timer(Duration::from_secs(5)).fuse();
+    futures::pin_mut!(timeout);
+    let mut received = Vec::new();
+    loop {
+        futures::select_biased! {
+            _ = timeout => panic!("timed out waiting for {expected:?}; received {received:?}"),
+            batch = events.next().fuse() => {
+                let Some(batch) = batch else {
+                    panic!("stream closed while waiting for {expected:?}; received {received:?}");
+                };
+                received.extend(batch);
+                if expected.iter().all(|&(path, kind)| {
+                    received.iter().any(|event| event.path == path && event.kind == Some(kind))
+                }) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_realfs_watch_directory_reports_files_in_a_directory_moved_into_the_tree(
+    executor: BackgroundExecutor,
+) {
+    executor.allow_parking();
+    let fs = RealFs::new(None, executor.clone());
+    let temp = TempDir::new().expect("test needs a temporary directory");
+    let root = temp.path().join("watched");
+    let staging = temp.path().join("staging");
+    std::fs::create_dir(&root).expect("temporary directory is writable");
+    std::fs::create_dir_all(staging.join("src/deep")).expect("staging tree can be created");
+    std::fs::write(staging.join("src/deep/hidden.rs"), "hidden").expect("staging tree is writable");
+    std::fs::write(staging.join("src/new.rs"), "first").expect("staging tree is writable");
+    let events = watch_directory(
+        fs.as_ref(),
+        &root,
+        WatchScope::UpTo(3usize.try_into().expect("depth is positive")),
+    )
+    .await;
+    let incoming = root.join("incoming");
+    let mut events = events.inspect(move |batch| {
+        assert!(batch.iter().all(|event| {
+            event
+                .path
+                .strip_prefix(&root)
+                .is_ok_and(|path| path.components().count() <= 3)
+        }));
+    });
+    std::fs::rename(staging, &incoming).expect("directories are on the same volume");
+    expect_directory_events(
+        &mut events,
+        &executor,
+        &[(&incoming.join("src/new.rs"), PathEventKind::Created)],
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_realfs_watch_directory_reports_nested_renames_and_survives_directory_recreation(
+    executor: BackgroundExecutor,
+) {
+    use PathEventKind::{Created, Removed};
+
+    executor.allow_parking();
+    let fs = RealFs::new(None, executor.clone());
+    let directory = TempDir::new().expect("test needs a temporary directory");
+    let root = directory.path();
+    let nested = root.join("src").join("nested");
+    std::fs::create_dir_all(&nested).expect("nested directory must exist before registration");
+    let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+
+    let file = nested.join("before.rs");
+    std::fs::write(&file, "first").expect("nested directory should be writable");
+    expect_directory_events(&mut events, &executor, &[(&file, Created)]).await;
+
+    let renamed = nested.join("after.rs");
+    std::fs::rename(&file, &renamed).expect("destination does not exist");
+    expect_directory_events(
+        &mut events,
+        &executor,
+        &[(&file, Removed), (&renamed, Created)],
+    )
+    .await;
+
+    std::fs::remove_dir_all(&nested).expect("nested directory should be removable");
+    expect_directory_events(&mut events, &executor, &[(&nested, Removed)]).await;
+
+    std::fs::create_dir(&nested).expect("parent directory still exists");
+    expect_directory_events(&mut events, &executor, &[(&nested, Created)]).await;
+    let replacement = nested.join("new.rs");
+    std::fs::write(&replacement, "second").expect("recreated directory should be writable");
+    expect_directory_events(&mut events, &executor, &[(&replacement, Created)]).await;
+}
+
 #[gpui::test]
 async fn test_realfs_watcher_diagnostics(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     cx.executor().allow_parking();

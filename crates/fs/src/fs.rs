@@ -9,7 +9,7 @@ use std::time::Instant;
 use util::maybe;
 
 use anyhow::{Context as _, Result};
-use futures::stream::iter;
+use futures::stream::{BoxStream, iter};
 use gpui::App;
 use gpui::BackgroundExecutor;
 use gpui::Global;
@@ -42,6 +42,7 @@ use smol::io::AsyncWriteExt;
 use std::path::Component;
 use std::{
     io::{self, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -74,6 +75,46 @@ use std::ffi::OsStr;
 pub trait Watcher: Send + Sync {
     fn add(&self, path: &Path) -> Result<()>;
     fn remove(&self, path: &Path) -> Result<()>;
+}
+
+/// How deep a directory watch extends. The watched directory is at depth 0
+/// and its immediate children are at depth 1.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum WatchScope {
+    /// Includes entries through the specified depth.
+    UpTo(NonZeroUsize),
+    /// Includes entries at any depth.
+    Unbounded,
+}
+
+impl WatchScope {
+    /// Watches only the directory and its immediate children.
+    pub const CHILDREN: Self = Self::UpTo(NonZeroUsize::MIN);
+
+    pub fn includes_depth(self, depth: usize) -> bool {
+        match self {
+            Self::UpTo(maximum) => depth <= maximum.get(),
+            Self::Unbounded => true,
+        }
+    }
+
+    pub fn covers_relative(self, path: &Path) -> bool {
+        match self {
+            Self::UpTo(maximum) => path.components().nth(maximum.get()).is_none(),
+            Self::Unbounded => true,
+        }
+    }
+}
+
+/// Returns `true` for absolute paths to exclude from a directory watch.
+/// The watcher can receive a child event without checking its parent, so the
+/// predicate must also return `true` for descendants of excluded directories.
+pub type WatchExclusionPredicate = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+pub struct WatchOptions {
+    pub scope: WatchScope,
+    pub is_excluded: WatchExclusionPredicate,
+    pub latency: Duration,
 }
 
 pub trait ReadSeek: io::Read + io::Seek {}
@@ -202,6 +243,29 @@ pub trait Fs: Send + Sync {
         Pin<Box<dyn Send + Stream<Item = Vec<PathEvent>>>>,
         Arc<dyn Watcher>,
     );
+
+    /// Returns a stream of changes to the directory at `path` and its descendants
+    /// within [`options.scope`](WatchScope). Dropping the stream stops the watch.
+    ///
+    /// `path` must be absolute. The watch resolves symlinks in `path` each time it starts
+    /// or restarts, but doesn't follow symlinks below `path`. Retargeting a symlink in
+    /// `path` doesn't by itself switch the watch to the new target.
+    /// Event paths and the paths passed to `options.is_excluded` retain the original
+    /// `path` prefix. If the predicate excludes `path`, the stream yields no events.
+    ///
+    /// Call this from a background task because setup can block. For an existing directory,
+    /// the watch starts before this method returns. The stream doesn't report existing
+    /// entries at startup. If the directory is missing, this method returns without waiting
+    /// for it to appear. When the directory appears or is recreated, the stream reports
+    /// entries within the watch's scope as `Created`.
+    ///
+    /// Each batch contains at most one event per path. `RealFs` collects changes for
+    /// `options.latency` after the first event. `FakeFs` ignores `options.latency`.
+    async fn watch_directory(
+        &self,
+        path: &Path,
+        options: WatchOptions,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>>;
 
     fn open_repo(
         &self,
@@ -514,8 +578,7 @@ pub struct RealFs {
     this: std::sync::Weak<Self>,
     bundled_git_binary_path: Option<PathBuf>,
     executor: BackgroundExecutor,
-    native_watcher: Arc<fs_watcher::OsWatcher>,
-    poll_watcher: Arc<fs_watcher::OsWatcher>,
+    watchers: fs_watcher::Watchers,
     next_job_id: Arc<AtomicUsize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Arc<Mutex<SlotMap<TrashId, TrashedEntry>>>,
@@ -626,14 +689,7 @@ impl RealFs {
         Arc::new_cyclic(|this| Self {
             this: this.clone(),
             bundled_git_binary_path: git_binary_path,
-            native_watcher: fs_watcher::OsWatcher::new(
-                fs_watcher::OsWatcherKind::Native,
-                executor.clone(),
-            ),
-            poll_watcher: fs_watcher::OsWatcher::new(
-                fs_watcher::OsWatcherKind::Poll,
-                executor.clone(),
-            ),
+            watchers: fs_watcher::Watchers::new(executor.clone()),
             executor,
             next_job_id: Arc::new(AtomicUsize::new(0)),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -1326,14 +1382,11 @@ impl Fs for RealFs {
     }
 
     fn start_native_watcher(&self) -> Result<()> {
-        self.native_watcher.ensure_backend()
+        self.watchers.native.ensure_backend()
     }
 
     fn record_watcher_diagnostics(&self) -> Option<fs_watcher::WatchRecording> {
-        Some(fs_watcher::WatchRecording::new([
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
-        ]))
+        Some(self.watchers.record_diagnostics())
     }
 
     fn path_exists(&self, path: &Path) -> bool {
@@ -1362,11 +1415,27 @@ impl Fs for RealFs {
             .expect("RealFs is only constructed inside an Arc");
         fs_watcher::watch(
             this,
-            self.native_watcher.clone(),
-            self.poll_watcher.clone(),
+            self.watchers.native.clone(),
+            self.watchers.poll.clone(),
             self.executor.clone(),
             path,
             latency,
+        )
+        .await
+    }
+
+    async fn watch_directory(
+        &self,
+        path: &Path,
+        options: WatchOptions,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>> {
+        fs_watcher::watch_directory(
+            self.this
+                .upgrade()
+                .context("RealFs must be owned by an Arc")?,
+            self.executor.clone(),
+            path,
+            options,
         )
         .await
     }
@@ -1609,6 +1678,7 @@ pub struct FakeFs {
     executor: gpui::BackgroundExecutor,
     native_watcher: Arc<fs_watcher::OsWatcher>,
     poll_watcher: Arc<fs_watcher::OsWatcher>,
+    directory_watcher: Arc<fs_watcher::OsWatcher>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1619,10 +1689,11 @@ struct FakeFsState {
     watch_roots: Vec<(PathBuf, std::sync::Weak<dyn Watcher>)>,
     watches: FakeWatches,
     events_paused: bool,
-    buffered_events: Vec<PathEvent>,
+    buffered_events: Vec<FakeWatchEvent>,
     metadata_call_count: usize,
     read_dir_call_count: usize,
     read_dir_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
+    watch_directory_hooks: BTreeMap<PathBuf, BoxFuture<'static, Result<()>>>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
@@ -1662,10 +1733,19 @@ impl Drop for FakeFileLock {
 #[derive(Default)]
 struct FakeWatches {
     registered_paths: Vec<PathBuf>,
+    directory_paths: Vec<PathBuf>,
     watch_calls: Vec<PathBuf>,
     event_sink: Option<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
+    directory_event_sink: Option<Box<dyn Fn(notify::Result<notify::Event>) + Send + Sync>>,
     /// A file to create, without an event, when the given path is next watched.
     file_to_create_on_watch: Option<(PathBuf, PathBuf)>,
+}
+
+#[cfg(feature = "test-support")]
+struct FakeWatchEvent {
+    path: PathBuf,
+    physical_path: PathBuf,
+    kind: Option<PathEventKind>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1994,11 +2074,22 @@ impl FakeFsState {
         I: IntoIterator<Item = (T, Option<PathEventKind>)>,
         T: Into<PathBuf>,
     {
-        self.buffered_events
-            .extend(paths.into_iter().map(|(path, kind)| PathEvent {
-                path: path.into(),
+        for (path, kind) in paths {
+            let path = path.into();
+            let physical_path = if let Some(name) = path.file_name()
+                && let Some(parent) = path.parent()
+                && let Some(directory) = self.canonicalize(parent, true)
+            {
+                directory.join(name)
+            } else {
+                path.clone()
+            };
+            self.buffered_events.push(FakeWatchEvent {
+                path,
+                physical_path,
                 kind,
-            }));
+            });
+        }
 
         if !self.events_paused {
             self.flush_events(self.buffered_events.len());
@@ -2023,7 +2114,30 @@ impl FakeFsState {
                     Path::new(&event_path).starts_with(Path::new(&registered_path))
                 }
             });
-            if !is_registered {
+            let affects_descendants = matches!(
+                event.kind,
+                Some(PathEventKind::Removed | PathEventKind::Rescan)
+            );
+            let same_path = |left: &Path, right: &Path| {
+                left == right
+                    || (!self.case_sensitive
+                        && left
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&right.to_string_lossy()))
+            };
+            let directory_registered = self.watches.directory_paths.iter().any(|directory| {
+                let path = &event.physical_path;
+                same_path(path, directory)
+                    || path
+                        .parent()
+                        .is_some_and(|parent| same_path(parent, directory))
+                    || (affects_descendants
+                        && directory
+                            .ancestors()
+                            .skip(1)
+                            .any(|ancestor| same_path(path, ancestor)))
+            });
+            if !is_registered && !directory_registered {
                 continue;
             }
             let notify_event = match event.kind {
@@ -2041,7 +2155,12 @@ impl FakeFsState {
                 }
                 None => notify::Event::new(notify::EventKind::Any),
             };
-            event_sink(Ok(notify_event.add_path(event.path)));
+            if directory_registered && let Some(sink) = &self.watches.directory_event_sink {
+                sink(Ok(notify_event.clone().add_path(event.physical_path)));
+            }
+            if is_registered {
+                event_sink(Ok(notify_event.add_path(event.path)));
+            }
         }
     }
 }
@@ -2051,6 +2170,18 @@ impl FakeFsState {
 #[cfg(feature = "test-support")]
 struct FakeWatchBackend {
     state: Arc<Mutex<FakeFsState>>,
+    directory: bool,
+}
+
+#[cfg(feature = "test-support")]
+impl FakeWatchBackend {
+    fn paths<'a>(&self, watches: &'a mut FakeWatches) -> &'a mut Vec<PathBuf> {
+        if self.directory {
+            &mut watches.directory_paths
+        } else {
+            &mut watches.registered_paths
+        }
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -2084,16 +2215,13 @@ impl fs_watcher::WatchBackend for FakeWatchBackend {
                 })
                 .map_err(|error| notify::Error::generic(&error.to_string()))?;
         }
-        state.watches.registered_paths.push(path);
+        self.paths(&mut state.watches).push(path);
         Ok(())
     }
 
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
         let path = normalize_path(path);
-        self.state
-            .lock()
-            .watches
-            .registered_paths
+        self.paths(&mut self.state.lock().watches)
             .retain(|registered_path| *registered_path != path);
         Ok(())
     }
@@ -2127,6 +2255,7 @@ impl FakeFs {
             read_dir_call_count: 0,
             metadata_call_count: 0,
             read_dir_hooks: Default::default(),
+            watch_directory_hooks: Default::default(),
             path_write_counts: Default::default(),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
@@ -2140,9 +2269,19 @@ impl FakeFs {
             executor.clone(),
             Some(Box::new(FakeWatchBackend {
                 state: state.clone(),
+                directory: false,
             })),
         );
         state.lock().watches.event_sink = Some(Box::new(native_watcher.event_sink()));
+        let directory_watcher = fs_watcher::OsWatcher::non_recursive(
+            fs_watcher::OsWatcherKind::Native,
+            executor.clone(),
+            Some(Box::new(FakeWatchBackend {
+                state: state.clone(),
+                directory: true,
+            })),
+        );
+        state.lock().watches.directory_event_sink = Some(Box::new(directory_watcher.event_sink()));
         let poll_watcher =
             fs_watcher::OsWatcher::new(fs_watcher::OsWatcherKind::Poll, executor.clone());
 
@@ -2152,6 +2291,7 @@ impl FakeFs {
             state,
             native_watcher,
             poll_watcher,
+            directory_watcher,
         })
     }
 
@@ -2338,7 +2478,13 @@ impl FakeFs {
 
     /// The paths currently registered with the watcher backend.
     pub fn registered_watch_paths(&self) -> Vec<PathBuf> {
-        self.state.lock().watches.registered_paths.clone()
+        let watches = &self.state.lock().watches;
+        watches
+            .registered_paths
+            .iter()
+            .chain(&watches.directory_paths)
+            .cloned()
+            .collect()
     }
 
     /// Runs once, immediately before the next `read_dir` resolves `path`.
@@ -2346,6 +2492,19 @@ impl FakeFs {
         self.state
             .lock()
             .read_dir_hooks
+            .insert(normalize_path(path.as_ref()), hook);
+    }
+
+    /// The next call to `watch_directory` for `path` awaits `hook` before setup
+    /// and returns any error from the hook.
+    pub fn before_watch_directory(
+        &self,
+        path: impl AsRef<Path>,
+        hook: BoxFuture<'static, Result<()>>,
+    ) {
+        self.state
+            .lock()
+            .watch_directory_hooks
             .insert(normalize_path(path.as_ref()), hook);
     }
 
@@ -3765,6 +3924,33 @@ impl Fs for FakeFs {
         (events, watcher)
     }
 
+    async fn watch_directory(
+        &self,
+        path: &Path,
+        options: WatchOptions,
+    ) -> Result<BoxStream<'static, Vec<PathEvent>>> {
+        let hook = self
+            .state
+            .lock()
+            .watch_directory_hooks
+            .remove(&normalize_path(path));
+        if let Some(hook) = hook {
+            hook.await?;
+        }
+        fs_watcher::watch_directory(
+            self.this
+                .upgrade()
+                .context("FakeFs must be owned by an Arc")?,
+            self.executor.clone(),
+            path,
+            WatchOptions {
+                latency: Duration::ZERO,
+                ..options
+            },
+        )
+        .await
+    }
+
     fn open_repo(
         &self,
         abs_dot_git: &Path,
@@ -3816,6 +4002,7 @@ impl Fs for FakeFs {
         Some(fs_watcher::WatchRecording::new([
             self.native_watcher.clone(),
             self.poll_watcher.clone(),
+            self.directory_watcher.clone(),
         ]))
     }
 
