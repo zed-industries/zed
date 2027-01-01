@@ -329,6 +329,8 @@ actions!(
         RejectOnce,
         /// Follows the agent's suggestions.
         Follow,
+        /// Toggles Pair Programming Mode, which sends your edits to the agent for comments.
+        TogglePairProgramming,
         /// Resets the trial upsell notification.
         ResetTrialUpsell,
         /// Resets the trial end upsell notification.

@@ -775,6 +775,11 @@ pub struct ThreadView {
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
+    pub(super) pair_programming: Option<super::pair_programming::PairProgramming>,
+    /// Set when a message failed, because the agent may not have received the rules in it.
+    pub(super) resend_pair_programming_rules: bool,
+    /// The index of the latest message if it carries edits, and whether its turn is hidden.
+    pub(super) latest_pair_programming_turn: Option<(usize, bool)>,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
@@ -1386,6 +1391,9 @@ impl ThreadView {
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
+            pair_programming: None,
+            resend_pair_programming_rules: false,
+            latest_pair_programming_turn: None,
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
@@ -1604,7 +1612,7 @@ impl ThreadView {
         }
     }
 
-    fn is_subagent(&self) -> bool {
+    pub(super) fn is_subagent(&self) -> bool {
         self.parent_session_id.is_some()
     }
 
@@ -2529,7 +2537,7 @@ impl ThreadView {
         let side = crate::agent_sidebar_side(cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let Some((contents, tracked_buffers)) = contents_task.await? else {
+            let Some((mut contents, tracked_buffers)) = contents_task.await? else {
                 return Ok(());
             };
 
@@ -2545,8 +2553,16 @@ impl ThreadView {
                 this.set_editor_is_expanded(false, cx);
             })?;
 
+            let is_pair_programming_edits = matches!(
+                contents.first(),
+                Some(acp_v2::ContentBlock::Text(text))
+                    if text.text.starts_with(acp_thread::PAIR_PROGRAMMING_EDITS_HEADING)
+            );
             let _ = this.update(cx, |this, cx| {
-                this.list_state.scroll_to_end();
+                // The user didn't send these, so they must not move what the user is reading.
+                if !is_pair_programming_edits {
+                    this.list_state.scroll_to_end();
+                }
                 cx.notify();
             });
 
@@ -2593,6 +2609,12 @@ impl ThreadView {
                         thread.set_provisional_title(title, cx);
                     })?;
                 }
+            }
+
+            // Added after the title is taken from the message, and at the end so that a slash
+            // command stays first.
+            if !is_native_command {
+                contents.extend(this.update(cx, |this, cx| this.take_pair_programming_rules(cx))?);
             }
 
             let turn_start_time = Instant::now();
@@ -2663,7 +2685,10 @@ impl ThreadView {
                     }
                     Ok(Some(SubmissionResponse::Accepted(_))) => {}
                     Ok(None) => {}
-                    Err(error) => this.handle_thread_error(error, cx),
+                    Err(error) => {
+                        this.resend_pair_programming_rules = true;
+                        this.handle_thread_error(error, cx)
+                    }
                 }
             })?;
             anyhow::Ok(())
@@ -5932,6 +5957,9 @@ impl ThreadView {
                                     .gap_0p5()
                                     .child(self.render_add_context_button(cx))
                                     .child(self.render_follow_toggle(cx))
+                                    .when(!self.is_subagent(), |this| {
+                                        this.child(self.render_pair_programming_toggle(cx))
+                                    })
                                     .map(|this| match &self.config_options_view {
                                         Some(config_view) => this
                                             .children(config_view.read(cx).response_controls(cx)),
@@ -7355,6 +7383,31 @@ impl ThreadView {
             })
     }
 
+    fn render_pair_programming_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.is_pair_programming();
+
+        IconButton::new("pair-programming", IconName::UserGroup)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .toggle_state(enabled)
+            .selected_icon_color(Some(Color::Accent))
+            .tooltip(move |_window, cx| {
+                if enabled {
+                    Tooltip::for_action("Stop Pair Programming", &TogglePairProgramming, cx)
+                } else {
+                    Tooltip::with_meta(
+                        "Start Pair Programming",
+                        Some(&TogglePairProgramming),
+                        "Sends your edits to the agent when you pause, so it can comment.",
+                        cx,
+                    )
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_pair_programming(window, cx);
+            }))
+    }
+
     fn render_follow_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let following = self.is_following(cx);
 
@@ -7835,6 +7888,9 @@ impl ThreadView {
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
                         || this.has_pending_request_elicitation(cx);
+                    if !confirmation && this.is_quiet_pair_programming_turn(cx) {
+                        return Empty.into_any();
+                    }
                     let rendered = this.render_generating(confirmation, cx);
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else {
@@ -7854,6 +7910,11 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let entries = self.thread.read(cx).entries();
+        if super::pair_programming::is_hidden_entry(entries, entry_ix, cx) {
+            return Empty.into_any_element();
+        }
+        let is_pair_programming_edits = super::pair_programming::is_edits(entries, entry_ix);
         let is_thread_bottom = entry_ix + 1 == total_entries;
         let is_indented = entry.is_indented();
         let is_first_indented = is_indented
@@ -7867,6 +7928,9 @@ impl ThreadView {
         let mut assistant_message_is_blank = false;
 
         let primary = match &entry {
+            AgentThreadEntry::UserMessage(_) if is_pair_programming_edits => {
+                self.render_pair_programming_edits(entry_ix, window, cx)
+            }
             AgentThreadEntry::UserMessage(message) => {
                 if message.content.source_blocks().is_empty() {
                     return Empty.into_any_element();
@@ -8041,6 +8105,13 @@ impl ThreadView {
                 is_subagent_output: _,
             }) => {
                 let mut is_blank = true;
+                let answers_edits = entries
+                    .get(..entry_ix)
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .find_map(|entry| entry.user_message())
+                    .is_some_and(|message| message.is_pair_programming_edits());
 
                 let message_body = v_flex()
                     .w_full()
@@ -8048,7 +8119,9 @@ impl ThreadView {
                     .children(chunks.iter().enumerate().filter_map(
                         |(chunk_ix, chunk)| match chunk {
                             AssistantMessageChunk::Message { block, .. } => {
-                                let this_is_blank = !block.visible_content(cx);
+                                let this_is_blank = !block.visible_content(cx)
+                                    || (answers_edits
+                                        && super::pair_programming::is_skip_reply(block, cx));
                                 is_blank = is_blank && this_is_blank;
                                 (!this_is_blank).then(|| {
                                     div()
@@ -8294,7 +8367,7 @@ impl ThreadView {
             v_flex()
                 .w_full()
                 .child(primary)
-                .when(!is_assistant, |this| {
+                .when(!is_assistant && !is_pair_programming_edits, |this| {
                     this.child(self.render_thread_controls(
                         &thread,
                         entry_ix,
@@ -13653,7 +13726,7 @@ impl ThreadView {
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
-    fn render_markdown(
+    pub(super) fn render_markdown(
         &self,
         markdown: Entity<Markdown>,
         style: MarkdownStyle,
@@ -14567,6 +14640,9 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::scroll_output_to_previous_message))
             .on_action(cx.listener(Self::scroll_output_to_next_message))
             .on_action(cx.listener(Self::toggle_search))
+            .on_action(cx.listener(|this, _: &TogglePairProgramming, window, cx| {
+                this.toggle_pair_programming(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFastMode, window, cx| {
                 this.toggle_fast_mode(window, cx);
             }))

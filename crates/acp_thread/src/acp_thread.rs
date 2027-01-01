@@ -123,6 +123,10 @@ pub fn meta_with_tool_name(tool_name: &str) -> acp_v2::Meta {
     acp_v2::Meta::from_iter([(TOOL_NAME_META_KEY.into(), tool_name.into())])
 }
 
+/// The transcript recognizes prompts with the user's edits by this text, because agents don't
+/// return metadata when a thread is loaded again.
+pub const PAIR_PROGRAMMING_EDITS_HEADING: &str = "My latest edits:\n\n`";
+
 /// Key used in ACP `AvailableCommand` meta to record which source produced a
 /// slash command, so the completion popup can group commands by category.
 pub const COMMAND_CATEGORY_META_KEY: &str = "command_category";
@@ -339,6 +343,16 @@ pub struct UserMessage {
     pub is_optimistic: bool,
     pub content: MessageContent,
     pub indented: bool,
+}
+
+impl UserMessage {
+    pub fn is_pair_programming_edits(&self) -> bool {
+        matches!(
+            self.content.source_blocks().first(),
+            Some(acp_v2::ContentBlock::Text(text))
+                if text.text.starts_with(PAIR_PROGRAMMING_EDITS_HEADING)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2450,6 +2464,7 @@ impl MessageContent {
         leading: bool,
     ) -> Option<Cow<'_, str>> {
         match block {
+            _ if prompt && content::is_assistant_only_text(block) => Some(Cow::Borrowed("")),
             acp_v2::ContentBlock::Text(text) => Some(Cow::Borrowed(&text.text)),
             acp_v2::ContentBlock::ResourceLink(resource) => {
                 let mut text = ContentBlock::resource_link_md(&resource.uri, path_style);
@@ -4510,7 +4525,7 @@ impl AcpThread {
     /// call is the scroll target for the user's answer.
     pub fn is_user_authored_scroll_target(&self, entry: &AgentThreadEntry) -> bool {
         match entry {
-            AgentThreadEntry::UserMessage(_) => true,
+            AgentThreadEntry::UserMessage(message) => !message.is_pair_programming_edits(),
             AgentThreadEntry::ToolCall(call) => self.tool_call_has_accepted_user_answer(&call.id),
             _ => false,
         }

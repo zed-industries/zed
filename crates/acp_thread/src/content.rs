@@ -144,6 +144,24 @@ pub fn to_v1(block: acp_v2::ContentBlock) -> Result<acp_v1::ContentBlock> {
     })
 }
 
+pub fn assistant_only_text(text: impl Into<String>) -> acp_v2::ContentBlock {
+    acp_v2::ContentBlock::Text(
+        acp_v2::TextContent::new(text)
+            .annotations(acp_v2::Annotations::new().audience(vec![acp_v2::Role::Assistant])),
+    )
+}
+
+pub fn is_assistant_only_text(block: &acp_v2::ContentBlock) -> bool {
+    let acp_v2::ContentBlock::Text(content) = block else {
+        return false;
+    };
+    content
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.audience.as_ref())
+        .is_some_and(|audience| audience.as_slice() == [acp_v2::Role::Assistant])
+}
+
 pub fn can_convert_to_v1(block: &acp_v2::ContentBlock) -> bool {
     let annotations = match block {
         acp_v2::ContentBlock::Text(content) => &content.annotations,
