@@ -215,6 +215,7 @@ impl OpenRouterLanguageModelProvider {
                 name: model.name.clone(),
                 display_name: model.display_name.clone(),
                 max_tokens: model.max_tokens,
+                max_output_tokens: model.max_output_tokens,
                 supports_tools: model.supports_tools,
                 supports_images: model.supports_images,
                 mode,
@@ -389,6 +390,11 @@ impl LanguageModelClient for OpenRouterLanguageModelProvider {
                 Ok(request) => request,
                 Err(error) => return async move { Err(error.into()) }.boxed(),
             };
+        log::debug!(
+            "OpenRouter request: model={} max_tokens={:?} (from max_output_tokens)",
+            openrouter_request.model,
+            openrouter_request.max_tokens
+        );
         let request = self.stream_open_router_request(openrouter_request, cx);
         let executor = cx.background_executor().clone();
         let future = request_limiter.stream(async move {
@@ -815,6 +821,47 @@ mod tests {
                 result.session_id,
                 open_router_session_id(Some("another-thread-id".into()))
             );
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["max_tokens"].as_u64(),
+                expected
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_model_max_output_tokens_is_sent_as_max_tokens() {
+        let mut model = open_router::Model::new(
+            "anthropic/claude-haiku-5.5",
+            Some("Claude Haiku 5.5"),
+            Some(128000),
+            Some(true),
+            Some(false),
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        model.max_output_tokens = Some(4096);
+
+        let request = |max_output_tokens| LanguageModelRequest {
+            max_output_tokens,
+            messages: vec![language_model::LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("Hello".to_string())],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+
+        for (requested, expected) in [
+            (None, Some(4096)),
+            (Some(1024), Some(1024)),
+            (Some(8192), Some(4096)),
+        ] {
+            let result =
+                into_open_router(request(requested), &model, model.max_output_tokens()).unwrap();
             assert_eq!(
                 serde_json::to_value(result).unwrap()["max_tokens"].as_u64(),
                 expected
@@ -1300,6 +1347,72 @@ mod tests {
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[gpui::test]
+    async fn settings_max_output_tokens_flows_into_model_and_request(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(
+                    &serde_json::json!({
+                        "language_models": {
+                            "open_router": {
+                                "available_models": [{
+                                    "name": "anthropic/claude-haiku-5.5",
+                                    "max_tokens": 128000,
+                                    "max_output_tokens": 4096
+                                }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                    cx,
+                )
+            })
+            .result()
+            .expect("test settings should parse");
+        });
+
+        let http_client = http_client::FakeHttpClient::create(|_request| async move {
+            Ok(http_client::Response::builder()
+                .status(404)
+                .body(http_client::AsyncBody::from(""))?)
+        });
+        let provider = cx.update(|cx| {
+            OpenRouterLanguageModelProvider::new(http_client, Arc::new(TestCredentialsProvider), cx)
+        });
+
+        let model = cx
+            .read(|cx| {
+                provider
+                    .open_router_models(cx)
+                    .into_iter()
+                    .find(|model| model.id() == "anthropic/claude-haiku-5.5")
+            })
+            .expect("settings model should be listed");
+        assert_eq!(model.max_output_tokens(), Some(4096));
+
+        let language_model = language_model(&model);
+        assert_eq!(language_model.max_output_tokens, Some(4096));
+
+        let request = LanguageModelRequest {
+            messages: vec![language_model::LanguageModelRequestMessage {
+                role: Role::User,
+                content: vec![MessageContent::Text("Hello".to_string())],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+        let result = into_open_router(request, &model, model.max_output_tokens()).unwrap();
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["max_tokens"].as_u64(),
+            Some(4096)
+        );
     }
 
     #[gpui::test]
