@@ -1,0 +1,58 @@
+name: Check lightweight runner caches
+on:
+  push:
+    branches: [nathan/zed-cache-check]
+permissions:
+  contents: read
+jobs:
+  automation:
+    strategy:
+      matrix:
+        runner: [namespace-profile-zed-small-uncached, namespace-profile-zed-medium-uncached]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: |
+          nproc
+          gh --version
+          jq --version
+          git rev-parse HEAD
+          if mountpoint -q /cache; then df -h /cache; exit 1; fi
+      - if: matrix.runner == 'namespace-profile-zed-small-uncached'
+        working-directory: extensions/test-extension
+        run: cargo +stable update --workspace
+  checks:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - namespace-profile-zed-small-30gb;overrides.cache-tag=zed-linux-checks
+          - namespace-profile-zed-medium-30gb;overrides.cache-tag=zed-linux-checks
+          - namespace-profile-mac-small-50gb
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          clean: false
+      - uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        with:
+          cache: rust
+          path: ~/.rustup
+      - if: runner.os == 'Linux'
+        run: |
+          df -h /cache
+          cargo fmt --all -- --check
+          cargo update --locked --workspace
+          cargo test --package xtask -- workspace::
+          cargo fmt --all -- --check
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo --config .cargo/ci-config.toml check --locked --release --package remote_server --target aarch64-apple-darwin
+      - if: always()
+        run: df -h /cache || df -h "$HOME/.cargo"
