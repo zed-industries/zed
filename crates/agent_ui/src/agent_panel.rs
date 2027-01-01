@@ -788,14 +788,14 @@ pub fn init(cx: &mut App) {
                                 if let Some(terminal_id) = panel.active_terminal_id()
                                     && let Some(agent_terminal) = panel.terminals.get(&terminal_id)
                                 {
-                                    // Resolve mentions against the cwd: live cwd, else spawn dir.
-                                    let working_directory = agent_terminal
-                                        .view
-                                        .read(cx)
-                                        .terminal()
-                                        .read(cx)
-                                        .working_directory()
-                                        .or_else(|| agent_terminal.working_directory.clone());
+                                    let terminal = agent_terminal.view.read(cx).terminal().read(cx);
+                                    // A local shell may have left the last known directory,
+                                    // so an unknown cwd there means using absolute paths.
+                                    let working_directory = if terminal.is_local_pty() {
+                                        terminal.working_directory()
+                                    } else {
+                                        agent_terminal.working_directory.clone()
+                                    };
                                     let text = format_selection_for_terminal(
                                         &selection,
                                         &panel.project,
@@ -2629,7 +2629,12 @@ impl AgentPanel {
         workspace: Option<&Workspace>,
         cx: &App,
     ) -> Option<PathBuf> {
-        if let Some(working_directory) = metadata.working_directory.clone() {
+        // Older rows may hold an empty path; treat it as unknown and fall back.
+        if let Some(working_directory) = metadata
+            .working_directory
+            .clone()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
             return Some(working_directory);
         }
 
@@ -7843,6 +7848,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_terminal_restore_working_directory_ignores_empty_path(cx: &mut TestAppContext) {
+        let (workspace, panel, cx) = setup_workspace_panel(cx).await;
+        workspace.read_with(&cx, |workspace, cx| {
+            let panel = panel.read(cx);
+            let mut metadata = TerminalThreadMetadata {
+                terminal_id: TerminalId::new(),
+                title: "Dev Server".into(),
+                custom_title: None,
+                created_at: Utc::now(),
+                worktree_paths: workspace.project().read(cx).worktree_paths(cx),
+                remote_connection: None,
+                working_directory: Some(PathBuf::new()),
+            };
+
+            assert_eq!(
+                panel.terminal_restore_working_directory(&metadata, Some(workspace), cx),
+                Some(PathBuf::from("/project"))
+            );
+
+            metadata.working_directory = Some(PathBuf::from("/saved"));
+            assert_eq!(
+                panel.terminal_restore_working_directory(&metadata, Some(workspace), cx),
+                Some(PathBuf::from("/saved"))
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_pending_terminal_restore_prevents_initial_terminal_creation(
         cx: &mut TestAppContext,
     ) {
@@ -9983,6 +10016,39 @@ mod tests {
         // Lines are 1-based and inclusive; the path is presented as
         // `<rel-path>:<start>-<end>`, with a trailing space.
         assert_eq!(pasted, "file.rs:2-3 ");
+
+        // A local shell with a known cwd still gets a relative path. Once that
+        // cwd becomes unreadable (say after `cd sub` inside a PTY wrapper), the
+        // spawn directory can't be trusted, so the path must be absolute.
+        for (process_cwd, expected) in [
+            (PathBuf::from("/project"), "file.rs:2-3 "),
+            (PathBuf::new(), "/project/file.rs:2-3 "),
+        ] {
+            terminal.update(&mut cx, |terminal, _| {
+                terminal.set_process_cwd_for_test(process_cwd);
+            });
+            workspace.update_in(&mut cx, |_, window, cx| {
+                window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
+            });
+            cx.run_until_parked();
+            let pasted: String = terminal
+                .update(&mut cx, |terminal, _| terminal.take_input_log())
+                .into_iter()
+                .map(|bytes| String::from_utf8(bytes).expect("pasted bytes should be valid UTF-8"))
+                .collect();
+            assert_eq!(pasted, expected);
+        }
+
+        // Restoring the thread still uses the last known directory.
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(
+                panel
+                    .terminals
+                    .get(&terminal_id)
+                    .and_then(|terminal| terminal.working_directory.as_deref()),
+                Some(Path::new("/project"))
+            );
+        });
     }
 
     async fn setup_panel(cx: &mut TestAppContext) -> (Entity<AgentPanel>, VisualTestContext) {
@@ -10161,6 +10227,7 @@ mod tests {
     async fn test_dragged_terminal_tab_moves_into_agent_panel(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
+            TerminalThreadMetadataStore::init_global(cx);
             cx.update_flags(true, vec!["agent-panel-terminal".to_string()]);
         });
 
@@ -10183,6 +10250,9 @@ mod tests {
                         path_style,
                     )
                     .subscribe(cx)
+                });
+                terminal.update(cx, |terminal, _| {
+                    terminal.set_process_cwd_for_test(PathBuf::new());
                 });
                 let terminal_view = cx.new(|cx| {
                     let mut view = TerminalView::new(
@@ -10240,6 +10310,12 @@ mod tests {
                 .terminals
                 .get(&terminal_id)
                 .expect("moved terminal should be registered");
+            let store = TerminalThreadMetadataStore::global(cx);
+            let metadata = store
+                .read(cx)
+                .entry(terminal_id)
+                .expect("moved terminal should be saved");
+            assert_eq!(metadata.working_directory, None);
             assert_eq!(terminal.view.entity_id(), terminal_view.entity_id());
             assert_eq!(
                 terminal.custom_title(cx).as_deref(),

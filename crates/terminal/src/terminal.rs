@@ -2341,6 +2341,20 @@ impl Terminal {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_process_cwd_for_test(&mut self, cwd: PathBuf) {
+        let info = PtyProcessInfo::new(ProcessIdGetter::new(-1, 0));
+        *info.current.write() = Some(pty_info::ProcessInfo {
+            name: "shell".into(),
+            cwd,
+            argv: Vec::new(),
+        });
+        self.terminal_type = TerminalType::Pty {
+            resources: PtyResources::Released,
+            info: Arc::new(info),
+        };
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn take_input_log(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.input_log)
     }
@@ -2985,6 +2999,10 @@ impl Terminal {
         })
     }
 
+    pub fn is_local_pty(&self) -> bool {
+        !self.is_remote_terminal && matches!(self.terminal_type, TerminalType::Pty { .. })
+    }
+
     pub fn working_directory(&self) -> Option<PathBuf> {
         if self.is_remote_terminal {
             // We can't yet reliably detect the working directory of a shell on the
@@ -2993,6 +3011,7 @@ impl Terminal {
             None
         } else {
             self.client_side_working_directory()
+                .filter(|path| !path.as_os_str().is_empty())
         }
     }
 
@@ -6473,6 +6492,22 @@ mod tests {
             PathStyle::local(),
         )
         .terminal
+    }
+
+    #[test]
+    fn test_working_directory_ignores_empty_process_cwd() {
+        let mut terminal = make_display_only_terminal();
+        terminal.set_process_cwd_for_test(PathBuf::new());
+        assert_eq!(terminal.working_directory(), None);
+
+        terminal.set_process_cwd_for_test(PathBuf::from("/project"));
+        assert_eq!(
+            terminal.working_directory(),
+            Some(PathBuf::from("/project"))
+        );
+
+        terminal.is_remote_terminal = true;
+        assert_eq!(terminal.working_directory(), None);
     }
 
     #[test]
