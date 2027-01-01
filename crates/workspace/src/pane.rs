@@ -25,10 +25,14 @@ use gpui::{
     ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
     prelude::*,
 };
+use gpui_incremental::ContextExt;
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
 use parking_lot::Mutex;
-use project::{DirectoryLister, Project, ProjectEntryId, ProjectPath, WorktreeId};
+use project::{
+    DirectoryLister, Project, ProjectDiagnostics, ProjectEntryId, ProjectPath, SeverityChanged,
+    WorktreeId,
+};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{Settings, SettingsStore};
@@ -42,7 +46,6 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use theme_settings::ThemeSettings;
 use ui::{
@@ -445,13 +448,49 @@ pub struct Pane {
     pub new_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub split_item_context_menu_handle: PopoverMenuHandle<ContextMenu>,
     pinned_tab_count: usize,
-    diagnostics: HashMap<ProjectPath, DiagnosticSeverity>,
+    diagnostics: Option<PaneDiagnostics>,
     zoom_out_on_close: bool,
     focus_follows_mouse: FocusFollowsMouse,
-    diagnostic_summary_update: Task<()>,
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
+}
+
+struct PaneDiagnostics {
+    source: Entity<ProjectDiagnostics>,
+    _subscription: Subscription,
+}
+
+impl PaneDiagnostics {
+    fn new(project: &Entity<Project>, cx: &mut Context<Pane>) -> Option<Self> {
+        if ItemSettings::get_global(cx).show_diagnostics == ShowDiagnostics::Off {
+            return None;
+        }
+
+        let source = project.update(cx, Project::diagnostics);
+        let subscription = cx.subscribe_with_selector(
+            &source,
+            |event: &SeverityChanged| &event.severities,
+            |severity, cx| Self::visible_severity(*severity, cx),
+            |_, cx| cx.notify(),
+        );
+        Some(Self {
+            source,
+            _subscription: subscription,
+        })
+    }
+
+    fn severity(&self, path: &ProjectPath, cx: &App) -> Option<DiagnosticSeverity> {
+        Self::visible_severity(self.source.read(cx).severity(path)?, cx)
+    }
+
+    fn visible_severity(severity: DiagnosticSeverity, cx: &App) -> Option<DiagnosticSeverity> {
+        match ItemSettings::get_global(cx).show_diagnostics {
+            ShowDiagnostics::Off => None,
+            ShowDiagnostics::Errors if severity != DiagnosticSeverity::ERROR => None,
+            _ => Some(severity),
+        }
+    }
 }
 
 pub struct ActivationHistoryEntry {
@@ -562,7 +601,6 @@ impl Pane {
             cx.on_focus_in(&focus_handle, window, Pane::focus_in),
             cx.on_focus_out(&focus_handle, window, Pane::focus_out),
             cx.observe_global_in::<SettingsStore>(window, Self::settings_changed),
-            cx.subscribe(&project, Self::project_events),
         ];
 
         let handle = cx.entity().downgrade();
@@ -615,10 +653,9 @@ impl Pane {
             split_item_context_menu_handle: Default::default(),
             new_item_context_menu_handle: Default::default(),
             pinned_tab_count: 0,
-            diagnostics: Default::default(),
+            diagnostics: PaneDiagnostics::new(&project, cx),
             zoom_out_on_close: true,
             focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
-            diagnostic_summary_update: Task::ready(()),
             project_item_restoration_data: HashMap::default(),
             welcome_page: None,
         }
@@ -730,58 +767,6 @@ impl Pane {
         cx.notify();
     }
 
-    fn project_events(
-        &mut self,
-        _project: Entity<Project>,
-        event: &project::Event,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            project::Event::DiskBasedDiagnosticsFinished { .. }
-            | project::Event::DiagnosticsUpdated { .. } => {
-                if ItemSettings::get_global(cx).show_diagnostics != ShowDiagnostics::Off {
-                    self.diagnostic_summary_update = cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(30))
-                            .await;
-                        this.update(cx, |this, cx| {
-                            this.update_diagnostics(cx);
-                            cx.notify();
-                        })
-                        .log_err();
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn update_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let Some(project) = self.project.upgrade() else {
-            return;
-        };
-        let show_diagnostics = ItemSettings::get_global(cx).show_diagnostics;
-        self.diagnostics = if show_diagnostics != ShowDiagnostics::Off {
-            project
-                .read(cx)
-                .diagnostic_summaries(false, cx)
-                .filter_map(|(project_path, _, diagnostic_summary)| {
-                    if diagnostic_summary.error_count > 0 {
-                        Some((project_path, DiagnosticSeverity::ERROR))
-                    } else if diagnostic_summary.warning_count > 0
-                        && show_diagnostics != ShowDiagnostics::Errors
-                    {
-                        Some((project_path, DiagnosticSeverity::WARNING))
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            HashMap::default()
-        }
-    }
-
     fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab_bar_settings = TabBarSettings::get_global(cx);
 
@@ -807,7 +792,13 @@ impl Pane {
             self.close_items_on_settings_change(window, cx);
         }
 
-        self.update_diagnostics(cx);
+        let enabled = ItemSettings::get_global(cx).show_diagnostics != ShowDiagnostics::Off;
+        if enabled != self.diagnostics.is_some() {
+            self.diagnostics = self
+                .project
+                .upgrade()
+                .and_then(|project| PaneDiagnostics::new(&project, cx));
+        }
         cx.notify();
     }
 
@@ -2814,7 +2805,7 @@ impl Pane {
 
         let item_diagnostic = item
             .project_path(cx)
-            .and_then(|project_path| self.diagnostics.get(&project_path));
+            .and_then(|path| self.diagnostics.as_ref()?.severity(&path, cx));
 
         let Some(diagnostic) = item_diagnostic else {
             return Some(icon.into_any_element());
@@ -2826,7 +2817,7 @@ impl Pane {
             cx.theme().colors().tab_bar_background
         };
 
-        let (icon_decoration, icon_color) = if matches!(diagnostic, &DiagnosticSeverity::ERROR) {
+        let (icon_decoration, icon_color) = if matches!(diagnostic, DiagnosticSeverity::ERROR) {
             (IconDecorationKind::X, Color::Error)
         } else {
             (IconDecorationKind::Triangle, Color::Warning)
@@ -9184,6 +9175,51 @@ mod tests {
             pane.swap_item_right(&Default::default(), window, cx);
         });
         assert_item_labels(&pane, ["A", "C*", "B"], cx);
+    }
+
+    #[gpui::test]
+    async fn test_tab_diagnostics_follow_settings_and_existing_project_warnings(
+        cx: &mut TestAppContext,
+    ) {
+        use language::LanguageServerId;
+        use util::path;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), serde_json::json!({ "file.rs": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let file = path!("/root/file.rs");
+        let path = project.read_with(cx, |project, cx| {
+            project.find_project_path(file, cx).unwrap()
+        });
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        let warning = Some(DiagnosticSeverity::WARNING);
+        store.update(cx, |store, cx| {
+            store
+                .set_diagnostic_severities(LanguageServerId(0), file, warning, cx)
+                .unwrap();
+        });
+
+        for (mode, expected) in [
+            (ShowDiagnostics::All, warning),
+            (ShowDiagnostics::Errors, None),
+            (ShowDiagnostics::Off, None),
+            (ShowDiagnostics::All, warning),
+        ] {
+            cx.update_global(|store: &mut SettingsStore, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.tabs.get_or_insert_default().show_diagnostics = Some(mode);
+                });
+            });
+            let severity = pane.read_with(cx, |pane, cx| {
+                pane.diagnostics.as_ref()?.severity(&path, cx)
+            });
+            assert_eq!(severity, expected, "{mode:?}");
+        }
     }
 
     #[gpui::test]

@@ -60,6 +60,7 @@ git_hosting_providers.workspace = true
 github_releases.workspace = true
 globset.workspace = true
 gpui.workspace = true
+gpui_incremental.workspace = true
 http_client.workspace = true
 image.workspace = true
 indexmap.workspace = true

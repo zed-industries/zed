@@ -25,6 +25,7 @@ futures.workspace = true
 git_ui_core.workspace = true
 git.workspace = true
 gpui.workspace = true
+gpui_incremental.workspace = true
 itertools.workspace = true
 menu.workspace = true
 project.workspace = true

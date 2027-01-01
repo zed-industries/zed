@@ -7571,6 +7571,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_incremental"
+version = "0.1.0"
+dependencies = [
+ "collections",
+ "gpui",
+]
+
+[[package]]
 name = "gpui_platform"
 version = "0.3.0"
 source = "git+https://github.com/zed-industries/gpui?rev=ae352876787d0f3ec39592b7ba8fc6186eb4700e#ae352876787d0f3ec39592b7ba8fc6186eb4700e"
@@ -14618,6 +14626,7 @@ dependencies = [
  "globset",
  "gpui",
  "gpui_http_client",
+ "gpui_incremental",
  "gpui_sum_tree",
  "image",
  "indexmap 2.14.2",
@@ -14735,6 +14744,7 @@ dependencies = [
  "git_ui",
  "git_ui_core",
  "gpui",
+ "gpui_incremental",
  "itertools 0.14.0",
  "language",
  "log",
@@ -22661,6 +22671,7 @@ dependencies = [
  "git",
  "gpui",
  "gpui_http_client",
+ "gpui_incremental",
  "itertools 0.14.0",
  "language",
  "log",

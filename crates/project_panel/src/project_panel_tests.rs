@@ -11,10 +11,7 @@ use gpui::{
     VisualTestContext,
 };
 use itertools::iproduct;
-use language::{
-    Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSourceKind, LanguageServerId,
-    PointUtf16, Unclipped,
-};
+use language::LanguageServerId;
 use menu::Cancel;
 use pretty_assertions::assert_eq;
 use project::{FakeFs, ProjectPath};
@@ -11900,27 +11897,17 @@ fn visible_entry_chevron_slots(
     result
 }
 
-fn visible_entry_diagnostic_marks(
+fn visible_diagnostic_rows(
     panel: &Entity<ProjectPanel>,
-    range: Range<usize>,
     cx: &mut VisualTestContext,
-) -> Vec<(String, Option<DiagnosticMark>)> {
-    let mut result = Vec::new();
-
+) -> HashMap<String, EntryDetails> {
+    let mut rows = HashMap::default();
     panel.update_in(cx, |panel, window, cx| {
-        panel.for_each_visible_entry(range, window, cx, &mut |_, details, _, _| {
-            result.push((details.filename.clone(), details.diagnostic_mark));
+        panel.for_each_visible_entry(0..usize::MAX, window, cx, &mut |_, details, _, _| {
+            rows.insert(details.filename.clone(), details);
         });
     });
-
-    result
-}
-
-fn mark_for(marks: &[(String, Option<DiagnosticMark>)], filename: &str) -> Option<DiagnosticMark> {
-    marks
-        .iter()
-        .find(|(name, _)| name == filename)
-        .and_then(|(_, mark)| *mark)
+    rows
 }
 
 fn visible_entries_as_strings(
@@ -13476,53 +13463,203 @@ async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
     );
 }
 
+fn set_path_diagnostics(
+    panel: &Entity<ProjectPanel>,
+    path: impl Into<PathBuf>,
+    severities: impl IntoIterator<Item = DiagnosticSeverity>,
+    cx: &mut VisualTestContext,
+) {
+    let lsp_store = panel.read_with(cx, |panel, cx| panel.project.read(cx).lsp_store());
+    lsp_store.update(cx, |store, cx| {
+        store
+            .set_diagnostic_severities(LanguageServerId(0), path, severities, cx)
+            .unwrap();
+    });
+}
+
+fn flush_diagnostics(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_directory_diagnostics_track_severity_swaps_and_last_error_removal(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "dir": { "a.rs": "", "b.rs": "", "nested": { "c.rs": "" } }}),
+        size(px(800.), px(400.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    toggle_expand_dir(&panel, "root/dir", cx);
+    let error = Some(DiagnosticSeverity::ERROR);
+    let warning = Some(DiagnosticSeverity::WARNING);
+    for (first, second, nested, expected) in [
+        (error, error, warning, error),
+        (error, None, warning, error),
+        (warning, None, error, error),
+        (warning, None, None, warning),
+        (None, None, None, None),
+    ] {
+        set_path_diagnostics(&panel, path!("/root/dir/a.rs"), first, cx);
+        set_path_diagnostics(&panel, path!("/root/dir/b.rs"), second, cx);
+        set_path_diagnostics(&panel, path!("/root/dir/nested/c.rs"), nested, cx);
+        flush_diagnostics(cx);
+
+        let rows = visible_diagnostic_rows(&panel, cx);
+        assert_eq!(rows["root"].diagnostic_severity, expected);
+        assert_eq!(rows["dir"].diagnostic_severity, expected);
+        assert_eq!(rows["nested"].diagnostic_severity, nested);
+        assert_eq!(rows["a.rs"].diagnostic_severity, first);
+    }
+}
+
+fn set_diagnostic_badges(enabled: bool, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .diagnostic_badges = Some(enabled);
+            });
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_directory_severity_includes_children_but_badges_count_only_direct_diagnostics(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "dir": { "a.rs": "" } }),
+        size(px(800.), px(400.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    set_diagnostic_badges(true, cx);
+    let error = Some(DiagnosticSeverity::ERROR);
+    let warning = Some(DiagnosticSeverity::WARNING);
+    for (direct, child, severity, badge) in [
+        (warning, error, error, Some((0, 1))),
+        (warning, None, warning, Some((0, 1))),
+        (error, warning, error, Some((1, 0))),
+        (None, warning, warning, None),
+    ] {
+        set_path_diagnostics(&panel, path!("/root/dir"), direct, cx);
+        set_path_diagnostics(&panel, path!("/root/dir/a.rs"), child, cx);
+        flush_diagnostics(cx);
+
+        let rows = visible_diagnostic_rows(&panel, cx);
+        assert_eq!(rows["root"].diagnostic_severity, severity);
+        assert_eq!(rows["root"].diagnostic_count, None);
+        assert_eq!(rows["dir"].diagnostic_severity, severity);
+        assert_eq!(
+            rows["dir"]
+                .diagnostic_count
+                .map(|count| (count.error_count, count.warning_count)),
+            badge
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_diagnostic_count_changes_notify_only_while_badges_are_enabled(
+    cx: &mut TestAppContext,
+) {
+    use futures::{FutureExt, StreamExt};
+
+    init_test(cx);
+    let (panel, mut cx) =
+        open_panel_with_tree(json!({ "a.rs": "" }), size(px(800.), px(400.)), cx).await;
+    let cx = &mut cx;
+    let error = DiagnosticSeverity::ERROR;
+    set_path_diagnostics(&panel, path!("/root/a.rs"), [error], cx);
+    flush_diagnostics(cx);
+
+    for (enabled, count) in [(true, 2), (false, 1), (true, 2)] {
+        set_diagnostic_badges(enabled, cx);
+        let mut notifications = cx.notifications(&panel);
+        set_path_diagnostics(
+            &panel,
+            path!("/root/a.rs"),
+            std::iter::repeat_n(error, count),
+            cx,
+        );
+        flush_diagnostics(cx);
+        assert_eq!(
+            notifications.next().now_or_never(),
+            enabled.then_some(Some(()))
+        );
+        assert_eq!(notifications.next().now_or_never(), None);
+    }
+}
+
+#[gpui::test]
+async fn test_hidden_warning_does_not_mask_a_badge_change_in_the_same_batch(
+    cx: &mut TestAppContext,
+) {
+    use futures::{FutureExt, StreamExt};
+
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "a.rs": "", "b.rs": "" }),
+        size(px(800.), px(400.)),
+        cx,
+    )
+    .await;
+    let cx = &mut cx;
+    cx.update_global(|store: &mut SettingsStore, cx| {
+        store.update_user_settings(cx, |settings| {
+            let panel = settings.project_panel.get_or_insert_default();
+            panel.show_diagnostics = Some(ShowDiagnostics::Errors);
+            panel.diagnostic_badges = Some(true);
+        });
+    });
+    let error = DiagnosticSeverity::ERROR;
+    set_path_diagnostics(&panel, path!("/root/a.rs"), [error], cx);
+    flush_diagnostics(cx);
+
+    let mut notifications = cx.notifications(&panel);
+    set_path_diagnostics(&panel, path!("/root/a.rs"), [error, error], cx);
+    set_path_diagnostics(
+        &panel,
+        path!("/root/b.rs"),
+        [DiagnosticSeverity::WARNING],
+        cx,
+    );
+    flush_diagnostics(cx);
+    assert_eq!(notifications.next().now_or_never(), Some(Some(())));
+    assert_eq!(notifications.next().now_or_never(), None);
+    let rows = visible_diagnostic_rows(&panel, cx);
+    assert_eq!(rows["a.rs"].diagnostic_count.unwrap().error_count, 2);
+    assert_eq!(rows["b.rs"].diagnostic_severity, None);
+}
+
 #[gpui::test]
 async fn test_diagnostic_mark_decorates_the_row_glyph(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/root"),
-        json!({
-            "dir": { "nested.rs": "" },
-        }),
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "dir": { "nested.rs": "" }}),
+        size(px(800.), px(400.)),
+        cx,
     )
     .await;
-
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
-    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let workspace = window
-        .read_with(cx, |mw, _| mw.workspace().clone())
-        .unwrap();
-    let cx = &mut VisualTestContext::from_window(window.into(), cx);
-    let panel = workspace.update_in(cx, ProjectPanel::new);
-    cx.run_until_parked();
-
-    lsp_store.update(cx, |lsp_store, cx| {
-        lsp_store
-            .update_diagnostic_entries(
-                LanguageServerId(0),
-                PathBuf::from(path!("/root/dir/nested.rs")),
-                None,
-                None,
-                vec![DiagnosticEntry::new(
-                    Unclipped(PointUtf16::new(0, 0))..Unclipped(PointUtf16::new(0, 0)),
-                    Diagnostic {
-                        severity: DiagnosticSeverity::ERROR,
-                        message: DiagnosticMessage::from("an error"),
-                        source_kind: DiagnosticSourceKind::Pushed,
-                        is_primary: true,
-                        ..Default::default()
-                    },
-                )],
-                cx,
-            )
-            .unwrap();
-    });
-    // The panel debounces diagnostic summary updates before rebuilding its entries.
-    cx.executor().advance_clock(Duration::from_millis(50));
-    cx.run_until_parked();
+    let cx = &mut cx;
+    set_path_diagnostics(
+        &panel,
+        path!("/root/dir/nested.rs"),
+        Some(DiagnosticSeverity::ERROR),
+        cx,
+    );
+    flush_diagnostics(cx);
 
     toggle_expand_dir(&panel, "root/dir", cx);
     cx.run_until_parked();
@@ -13547,19 +13684,19 @@ async fn test_diagnostic_mark_decorates_the_row_glyph(cx: &mut gpui::TestAppCont
         set_folder_indicator(indicator, cx);
         cx.run_until_parked();
 
-        let marks = visible_entry_diagnostic_marks(&panel, 0..50, cx);
+        let rows = visible_diagnostic_rows(&panel, cx);
         assert_eq!(
-            mark_for(&marks, "dir"),
+            rows["dir"].diagnostic_mark,
             Some(expected_dir_mark),
             "{indicator:?}: a directory carrying diagnostics marks the glyph its mode renders"
         );
         assert_eq!(
-            mark_for(&marks, "nested.rs"),
+            rows["nested.rs"].diagnostic_mark,
             Some(expected_file_mark),
             "{indicator:?}: a file always marks its own icon"
         );
         assert_eq!(
-            mark_for(&marks, "root"),
+            rows["root"].diagnostic_mark,
             Some(expected_dir_mark),
             "{indicator:?}: the worktree root rolls its children's diagnostics up"
         );
@@ -13576,14 +13713,14 @@ async fn test_diagnostic_mark_decorates_the_row_glyph(cx: &mut gpui::TestAppCont
     });
     cx.run_until_parked();
 
-    let marks = visible_entry_diagnostic_marks(&panel, 0..50, cx);
+    let rows = visible_diagnostic_rows(&panel, cx);
     assert_eq!(
-        mark_for(&marks, "nested.rs"),
+        rows["nested.rs"].diagnostic_mark,
         Some(DiagnosticMark::Standalone(IconName::Close)),
         "a file with no icon has nothing to decorate"
     );
     assert_eq!(
-        mark_for(&marks, "dir"),
+        rows["dir"].diagnostic_mark,
         Some(DiagnosticMark::OnChevron(IconDecorationKind::Dot)),
         "`file_icons` must not disturb how a directory is marked"
     );
