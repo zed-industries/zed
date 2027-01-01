@@ -21,6 +21,7 @@ mod inlay_hints;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
+mod project_diagnostics;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
 pub mod vue_language_server_ext;
@@ -163,6 +164,7 @@ pub use lsp_store::inlay_hints::{CacheInlayHints, CacheInlayHintsTask, Invalidat
 pub use prettier::FORMAT_SUFFIX as TEST_PRETTIER_FORMAT_SUFFIX;
 #[cfg(any(test, feature = "test-support"))]
 pub use prettier::RANGE_FORMAT_SUFFIX as TEST_PRETTIER_RANGE_FORMAT_SUFFIX;
+pub use project_diagnostics::{CountsOnlyChanged, ProjectDiagnostics, SeverityChanged};
 pub use semantic_tokens::{
     BufferSemanticToken, BufferSemanticTokens, SemanticTokenStylizer, TokenType,
 };
@@ -10686,6 +10688,33 @@ impl LspStore {
     }
 
     #[cfg(feature = "test-support")]
+    pub fn set_diagnostic_severities(
+        &mut self,
+        server_id: LanguageServerId,
+        path: impl Into<PathBuf>,
+        severities: impl IntoIterator<Item = DiagnosticSeverity>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let entries = severities
+            .into_iter()
+            .enumerate()
+            .map(|(row, severity)| {
+                let point = Unclipped(PointUtf16::new(row as u32, 0));
+                DiagnosticEntry::new(
+                    point..point,
+                    Diagnostic {
+                        severity,
+                        is_primary: true,
+                        source_kind: DiagnosticSourceKind::Pushed,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        self.update_diagnostic_entries(server_id, path.into(), None, None, entries, cx)
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn update_diagnostic_entries(
         &mut self,
         server_id: LanguageServerId,
@@ -17258,6 +17287,16 @@ pub struct DiagnosticSummary {
 }
 
 impl DiagnosticSummary {
+    pub fn severity(&self) -> Option<DiagnosticSeverity> {
+        if self.error_count > 0 {
+            Some(DiagnosticSeverity::ERROR)
+        } else if self.warning_count > 0 {
+            Some(DiagnosticSeverity::WARNING)
+        } else {
+            None
+        }
+    }
+
     fn from_servers(summaries: &HashMap<LanguageServerId, Self>) -> Self {
         let mut total = Self::default();
         for summary in summaries.values() {

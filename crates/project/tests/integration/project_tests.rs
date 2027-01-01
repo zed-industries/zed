@@ -3643,7 +3643,7 @@ async fn test_omitted_diagnostics(cx: &mut gpui::TestAppContext) {
     )
     .await;
 
-    let project = Project::test(fs, [path!("/root/dir").as_ref()], cx).await;
+    let project = Project::test(fs.clone(), [path!("/root/dir").as_ref()], cx).await;
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let (worktree, _) = project
         .update(cx, |project, cx| {
@@ -3746,15 +3746,13 @@ async fn test_omitted_diagnostics(cx: &mut gpui::TestAppContext) {
         );
     });
 
+    let path = ProjectPath::from((main_worktree_id, rel_path("b.rs")));
     project.update(cx, |project, cx| {
         assert_eq!(project.diagnostic_summaries(false, cx).next(), None);
         assert_eq!(
             project.diagnostic_summaries(true, cx).collect::<Vec<_>>(),
             vec![(
-                ProjectPath {
-                    worktree_id: main_worktree_id,
-                    path: rel_path("b.rs").into(),
-                },
+                path.clone(),
                 server_id,
                 DiagnosticSummary {
                     error_count: 1,
@@ -3765,6 +3763,18 @@ async fn test_omitted_diagnostics(cx: &mut gpui::TestAppContext) {
         assert_eq!(project.diagnostic_summary(false, cx).error_count, 0);
         assert_eq!(project.diagnostic_summary(true, cx).error_count, 1);
     });
+
+    let diagnostics = project.update(cx, Project::diagnostics);
+    assert!(diagnostics.read_with(cx, |diagnostics, _| diagnostics.summary(&path).is_none()));
+    for (ignore, expected) in [("", Some(DiagnosticSeverity::ERROR)), ("b.rs", None)] {
+        fs.insert_file(path!("/root/dir/.gitignore"), ignore.as_bytes().to_vec())
+            .await;
+        cx.executor().advance_clock(Duration::from_millis(50));
+        assert_eq!(
+            diagnostics.read_with(cx, |diagnostics, _| diagnostics.severity(&path)),
+            expected
+        );
+    }
 }
 
 #[gpui::test]
@@ -5498,71 +5508,95 @@ async fn test_diagnostic_range_spanning_line_terminator(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+async fn test_project_shares_diagnostics_until_the_last_consumer_drops(cx: &mut TestAppContext) {
+    init_test(cx);
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let first = project.update(cx, Project::diagnostics);
+    let second = project.update(cx, Project::diagnostics);
+    assert_eq!(first.entity_id(), second.entity_id());
+    let weak = first.downgrade();
+    drop((first, second));
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none());
+}
+
+#[gpui::test]
 async fn test_diagnostics_from_multiple_language_servers(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
     let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/dir"), json!({ "a.rs": "one two three" }))
+    let first = Path::new(path!("/dir"));
+    let second = Path::new(path!("/other"));
+    fs.insert_tree(first, json!({ "a.rs": "one", "b.rs": "two" }))
         .await;
-
-    let project = Project::test(fs, [Path::new(path!("/dir"))], cx).await;
+    fs.insert_tree(second, json!({ "a.rs": "one" })).await;
+    let project = Project::test(fs, [first, second], cx).await;
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
-
-    lsp_store.update(cx, |lsp_store, cx| {
-        lsp_store
-            .update_diagnostic_entries(
-                LanguageServerId(0),
-                Path::new(path!("/dir/a.rs")).to_owned(),
-                None,
-                None,
-                vec![DiagnosticEntry::new(
-                    Unclipped(PointUtf16::new(0, 0))..Unclipped(PointUtf16::new(0, 3)),
-                    Diagnostic {
-                        severity: DiagnosticSeverity::ERROR,
-                        is_primary: true,
-                        message: "syntax error a1".into(),
-                        source_kind: DiagnosticSourceKind::Pushed,
-                        ..Diagnostic::default()
-                    },
-                )],
-                cx,
-            )
-            .unwrap();
-        lsp_store
-            .update_diagnostic_entries(
-                LanguageServerId(1),
-                Path::new(path!("/dir/a.rs")).to_owned(),
-                None,
-                None,
-                vec![DiagnosticEntry::new(
-                    Unclipped(PointUtf16::new(0, 0))..Unclipped(PointUtf16::new(0, 3)),
-                    Diagnostic {
-                        severity: DiagnosticSeverity::ERROR,
-                        is_primary: true,
-                        message: "syntax error b1".into(),
-                        source_kind: DiagnosticSourceKind::Pushed,
-                        ..Diagnostic::default()
-                    },
-                )],
-                cx,
-            )
-            .unwrap();
-
-        assert_eq!(
-            lsp_store.diagnostic_summary(false, cx),
-            DiagnosticSummary {
-                error_count: 2,
-                warning_count: 0,
-            }
-        );
+    let publish =
+        |server, path: &str, severity: Option<DiagnosticSeverity>, cx: &mut TestAppContext| {
+            lsp_store.update(cx, |store, cx| {
+                store
+                    .set_diagnostic_severities(LanguageServerId(server), path, severity, cx)
+                    .unwrap();
+            });
+        };
+    let error = Some(DiagnosticSeverity::ERROR);
+    let warning = Some(DiagnosticSeverity::WARNING);
+    let a = path!("/dir/a.rs");
+    let b = path!("/dir/b.rs");
+    let other = path!("/other/a.rs");
+    let [path_a, path_b, other_path] = project.read_with(cx, |project, cx| {
+        [a, b, other].map(|path| project.find_project_path(path, cx).unwrap())
     });
-    project.read_with(cx, |project, cx| {
-        let mut summaries = project.diagnostic_summaries_by_path(false, cx);
-        let (path, summary) = summaries.next().unwrap();
-        assert_eq!(path.path.as_ref(), rel_path("a.rs"));
-        assert_eq!(summary.error_count, 2);
-        assert!(summaries.next().is_none());
+
+    publish(0, a, error, cx);
+    publish(1, a, error, cx);
+    let diagnostics = project.update(cx, Project::diagnostics);
+    let initial = DiagnosticSummary {
+        error_count: 2,
+        warning_count: 0,
+    };
+    cx.read(|cx| {
+        assert_eq!(lsp_store.read(cx).diagnostic_summary(false, cx), initial);
+        assert_eq!(diagnostics.read(cx).summary(&path_a), Some(&initial));
     });
+
+    let mut severity_batches = cx.events::<SeverityChanged, _>(&diagnostics);
+    let mut count_batches = cx.events::<CountsOnlyChanged, _>(&diagnostics);
+    publish(0, a, None, cx);
+    publish(1, b, warning, cx);
+    publish(1, other, warning, cx);
+    cx.executor().advance_clock(Duration::from_millis(50));
+    let batch = severity_batches.try_recv().unwrap();
+    assert_eq!(batch.summaries.as_slice().len(), 3);
+    assert_eq!(batch.severities.as_slice().len(), 2);
+    assert!(severity_batches.try_recv().is_err());
+    assert!(count_batches.try_recv().is_err());
+    diagnostics.read_with(cx, |diagnostics, _| {
+        assert_eq!(diagnostics.summary(&path_a).unwrap().error_count, 1);
+        assert_eq!(diagnostics.severity(&path_b), warning);
+        assert_eq!(diagnostics.severity(&other_path), warning);
+    });
+
+    publish(0, a, error, cx);
+    cx.executor().advance_clock(Duration::from_millis(50));
+    let counts = count_batches.try_recv().unwrap();
+    assert!(matches!(counts.0.as_slice(), [change] if change.key == path_a));
+    assert!(severity_batches.try_recv().is_err());
+
+    publish(0, a, None, cx);
+    publish(1, a, None, cx);
+    let _worktree = project.update(cx, |project, cx| {
+        let worktree = project.worktree_for_id(other_path.worktree_id, cx).unwrap();
+        project.remove_worktree(other_path.worktree_id, cx);
+        worktree
+    });
+    diagnostics.read_with(cx, |diagnostics, _| {
+        assert_eq!(diagnostics.severity(&other_path), None);
+        assert_eq!(diagnostics.severity(&path_a), error);
+    });
+    cx.executor().advance_clock(Duration::from_millis(50));
+    assert!(diagnostics.read_with(cx, |diagnostics, _| diagnostics.summary(&path_a).is_none()));
 }
 
 #[gpui::test]

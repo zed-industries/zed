@@ -168,10 +168,10 @@ pub use task_inventory::{
 pub use buffer_store::ProjectTransaction;
 pub use lsp_command::{CallHierarchyItem, IncomingCall, OutgoingCall};
 pub use lsp_store::{
-    DiagnosticSummary, InvalidationStrategy, LanguageServerLogType, LanguageServerProgress,
-    LanguageServerPromptRequest, LanguageServerShowDocumentRequest, LanguageServerStatus,
-    LanguageServerToQuery, LspStore, LspStoreEvent, ProgressToken,
-    SERVER_PROGRESS_THROTTLE_TIMEOUT,
+    CountsOnlyChanged, DiagnosticSummary, InvalidationStrategy, LanguageServerLogType,
+    LanguageServerProgress, LanguageServerPromptRequest, LanguageServerShowDocumentRequest,
+    LanguageServerStatus, LanguageServerToQuery, LspStore, LspStoreEvent, ProgressToken,
+    ProjectDiagnostics, SERVER_PROGRESS_THROTTLE_TIMEOUT, SeverityChanged,
 };
 pub use toolchain_store::{ToolchainStore, Toolchains};
 const MAX_PROJECT_SEARCH_HISTORY_SIZE: usize = 500;
@@ -240,6 +240,7 @@ pub struct Project {
     context_server_store: Entity<ContextServerStore>,
     image_store: Entity<ImageStore>,
     lsp_store: Entity<LspStore>,
+    diagnostics: Option<WeakEntity<ProjectDiagnostics>>,
     _subscriptions: Vec<gpui::Subscription>,
     buffers_needing_diff: HashSet<WeakEntity<Buffer>>,
     git_diff_debouncer: DebouncedDelay<Self>,
@@ -1459,6 +1460,7 @@ impl Project {
                 buffer_store,
                 image_store,
                 lsp_store,
+                diagnostics: None,
                 context_server_store,
                 join_project_response_message_id: 0,
                 client_state: ProjectClientState::Local,
@@ -1685,6 +1687,7 @@ impl Project {
                 buffer_store,
                 image_store,
                 lsp_store,
+                diagnostics: None,
                 context_server_store,
                 bookmark_store,
                 breakpoint_store,
@@ -1992,6 +1995,7 @@ impl Project {
                 image_store,
                 worktree_store: worktree_store.clone(),
                 lsp_store: lsp_store.clone(),
+                diagnostics: None,
                 context_server_store,
                 active_entry: None,
                 collaborators: Default::default(),
@@ -6688,9 +6692,23 @@ impl Project {
         worktrees: Vec<proto::WorktreeMetadata>,
         cx: &mut Context<Project>,
     ) -> Result<()> {
+        let diagnostics = self.diagnostics.as_ref().and_then(WeakEntity::upgrade);
+        let previous = diagnostics.as_ref().map(|_| {
+            self.visible_worktrees(cx)
+                .map(|tree| tree.read(cx).id())
+                .collect::<Vec<_>>()
+        });
         self.worktree_store.update(cx, |worktree_store, cx| {
             worktree_store.set_worktrees_from_proto(worktrees, self.replica_id(), cx)
-        })
+        })?;
+        if let Some((diagnostics, previous)) = diagnostics.zip(previous) {
+            for id in previous {
+                if self.worktree_for_id(id, cx).is_none() {
+                    diagnostics.update(cx, |diagnostics, cx| diagnostics.remove_worktree(id, cx));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_collaborators_from_proto(
