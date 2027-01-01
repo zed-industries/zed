@@ -643,7 +643,7 @@ impl<'a> DiffView<'a> {
         selection: &DiffHunkSelection,
         buffer: &'a text::BufferSnapshot,
     ) -> Vec<DiffHunk> {
-        let selection = self.selection_at_own_place(selection, buffer);
+        let selection = self.own_selection(selection);
         self.select_hunks(
             &selection,
             self.hunks_intersecting_range(selection.buffer_range.clone(), buffer),
@@ -657,7 +657,7 @@ impl<'a> DiffView<'a> {
         selection: &DiffHunkSelection,
         buffer: &'a text::BufferSnapshot,
     ) -> Vec<DiffHunk> {
-        let selection = self.selection_at_own_place(selection, buffer);
+        let selection = self.own_selection(selection);
         self.select_hunks(
             &selection,
             self.raw_hunks_intersecting_range(selection.buffer_range.clone(), buffer),
@@ -665,17 +665,14 @@ impl<'a> DiffView<'a> {
         )
     }
 
-    /// The selection, moved to where this diff puts the removal when another diff's removal made it.
-    fn selection_at_own_place(
-        self,
-        selection: &DiffHunkSelection,
-        buffer: &text::BufferSnapshot,
-    ) -> DiffHunkSelection {
+    /// The selection, made from this diff's own removal when another diff's removal made it.
+    fn own_selection(self, selection: &DiffHunkSelection) -> DiffHunkSelection {
         let mut selection = selection.clone();
         if let Some(removal) =
-            diff_projection::hunk_for_removal(self.parts(), &selection.buffer_range, buffer)
+            diff_projection::hunk_for_removal(self.parts(), &selection.buffer_range)
         {
             selection.buffer_range = removal.buffer_range.clone();
+            selection.diff_base_byte_range = removal.diff_base_byte_range.clone();
         }
         selection
     }
@@ -1112,8 +1109,7 @@ impl<'a> DiffView<'a> {
                     && secondary_view.is_some_and(|secondary_view| {
                         diff_projection::hunk_for_removal(
                             secondary_view.parts(),
-                            &(start_anchor..end_anchor),
-                            buffer,
+                            &hunk.buffer_range,
                         )
                         .is_some()
                     });

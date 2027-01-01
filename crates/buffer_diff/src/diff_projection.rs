@@ -28,14 +28,21 @@ pub(crate) fn base_text_range_for_buffer_range(
 ///
 /// With empty lines ignored, a diff puts removed rows after as many blank rows as its own base text
 /// has before them. The diffs against HEAD and the index can therefore put one removal at different
-/// rows, but always within one run of blank characters, where no diff has two removals.
+/// rows, but always within one run of blank characters, where no diff has two removals. That holds
+/// for the text both were computed from: an edit since then can join two runs.
 pub(crate) fn hunk_for_removal<'a>(
     view: ViewParts<'a>,
     range: &Range<Anchor>,
-    buffer: &text::BufferSnapshot,
 ) -> Option<&'a InternalDiffHunk> {
+    let buffer = view.diffed_buffer;
+    if view.mode != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines
+        || !buffer.can_resolve(&range.start)
+        || !buffer.can_resolve(&range.end)
+    {
+        return None;
+    }
     let range = range.to_offset(buffer);
-    if view.mode != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines || !range.is_empty() {
+    if !range.is_empty() {
         return None;
     }
     let is_blank = |character: &char| *character == '\n' || is_horizontal_whitespace(*character);

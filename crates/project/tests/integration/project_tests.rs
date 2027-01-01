@@ -26051,6 +26051,8 @@ async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::T
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GitAction {
+    /// Delete this text from the buffer, with the next action taken before the new diffs arrive.
+    Delete(&'static str),
     Stage,
     /// Stage, with the next action taken before the index is written.
     QueuedStage,
@@ -26158,6 +26160,13 @@ async fn index_after_git_actions(
         };
         let diff = diff.clone();
         let write = project.update(cx, |project, cx| match action {
+            GitAction::Delete(text) => {
+                buffer.update(cx, |buffer, cx| {
+                    let start = buffer.text().find(text).expect("text to delete");
+                    buffer.edit([(start..start + text.len(), "")], None, cx);
+                });
+                Task::ready(Ok(()))
+            }
             GitAction::Stage | GitAction::QueuedStage => {
                 project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
             }
@@ -26168,8 +26177,8 @@ async fn index_after_git_actions(
                 project.unstage_staged_hunk_selections(diff, selections, cx)
             }
         });
-        if *action == GitAction::QueuedStage {
-            // The next action's write replaces this one, which then reports an error.
+        if matches!(action, GitAction::QueuedStage | GitAction::Delete(_)) {
+            // The next action's write replaces a queued one, which then reports an error.
             write.detach();
         } else {
             write
@@ -26554,6 +26563,73 @@ async fn test_unstage_replaces_a_queued_stage_beside_blank_rows_in_mode_4(
             (index, vec![HasSecondaryHunk]),
         ]
     );
+}
+
+/// With empty lines ignored, Stage and Unstage act on the removed line they were pressed on, also
+/// right after an edit that leaves only blank rows between two removed lines.
+#[gpui::test]
+async fn test_git_actions_on_removals_while_new_diffs_are_pending_in_mode_4(
+    cx: &mut gpui::TestAppContext,
+) {
+    use DiffHunkSecondaryStatus::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let head = "p\nx\n\nu\nv\n\ny\n\nq\n";
+    let worktree = "p\n\nu\nv\n\n\nq\n";
+    let x_staged = "p\n\nu\nv\n\ny\n\nq\n";
+    let y_staged = "p\nx\n\nu\nv\n\n\nq\n";
+    // Each case: HEAD, index, worktree, the text deleted from it, the statuses before the new diffs
+    // arrive, the action and the position of its hunk, and the index text and statuses after it.
+    let cases = [
+        (
+            (head, head, worktree, "u\nv\n"),
+            vec![HasSecondaryHunk, HasSecondaryHunk],
+            (GitAction::Stage, 0),
+            (x_staged, vec![HasSecondaryHunk]),
+        ),
+        (
+            (head, head, worktree, "u\nv\n"),
+            vec![HasSecondaryHunk, HasSecondaryHunk],
+            (GitAction::Stage, 1),
+            (y_staged, vec![HasSecondaryHunk]),
+        ),
+        (
+            (head, x_staged, worktree, "u\nv\n"),
+            vec![NoSecondaryHunk, HasSecondaryHunk],
+            (GitAction::Unstage, 0),
+            (head, vec![HasSecondaryHunk]),
+        ),
+        // Only the index has a blank row before the removed `b`, and the edit is elsewhere.
+        (
+            ("a\nb\nc\nz\n", "a\n\nb\nc\nz\n", "a\n\nc\nz\n", "z\n"),
+            vec![HasSecondaryHunk],
+            (GitAction::Stage, 0),
+            ("a\n\nc\nz\n", vec![NoSecondaryHunk, HasSecondaryHunk]),
+        ),
+    ];
+    for ((head, index, worktree, deleted), pending, (action, position), after) in cases {
+        let states = index_after_git_actions(
+            head,
+            index,
+            worktree,
+            WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+            &[
+                (GitAction::Delete(deleted), None),
+                (action, Some(&[position])),
+            ],
+            cx,
+        )
+        .await;
+        assert_eq!(
+            states,
+            [
+                (Some(index.to_string()), pending.clone()),
+                (Some(index.to_string()), pending),
+                (Some(after.0.to_string()), after.1),
+            ],
+            "{action:?} on hunk {position}, HEAD {head:?}, index {index:?}"
+        );
+    }
 }
 
 /// With empty lines ignored, a line that Unstage puts back keeps as many blank rows before it as

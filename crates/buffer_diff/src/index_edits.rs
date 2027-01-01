@@ -221,7 +221,7 @@ fn whitespace_index_edits<'a>(
 
     while let Some(hunk) = hunks_iter.next() {
         let mut buffer_anchor_range =
-            diff_projection::hunk_for_removal(unstaged, &hunk.buffer_range, buffer)
+            diff_projection::hunk_for_removal(unstaged, &hunk.buffer_range)
                 .map_or(&hunk.buffer_range, |removal| &removal.buffer_range)
                 .clone();
         let mut buffer_offset_range = buffer_anchor_range.to_offset(buffer);
