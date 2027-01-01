@@ -1,0 +1,126 @@
+name: Measure smaller builder volumes
+on:
+  push:
+    branches: [nathan-builder-cache-replay]
+permissions:
+  contents: read
+jobs:
+  replay:
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {task: linux-arm, runner: zed-arm-100gb}
+          - {task: linux-x86, runner: zed-x86-175gb}
+          - {task: mac-arm, runner: zed-mac-xcode26-100gb}
+          - {task: mac-x86, runner: zed-mac-xcode26-100gb}
+          - {task: tests, runner: zed-mac-100gb}
+          - {task: nix-mac, runner: zed-mac-100gb}
+          - {task: nix-linux, runner: zed-x86-175gb}
+          - {task: bwrap-arm, runner: zed-arm-100gb}
+          - {task: bwrap-x86, runner: zed-x86-175gb}
+    runs-on: namespace-profile-${{ matrix.runner }}
+    env:
+      TASK: ${{ matrix.task }}
+      ZED_CLIENT_CHECKSUM_SEED: rehearsal
+      ZED_MINIDUMP_ENDPOINT: http://127.0.0.1:1/minidump
+      RUST_LIB_BACKTRACE: '0'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+          clean: false
+      - name: Start sampling storage
+        shell: bash
+        run: |
+          volume=/cache
+          if [[ $RUNNER_OS == macOS ]]; then volume=/Volumes/cache; fi
+          df -Pk "$volume" .
+          echo "VOLUME=$volume" >> "$GITHUB_ENV"
+          (
+            while true; do
+              df -Pk "$volume" . | awk 'NR>1 {print $NF, $2, $3, $4}'
+              sleep 5
+            done
+          ) > "$RUNNER_TEMP/samples" 2>&1 </dev/null &
+          echo "SAMPLER=$!" >> "$GITHUB_ENV"
+      - if: startsWith(matrix.task, 'linux-') || startsWith(matrix.task, 'mac-') || matrix.task == 'tests'
+        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        with:
+          cache: rust
+          path: ~/.rustup
+      - if: runner.os == 'macOS' && matrix.task != 'nix-mac'
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          check-latest: true
+          package-manager-cache: false
+      - if: matrix.task == 'tests'
+        uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9
+        with:
+          tool: nextest
+      - if: matrix.task == 'nix-mac'
+        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        with:
+          path: ~/nix-cache
+      - if: matrix.task == 'nix-linux' || startsWith(matrix.task, 'bwrap-')
+        uses: namespacelabs/nscloud-cache-action@a90bb5d4b27522ce881c6e98eebd7d7e6d1653f9
+        with:
+          cache: nix
+      - if: startsWith(matrix.task, 'nix-') || startsWith(matrix.task, 'bwrap-')
+        uses: cachix/install-nix-action@02a151ada4993995686f9ed4f1be7cfbb229e56f
+        with:
+          github_access_token: ${{ github.token }}
+      - if: startsWith(matrix.task, 'nix-') || startsWith(matrix.task, 'bwrap-')
+        uses: cachix/cachix-action@0fc020193b5a1fa3ac4575aa3a7d3aa6a35435ad
+        with:
+          name: zed
+          skipPush: true
+      - name: Prepare workload
+        shell: bash
+        run: |
+          case "$TASK" in
+            linux-*)
+              echo nightly > crates/zed/RELEASE_CHANNEL
+              export CC=clang-18 CXX=clang++-18 LLD=/usr/bin/ld.lld-18
+              printf 'CC=%s\nCXX=%s\nLLD=%s\n' "$CC" "$CXX" "$LLD" >> "$GITHUB_ENV"
+              ./script/linux
+              ./script/download-wasi-sdk ;;
+            mac-*) echo nightly > crates/zed/RELEASE_CHANNEL ;;
+            tests)
+              mkdir -p ../.cargo
+              cp .cargo/ci-config.toml ../.cargo/config.toml
+              ./script/download-wasi-sdk ;;
+            nix-mac)
+              mkdir -p ~/nix-cache
+              echo "extra-substituters = file://$HOME/nix-cache?priority=10" | sudo tee -a /etc/nix/nix.conf
+              sudo launchctl kickstart -k system/org.nixos.nix-daemon ;;
+          esac
+      - name: Run twice on the same disk
+        shell: bash
+        run: |
+          for pass in cold warm; do
+            start=$SECONDS
+            case "$TASK" in
+              linux-*) CARGO_INCREMENTAL=0 ./script/bundle-linux --skip-sentry ;;
+              mac-arm) CARGO_INCREMENTAL=0 ./script/bundle-mac aarch64-apple-darwin ;;
+              mac-x86) CARGO_INCREMENTAL=0 ./script/bundle-mac x86_64-apple-darwin ;;
+              tests) cargo nextest run --workspace --no-fail-fast --no-tests=warn ;;
+              nix-*)
+                nix build .#default -L --accept-flake-config
+                if [[ $TASK == nix-mac ]]; then nix copy --to "file://$HOME/nix-cache" ./result; fi ;;
+              bwrap-*) nix build nixpkgs#pkgsStatic.bubblewrap -L ;;
+            esac
+            echo "MEASURE $TASK $pass seconds=$((SECONDS-start))"
+            df -Pk "$VOLUME" .
+            if [[ -d target ]]; then du -sk target/; fi
+          done
+      - name: Report peak disk usage
+        if: always()
+        shell: bash
+        run: |
+          kill "$SAMPLER" || true
+          awk '$2 ~ /^[0-9]+$/ {n[$1]++; if ($3>peak[$1]) peak[$1]=$3; if (n[$1]==1 || $4<low[$1]) low[$1]=$4}
+               END {for (v in n) printf "PEAK %s samples=%d used=%.2fGiB min_free=%.2fGiB\n",v,n[v],peak[v]/1048576,low[v]/1048576}' "$RUNNER_TEMP/samples"
+          df -Pk "$VOLUME" .
