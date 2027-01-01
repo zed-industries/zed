@@ -1552,6 +1552,7 @@ async fn test_watch_directory_reports_and_watches_contents_moved_over_an_existin
     fs.insert_tree(&sub, json!({})).await;
     fs.insert_tree(outside, json!({"b": {"secret": ""}})).await;
     let mut events = watch_directory(fs.as_ref(), root, WatchScope::Unbounded).await;
+    let mut explicit = watch_directory(fs.as_ref(), &sub, WatchScope::Unbounded).await;
 
     fs.rename(
         outside,
@@ -1565,13 +1566,13 @@ async fn test_watch_directory_reports_and_watches_contents_moved_over_an_existin
     .expect("destination is an empty directory");
     let nested = sub.join("b");
     let file = nested.join("secret");
-    assert_directory_events(
-        &executor,
-        &mut events,
-        &[(sub, Created), (nested, Created), (file.clone(), Created)],
-    );
+    let expected = [(sub, Created), (nested, Created), (file.clone(), Created)];
+    assert_directory_events(&executor, &mut events, &expected);
+    assert_directory_events(&executor, &mut explicit, &expected);
     fs.insert_file(&file, b"new".to_vec()).await;
-    assert_directory_events(&executor, &mut events, &[(file, Changed)]);
+    let expected = [(file, Changed)];
+    assert_directory_events(&executor, &mut events, &expected);
+    assert_directory_events(&executor, &mut explicit, &expected);
 }
 
 #[gpui::test]

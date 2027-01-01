@@ -14,7 +14,6 @@ use notify::{
     event::{ModifyKind, RenameMode},
 };
 use parking_lot::Mutex;
-use smallvec::SmallVec;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -187,8 +186,40 @@ impl Registration {
     }
 }
 
-// One inline slot avoids a heap allocation in the common case of one event per path.
-type PendingEvents = BTreeMap<PathBuf, SmallVec<[Option<PathEventKind>; 1]>>;
+#[derive(Default)]
+struct QueuedChange {
+    if_present: PendingChange,
+    if_missing: Option<PendingChange>,
+}
+
+impl QueuedChange {
+    fn record(&mut self, kind: Option<PathEventKind>) {
+        if let Some(kind) = kind {
+            self.if_present.record(kind);
+            if let Some(missing) = &mut self.if_missing {
+                missing.record(kind);
+            }
+        } else {
+            let missing = self.if_missing.get_or_insert(self.if_present);
+            // When FSEvents combines the created and renamed flags, `notify` emits a create
+            // before a rename of unknown direction. If the path is missing, treat it as the
+            // rename source. `record` would let the create cancel the removal.
+            missing.change = PathChange::Removed;
+            self.if_present.record(PathEventKind::Created);
+        }
+    }
+
+    fn resolve(self, exists: impl FnOnce() -> bool) -> PendingChange {
+        if let Some(missing) = self.if_missing
+            && !exists()
+        {
+            return missing;
+        }
+        self.if_present
+    }
+}
+
+type PendingEvents = BTreeMap<PathBuf, QueuedChange>;
 
 struct PendingWork {
     events: PendingEvents,
@@ -214,10 +245,7 @@ impl EventQueue {
     fn push(&self, event: PathEvent) {
         let mut pending = self.pending.lock();
         let wake = pending.is_empty();
-        let kinds = pending.entry(event.path).or_default();
-        if kinds.last() != Some(&event.kind) {
-            kinds.push(event.kind);
-        }
+        pending.entry(event.path).or_default().record(event.kind);
         if wake {
             self.wake_tx.try_send(()).ok();
         }
@@ -390,16 +418,6 @@ impl DirectoryWatch {
         })
     }
 
-    fn resolve_event_kind(&self, path: &Path, kind: Option<PathEventKind>) -> PathEventKind {
-        kind.unwrap_or_else(|| {
-            if self.fs.path_exists(path) {
-                PathEventKind::Created
-            } else {
-                PathEventKind::Removed
-            }
-        })
-    }
-
     async fn wait_for_changes(&self, binding: Binding, changes: &mut ChangeBatch) -> Binding {
         let paths_to_scan = match binding {
             Binding::Missing => {
@@ -544,7 +562,7 @@ enum Binding {
 
 #[derive(Default)]
 struct CoverageUpdate {
-    root_removed: bool,
+    root_invalidated: bool,
     restore: bool,
     invalidated: Vec<PathBuf>,
     paths_to_scan: BTreeSet<PathBuf>,
@@ -730,19 +748,17 @@ impl RootBinding {
         work: PendingWork,
         changes: &mut ChangeBatch,
     ) -> CoverageUpdate {
-        use PathEventKind::*;
-
         let mut update = CoverageUpdate {
             paths_to_scan: work.retry_paths,
             ..Default::default()
         };
-        for (path, kinds) in work.events {
+        for (path, queued) in work.events {
             let Ok(relative) = path.strip_prefix(&self.root) else {
                 continue;
             };
             let depth = relative.components().count();
             if !watch.options.scope.includes_depth(depth) {
-                if kinds.contains(&Some(Rescan)) && !self.has_recursive_backend() {
+                if queued.if_present.needs_rescan && !self.has_recursive_backend() {
                     update.restore = true;
                 }
                 continue;
@@ -752,38 +768,25 @@ impl RootBinding {
                 continue;
             }
 
-            let mut change = PendingChange::default();
-            let mut last_transition = None;
-            for kind in kinds {
-                let kind = watch.resolve_event_kind(&path, kind);
-                change.record(kind);
-                match kind {
-                    Removed => {
-                        if path == self.root {
-                            update.root_removed = true;
-                        } else {
-                            last_transition = Some(Removed);
-                        }
-                    }
-                    Created => last_transition = Some(Created),
-                    Rescan => update.restore = !self.has_recursive_backend(),
-                    Changed => {}
-                }
+            let pending = queued.resolve(|| watch.fs.path_exists(&path));
+            if pending.needs_rescan && !self.has_recursive_backend() {
+                update.restore = true;
             }
-            if let Some(kind) = last_transition
-                && depth > 0
-                && watch.options.scope.includes_depth(depth + 1)
-            {
+            let invalidates_watch =
+                !matches!(pending.change, PathChange::Unchanged | PathChange::Changed);
+            if depth == 0 {
+                update.root_invalidated = invalidates_watch;
+            } else if invalidates_watch && watch.options.scope.includes_depth(depth + 1) {
                 if self.registrations.contains_key(&path) || self.retry.contains(&path) {
                     update.invalidated.push(path.clone());
                 }
-                if kind == Created {
-                    update.paths_to_scan.insert(path.clone());
-                } else {
+                if matches!(pending.change, PathChange::Removed | PathChange::Transient) {
                     update.paths_to_scan.remove(&path);
+                } else {
+                    update.paths_to_scan.insert(path.clone());
                 }
             }
-            changes.paths.insert(logical.unwrap_or(path), change);
+            changes.insert(logical.unwrap_or(path), pending);
         }
         update
     }
@@ -794,7 +797,7 @@ impl RootBinding {
         mut update: CoverageUpdate,
         changes: &mut ChangeBatch,
     ) -> Binding {
-        if update.root_removed {
+        if update.root_invalidated {
             if let Some(root) = self.registrations.get(&self.root) {
                 root.mark_stale();
             }
@@ -954,42 +957,51 @@ fn event_kind(event: &Event, index: usize) -> Option<PathEventKind> {
     }
 }
 
-#[derive(Default)]
-enum NetChange {
+#[derive(Clone, Copy, Default)]
+enum PathChange {
     #[default]
     Unchanged,
-    Created,
     Changed,
+    Created,
     Removed,
+    Replaced,
+    Transient,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PendingChange {
-    change: NetChange,
+    change: PathChange,
     needs_rescan: bool,
 }
 
 impl PendingChange {
     fn record(&mut self, kind: PathEventKind) {
-        use NetChange::*;
-        match (&self.change, kind) {
-            (_, PathEventKind::Rescan) => self.needs_rescan = true,
-            (Created, PathEventKind::Removed) => self.change = Unchanged,
-            (Removed, PathEventKind::Created) => self.change = Changed,
-            (_, PathEventKind::Created) => self.change = Created,
-            (_, PathEventKind::Removed) => self.change = Removed,
-            (Unchanged, PathEventKind::Changed) => self.change = Changed,
-            (_, PathEventKind::Changed) => {}
-        }
+        use PathChange::*;
+        use PathEventKind as Kind;
+
+        self.change = match (self.change, kind) {
+            (Removed | Replaced, Kind::Created) => Replaced,
+            (_, Kind::Created) => Created,
+            (Created | Transient, Kind::Removed) => Transient,
+            (_, Kind::Removed) => Removed,
+            (Unchanged, Kind::Changed) => Changed,
+            (current, Kind::Changed) => current,
+            (current, Kind::Rescan) => {
+                self.needs_rescan = true;
+                current
+            }
+        };
     }
 
     fn into_kind(self) -> Option<PathEventKind> {
+        use PathChange::*;
+
         match (self.change, self.needs_rescan) {
-            (NetChange::Created, _) => Some(PathEventKind::Created),
-            (NetChange::Removed, _) => Some(PathEventKind::Removed),
-            (NetChange::Unchanged | NetChange::Changed, true) => Some(PathEventKind::Rescan),
-            (NetChange::Changed, false) => Some(PathEventKind::Changed),
-            (NetChange::Unchanged, false) => None,
+            (Created, _) => Some(PathEventKind::Created),
+            (Removed, _) => Some(PathEventKind::Removed),
+            (_, true) => Some(PathEventKind::Rescan),
+            (Changed | Replaced, false) => Some(PathEventKind::Changed),
+            (Unchanged | Transient, false) => None,
         }
     }
 }
@@ -1000,10 +1012,19 @@ struct ChangeBatch {
 }
 
 impl ChangeBatch {
+    fn insert(&mut self, path: PathBuf, change: PendingChange) {
+        if change.into_kind().is_some() {
+            self.paths.insert(path, change);
+        }
+    }
+
     fn confirm_present(&mut self, path: PathBuf) {
-        let change = self.paths.entry(path).or_default();
-        if matches!(change.change, NetChange::Unchanged | NetChange::Removed) {
-            change.record(PathEventKind::Created);
+        let pending = self.paths.entry(path).or_default();
+        if matches!(
+            pending.change,
+            PathChange::Unchanged | PathChange::Transient | PathChange::Removed
+        ) {
+            pending.record(PathEventKind::Created);
         }
     }
 
@@ -1048,6 +1069,34 @@ mod tests {
     }
 
     #[cfg(feature = "test-support")]
+    fn watch_options(scope: WatchScope) -> WatchOptions {
+        WatchOptions {
+            scope,
+            is_excluded: Arc::new(|_| false),
+            latency: Duration::ZERO,
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    fn exhaust_watch_limit(fs: &crate::FakeFs) {
+        fs.directory_watcher.state.lock().cooldown_until =
+            Some(std::time::Instant::now() + Duration::from_secs(60));
+    }
+
+    #[cfg(feature = "test-support")]
+    fn restore_watch_capacity(fs: &crate::FakeFs) {
+        fs.directory_watcher.state.lock().cooldown_until = None;
+    }
+
+    #[cfg(feature = "test-support")]
+    fn created(path: PathBuf) -> PathEvent {
+        PathEvent {
+            path,
+            kind: Some(Created),
+        }
+    }
+
+    #[cfg(feature = "test-support")]
     #[gpui::test]
     async fn retrying_a_failed_restore_only_reports_entries_in_new_subtrees(
         executor: BackgroundExecutor,
@@ -1059,25 +1108,13 @@ mod tests {
             .await
             .expect("test directory is writable");
         let mut events = fs
-            .watch_directory(
-                root,
-                WatchOptions {
-                    scope: WatchScope::Unbounded,
-                    is_excluded: Arc::new(|_| false),
-                    latency: Duration::ZERO,
-                },
-            )
+            .watch_directory(root, watch_options(WatchScope::Unbounded))
             .await
             .expect("initial watches fit within the limit");
 
-        fs.directory_watcher.state.lock().cooldown_until =
-            Some(std::time::Instant::now() + Duration::from_secs(60));
+        exhaust_watch_limit(&fs);
         let new = root.join("new");
         fs.create_dir(&new).await.expect("root is writable");
-        let created = |path| PathEvent {
-            path,
-            kind: Some(Created),
-        };
         assert_eq!(events.next().await, Some(vec![created(new.clone())]));
         let missed = new.join("missed");
         fs.insert_file(&missed, Vec::new()).await;
@@ -1090,7 +1127,7 @@ mod tests {
             }])
         );
 
-        fs.directory_watcher.state.lock().cooldown_until = None;
+        restore_watch_capacity(&fs);
         executor.advance_clock(poll_interval());
         assert_eq!(events.next().await, Some(vec![created(missed)]));
         let file = existing.join("after-restore");
@@ -1109,22 +1146,13 @@ mod tests {
         fs.create_dir(&existing)
             .await
             .expect("test directory is writable");
-        let options = |scope| WatchOptions {
-            scope,
-            is_excluded: Arc::new(|_| false),
-            latency: Duration::ZERO,
-        };
         let depth_two = WatchScope::UpTo(2usize.try_into().expect("depth is positive"));
         let shallow = fs
-            .watch_directory(root, options(WatchScope::CHILDREN))
+            .watch_directory(root, watch_options(WatchScope::CHILDREN))
             .await
             .expect("root exists");
-        let force_cooldown = || {
-            fs.directory_watcher.state.lock().cooldown_until =
-                Some(std::time::Instant::now() + Duration::from_secs(60));
-        };
-        force_cooldown();
-        let result = fs.watch_directory(root, options(depth_two)).await;
+        exhaust_watch_limit(&fs);
+        let result = fs.watch_directory(root, watch_options(depth_two)).await;
         let Err(error) = result else {
             panic!("a watch missing an existing subtree cannot be ready");
         };
@@ -1133,16 +1161,12 @@ mod tests {
         executor.run_until_parked();
         assert!(fs.registered_watch_paths().is_empty());
 
-        fs.directory_watcher.state.lock().cooldown_until = None;
+        restore_watch_capacity(&fs);
         let mut events = fs
-            .watch_directory(root, options(depth_two))
+            .watch_directory(root, watch_options(depth_two))
             .await
             .expect("capacity is available");
-        force_cooldown();
-        let created = |path| PathEvent {
-            path,
-            kind: Some(Created),
-        };
+        exhaust_watch_limit(&fs);
         let new = root.join("new");
         fs.create_dir(&new).await.expect("root is writable");
         executor.run_until_parked();
@@ -1156,18 +1180,18 @@ mod tests {
             .expect("the unwatched directory exists");
         fs.insert_file(missed.join("outside"), Vec::new()).await;
         let reads = fs.read_dir_call_count();
-        fs.directory_watcher.state.lock().cooldown_until = None;
+        restore_watch_capacity(&fs);
         executor.advance_clock(*NATIVE_WATCH_LIMIT_COOLDOWN + Duration::from_secs(1));
         assert_eq!(events.next().await, Some(vec![created(missed)]));
         assert_eq!(fs.read_dir_call_count() - reads, 1);
 
-        force_cooldown();
+        exhaust_watch_limit(&fs);
         let pending = root.join("pending");
         fs.create_dir(&pending).await.expect("root is writable");
         assert_eq!(events.next().await, Some(vec![created(pending.clone())]));
         let file = pending.join("during-cooldown");
         fs.insert_file(&file, Vec::new()).await;
-        fs.directory_watcher.state.lock().cooldown_until = None;
+        restore_watch_capacity(&fs);
         fs.simulate_watcher_overflow(root);
         assert_eq!(
             events.next().await,
@@ -1182,39 +1206,71 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_changes_by_path_without_losing_named_rescans() {
-        let cases: &[(&str, &[PathEventKind], Option<PathEventKind>)] = &[
-            ("created", &[Rescan, Created], Some(Created)),
-            ("deleted", &[Removed, Rescan], Some(Removed)),
-            ("gone", &[Changed, Removed], Some(Removed)),
-            ("new", &[Created, Changed], Some(Created)),
-            ("removed", &[Removed, Changed], Some(Removed)),
-            ("replaced", &[Removed, Created], Some(Changed)),
-            (
-                "rescan_then_temporary",
-                &[Rescan, Created, Removed],
-                Some(Rescan),
-            ),
-            ("rescanned", &[Rescan, Changed], Some(Rescan)),
-            ("subtree", &[Changed, Rescan], Some(Rescan)),
-            ("temporary", &[Created, Removed], None),
-        ];
-        let mut changes = ChangeBatch::default();
-        let mut expected = Vec::new();
-        for &(path, kinds, kind) in cases {
-            for &event in kinds {
-                changes.paths.entry(path.into()).or_default().record(event);
-            }
-            if kind.is_some() {
-                expected.push(PathEvent {
-                    path: path.into(),
-                    kind,
-                });
-            }
+    fn a_missing_rename_source_is_removed_even_with_create_and_write_flags() {
+        let mut change = QueuedChange::default();
+        for kind in [Some(Created), None, Some(Changed)] {
+            change.record(kind);
         }
-        let mut actual = changes.into_events();
-        actual.sort();
-        assert_eq!(actual, expected);
+        assert_eq!(change.resolve(|| false).into_kind(), Some(Removed));
+    }
+
+    #[test]
+    fn ambiguous_renames_preserve_surrounding_changes() {
+        let mut replacement = QueuedChange::default();
+        for kind in [Some(Removed), Some(Created), None] {
+            replacement.record(kind);
+        }
+        assert_eq!(replacement.resolve(|| true).into_kind(), Some(Changed));
+
+        for (exists, expected) in [(true, Rescan), (false, Removed)] {
+            let mut change = QueuedChange::default();
+            for kind in [Some(Removed), None, None, Some(Rescan)] {
+                change.record(kind);
+            }
+            assert_eq!(
+                change.resolve(|| exists).into_kind(),
+                Some(expected),
+                "exists={exists}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesces_changes_without_losing_rescans() {
+        let cases: &[(&[PathEventKind], Option<PathEventKind>)] = &[
+            (&[Rescan, Created], Some(Created)),
+            (&[Removed, Rescan], Some(Removed)),
+            (&[Changed, Removed], Some(Removed)),
+            (&[Created, Changed], Some(Created)),
+            (&[Removed, Changed], Some(Removed)),
+            (&[Removed, Created, Created], Some(Changed)),
+            (&[Removed, Created, Changed, Created], Some(Changed)),
+            (&[Rescan, Created, Removed], Some(Rescan)),
+            (&[Created, Removed, Rescan, Removed], Some(Rescan)),
+            (&[Created, Removed, Changed], None),
+            (&[Rescan, Changed], Some(Rescan)),
+            (&[Changed, Rescan], Some(Rescan)),
+            (&[Created, Removed, Removed], None),
+        ];
+        for &(events, expected) in cases {
+            let mut change = QueuedChange::default();
+            for &kind in events {
+                change.record(Some(kind));
+            }
+            let change = change.resolve(|| unreachable!("all event kinds are known"));
+            assert_eq!(change.into_kind(), expected, "{events:?}");
+        }
+    }
+
+    fn drain_events(queue: &EventQueue) -> Vec<(PathBuf, Option<PathEventKind>)> {
+        queue
+            .take()
+            .into_iter()
+            .map(|(path, change)| {
+                let change = change.resolve(|| unreachable!("all event kinds are known"));
+                (path, change.into_kind())
+            })
+            .collect()
     }
 
     #[test]
@@ -1232,17 +1288,13 @@ mod tests {
             .add_path(manifest.clone())
             .add_path(deep.clone());
         watch.dispatch(&event, &queue);
+        assert_eq!(drain_events(&queue), [(manifest, Some(Changed))]);
+
         let rescan = Event::new(EventKind::Other)
             .set_flag(notify::event::Flag::Rescan)
             .add_path(deep.clone());
         watch.dispatch(&rescan, &queue);
-        assert_eq!(
-            queue.take(),
-            BTreeMap::from([
-                (manifest, smallvec::smallvec![Some(Changed)]),
-                (deep, smallvec::smallvec![Some(Rescan)]),
-            ])
-        );
+        assert_eq!(drain_events(&queue), [(deep, Some(Rescan))]);
     }
 
     #[test]
@@ -1261,14 +1313,11 @@ mod tests {
             watch.dispatch(&event, &queue);
         }
         assert_eq!(
-            queue.take(),
-            BTreeMap::from([
-                (
-                    PathBuf::from("from/file"),
-                    smallvec::smallvec![Some(Removed)]
-                ),
-                (PathBuf::from("to/file"), smallvec::smallvec![Some(Created)]),
-            ])
+            drain_events(&queue),
+            [
+                (PathBuf::from("from/file"), Some(Removed)),
+                (PathBuf::from("to/file"), Some(Created)),
+            ]
         );
     }
 }
