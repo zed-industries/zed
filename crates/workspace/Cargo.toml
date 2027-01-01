@@ -42,6 +42,7 @@ fs.workspace = true
 futures.workspace = true
 git.workspace = true
 gpui.workspace = true
+gpui_incremental.workspace = true
 http_client.workspace = true
 itertools.workspace = true
 language.workspace = true

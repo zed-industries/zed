@@ -22671,6 +22671,7 @@ dependencies = [
  "git",
  "gpui",
  "gpui_http_client",
+ "gpui_incremental",
  "itertools 0.14.0",
  "language",
  "log",
