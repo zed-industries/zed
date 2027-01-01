@@ -1,5 +1,7 @@
 use crate::hunk::{DiffHunkSummary, InternalDiffHunk, ViewParts, ranges_overlap};
-use language::{ignore_whitespace_tokens, language_settings::WhitespaceDiffMode};
+use language::{
+    ignore_whitespace_tokens, is_horizontal_whitespace, language_settings::WhitespaceDiffMode,
+};
 use std::ops::{Range, RangeInclusive};
 use text::{Anchor, Bias, Edit, OffsetRangeExt as _, Patch, Point, ToOffset as _, ToPoint as _};
 
@@ -20,6 +22,42 @@ pub(crate) fn base_text_range_for_buffer_range(
     }
 
     base_text_range_for_buffer_range_whitespace(view, range, buffer)
+}
+
+/// The hunk of `view` that holds the removal another diff of this buffer puts at `range`.
+///
+/// With empty lines ignored, a diff puts removed rows after as many blank rows as its own base text
+/// has before them. The diffs against HEAD and the index can therefore put one removal at different
+/// rows, but always within one run of blank characters, where no diff has two removals.
+pub(crate) fn hunk_for_removal<'a>(
+    view: ViewParts<'a>,
+    range: &Range<Anchor>,
+    buffer: &text::BufferSnapshot,
+) -> Option<&'a InternalDiffHunk> {
+    let range = range.to_offset(buffer);
+    if view.mode != WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines || !range.is_empty() {
+        return None;
+    }
+    let is_blank = |character: &char| *character == '\n' || is_horizontal_whitespace(*character);
+    let blank_start = range.start
+        - buffer
+            .reversed_chars_at(range.start)
+            .take_while(is_blank)
+            .count();
+    let blank_end = range.end + buffer.chars_at(range.end).take_while(is_blank).count();
+    let mut cursor = view.visible_hunks.cursor::<DiffHunkSummary>(buffer);
+    cursor.seek(&buffer.anchor_before(blank_start), Bias::Left);
+    while let Some(hunk) = cursor.item() {
+        let hunk_range = hunk.buffer_range.to_offset(buffer);
+        if hunk_range.start > blank_end {
+            break;
+        }
+        if hunk_range.is_empty() && hunk_range.start >= blank_start {
+            return Some(hunk);
+        }
+        cursor.next();
+    }
+    None
 }
 
 fn base_text_range_for_buffer_range_whitespace(

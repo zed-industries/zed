@@ -54933,3 +54933,40 @@ async fn test_restore_keeps_unchanged_lines_beside_equal_added_ones_in_mode_4(
         assert_eq!(restored_worktree, head, "worktree {worktree:?}");
     }
 }
+
+/// With empty lines ignored, the editor's Stage, Unstage and Restore act on the same removed lines
+/// where only HEAD has a blank row among them, and leave the file's own blank lines alone.
+#[gpui::test]
+async fn test_git_actions_on_a_removal_beside_blank_rows_in_mode_4(cx: &mut TestAppContext) {
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_head_text("p\nx\nx\n\nx\nx\nx\n  x q\n");
+    cx.set_index_text("p\nx\nx\nx\nx\nx\n  x q\n");
+    cx.set_state("ˇp\nx\n\nx\n\n  x q\n");
+    cx.update_editor(|editor, window, cx| {
+        editor.buffer().update(cx, |multibuffer, cx| {
+            multibuffer.set_whitespace_diff_filter(
+                WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+                cx,
+            );
+        });
+        editor.select_all(&SelectAll, window, cx);
+    });
+    cx.run_until_parked();
+
+    for index_after_toggle in ["p\nx\nx\n  x q\n", "p\nx\nx\nx\nx\nx\n  x q\n"] {
+        cx.update_editor(|editor, window, cx| {
+            editor.toggle_staged_selected_diff_hunks(&Default::default(), window, cx);
+        });
+        cx.run_until_parked();
+        cx.assert_index_text(Some(index_after_toggle));
+    }
+
+    cx.update_editor(|editor, window, cx| {
+        editor.git_restore(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.buffer_text(), "p\nx\n\nx\n\nx\nx\nx\n  x q\n");
+}

@@ -26052,6 +26052,8 @@ async fn test_index_change_reports_uncommitted_diff_change_once(cx: &mut gpui::T
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum GitAction {
     Stage,
+    /// Stage, with the next action taken before the index is written.
+    QueuedStage,
     Unstage,
     UnstageFromStagedDiff,
 }
@@ -26155,27 +26157,26 @@ async fn index_after_git_actions(
             None => shown_selections,
         };
         let diff = diff.clone();
-        project
-            .update(cx, |project, cx| match action {
-                GitAction::Stage => project.stage_hunk_selections(
-                    buffer.clone(),
-                    unstaged_diff.clone(),
-                    selections,
-                    cx,
-                ),
-                GitAction::Unstage => project.unstage_uncommitted_hunk_selections(
-                    buffer.clone(),
-                    diff,
-                    selections,
-                    cx,
-                ),
-                GitAction::UnstageFromStagedDiff => {
-                    project.unstage_staged_hunk_selections(diff, selections, cx)
-                }
-            })
-            .await
-            .unwrap_or_else(|error| panic!("{filter:?} {action:?}: {error}"));
-        cx.run_until_parked();
+        let write = project.update(cx, |project, cx| match action {
+            GitAction::Stage | GitAction::QueuedStage => {
+                project.stage_hunk_selections(buffer.clone(), unstaged_diff.clone(), selections, cx)
+            }
+            GitAction::Unstage => {
+                project.unstage_uncommitted_hunk_selections(buffer.clone(), diff, selections, cx)
+            }
+            GitAction::UnstageFromStagedDiff => {
+                project.unstage_staged_hunk_selections(diff, selections, cx)
+            }
+        });
+        if *action == GitAction::QueuedStage {
+            // The next action's write replaces this one, which then reports an error.
+            write.detach();
+        } else {
+            write
+                .await
+                .unwrap_or_else(|error| panic!("{filter:?} {action:?}: {error}"));
+            cx.run_until_parked();
+        }
         states.push((
             index_text_of(&fs, "a.txt"),
             hunk_selections_for(&uncommitted_diff, &buffer, filter, cx).0,
@@ -26425,7 +26426,8 @@ async fn test_git_actions_on_two_hunks_whose_index_ranges_touch(cx: &mut gpui::T
 
 /// With empty lines ignored, a change that could sit at more than one equal place reads as not
 /// staged until it is staged, and Stage and both ways to unstage write only the lines it shows,
-/// also where HEAD and the index space or wrap the same tokens differently.
+/// also where HEAD and the index space or wrap the same tokens differently, or have different blank
+/// rows before the change.
 #[gpui::test]
 async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui::TestAppContext) {
     use DiffHunkSecondaryStatus::*;
@@ -26482,6 +26484,24 @@ async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui:
             "p\n    x\n    y\n        x y\nq\n",
             "p\n    x\n    y\nq\n",
         ),
+        // Only the index has a blank row before the removed `b`.
+        (
+            "a\nb\nc\n",
+            "a\n\nb\nc\n",
+            "a\n\nc\n",
+            HasSecondaryHunk,
+            "a\n\nc\n",
+            "a\nb\n\nc\n",
+        ),
+        // Only HEAD has a blank row between the lines that the removed ones are equal to.
+        (
+            "p\nx\nx\n\nx\nx\nx\n  x q\n",
+            "p\nx\nx\nx\nx\nx\n  x q\n",
+            "p\nx\n\nx\n\n  x q\n",
+            HasSecondaryHunk,
+            "p\nx\nx\n  x q\n",
+            "p\nx\nx\nx\nx\nx\n  x q\n",
+        ),
     ];
     for (head, index, worktree, status, staged_index, unstaged_index) in cases {
         for unstage in [GitAction::Unstage, GitAction::UnstageFromStagedDiff] {
@@ -26505,6 +26525,35 @@ async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui:
             );
         }
     }
+}
+
+/// With empty lines ignored, Unstage before the index is written replaces the Stage it follows, also
+/// where only the index has a blank row before the removed line.
+#[gpui::test]
+async fn test_unstage_replaces_a_queued_stage_beside_blank_rows_in_mode_4(
+    cx: &mut gpui::TestAppContext,
+) {
+    use DiffHunkSecondaryStatus::*;
+    use buffer_diff::{WhitespaceDiffFilter, WhitespaceDiffMode};
+    init_test(cx);
+    let index = Some("a\n\nb\nc\n".to_string());
+    let states = index_after_git_actions(
+        "a\nb\nc\n",
+        "a\n\nb\nc\n",
+        "a\n\nc\n",
+        WhitespaceDiffFilter::Override(WhitespaceDiffMode::IgnoreWhitespaceAndEmptyLines),
+        &[(GitAction::QueuedStage, None), (GitAction::Unstage, None)],
+        cx,
+    )
+    .await;
+    assert_eq!(
+        states,
+        [
+            (index.clone(), vec![HasSecondaryHunk]),
+            (index.clone(), vec![SecondaryHunkRemovalPending]),
+            (index, vec![HasSecondaryHunk]),
+        ]
+    );
 }
 
 /// With empty lines ignored, a line that Unstage puts back keeps as many blank rows before it as

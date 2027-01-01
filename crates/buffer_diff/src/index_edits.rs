@@ -220,11 +220,14 @@ fn whitespace_index_edits<'a>(
     let mut pending = Vec::new();
 
     while let Some(hunk) = hunks_iter.next() {
-        let mut buffer_anchor_range = hunk.buffer_range.clone();
+        let mut buffer_anchor_range =
+            diff_projection::hunk_for_removal(unstaged, &hunk.buffer_range, buffer)
+                .map_or(&hunk.buffer_range, |removal| &removal.buffer_range)
+                .clone();
         let mut buffer_offset_range = buffer_anchor_range.to_offset(buffer);
         let mut head_base_range = hunk.diff_base_byte_range.clone();
         pending.push(PendingHunk::new(
-            buffer_anchor_range.clone(),
+            hunk.buffer_range.clone(),
             head_base_range.clone(),
             version.clone(),
             sense,

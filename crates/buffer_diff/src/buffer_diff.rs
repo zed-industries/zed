@@ -643,8 +643,9 @@ impl<'a> DiffView<'a> {
         selection: &DiffHunkSelection,
         buffer: &'a text::BufferSnapshot,
     ) -> Vec<DiffHunk> {
+        let selection = self.selection_at_own_place(selection, buffer);
         self.select_hunks(
-            selection,
+            &selection,
             self.hunks_intersecting_range(selection.buffer_range.clone(), buffer),
             buffer,
         )
@@ -656,11 +657,27 @@ impl<'a> DiffView<'a> {
         selection: &DiffHunkSelection,
         buffer: &'a text::BufferSnapshot,
     ) -> Vec<DiffHunk> {
+        let selection = self.selection_at_own_place(selection, buffer);
         self.select_hunks(
-            selection,
+            &selection,
             self.raw_hunks_intersecting_range(selection.buffer_range.clone(), buffer),
             buffer,
         )
+    }
+
+    /// The selection, moved to where this diff puts the removal when another diff's removal made it.
+    fn selection_at_own_place(
+        self,
+        selection: &DiffHunkSelection,
+        buffer: &text::BufferSnapshot,
+    ) -> DiffHunkSelection {
+        let mut selection = selection.clone();
+        if let Some(removal) =
+            diff_projection::hunk_for_removal(self.parts(), &selection.buffer_range, buffer)
+        {
+            selection.buffer_range = removal.buffer_range.clone();
+        }
+        selection
     }
 
     fn select_hunks(
@@ -998,9 +1015,13 @@ impl<'a> DiffView<'a> {
 
         let effective_mode = self.mode;
         let filter_is_off = effective_mode == WhitespaceDiffMode::None;
-        let mut secondary_cursor = self.snapshot.secondary_diff.as_deref().map(|secondary| {
-            let mut cursor = secondary
-                .view(self.filter)
+        let secondary_view = self
+            .snapshot
+            .secondary_diff
+            .as_deref()
+            .map(|secondary| secondary.view(self.filter));
+        let mut secondary_cursor = secondary_view.map(|secondary_view| {
+            let mut cursor = secondary_view
                 .visible_hunks()
                 .cursor::<DiffHunkSummary>(buffer);
             cursor.next();
@@ -1087,7 +1108,20 @@ impl<'a> DiffView<'a> {
                     continue;
                 }
 
-                if let (Some(secondary_cursor), false) = (secondary_cursor.as_mut(), has_pending) {
+                let is_unstaged_removal = !has_pending
+                    && secondary_view.is_some_and(|secondary_view| {
+                        diff_projection::hunk_for_removal(
+                            secondary_view.parts(),
+                            &(start_anchor..end_anchor),
+                            buffer,
+                        )
+                        .is_some()
+                    });
+                if is_unstaged_removal {
+                    secondary_status = DiffHunkSecondaryStatus::HasSecondaryHunk;
+                } else if let (Some(secondary_cursor), false) =
+                    (secondary_cursor.as_mut(), has_pending)
+                {
                     if start_anchor
                         .cmp(&secondary_cursor.start().buffer_range.start, buffer)
                         .is_gt()
