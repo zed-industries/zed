@@ -1089,7 +1089,7 @@ mod tests {
         use workspace::MultiWorkspace;
 
         init_test(cx);
-        let fs = project::FakeFs::new(cx.background_executor.clone());
+        let fs = project::FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             serde_json::json!({
@@ -1122,8 +1122,9 @@ mod tests {
         .expect("fake repository should exist");
 
         let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.read(|cx| {

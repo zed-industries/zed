@@ -3,7 +3,7 @@ use collab::db::*;
 use super::{RandomizedTest, TestClient, TestError, TestServer, UserTestPlan, run_randomized_test};
 use anyhow::Result;
 use async_trait::async_trait;
-use gpui::{BackgroundExecutor, SharedString, TestAppContext};
+use gpui::{SharedString, TestAppContext};
 use rand::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,12 +14,8 @@ use std::{
 use text::Bias;
 
 #[gpui::test(iterations = 100, on_failure = "crate::save_randomized_test_plan")]
-async fn test_random_channel_buffers(
-    cx: &mut TestAppContext,
-    executor: BackgroundExecutor,
-    rng: StdRng,
-) {
-    run_randomized_test::<RandomChannelBufferTest>(cx, executor, rng).await;
+async fn test_random_channel_buffers(cx: &mut TestAppContext, rng: StdRng) {
+    run_randomized_test::<RandomChannelBufferTest>(cx, rng).await;
 }
 
 struct RandomChannelBufferTest;

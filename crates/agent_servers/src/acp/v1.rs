@@ -2633,6 +2633,7 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestBackgroundExecutorExt as _;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2936,7 +2937,7 @@ mod tests {
         description: &str,
     ) -> Result<Response, agent_client_protocol::Error> {
         let timeout = cx
-            .background_executor
+            .background_executor()
             .timer(std::time::Duration::from_secs(5));
         futures::pin_mut!(response, timeout);
         match futures::future::select(response, timeout).await {
@@ -3217,7 +3218,7 @@ mod tests {
                     .expect("foreground application barrier");
             };
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(5));
             futures::pin_mut!(delivered, timeout);
             if let futures::future::Either::Right(_) =
@@ -7554,7 +7555,7 @@ mod tests {
         )
         .fuse();
         let timeout = cx
-            .background_executor
+            .background_executor()
             .timer(std::time::Duration::from_secs(5))
             .fuse();
         futures::pin_mut!(startup, timeout);
@@ -7659,7 +7660,7 @@ exec cat >/dev/null
                 env: None,
             };
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(5))
                 .fuse();
             let exchange = async {
@@ -7825,7 +7826,7 @@ exit 7
             env: None,
         };
         let timeout = cx
-            .background_executor
+            .background_executor()
             .timer(std::time::Duration::from_secs(5))
             .fuse();
         let exchange = async {
@@ -8290,13 +8291,8 @@ exit 7
     }
 
     fn drain_sdk_background_tasks(cx: &gpui::TestAppContext) {
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic test dispatcher");
         for _ in 0..1000 {
-            if !dispatcher.tick(true) {
+            if !cx.driver().tick_background_only() {
                 return;
             }
         }
@@ -9375,10 +9371,10 @@ exit 7
             })
             .await
             .expect("load permission session");
-        cx.background_executor.allow_parking();
+        cx.background_executor().allow_parking();
 
         let timeout = cx
-            .background_executor
+            .background_executor()
             .timer(std::time::Duration::from_secs(5));
         let exchange = async {
             let tool_id = acp_v2::ToolCallId::new("reused-tool");
@@ -9439,7 +9435,7 @@ exit 7
                     setup_queued = true;
                     break;
                 }
-                assert!(executor.tick(), "permission dispatch must make progress");
+                assert!(cx.tick(), "permission dispatch must make progress");
             }
             assert!(
                 setup_queued,
@@ -10226,7 +10222,7 @@ exit 7
                 .expect("close gate send failed");
             drop(close_gate_tx);
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(5))
                 .fuse();
             let replacement_load = replacement_load.fuse();

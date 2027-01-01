@@ -223,12 +223,13 @@ mod tests {
             .unwrap();
 
         let buffer = cx.new(|cx| MultiBuffer::singleton(underlying_buffer.clone(), cx));
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             build_editor_with_project(project.clone(), buffer, window, cx)
         });
+        let cx = &mut cx;
 
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let expected_server_id = fake_server.server.server_id();
         let language_server_name = LanguageServerName::new_static("the-fake-language-server");

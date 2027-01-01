@@ -3089,8 +3089,9 @@ mod tests {
         let project1 = Project::test(fs.clone(), [], cx).await;
         let project2 = Project::test(fs.clone(), [], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -5632,8 +5633,9 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
@@ -5679,8 +5681,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
@@ -5880,8 +5883,9 @@ mod tests {
         fs.insert_tree(path!("/project"), json!({ "saved.rs": "one\ntwo\n" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
@@ -5983,8 +5987,9 @@ mod tests {
 
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
@@ -6044,8 +6049,9 @@ mod tests {
         let dir = unique_test_dir(&fs, "shutdown-flush").await;
         let project = Project::test(fs.clone(), [dir.as_path()], cx).await;
 
-        let (multi_workspace, vcx) =
+        let (multi_workspace, mut vcx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let vcx = &mut vcx;
 
         let workspace = multi_workspace.read_with(vcx, |mw, _| mw.workspace().clone());
 
@@ -6091,8 +6097,9 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // Give the first workspace a database_id.
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -6145,8 +6152,9 @@ mod tests {
         let project1 = Project::test(fs.clone(), [], cx).await;
         let project2 = Project::test(fs.clone(), [], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -6246,8 +6254,9 @@ mod tests {
         let ws1_id = db.next_id().await.unwrap();
         let ws2_id = db.next_id().await.unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -6351,8 +6360,9 @@ mod tests {
         // Get a real DB id for workspace2 so the row actually exists.
         let workspace2_db_id = db.next_id().await.unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -6464,8 +6474,9 @@ mod tests {
         let ws1_id = db.next_id().await.unwrap();
         let ws2_id = db.next_id().await.unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -6527,8 +6538,9 @@ mod tests {
         let ws1_id = db.next_id().await.unwrap();
         let ws2_id = db.next_id().await.unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -6579,8 +6591,9 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update_in(cx, |mw, _, cx| {
             mw.set_random_database_id(cx);
@@ -6610,7 +6623,7 @@ mod tests {
 
         // Advance the clock past the 100ms debounce timer so the bounds
         // observer task fires
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let serialized = db
@@ -6634,8 +6647,9 @@ mod tests {
 
         let project = Project::test(fs.clone(), [dir.path()], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
         let workspace_id = db.next_id().await.unwrap();
@@ -6671,8 +6685,9 @@ mod tests {
 
         let fs = fs::FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
         let workspace_id = db.next_id().await.unwrap();
@@ -6713,8 +6728,9 @@ mod tests {
         let fs = fs::FakeFs::new(cx.executor());
         fs.insert_tree("/project", json!({ "main.rs": "" })).await;
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let db = cx.update(|_, cx| WorkspaceDb::global(cx));
         let workspace_id = db.next_id().await.unwrap();
@@ -7434,8 +7450,9 @@ mod tests {
         // Create the MultiWorkspace with project_2, then add the main repo
         // and its linked worktree. The linked worktree is added last and
         // becomes the active workspace.
-        let (multi_workspace, cx) = cx
+        let (multi_workspace, mut cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_2.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| {
             mw.open_sidebar(cx);
@@ -7572,8 +7589,9 @@ mod tests {
         // Create a multi-workspace with project A, then add B and C.
         // project_groups stores newest first: [C, B, A].
         // Sidebar displays in the same order: C (top), B (middle), A (bottom).
-        let (multi_workspace, cx) = cx
+        let (multi_workspace, mut cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
 
@@ -7679,8 +7697,9 @@ mod tests {
         let project_a = Project::test(fs.clone(), [dir.as_path()], cx).await;
         let project_b = Project::test(fs.clone(), [dir.as_path()], cx).await;
 
-        let (multi_workspace, cx) = cx
+        let (multi_workspace, mut cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+        let cx = &mut cx;
 
         multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
 

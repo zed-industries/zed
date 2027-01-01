@@ -269,7 +269,8 @@ mod tests {
     #[gpui::test]
     async fn test_language_suggestion_for_supported_language(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 
@@ -284,7 +285,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "main.rs", cx).await;
         assert_eq!(notification_ids(&workspace, cx), Vec::new());
@@ -314,7 +316,8 @@ mod tests {
     #[gpui::test]
     async fn test_no_suggestion_for_buffer_without_active_editor(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "main.rs", cx).await;
         let worktree_id = worktree_id(&workspace, cx);
@@ -333,7 +336,8 @@ mod tests {
     #[gpui::test]
     async fn test_no_language_suggestion_for_unsupported_language(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "main.rs", cx).await;
 
@@ -350,7 +354,8 @@ mod tests {
                 });
             });
         });
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         open_file(&workspace, "main.gleam", cx).await;
@@ -361,7 +366,8 @@ mod tests {
     #[gpui::test]
     async fn test_disabling_extension_suggestions_stops_suggestions(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
         open_file(&workspace, "index.html", cx).await;
         assert_eq!(
             notification_ids(&workspace, cx),
@@ -393,7 +399,8 @@ mod tests {
         let app_state = init_test(cx);
         cx.update(|cx| dismiss_suggestion(EMMET_EXTENSION_ID, cx));
         cx.run_until_parked();
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 
@@ -403,7 +410,8 @@ mod tests {
     #[gpui::test]
     async fn test_dismissal_applies_to_already_open_workspace(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         assert_eq!(
@@ -426,7 +434,8 @@ mod tests {
     async fn test_no_suggestion_when_installed(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         install_emmet_on_disk(&app_state, cx).await;
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 
@@ -436,8 +445,10 @@ mod tests {
     #[gpui::test]
     async fn test_dont_show_again_dismisses_card_in_all_workspaces(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
-        let (other_workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
+        let (other_workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
         open_file(&workspace, "index.html", cx).await;
         open_file(&other_workspace, "index.html", cx).await;
         assert_eq!(
@@ -459,7 +470,8 @@ mod tests {
     #[gpui::test]
     async fn test_visible_suggestion_survives_unrelated_extension_install(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         let shown = notification_views(&workspace, cx);
@@ -477,7 +489,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         assert_eq!(
@@ -494,7 +507,8 @@ mod tests {
     async fn test_suggestion_returns_after_uninstall(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         install_emmet_on_disk(&app_state, cx).await;
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         assert_eq!(notification_ids(&workspace, cx), Vec::new());
@@ -512,7 +526,7 @@ mod tests {
             )
             .await
             .unwrap();
-        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(
@@ -556,7 +570,8 @@ mod tests {
                 vec![&Arc::from(EMMET_EXTENSION_ID)]
             );
         });
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 
@@ -578,14 +593,15 @@ mod tests {
                 store.install_latest_extension(Arc::from(EMMET_EXTENSION_ID), cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|cx| {
             let store = ExtensionStore::global(cx);
             let store = store.read(cx);
             assert_eq!(store.outstanding_operations().len(), 0);
             assert_eq!(store.installed_extensions().len(), 0);
         });
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 
@@ -599,7 +615,8 @@ mod tests {
     async fn test_suggestion_returns_after_uninstall_through_store(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         install_emmet_on_disk(&app_state, cx).await;
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         assert_eq!(notification_ids(&workspace, cx), Vec::new());
@@ -609,7 +626,7 @@ mod tests {
                 store.uninstall_extension(Arc::from(EMMET_EXTENSION_ID), cx)
             })
         });
-        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 4);
+        cx.advance_clock(RELOAD_DEBOUNCE_DURATION * 4);
         uninstall.await.unwrap();
         cx.run_until_parked();
         assert_eq!(notification_ids(&workspace, cx), Vec::new());
@@ -641,7 +658,8 @@ mod tests {
     #[gpui::test]
     async fn test_visible_suggestion_is_not_rebuilt_by_next_candidate(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         let shown = notification_views(&workspace, cx);
@@ -657,7 +675,8 @@ mod tests {
     #[gpui::test]
     async fn test_closed_suggestion_returns_for_next_candidate(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
         let notification = notification_views(&workspace, cx)
@@ -682,7 +701,8 @@ mod tests {
     #[gpui::test]
     async fn test_suggestion_for_item_added_to_inactive_pane(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "main.rs", cx).await;
         let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
@@ -724,7 +744,8 @@ mod tests {
     #[gpui::test]
     async fn test_file_suggestion_for_unknown_language(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "main.gleam", cx).await;
 
@@ -739,7 +760,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
 
         let buffer = project
@@ -772,7 +794,8 @@ mod tests {
     #[gpui::test]
     async fn test_no_file_suggestion_while_language_is_loading(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
         let gleam = test_language_config("Gleam", "gleam");
         workspace.read_with(cx, |workspace, cx| {
             workspace.project().read(cx).languages().register_language(
@@ -845,7 +868,7 @@ mod tests {
                 }),
             )
             .await;
-        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+        cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
         cx.run_until_parked();
         cx.update(|cx| {
             assert!(
@@ -857,10 +880,10 @@ mod tests {
         });
     }
 
-    async fn open_test_workspace<'a>(
+    async fn open_test_workspace(
         app_state: &Arc<AppState>,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let fs = app_state.fs.as_fake();
         fs.insert_tree(
             path!("/root"),
@@ -894,7 +917,7 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     fn worktree_id(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> WorktreeId {
@@ -925,7 +948,8 @@ mod tests {
                 });
             });
         });
-        let (workspace, cx) = open_test_workspace(&app_state, cx).await;
+        let (workspace, mut cx) = open_test_workspace(&app_state, cx).await;
+        let cx = &mut cx;
 
         open_file(&workspace, "index.html", cx).await;
 

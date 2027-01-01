@@ -1436,7 +1436,7 @@ fn set_acp_beta(enabled: bool, cx: &mut App) {
 #[cfg(all(test, unix))]
 mod selection_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use serde_json::json;
 
     #[gpui::test]
@@ -1603,7 +1603,7 @@ done
                 }
             });
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(10));
             futures::pin_mut!(connecting, timeout);
             let result = match futures::future::select(connecting, timeout).await {
@@ -1782,7 +1782,7 @@ done
                 }
             });
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(30));
             futures::pin_mut!(connecting, timeout);
             let connection = match futures::future::select(connecting, timeout).await {

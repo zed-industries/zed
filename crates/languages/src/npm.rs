@@ -206,7 +206,7 @@ fn command_error(error: ResourceAccessError, operation: impl FnOnce() -> String)
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use gpui::{AppContext, TestAppContext, UpdateGlobal as _};
+    use gpui::{AppContext, TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal as _};
     use managed_resources::{ManagedResourceStore, ResourcePermission, ResourcePermissionRequest};
     use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, rc::Rc, sync::Arc};
 

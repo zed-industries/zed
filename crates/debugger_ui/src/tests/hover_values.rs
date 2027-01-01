@@ -11,7 +11,10 @@ use editor::{
         Hover as HoverAction,
     },
 };
-use gpui::{BackgroundExecutor, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
+use gpui::{
+    BackgroundExecutor, ClipboardKind, Focusable as _, Modifiers, Platform as _, TestAppContext,
+    VisualTestContext,
+};
 use language::rust_lang;
 use project::{FakeFs, Project};
 use serde_json::json;
@@ -91,7 +94,7 @@ async fn test_hover_horizontal_scrollbar_drag_is_stable(
         .await
         .unwrap();
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
-    let (editor, editor_cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut editor_cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer, cx),
@@ -100,6 +103,7 @@ async fn test_hover_horizontal_scrollbar_drag_is_stable(
             cx,
         )
     });
+    let editor_cx = &mut editor_cx;
     editor_cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(582.)));
     focus_editor(&editor, editor_cx);
     client
@@ -110,14 +114,14 @@ async fn test_hover_horizontal_scrollbar_drag_is_stable(
             .unwrap(),
         ))
         .await;
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     trigger_hover(&editor, editor_cx, SOURCE.find("b =").unwrap());
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     let toggle = editor_cx
         .debug_bounds("debugger-hover-toggle-1")
         .expect("raw disclosure");
     editor_cx.simulate_click(toggle.center(), Modifiers::none());
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert!(editor_cx.debug_bounds("debugger-hover-node-1-0").is_some());
     let handle = editor.read_with(editor_cx, |editor, _| {
         editor.hover_state.info_popovers[0].scroll_handle.clone()
@@ -152,7 +156,7 @@ async fn test_hover_horizontal_scrollbar_drag_is_stable(
     }
     editor_cx.simulate_mouse_up(position, gpui::MouseButton::Left, Modifiers::none());
     handle.set_offset(gpui::point(-max_offset.x, gpui::px(0.)));
-    editor_cx.update(|window, cx| window.draw(cx).clear(cx));
+    editor_cx.update(|window, cx| window.draw(cx));
     let value_bounds = editor_cx
         .debug_bounds("debugger-hover-node-1-0-value-container")
         .expect("expanded buffer value");
@@ -169,11 +173,11 @@ fn open_variable_menu(editor_cx: &mut VisualTestContext, selector: &'static str)
     editor_cx.simulate_mouse_down(bounds.center(), gpui::MouseButton::Right, Modifiers::none());
     editor_cx.simulate_mouse_up(bounds.center(), gpui::MouseButton::Right, Modifiers::none());
     for _ in 0..3 {
-        editor_cx.refresh().unwrap();
+        editor_cx.update(|_, cx| cx.refresh_windows());
         editor_cx.update(|window, cx| {
-            window.simulate_next_frame(cx);
+            window.run_next_frame_callbacks(cx);
         });
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
     }
     assert!(
         editor_cx.debug_bounds("MENU_ITEM-Copy Value").is_some(),
@@ -313,9 +317,9 @@ async fn test_hover_values_after_debugger_stop_when_hover_is_retriggered(
         .await
         .unwrap();
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
-    let (editor, editor_cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut editor_cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer.clone(), cx),
@@ -324,11 +328,12 @@ async fn test_hover_values_after_debugger_stop_when_hover_is_retriggered(
             cx,
         )
     });
-    editor_cx.run_until_parked();
+    let editor_cx = &mut editor_cx;
+    editor_cx.run_until_parked_with_frame();
 
     let hover_offset = SOURCE.find("value + 1").unwrap();
     trigger_hover(&editor, editor_cx, hover_offset);
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert!(editor_cx.debug_bounds("debugger-hover-node-root").is_none());
 
     client
@@ -343,9 +348,9 @@ async fn test_hover_values_after_debugger_stop_when_hover_is_retriggered(
         }))
         .await;
 
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     trigger_hover(&editor, editor_cx, hover_offset);
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
 
     assert!(
         editor_cx.debug_bounds("debugger-hover-node-root").is_some(),
@@ -400,23 +405,33 @@ async fn test_hover_values_after_debugger_stop_when_hover_is_retriggered(
         "menu must receive keyboard focus"
     );
     editor_cx.simulate_keystrokes("enter");
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert_eq!(
-        editor_cx.read_from_clipboard().unwrap().text().as_deref(),
+        editor_cx
+            .platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .unwrap()
+            .text()
+            .as_deref(),
         Some(VALUE)
     );
 
     open_variable_menu(editor_cx, "debugger-hover-node-root");
     editor_cx.simulate_keystrokes("down enter");
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert_eq!(
-        editor_cx.read_from_clipboard().unwrap().text().as_deref(),
+        editor_cx
+            .platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .unwrap()
+            .text()
+            .as_deref(),
         Some("value")
     );
 
     open_variable_menu(editor_cx, "debugger-hover-node-root");
     editor_cx.simulate_keystrokes("down down enter");
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert_eq!(watch_requests.load(Ordering::SeqCst), 1);
     session.read_with(editor_cx, |session, _| {
         assert_eq!(
@@ -538,9 +553,9 @@ async fn test_hover_values_load_children_on_expand(
         .await
         .unwrap();
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
-    let (editor, editor_cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut editor_cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer.clone(), cx),
@@ -549,7 +564,8 @@ async fn test_hover_values_load_children_on_expand(
             cx,
         )
     });
-    editor_cx.run_until_parked();
+    let editor_cx = &mut editor_cx;
+    editor_cx.run_until_parked_with_frame();
     focus_editor(&editor, editor_cx);
 
     client
@@ -564,12 +580,12 @@ async fn test_hover_values_load_children_on_expand(
         }))
         .await;
 
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     editor_cx.simulate_resize(gpui::size(gpui::px(320.), gpui::px(110.)));
 
     let hover_offset = source.find("value + 1").unwrap();
     trigger_hover(&editor, editor_cx, hover_offset);
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
 
     assert!(editor_cx.debug_bounds("debugger-hover-node-root").is_some());
     assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_some());
@@ -581,13 +597,13 @@ async fn test_hover_values_load_children_on_expand(
         .debug_bounds("debugger-hover-node-root")
         .expect("expected root hover row bounds");
     editor_cx.simulate_click(root_bounds.center(), Modifiers::none());
-    editor_cx.refresh().unwrap();
-    editor_cx.run_until_parked();
+    editor_cx.update(|_, cx| cx.refresh_windows());
+    editor_cx.run_until_parked_with_frame();
     assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_none());
     let collapsed_bounds = editor_cx.debug_bounds("debugger-hover-node-root").unwrap();
     editor_cx.simulate_click(collapsed_bounds.center(), Modifiers::none());
-    editor_cx.refresh().unwrap();
-    editor_cx.run_until_parked();
+    editor_cx.update(|_, cx| cx.refresh_windows());
+    editor_cx.run_until_parked_with_frame();
 
     let expanded_root_bounds = editor_cx
         .debug_bounds("debugger-hover-node-root")
@@ -605,7 +621,7 @@ async fn test_hover_values_load_children_on_expand(
     assert!(editor_cx.debug_bounds("debugger-hover-node-0-0").is_none());
     let toggle = editor_cx.debug_bounds("debugger-hover-toggle-0").unwrap();
     editor_cx.simulate_click(toggle.center(), Modifiers::none());
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     assert!(editor_cx.debug_bounds("debugger-hover-node-0-0").is_some());
     assert_eq!(
         variables_request_count.load(Ordering::SeqCst),
@@ -616,8 +632,8 @@ async fn test_hover_values_load_children_on_expand(
     editor.update_in(editor_cx, |editor, window, cx| {
         editor.cancel(&CancelAction, window, cx);
     });
-    editor_cx.refresh().unwrap();
-    editor_cx.run_until_parked();
+    editor_cx.update(|_, cx| cx.refresh_windows());
+    editor_cx.run_until_parked_with_frame();
 
     assert!(!hover_is_visible(&editor, editor_cx));
 }
@@ -715,9 +731,9 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
         .await
         .unwrap();
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
-    let (editor, editor_cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut editor_cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer.clone(), cx),
@@ -726,7 +742,8 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
             cx,
         )
     });
-    editor_cx.run_until_parked();
+    let editor_cx = &mut editor_cx;
+    editor_cx.run_until_parked_with_frame();
     focus_editor(&editor, editor_cx);
 
     client
@@ -741,7 +758,7 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
         }))
         .await;
 
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     let hover_offset = SOURCE.find("value + 1").unwrap();
     for keymap in [
         "keymaps/default-macos.json",
@@ -755,7 +772,7 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
             cx.bind_keys(bindings);
         });
         trigger_hover(&editor, editor_cx, hover_offset);
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         let selection_head = editor.read_with(editor_cx, |editor, _| {
             editor.selections.newest_anchor().head()
         });
@@ -763,22 +780,22 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
         assert!(hover_uses_keyboard_grace(&editor, editor_cx));
         assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_some());
         editor_cx.simulate_keystrokes("left");
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_none());
 
         editor_cx.simulate_keystrokes("right");
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert!(
             editor_cx.debug_bounds("debugger-hover-node-0").is_some(),
             "right should expand the hover with {keymap}"
         );
 
         editor_cx.simulate_keystrokes("down left left");
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_none());
 
         editor_cx.simulate_keystrokes("right down up left");
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert!(editor_cx.debug_bounds("debugger-hover-node-0").is_none());
         editor.read_with(editor_cx, |editor, _| {
             assert_eq!(
@@ -789,7 +806,7 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
         });
 
         editor_cx.simulate_keystrokes("escape");
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert!(!hover_is_visible(&editor, editor_cx));
         assert!(editor_has_focus(&editor, editor_cx));
         editor_cx.simulate_keystrokes("right");
@@ -901,9 +918,9 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
         .await
         .unwrap();
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(rust_lang()), cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
-    let (editor, editor_cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut editor_cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer.clone(), cx),
@@ -912,7 +929,8 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
             cx,
         )
     });
-    editor_cx.run_until_parked();
+    let editor_cx = &mut editor_cx;
+    editor_cx.run_until_parked_with_frame();
     focus_editor(&editor, editor_cx);
     editor_cx.simulate_resize(gpui::size(gpui::px(320.), gpui::px(110.)));
 
@@ -928,19 +946,19 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
         }))
         .await;
 
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     let hover_offset = SOURCE.find("value + 1").unwrap();
     trigger_hover(&editor, editor_cx, hover_offset);
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
     editor_cx.dispatch_action(DebuggerHoverExpandSelected);
-    editor_cx.run_until_parked();
+    editor_cx.run_until_parked_with_frame();
 
     for viewport_size in [
         gpui::size(gpui::px(320.), gpui::px(110.)),
         gpui::size(gpui::px(180.), gpui::px(90.)),
     ] {
         editor_cx.simulate_resize(viewport_size);
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         editor.read_with(editor_cx, |editor, _| {
             let bounds = editor.hover_state.info_popovers[0]
                 .last_bounds
@@ -976,14 +994,14 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
             touch_phase: gpui::TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
         assert_eq!(scroll_handle.bounds(), viewport);
         assert_eq!(scroll_handle.max_offset(), max_offset);
         assert_eq!(scroll_handle.offset(), before + delta);
     }
     scroll_handle.set_offset(gpui::Point::default());
-    editor_cx.refresh().unwrap();
-    editor_cx.run_until_parked();
+    editor_cx.update(|_, cx| cx.refresh_windows());
+    editor_cx.run_until_parked_with_frame();
 
     let initial_scroll_offset = editor.update(editor_cx, |editor, _| {
         assert!(
@@ -999,7 +1017,7 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
 
     for _ in 0..8 {
         editor_cx.dispatch_action(DebuggerHoverSelectNext);
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
     }
 
     let final_scroll_offset = editor.update(editor_cx, |editor, _| {

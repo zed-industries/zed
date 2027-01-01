@@ -1615,6 +1615,7 @@ pub fn poll_interval() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestBackgroundExecutorExt as _;
     use std::{collections::HashSet, path::PathBuf};
 
     fn rescan(path: &str) -> PathEvent {
@@ -1716,8 +1717,7 @@ mod tests {
             event_tx,
             _dispatch_task: Task::ready(()),
             diagnostics: Default::default(),
-            _executor: gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
-                .background_executor(),
+            _executor: gpui::TestAppContext::single().executor(),
         }
     }
 
@@ -1854,9 +1854,8 @@ mod tests {
         let root = directory.path().canonicalize().expect("canonical root");
         let child = root.join("child");
         std::fs::create_dir(&child).expect("create child");
-        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)))
-            .background_executor();
-        let watcher = OsWatcher::new(OsWatcherKind::Native, executor.clone());
+        let cx = gpui::TestAppContext::single();
+        let watcher = OsWatcher::new(OsWatcherKind::Native, cx.executor());
         let parent = watcher
             .add(root.as_path().into(), false, |_| {})
             .expect("watch parent")
@@ -1877,7 +1876,7 @@ mod tests {
             std::fs::write(&file, b"probe").expect("write probe");
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                executor.run_until_parked();
+                cx.run_until_parked();
                 if receiver.try_iter().any(|event| event.paths.contains(&file)) {
                     break;
                 }
@@ -1997,7 +1996,7 @@ mod tests {
         // the deterministic executor cannot drive; park until the poll task
         // signals the event channel.
         cx.executor().allow_parking();
-        cx.executor().advance_clock(poll_interval());
+        cx.advance_clock(poll_interval());
         rx.recv().await.expect("receive watcher event");
 
         assert!(

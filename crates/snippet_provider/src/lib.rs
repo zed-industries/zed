@@ -276,7 +276,7 @@ mod tests {
 
     #[gpui::test]
     fn test_lookup_snippets_dup_registry_snippets(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         cx.update(|cx| {
             SnippetRegistry::init_global(cx);
             SnippetRegistry::global(cx)

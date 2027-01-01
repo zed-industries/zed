@@ -1013,9 +1013,10 @@ mod tests {
             multibuffer
         });
         let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             build_editor_with_project(project, multibuffer.clone(), window, cx)
         });
+        let cx = &mut cx;
         lsp_store.update(cx, |lsp_store, cx| {
             for (path, row) in [(path!("/dir/a.rs"), 2), (path!("/dir/b.rs"), 0)] {
                 lsp_store

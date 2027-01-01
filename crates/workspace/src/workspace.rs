@@ -13486,10 +13486,11 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         for (settings, answers, expected) in [
@@ -13560,7 +13561,7 @@ mod tests {
                     .set_user_settings(settings, cx)
                     .expect("valid settings");
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let store = cx.update(|_, cx| AppState::create_managed_resources(fs.clone(), cx));
             let mut task = store.update(cx, |store, cx| {
                 store.execute_command::<TestResource, _>(
@@ -13581,12 +13582,12 @@ mod tests {
             let persist = answers.contains(&"Allow Always") || deny_persist;
             let initial_permissions = store.read_with(cx, |store, _| store.permissions());
             for answer in answers {
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 assert!(
                     (&mut task).now_or_never().is_none(),
                     "must await the answer"
                 );
-                assert!(!cx.has_pending_prompt());
+                assert!(!cx.platform().has_pending_prompt());
                 let notification = workspace.read_with(cx, |workspace, _| {
                     assert_eq!(workspace.notification_views().len(), 1);
                     workspace.notification_views()[0]
@@ -13602,14 +13603,14 @@ mod tests {
                         .debug_bounds("Permission details toggle")
                         .expect("details toggle");
                     cx.simulate_click(toggle.center(), Modifiers::none());
-                    cx.run_until_parked();
+                    cx.run_until_parked_with_frame();
                     assert!(cx.debug_bounds("Permission details").is_some());
                     assert!((&mut task).now_or_never().is_none());
                     let toggle = cx
                         .debug_bounds("Permission details toggle")
                         .expect("details toggle");
                     cx.simulate_click(toggle.center(), Modifiers::none());
-                    cx.run_until_parked();
+                    cx.run_until_parked_with_frame();
                     assert!(cx.debug_bounds("Permission details").is_none());
                     let bounds = cx.debug_bounds(answer).expect("visible approval button");
                     let position = if answer.ends_with("Always") {
@@ -13628,9 +13629,9 @@ mod tests {
                 )),
                 Err(false) => assert!(matches!(task.await, Err(ResourceAccessError::Denied))),
             }
-            assert!(!cx.has_pending_prompt());
+            assert!(!cx.platform().has_pending_prompt());
             if persist {
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 let persisted = fs
                     .load(paths::settings_file())
                     .await
@@ -13671,7 +13672,7 @@ mod tests {
                         cx,
                     )
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 let repeated = repeated.now_or_never().expect("must not prompt again");
                 match expected {
                     Ok(_) => assert!(repeated.expect("remembered approval")),
@@ -13705,10 +13706,11 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let store = cx.update(|_, cx| AppState::create_managed_resources(fs, cx));
         let request = |name: &str, cx: &mut gpui::VisualTestContext| {
@@ -13747,18 +13749,18 @@ mod tests {
                 gpui::point(bounds.left() + px(12.), bounds.center().y),
                 Modifiers::none(),
             );
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
 
         let mut first = request("eslint", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Resource approval host").is_none());
         let notification_ids = workspace.read_with(cx, |workspace, _| workspace.notification_ids());
         assert_eq!(notification_ids.len(), 1);
         click("Permission details toggle", cx);
         let cancelled = request("cancelled", cx);
         let mut second = request("tailwind", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             workspace.read_with(cx, |workspace, _| workspace.notification_ids()),
             notification_ids
@@ -13803,17 +13805,17 @@ mod tests {
             "navigation must not answer a request"
         );
         drop(cancelled);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Approval 2 of 2").is_some());
         assert!(
             cx.debug_bounds("Permission details").is_some(),
             "removing an earlier request must preserve the selection"
         );
         let arriving = request("arriving", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Approval 2 of 3").is_some());
         drop(arriving);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Approval 2 of 2").is_some());
         click("Allow", cx);
         assert_eq!(second.await, ResourcePermission::Allowed);
@@ -13827,35 +13829,35 @@ mod tests {
         assert!(cx.debug_bounds("Permission details").is_none());
         click("Deny", cx);
         assert_eq!(first.await, ResourcePermission::Denied);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
 
         let cancelled_front = request("cancelled-front", cx);
         let third = request("json", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         drop(cancelled_front);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Resource approvals: 1").is_some());
         let fourth = request("emmet", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         click("ICON-Close", cx);
         assert_eq!(third.await, ResourcePermission::Denied);
         assert_eq!(fourth.await, ResourcePermission::Denied);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
 
         let remaining = request("remaining", cx);
         let cancelled_last = request("cancelled-last", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         click("ICON-ChevronRight", cx);
         drop(cancelled_last);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("Resource approvals: 1").is_some());
         click("Deny", cx);
         assert_eq!(remaining.await, ResourcePermission::Denied);
 
         drop(request("cancelled-before-poll", cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
     }
 
@@ -13864,7 +13866,7 @@ mod tests {
         use fs::Fs as _;
         use managed_resources::{NpmResourceId, ResourceId};
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.create_dir(paths::settings_file().parent().expect("settings directory"))
             .await
             .expect("create settings directory");
@@ -14161,13 +14163,14 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let title_bar = cx.new(|cx| TestItem::new(cx));
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.set_titlebar_item(title_bar.clone().into(), window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             window.focus(&workspace.titlebar_focus_handle, cx);
@@ -14189,22 +14192,22 @@ mod tests {
             workspace.toggle_dock(DockPosition::Right, window, cx);
             panel
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             window.focus(&workspace.titlebar_focus_handle, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert_eq!(workspace.zoomed_position, Some(DockPosition::Right));
             workspace.clear_titlebar_item(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(workspace.titlebar_item().is_none());
@@ -14229,8 +14232,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // Adding an item with no ambiguity renders the tab without detail.
         let item1 = cx.new(|cx| {
@@ -14294,8 +14298,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, ["root1".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
@@ -14381,8 +14386,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
@@ -14452,8 +14458,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, ["root1".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "src/one.txt", cx)])
@@ -14472,7 +14479,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         // `${relativePath}` renders with the project's path style, which uses
         // `\` separators on Windows.
         let expected_relative_path = cx.update(|_, cx| {
@@ -14491,7 +14498,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             cx.window_title().as_deref(),
             Some(format!("root1 — {expected_relative_path}").as_str())
@@ -14504,7 +14511,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             cx.window_title().as_deref(),
             Some(format!("root1 | {expected_relative_path}").as_str())
@@ -14518,7 +14525,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1"));
 
         cx.update(|_, cx| {
@@ -14528,7 +14535,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 | one.txt"));
 
         cx.update(|_, cx| {
@@ -14538,7 +14545,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 | one.txt"));
 
         cx.update(|_, cx| {
@@ -14548,7 +14555,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 | one.txt"));
     }
 
@@ -14569,8 +14576,9 @@ mod tests {
         let worktree_id = project.read_with(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |settings, cx| {
@@ -14582,7 +14590,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("Zed — root1, root2"));
 
         let item = cx.new(|cx| {
@@ -14596,7 +14604,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let expected_file_path = path!("/root1/src/one.txt");
         assert_eq!(
             cx.window_title().as_deref(),
@@ -14610,8 +14618,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (_workspace, cx) =
+        let (_workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |settings, cx| {
@@ -14620,7 +14629,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("empty project"));
     }
 
@@ -14633,8 +14642,9 @@ mod tests {
             .await;
         fs.set_branch_name(Path::new(path!("/root1/.git")), Some("main"));
         let project = Project::test(fs.clone(), [path!("/root1").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |settings, cx| {
@@ -14645,7 +14655,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 — main"));
 
         let item = cx.new(|cx| {
@@ -14654,11 +14664,11 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 — main — a.txt"));
 
         fs.set_branch_name(Path::new(path!("/root1/.git")), Some("feature"));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             cx.window_title().as_deref(),
             Some("root1 — feature — a.txt")
@@ -14672,11 +14682,11 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 — a.txt"));
 
         fs.set_branch_name(Path::new(path!("/root1/.git")), Some("other"));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 — a.txt"));
     }
 
@@ -14687,8 +14697,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, ["root1".as_ref()], cx).await;
         project.update(cx, |project, _| project.mark_as_collab_for_testing());
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "src/one.txt", cx)])
@@ -14706,7 +14717,7 @@ mod tests {
                 })
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.window_title().as_deref(), Some("root1 — one.txt ↙"));
     }
 
@@ -14718,8 +14729,9 @@ mod tests {
         fs.insert_tree("/root", json!({ "one": "" })).await;
 
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // When there are no dirty items, there's nothing to do.
         let item1 = cx.new(TestItem::new);
@@ -14746,10 +14758,10 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::CloseWindow, window, cx)
         });
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Cancel"); // cancel save all
-        cx.executor().run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Cancel"); // cancel save all
+        cx.run_until_parked();
+        assert!(!cx.platform().has_pending_prompt());
         assert!(!task.await.unwrap());
     }
 
@@ -14830,7 +14842,7 @@ mod tests {
             .unwrap();
 
         // User cancels the save prompt from workspace B
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
         // Window should still exist because workspace B's close was cancelled
@@ -14907,7 +14919,7 @@ mod tests {
             .unwrap();
 
         // Cancel the prompt — user stays on workspace B.
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
         let removed = remove_task.await.unwrap();
         assert!(!removed, "removal should have been cancelled");
@@ -14939,7 +14951,7 @@ mod tests {
         cx.run_until_parked();
 
         // Accept the save prompt.
-        cx.simulate_prompt_answer("Don't Save");
+        cx.platform().simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
         let removed = remove_task.await.unwrap();
         assert!(removed, "removal should have succeeded");
@@ -14970,8 +14982,9 @@ mod tests {
         fs.insert_tree("/root", json!({ "one": "" })).await;
 
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // When there are dirty untitled items, but they can serialize, then there is no prompt.
         let item1 = cx.new(|cx| {
@@ -15011,8 +15024,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx)
@@ -15026,15 +15040,15 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::CloseWindow, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "closing a no-folder workspace with a dirty serializable item should prompt, \
              since the workspace will not be reachable after close"
         );
-        cx.simulate_prompt_answer("Don't Save");
-        cx.executor().run_until_parked();
+        cx.platform().simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
 
         assert!(task.await.unwrap());
     }
@@ -15050,8 +15064,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let item = cx.new(|cx| {
@@ -15066,11 +15081,11 @@ mod tests {
         multi_workspace.update_in(cx, |mw, window, cx| {
             mw.close_window(&CloseWindow, window, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.executor().run_until_parked();
+        assert!(cx.platform().has_pending_prompt());
+        cx.platform().simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
 
         assert!(!workspace.read_with(cx, |workspace, _| workspace.removing));
         let remaining_windows = cx.update(|_window, cx| cx.windows().len());
@@ -15083,8 +15098,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let item = cx.new(|cx| {
@@ -15100,11 +15116,11 @@ mod tests {
         multi_workspace.update_in(cx, |mw, window, cx| {
             mw.close_window(&CloseWindow, window, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Save");
-        cx.executor().run_until_parked();
+        assert!(cx.platform().has_pending_prompt());
+        cx.platform().simulate_prompt_answer("Save");
+        cx.run_until_parked();
 
         assert!(!workspace.read_with(cx, |workspace, _| workspace.removing));
         let remaining_windows = cx.update(|_window, cx| cx.windows().len());
@@ -15121,8 +15137,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx)
@@ -15136,10 +15153,10 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::Quit, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(
-            !cx.has_pending_prompt(),
+            !cx.platform().has_pending_prompt(),
             "quitting should hot-exit silently; the session restore on next \
              launch will bring the dirty buffer back"
         );
@@ -15157,8 +15174,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx)
@@ -15172,15 +15190,15 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "replacing a workspace with a dirty serializable item should prompt, \
              since the workspace will be detached afterwards"
         );
-        cx.simulate_prompt_answer("Don't Save");
-        cx.executor().run_until_parked();
+        cx.platform().simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
 
         assert!(task.await.unwrap());
     }
@@ -15197,8 +15215,9 @@ mod tests {
         fs.insert_tree("/root", json!({ "one": "" })).await;
 
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx)
@@ -15212,10 +15231,10 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(
-            !cx.has_pending_prompt(),
+            !cx.platform().has_pending_prompt(),
             "replacing a workspace with folder paths should hot-exit silently; \
              the buffer is recoverable by reopening the project"
         );
@@ -15232,8 +15251,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_dirty(true).with_serialize(|| {
@@ -15249,17 +15269,17 @@ mod tests {
         let task = workspace.update_in(cx, |w, window, cx| {
             w.prepare_to_close(CloseIntent::CloseWindow, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // The failing serialization must not short-circuit the close; a
         // save/discard prompt must be shown for the dirty scratch item.
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "a save/discard prompt should be shown for the dirty scratch item \
              when its serialization fails"
         );
-        cx.simulate_prompt_answer("Don't Save");
-        cx.executor().run_until_parked();
+        cx.platform().simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
 
         // Preparing to close succeeds, even though serialization failed.
         assert!(task.await.unwrap());
@@ -15272,8 +15292,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let item1 = cx.new(|cx| {
             TestItem::new(cx)
@@ -15317,12 +15338,12 @@ mod tests {
                 [item1_id, item3_id, item4_id].contains(&id)
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Save all");
+        assert!(cx.platform().has_pending_prompt());
+        cx.platform().simulate_prompt_answer("Save all");
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Item 1 is saved. There's a prompt to save item 3.
         pane.update(cx, |pane, cx| {
@@ -15332,11 +15353,11 @@ mod tests {
             assert_eq!(pane.items_len(), 3);
             assert_eq!(pane.active_item().unwrap().item_id(), item3.item_id());
         });
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
 
         // Cancel saving item 3.
-        cx.simulate_prompt_answer("Discard Edits");
-        cx.executor().run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard Edits");
+        cx.run_until_parked();
 
         // Item 3 is reloaded. There's a prompt to save item 4.
         pane.update(cx, |pane, cx| {
@@ -15348,7 +15369,8 @@ mod tests {
         });
 
         // There's a prompt for a path for item 4.
-        cx.simulate_new_path_selection(|_| Some(Default::default()));
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(Default::default()));
         close_items.await.unwrap();
 
         // The requested items are closed.
@@ -15367,8 +15389,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Create several workspace items with single project entries, and two
         // workspace items with multiple project entries.
@@ -15467,9 +15490,9 @@ mod tests {
             pane.close_all_items(&CloseAllItems::default(), window, cx)
                 .unwrap()
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
-        let msg = cx.pending_prompt().unwrap().0;
+        let msg = cx.platform().pending_prompt().unwrap().0;
         assert!(msg.contains("1.txt"));
         assert!(!msg.contains("2.txt"));
         assert!(!msg.contains("3.txt"));
@@ -15477,7 +15500,7 @@ mod tests {
 
         // With best-effort close, cancelling item 1 keeps it open but items 4
         // and (3,4) still close since their entries exist in left pane.
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         close.await;
 
         right_pane.read_with(cx, |pane, _| {
@@ -15501,9 +15524,9 @@ mod tests {
             pane.close_all_items(&CloseAllItems::default(), window, cx)
                 .unwrap()
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
-        let details = cx.pending_prompt().unwrap().1;
+        let details = cx.platform().pending_prompt().unwrap().1;
         assert!(details.contains("0.txt"));
         assert!(details.contains("3.txt"));
         assert!(details.contains("4.txt"));
@@ -15511,8 +15534,8 @@ mod tests {
         // But we can only save whole items, so saving (2,3) for entry 3 includes 2.
         // assert!(!details.contains("2.txt"));
 
-        cx.simulate_prompt_answer("Save all");
-        cx.executor().run_until_parked();
+        cx.platform().simulate_prompt_answer("Save all");
+        cx.run_until_parked();
         close.await;
 
         left_pane.read_with(cx, |pane, _| {
@@ -15526,8 +15549,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item = cx.new(|cx| {
@@ -15554,7 +15578,7 @@ mod tests {
 
         // Re-activating the window doesn't save the file.
         cx.update(|window, _| window.activate_window());
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 1));
 
         // Autosave on focus change.
@@ -15571,7 +15595,7 @@ mod tests {
         // Deferred autosaves are flushed when focus lands elsewhere (pane, panel)
         // or when the window is deactivated.
         cx.deactivate_window();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 2));
         cx.update(|window, _| window.activate_window());
 
@@ -15597,11 +15621,11 @@ mod tests {
         });
 
         // Delay hasn't fully expired, so the file is still dirty and unsaved.
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 3));
 
         // After delay expires, the file is saved.
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 4));
 
         // Autosave after delay, should save earlier than delay if tab is closed
@@ -15609,7 +15633,7 @@ mod tests {
             item.is_dirty = true;
             cx.emit(ItemEvent::Edit);
         });
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 4));
 
         // // Ensure auto save with delay saves the item on close, even if the timer hasn't yet run out.
@@ -15618,7 +15642,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 5));
 
         // Add the item again, ensuring autosave is prevented if the underlying file has been deleted.
@@ -15652,7 +15676,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 6));
 
         // Add the item again, ensuring autosave is prevented if the underlying file has been deleted.
@@ -15674,7 +15698,7 @@ mod tests {
             pane.close_items(window, cx, SaveIntent::Close, &move |id| id == item_id)
         });
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 6));
     }
 
@@ -15684,8 +15708,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Create a multibuffer-like item with two child focus handles,
         // simulating individual buffer editors within a multibuffer.
@@ -15709,7 +15734,7 @@ mod tests {
             item.is_dirty = true;
             window.focus(&item.child_focus_handles[0], cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 0));
 
         // Moving focus from one child to another within the same item should
@@ -15717,7 +15742,7 @@ mod tests {
         item.update_in(cx, |item, window, cx| {
             window.focus(&item.child_focus_handles[1], cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(
                 item.save_count, 0,
@@ -15734,7 +15759,7 @@ mod tests {
         // With deferred saves, the save happens when focus lands on a pane/panel or
         // the window deactivates.
         cx.deactivate_window();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(
                 item.save_count, 1,
@@ -15749,7 +15774,7 @@ mod tests {
             item.is_dirty = true;
             window.focus(&item.child_focus_handles[0], cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| assert_eq!(item.save_count, 1));
 
         cx.deactivate_window();
@@ -15767,8 +15792,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "1.txt", cx)])
@@ -15787,14 +15813,14 @@ mod tests {
             item.is_dirty = true;
             cx.focus_self(window);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Opening a modal moves focus away from the item, but autosave should be
         // deferred until focus lands on a pane or panel (not saved immediately).
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(
                 item.save_count, 0,
@@ -15809,7 +15835,7 @@ mod tests {
                 modal.hide_modal(window, cx);
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(
                 item.save_count, 0,
@@ -15825,14 +15851,14 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(item.save_count, 0, "Modal open should not trigger save");
         });
 
         // Window deactivation should flush deferred saves.
         cx.deactivate_window();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         item.read_with(cx, |item, _| {
             assert_eq!(
                 item.save_count, 1,
@@ -15847,8 +15873,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let item1 = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "1.txt", cx)])
@@ -15863,13 +15890,13 @@ mod tests {
             workspace.active_pane().clone()
         });
         // Ensure added_to_pane is called for both items (sets up focus handlers)
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Activate item1 (at index 0) and focus it.
         pane.update_in(cx, |pane, window, cx| {
             pane.activate_item(0, true, true, window, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Set up OnFocusChange autosave and make item1 dirty.
         item1.update(cx, |item, cx| {
@@ -15880,13 +15907,13 @@ mod tests {
             });
             item.is_dirty = true;
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Activate item2 via the pane - this should trigger autosave of item1.
         pane.update_in(cx, |pane, window, cx| {
             pane.activate_item(1, true, true, window, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         item1.read_with(cx, |item, _| {
             assert_eq!(
@@ -15903,8 +15930,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "1.txt", cx)])
@@ -15969,8 +15997,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let item_a = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "a.txt", cx)])
@@ -16084,8 +16113,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/src"), json!({ "a.txt": "" })).await;
         let project = Project::test(fs, [path!("/src").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update(cx, |workspace, cx| {
             workspace
@@ -16111,8 +16141,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -16163,8 +16194,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         // A horizontal split of three panes whose last child is itself a vertical
@@ -16232,8 +16264,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
@@ -16386,8 +16419,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel =
@@ -16395,7 +16429,7 @@ mod tests {
             workspace.add_panel(panel.clone(), window, cx);
             panel
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
@@ -16427,8 +16461,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
@@ -16539,8 +16574,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let pane = workspace.update_in(cx, |workspace, _window, _cx| {
             workspace.active_pane().clone()
@@ -16637,8 +16673,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let pane_a = workspace.update_in(cx, |workspace, _window, _cx| {
             workspace.active_pane().clone()
@@ -16707,8 +16744,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         workspace.update_in(cx, |workspace, window, cx| {
             // Open two docks
             let left_dock = workspace.dock_at_position(DockPosition::Left);
@@ -16748,8 +16786,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         workspace.update_in(cx, |workspace, window, cx| {
             // Open two docks
             let left_dock = workspace.dock_at_position(DockPosition::Left);
@@ -16789,8 +16828,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         // Open two docks (left and right) with one panel each
@@ -16941,8 +16981,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Let's arrange the panes like this:
         //
@@ -17037,7 +17078,7 @@ mod tests {
             );
             center_pane_id
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert_eq!(center_pane_id, workspace.active_pane().entity_id());
@@ -17166,8 +17207,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Decorations are only painted for splits, so a second pane is needed.
         add_an_item_to_active_pane(cx, &workspace, 1);
@@ -17179,7 +17221,7 @@ mod tests {
             workspace.add_panel(panel.clone(), window, cx);
             panel
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert_eq!(workspace.active_pane(), &second_pane);
@@ -17195,7 +17237,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update_in(cx, |_, window, cx| {
             assert!(panel.focus_handle(cx).is_focused(window));
         });
@@ -17214,7 +17256,7 @@ mod tests {
             let focus_handle = workspace.active_pane().read(cx).focus_handle(cx);
             window.focus(&focus_handle, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             let result = render_center_group(workspace, window, cx);
@@ -17227,8 +17269,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         add_an_item_to_active_pane(cx, &workspace, 1);
         let second_pane = split_pane(cx, &workspace);
@@ -17237,7 +17280,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             zoomed_padding_bounds(cx),
@@ -17246,7 +17289,7 @@ mod tests {
         );
 
         second_pane.update_in(cx, |pane, window, cx| pane.zoom_in(&ZoomIn, window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(
@@ -17266,7 +17309,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             zoomed_padding_bounds(cx),
@@ -17285,7 +17328,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_centered_layout(&ToggleCenteredLayout, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_zoomed_pane_is_padded(cx);
     }
@@ -17295,8 +17338,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         add_an_item_to_active_pane(cx, &workspace, 1);
         let panel = workspace.update_in(cx, |workspace, window, cx| {
@@ -17356,8 +17400,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         add_an_item_to_active_pane(cx, &workspace, 1);
         split_pane(cx, &workspace);
@@ -17366,7 +17411,7 @@ mod tests {
         split_pane(cx, &workspace);
         let last_item = add_an_item_to_active_pane(cx, &workspace, 3);
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update(cx, |workspace, cx| {
             let num_panes = workspace.panes().len();
@@ -17407,8 +17452,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         workspace.update(cx, |workspace, _cx| {
@@ -17474,8 +17520,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update_in(cx, |workspace, window, cx| {
             let bottom_panel = cx.new(|cx| TestPanel::new_flexible(DockPosition::Bottom, 100, cx));
@@ -17511,8 +17558,9 @@ mod tests {
         // Fixed-width panel: pixel size is persisted to KVP and restored on re-add.
         {
             let project = Project::test(fs.clone(), [], cx).await;
-            let (multi_workspace, cx) =
+            let (multi_workspace, mut cx) =
                 cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
             workspace.update(cx, |workspace, _cx| {
@@ -17567,8 +17615,9 @@ mod tests {
         // Flexible panel: both pixel size and ratio are persisted and restored.
         {
             let project = Project::test(fs.clone(), [], cx).await;
-            let (multi_workspace, cx) =
+            let (multi_workspace, mut cx) =
                 cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
             workspace.update(cx, |workspace, _cx| {
@@ -17638,8 +17687,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         workspace.update(cx, |workspace, _cx| {
@@ -17713,8 +17763,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
@@ -17827,8 +17878,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
@@ -17953,8 +18005,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         workspace.update(cx, |workspace, _cx| {
@@ -18183,14 +18236,15 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // A non-reopenable modal is dropped on dismissal and cannot be revealed.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(workspace.read_with(cx, |workspace, cx| {
             workspace.active_modal::<TestModal>(cx).is_some()
         }));
@@ -18207,7 +18261,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, ReopenableTestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let original_id = workspace.read_with(cx, |workspace, cx| {
             workspace
                 .active_modal::<ReopenableTestModal>(cx)
@@ -18219,7 +18273,7 @@ mod tests {
                 .modal_layer
                 .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx));
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(workspace.read_with(cx, |workspace, cx| {
             workspace.active_modal::<ReopenableTestModal>(cx).is_none()
         }));
@@ -18229,7 +18283,7 @@ mod tests {
             });
             assert!(revealed, "a reopenable modal should be revealable");
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let revealed_id = workspace.read_with(cx, |workspace, cx| {
             workspace
                 .active_modal::<ReopenableTestModal>(cx)
@@ -18256,7 +18310,7 @@ mod tests {
                 .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx));
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, cx| {
             let revealed = workspace.modal_layer.update(cx, |modal_layer, cx| {
                 modal_layer.hide_modal(window, cx);
@@ -18267,7 +18321,7 @@ mod tests {
                 "a non-reopenable modal must not discard the stash"
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Reopen triggered from within a modal that dismisses asynchronously and
         // dispatches the action in the same cycle, as the command palette does.
@@ -18277,7 +18331,7 @@ mod tests {
                 .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx));
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, cx| {
             // Mirror the command palette's confirm: emit DismissEvent on itself and
             // dispatch the reopen action within the same update.
@@ -18285,7 +18339,7 @@ mod tests {
             palette.update(cx, |_, cx| cx.emit(DismissEvent));
             workspace.reopen_last_picker(&ReopenLastPicker, window, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(
             workspace.read_with(cx, |workspace, cx| workspace
                 .active_modal::<ReopenableTestModal>(cx)
@@ -18300,27 +18354,28 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Stash a reopenable modal.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, ReopenableTestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, cx| {
             workspace
                 .modal_layer
                 .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx));
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // A non-reopenable modal is already active when the reopen fires, and it
         // dismisses *after* the action rather than before it.
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_modal(window, cx, TestModal::new);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         workspace.update_in(cx, |workspace, window, cx| {
             // Reopen fires first (chord completes and dispatches the action)...
             workspace.reopen_last_picker(&ReopenLastPicker, window, cx);
@@ -18328,7 +18383,7 @@ mod tests {
             let modal = workspace.active_modal::<TestModal>(cx).unwrap();
             modal.update(cx, |_, cx| cx.emit(DismissEvent));
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(
             workspace.read_with(cx, |workspace, cx| workspace
                 .active_modal::<ReopenableTestModal>(cx)
@@ -18343,8 +18398,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let (panel_1, panel_2) = workspace.update_in(cx, |workspace, window, cx| {
@@ -18581,8 +18637,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
             multi_workspace.workspace().clone()
         });
@@ -18643,8 +18700,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
@@ -18653,10 +18711,10 @@ mod tests {
             workspace.toggle_dock(DockPosition::Right, window, cx);
             panel
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(workspace.right_dock().read(cx).is_open());
@@ -18665,9 +18723,9 @@ mod tests {
         });
 
         cx.update(|window, cx| window.blur(cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |_, cx| cx.notify());
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(workspace.right_dock().read(cx).is_open());
@@ -18684,8 +18742,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
@@ -18695,7 +18754,7 @@ mod tests {
             workspace.toggle_dock(DockPosition::Right, window, cx);
             panel
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |_workspace, window, cx| {
             assert!(
@@ -18712,9 +18771,9 @@ mod tests {
             panel.activation_focus_handle = None;
             cx.notify();
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |_, cx| cx.notify());
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(workspace.right_dock().read(cx).is_open());
@@ -18733,10 +18792,11 @@ mod tests {
     async fn test_no_save_prompt_when_multi_buffer_dirty_items_closed(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let dirty_regular_buffer = cx.new(|cx| {
@@ -18811,8 +18871,8 @@ mod tests {
                 cx,
             )
         });
-        cx.background_executor.run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        cx.run_until_parked();
+        assert!(!cx.platform().has_pending_prompt());
         close_all_but_multi_buffer_task
             .await
             .expect("Closing all buffers but the multi buffer failed");
@@ -18846,13 +18906,13 @@ mod tests {
                 cx,
             )
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Dirty multi buffer should prompt a save dialog"
         );
-        cx.simulate_prompt_answer("Save");
-        cx.background_executor.run_until_parked();
+        cx.platform().simulate_prompt_answer("Save");
+        cx.run_until_parked();
         close_multi_buffer_task
             .await
             .expect("Closing the multi buffer failed");
@@ -18878,10 +18938,11 @@ mod tests {
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let dirty_regular_buffer = cx.new(|cx| {
@@ -18953,9 +19014,9 @@ mod tests {
                 cx,
             )
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "With one dirty item from the multi buffer not being in the pane, a save prompt should be shown"
         );
     }
@@ -18973,10 +19034,11 @@ mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Create a test item that simulates a file
@@ -19041,10 +19103,11 @@ mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Create a test item that simulates a file
@@ -19118,10 +19181,11 @@ mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Create a dirty test item
@@ -19191,10 +19255,11 @@ mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Create test items
@@ -19290,12 +19355,13 @@ mod tests {
     async fn test_reopen_closed_item_skips_items_without_paths(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
 
         let project = Project::test(fs, [], cx).await;
 
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let reopenable_item = cx.new(TestItem::new);
@@ -19370,10 +19436,11 @@ mod tests {
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let dirty_regular_buffer = cx.new(|cx| {
@@ -19453,9 +19520,9 @@ mod tests {
                 cx,
             )
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(
-            !cx.has_pending_prompt(),
+            !cx.platform().has_pending_prompt(),
             "All dirty items from the multi buffer are in the pane still, no save prompts should be shown"
         );
         close_multi_buffer_task
@@ -19486,8 +19553,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         // Add a new panel to the right dock, opening the dock and setting the
@@ -19563,8 +19631,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         workspace.update_in(cx, |workspace, window, cx| {
             let first_pane = workspace.active_pane().clone();
@@ -19592,8 +19661,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item_1 = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "first.txt", cx)])
@@ -19707,8 +19777,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let item_1 = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new(1, "first.txt", cx)])
@@ -19770,8 +19841,9 @@ mod tests {
         fs.insert_tree("/root", json!({ "test.txt": "" })).await;
 
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         // Add item to pane A with project path
@@ -19810,7 +19882,7 @@ mod tests {
                 cx,
             )
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let item_count_a = pane_a.read_with(cx, |pane, _| pane.items_len());
         let item_count_b = pane_b.read_with(cx, |pane, _| pane.items_len());
@@ -19849,7 +19921,7 @@ mod tests {
                 cx,
             )
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let item_count_b = pane_b.read_with(cx, |pane, _| pane.items_len());
         let item_count_c = pane_c.read_with(cx, |pane, _| pane.items_len());
@@ -19866,8 +19938,9 @@ mod tests {
             .await;
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let pane_b =
@@ -19912,7 +19985,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.close_item_in_all_panes(&CloseItemInAllPanes::default(), window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(pane_a.read_with(cx, |pane, _| pane.items_len()), 0);
         assert_eq!(pane_b.read_with(cx, |pane, _| pane.items_len()), 0);
@@ -19928,8 +20001,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/root", json!({ "test.txt": "" })).await;
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Items whose kind has no registered descriptor always fail to deserialize,
         // which is what happens to a real item when its file or serialized state is
@@ -19995,8 +20069,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/root", json!({ "test.txt": "" })).await;
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let (item, missing) = ("TestItem", "Unrestorable");
         for (kinds, pinned_count, expected) in [
@@ -20028,8 +20103,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/root", json!({ "test.txt": "" })).await;
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // The active and preview tabs both sit behind an item that fails to restore, so
         // their serialized indices are one ahead of where those tabs end up.
@@ -20090,8 +20166,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/root", json!({ "test.txt": "" })).await;
         let project = Project::test(fs, ["root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // A pane where the last two of four pinned tabs cannot be serialized, which is
         // what an item that failed to open turns into. Every dropped tab has to be
@@ -20419,8 +20496,9 @@ mod tests {
             .await;
 
             let project = Project::test(fs, ["root1".as_ref()], cx).await;
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let cx = &mut cx;
 
             let worktree_id = project.update(cx, |project, cx| {
                 project.worktrees(cx).next().unwrap().read(cx).id()
@@ -20477,8 +20555,9 @@ mod tests {
             )
             .await;
             let project = Project::test(fs, ["root".as_ref()], cx).await;
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let cx = &mut cx;
             let worktree_id = project.update(cx, |project, cx| {
                 project.worktrees(cx).next().unwrap().read(cx).id()
             });
@@ -20595,8 +20674,9 @@ mod tests {
                 worktree
             });
             let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            let cx = &mut cx;
 
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.open_url_or_file(
@@ -20640,8 +20720,9 @@ mod tests {
             )
             .await;
             let project = Project::test(fs, ["root1".as_ref()], cx).await;
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let cx = &mut cx;
             let worktree_id = project.update(cx, |project, cx| {
                 project.worktrees(cx).next().unwrap().read(cx).id()
             });
@@ -20716,8 +20797,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
@@ -20778,8 +20860,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
@@ -21052,8 +21135,9 @@ mod tests {
         // Build a test project and workspace view so the test can invoke
         // the workspace action handler the same way the UI would.
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // Seed the settings file with a plain static light theme so the
         // first toggle always starts from a known persisted state.
@@ -21063,7 +21147,7 @@ mod tests {
                 settings.theme.theme = Some(ThemeSelection::Static(ThemeName("One Light".into())));
             });
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         // Confirm the initial persisted settings contain the static theme
@@ -21076,7 +21160,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_theme_mode(&ToggleMode, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         // 1. Static -> Dynamic
@@ -21096,7 +21180,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_theme_mode(&ToggleMode, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let settings_text = SettingsStore::load_settings(&settings_fs).await.unwrap();
@@ -21134,8 +21218,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
@@ -21196,8 +21281,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Add two panels to the left dock and open it.
         let (panel_a, panel_b) = workspace.update_in(cx, |workspace, window, cx| {
@@ -21272,8 +21358,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
@@ -21325,8 +21412,9 @@ mod tests {
             cx,
         )
         .await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let database = cx.update(|_, cx| WorkspaceDb::global(cx));
         let workspace_id = database.next_id().await.unwrap();
         let original_history = [
@@ -21454,7 +21542,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(fs.metadata_call_count(), metadata_calls);
-        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         assert_eq!(
             database
@@ -21477,8 +21565,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let path_a = project.read_with(cx, |project, cx| {
             project
                 .project_path_for_absolute_path(Path::new(path!("/project/a.rs")), cx)
@@ -21654,8 +21743,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
@@ -21714,8 +21804,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
@@ -21736,7 +21827,7 @@ mod tests {
             workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
         });
 
-        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         assert_eq!(
             database
@@ -21780,7 +21871,7 @@ mod tests {
             ]
         );
 
-        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         let serialized_workspace = database.workspace_for_id(workspace_id).unwrap();
         assert_eq!(
@@ -21830,8 +21921,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/project"), json!({})).await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
@@ -21900,8 +21992,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let (worktree_id, directory_entry_id) = project.update(cx, |project, cx| {
             let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
             let directory_path = ProjectPath {
@@ -21963,32 +22056,45 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         // Test opening an HTTPS URL - should go to open_url
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.open_url_or_file("https://example.com", None, window, cx);
         });
-        assert_eq!(cx.opened_url(), Some("https://example.com".to_string()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("https://example.com".to_string())
+        );
 
         // Test opening an HTTP URL - should go to open_url
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.open_url_or_file("http://example.com", None, window, cx);
         });
-        assert_eq!(cx.opened_url(), Some("http://example.com".to_string()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("http://example.com".to_string())
+        );
 
         // Test opening other URI schemes - should go to open_url
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.open_url_or_file("mailto:test@example.com", None, window, cx);
         });
-        assert_eq!(cx.opened_url(), Some("mailto:test@example.com".to_string()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("mailto:test@example.com".to_string())
+        );
 
         // Test opening a path that doesn't exist and doesn't match project - should fallback to open_url
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.open_url_or_file("nonexistent.txt", None, window, cx);
         });
-        assert_eq!(cx.opened_url(), Some("nonexistent.txt".to_string()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("nonexistent.txt".to_string())
+        );
     }
 
     #[gpui::test]
@@ -21998,8 +22104,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.bottom_dock().update(cx, |dock, cx| {
@@ -22070,8 +22177,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.bottom_dock().update(cx, |dock, cx| {
@@ -22116,8 +22224,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.bottom_dock().update(cx, |dock, cx| {
@@ -22164,8 +22273,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         workspace.update(cx, |workspace, cx| {
             workspace.finish_dock_restoration(cx);
@@ -22214,8 +22324,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let first_panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
@@ -22271,8 +22382,9 @@ mod tests {
         let project = Project::test(fs, [], cx).await;
         // Workspace actions are registered on the `MultiWorkspace` root, so a bare `Workspace`
         // window wouldn't route dispatched actions to the workspace.
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
@@ -22291,7 +22403,7 @@ mod tests {
             (zoomed_panel, sibling_panel)
         });
         zoomed_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
         });
@@ -22300,7 +22412,7 @@ mod tests {
             .debug_bounds("ICON-Terminal")
             .expect("sibling panel button should be rendered in the status bar");
         cx.simulate_click(sibling_button.center(), Modifiers::none());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update_in(cx, |workspace, window, cx| {
             let dock = workspace.bottom_dock().read(cx);
             assert!(dock.is_open());
@@ -22317,7 +22429,7 @@ mod tests {
         });
 
         sibling_panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.zoomed_position, Some(DockPosition::Bottom));
         });
@@ -22326,7 +22438,7 @@ mod tests {
             .debug_bounds("ICON-Terminal")
             .expect("active panel button should be rendered in the status bar");
         cx.simulate_click(close_button.center(), Modifiers::none());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, cx| {
             assert!(!workspace.bottom_dock().read(cx).is_open());
             assert_eq!(workspace.zoomed_position, None);

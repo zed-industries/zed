@@ -1478,16 +1478,14 @@ fn delta_checkout_identity<'a>(
 mod tests {
     use super::*;
     use fs::Fs as _;
-    use gpui::{
-        AnyWindowHandle, Empty, EntityId, SystemWindowTab, SystemWindowTabController,
-        TestAppContext, VisualTestContext,
-    };
+    use gpui::{EntityId, TestAppContext, VisualTestContext};
     use platform_title_bar::SidebarWindowControls;
     use settings::{SidebarSide, TitleBarVisibility};
 
     #[gpui::test]
     async fn test_title_bar_visibility(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(TitleBarVisibility::Never, cx).await;
+        let (workspace, mut cx) = init_test(TitleBarVisibility::Never, cx).await;
+        let cx = &mut cx;
         assert_eq!(chrome(&workspace, cx), Chrome::HIDDEN);
 
         set_visibility(Some(TitleBarVisibility::Always), cx);
@@ -1530,8 +1528,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_window_tabs_stay_mounted_without_title_bar(cx: &mut TestAppContext) {
+        use gpui::{AnyWindowHandle, Empty, SystemWindowTab, SystemWindowTabController};
         let other_window = cx.add_window(|_, _| Empty);
-        let (workspace, cx) = init_test(TitleBarVisibility::Never, cx).await;
+        let (workspace, mut cx) = init_test(TitleBarVisibility::Never, cx).await;
+        let cx = &mut cx;
         workspace.update_in(cx, |_, window, cx| {
             let workspace_window = window.window_handle();
             SystemWindowTabController::add_tab(
@@ -1597,7 +1597,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_delta_checkout_identity(cx: &mut TestAppContext) {
-        let (_workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let (_workspace, mut cx) = init_test(TitleBarVisibility::Always, cx).await;
+        let cx = &mut cx;
         let fs = fs::FakeFs::new(cx.executor());
         let source = Path::new(util::path!("/repo"));
         let clone = Path::new(util::path!("/store/clones/thread-alpha/repo.git"));
@@ -1653,7 +1654,7 @@ mod tests {
     async fn init_test(
         visibility: TitleBarVisibility,
         cx: &mut TestAppContext,
-    ) -> (Entity<Workspace>, &mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         cx.update(|cx| {
             let mut settings = SettingsStore::test(cx);
             settings.update_user_settings(cx, |settings| {
@@ -1706,7 +1707,7 @@ mod tests {
 
     fn window_tabs_mounted(cx: &mut VisualTestContext) -> bool {
         cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.debug_bounds("system-window-tabs")
             .is_some_and(|bounds| bounds.size.height > px(0.))
     }

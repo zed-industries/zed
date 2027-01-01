@@ -1523,7 +1523,7 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use settings::Settings as _;

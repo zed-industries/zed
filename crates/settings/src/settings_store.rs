@@ -1818,7 +1818,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_update_settings_file_updates_store_before_watcher(cx: &mut gpui::TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.create_dir(paths::settings_file().parent().unwrap())
             .await
             .unwrap();

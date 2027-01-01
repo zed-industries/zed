@@ -3465,7 +3465,7 @@ mod test {
     use async_trait::async_trait;
     use fs::{FakeFs, Fs};
     use futures::{channel::oneshot, poll};
-    use gpui::{AppContext, TestAppContext};
+    use gpui::{AppContext, TestAppContext, TestBackgroundExecutorExt as _};
     use http_client::{AsyncBody, FakeHttpClient, HttpClient};
     use indoc::indoc;
     use parking_lot::Mutex;

@@ -960,7 +960,7 @@ mod tests {
     use super::*;
     use fs::{FakeFs, Fs as _};
     use git::repository::Worktree as GitWorktree;
-    use gpui::{BorrowAppContext, TestAppContext};
+    use gpui::{GlobalContext, TestAppContext};
     use project::Project;
     use serde_json::json;
     use settings::SettingsStore;

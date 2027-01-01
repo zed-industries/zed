@@ -554,7 +554,7 @@ mod tests {
     use serde_json::json;
     use settings::SettingsStore;
     use task::{ResolvedTask, TaskContext, TaskTemplate, TaskVariables, VariableName};
-    use ui::VisualContext;
+    use ui::WindowContext;
     use util::{path, rel_path::rel_path};
     use workspace::{AppState, MultiWorkspace, OpenOptions, OpenVisible, Workspace};
 
@@ -589,8 +589,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [worktree_root.as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let global_tasks_editor = cx.new_window_entity(|window, cx| Editor::multi_line(window, cx));
 
@@ -626,8 +627,9 @@ mod tests {
             .await;
 
         let project = Project::test(fs, [path!("/dir/test.py").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let buffer = project
@@ -668,7 +670,8 @@ mod tests {
     async fn test_spawn_by_name_resolves_worktree_task_with_single_file_editor_active(
         cx: &mut TestAppContext,
     ) {
-        let (_, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (_, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         open_external_file_in_single_file_worktree(&workspace, cx).await;
 
         assert_task_spawned_by_name_in_project_root(&workspace, cx);
@@ -678,7 +681,8 @@ mod tests {
     async fn test_invisible_directory_worktree_editor_keeps_its_worktree_context(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         open_file_in_invisible_worktree(&project, &workspace, path!("/external"), "notes.txt", cx)
             .await;
 
@@ -714,7 +718,8 @@ mod tests {
     async fn test_spawn_by_name_resolves_worktree_task_with_invisible_worktree_editor_active(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
 
         open_file_in_invisible_worktree(&project, &workspace, path!("/external"), "notes.txt", cx)
             .await;
@@ -726,7 +731,8 @@ mod tests {
     async fn test_reevaluated_rerun_resolves_worktree_task_with_single_file_editor_active(
         cx: &mut TestAppContext,
     ) {
-        let (_, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (_, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         spawn_task_with_project_file_active(&workspace, cx).await;
         open_external_file_in_single_file_worktree(&workspace, cx).await;
 
@@ -735,7 +741,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_reevaluated_rerun_overrides_keep_task_definition(cx: &mut TestAppContext) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         assert_global_task_spawned_in_project_root(&project, &workspace, cx).await;
         let spawned_task = last_scheduled_task(&workspace, cx);
 
@@ -784,7 +791,8 @@ mod tests {
     async fn test_reevaluated_rerun_resolves_worktree_task_with_invisible_worktree_editor_active(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         spawn_task_with_project_file_active(&workspace, cx).await;
         open_file_in_invisible_worktree(&project, &workspace, path!("/external"), "notes.txt", cx)
             .await;
@@ -796,7 +804,8 @@ mod tests {
     async fn test_spawn_by_name_resolves_global_task_with_global_tasks_file_editor_active(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         assert_global_task_spawned_in_project_root(&project, &workspace, cx).await;
     }
 
@@ -804,11 +813,12 @@ mod tests {
     async fn test_spawn_by_name_resolves_global_task_with_single_file_worktree_listed_first(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task_and_roots(
+        let (project, workspace, mut cx) = init_project_with_worktree_task_and_roots(
             cx,
             &[path!("/external/notes.txt"), path!("/project")],
         )
         .await;
+        let cx = &mut cx;
 
         assert_global_task_spawned_in_project_root(&project, &workspace, cx).await;
     }
@@ -817,7 +827,8 @@ mod tests {
     async fn test_spawn_by_name_does_not_use_language_targets_derived_from_external_relative_path(
         cx: &mut TestAppContext,
     ) {
-        let (project, workspace, cx) = init_project_with_worktree_task(cx).await;
+        let (project, workspace, mut cx) = init_project_with_worktree_task(cx).await;
+        let cx = &mut cx;
         cx.update(|_, cx| {
             // Built-in languages come with language server adapters, which must not be started here.
             SettingsStore::update_global(cx, |store, cx| {
@@ -1083,18 +1094,14 @@ mod tests {
 
     async fn init_project_with_worktree_task(
         cx: &mut TestAppContext,
-    ) -> (Entity<Project>, Entity<Workspace>, &mut VisualTestContext) {
+    ) -> (Entity<Project>, Entity<Workspace>, VisualTestContext) {
         init_project_with_worktree_task_and_roots(cx, &[path!("/project")]).await
     }
 
-    async fn init_project_with_worktree_task_and_roots<'a>(
-        cx: &'a mut TestAppContext,
+    async fn init_project_with_worktree_task_and_roots(
+        cx: &mut TestAppContext,
         roots: &[&str],
-    ) -> (
-        Entity<Project>,
-        Entity<Workspace>,
-        &'a mut VisualTestContext,
-    ) {
+    ) -> (Entity<Project>, Entity<Workspace>, VisualTestContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -1133,7 +1140,7 @@ mod tests {
         let project = Project::test(fs, roots.iter().map(|root| Path::new(*root)), cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
         cx.run_until_parked();
 
         (project, workspace, cx)
@@ -1330,8 +1337,9 @@ mod tests {
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let buffer1 = workspace

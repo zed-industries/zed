@@ -55,6 +55,7 @@ impl Connection {
         ) {
             use anyhow::anyhow;
             use futures::channel::mpsc;
+            use gpui::TestBackgroundExecutorExt as _;
             use std::io::Error;
 
             let (tx, rx) = mpsc::unbounded::<WebSocketMessage>();

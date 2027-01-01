@@ -1110,7 +1110,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(example_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1158,7 +1158,7 @@ mod tests {
 
         let buffer = cx
             .new(|cx| crate::Buffer::local(testify_suite, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1216,7 +1216,7 @@ mod tests {
         let buffer = cx.new(|cx| {
             crate::Buffer::local(interpreted_string_subtest, cx).with_language(language.clone(), cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1245,7 +1245,7 @@ mod tests {
         let buffer = cx.new(|cx| {
             crate::Buffer::local(raw_string_subtest, cx).with_language(language.clone(), cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1356,7 +1356,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(example_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1427,7 +1427,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1533,7 +1533,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1607,7 +1607,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1674,7 +1674,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1746,7 +1746,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1813,7 +1813,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1875,7 +1875,7 @@ mod tests {
         let buffer = cx.new(|cx| {
             crate::Buffer::local(table_test.clone(), cx).with_language(language.clone(), cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1927,7 +1927,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -1988,7 +1988,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let case_offset = table_test
             .find("anotherStr: \"alpha\"")
@@ -2044,7 +2044,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(table_test, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let all_runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
@@ -2235,7 +2235,7 @@ mod tests {
 
         let buffer =
             cx.new(|cx| crate::Buffer::local(source, cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let runnables: Vec<_> = buffer.update(cx, |buffer, _| {
             let snapshot = buffer.snapshot();

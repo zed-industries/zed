@@ -2517,17 +2517,14 @@ mod tests {
     }
 
     fn draw(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
     }
 
     fn build_picker(
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<Picker<RecentProjectsDelegate>>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Entity<Picker<RecentProjectsDelegate>>, VisualTestContext) {
         init_test(cx);
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             let mut delegate = RecentProjectsDelegate::new(
                 WeakEntity::new_invalid(),
                 false,
@@ -2542,7 +2539,7 @@ mod tests {
                 .show_scrollbar(true)
                 .max_height(Rems::from_pixels(px(240.0), window))
         });
-        draw(cx);
+        draw(&mut cx);
         (picker, cx)
     }
 
@@ -2717,7 +2714,8 @@ mod tests {
     #[gpui::test]
     fn deleting_top_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = FIRST_RECENT_PROJECT;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         let scroll_top = scroll_to_and_select(&picker, cx, target);
         assert!(
             scroll_top > 0,
@@ -2736,7 +2734,8 @@ mod tests {
     #[gpui::test]
     fn deleting_middle_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = FIRST_RECENT_PROJECT + RECENT_PROJECT_COUNT / 2;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         let scroll_top = scroll_to_and_select(&picker, cx, target);
         assert!(
             scroll_top > 0,
@@ -2753,7 +2752,8 @@ mod tests {
     #[gpui::test]
     fn deleting_last_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = LAST_RECENT_PROJECT;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         scroll_to_and_select(&picker, cx, target);
 
         picker.update(cx, |picker, _| {

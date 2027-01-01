@@ -205,7 +205,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let project_path = Path::new(path!("/project"));
     let worktree = project
@@ -228,7 +228,7 @@ fn main() {
         buffer.set_language(Some(rust_lang()), cx);
     });
 
-    let (editor, cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer, cx),
@@ -237,15 +237,16 @@ fn main() {
             cx,
         )
     });
+    let cx = &mut cx;
 
     active_debug_session_panel(workspace, cx).update_in(cx, |_, window, cx| {
         cx.focus_self(window);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update(cx, |editor, cx| editor.refresh_inline_values(cx));
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -302,7 +303,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -359,7 +360,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -416,7 +417,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -473,7 +474,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -580,7 +581,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -687,7 +688,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -806,7 +807,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -925,7 +926,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1057,7 +1058,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1114,7 +1115,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1192,7 +1193,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1337,7 +1338,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1482,7 +1483,7 @@ fn main() {
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -1580,7 +1581,7 @@ def process_data(untyped_param, typed_param: int, another_typed: str):
         buffer.set_language(Some(Arc::new(python_lang())), cx);
     });
 
-    let (editor, cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer, cx),
@@ -1589,6 +1590,7 @@ def process_data(untyped_param, typed_param: int, another_typed: str):
             cx,
         )
     });
+    let cx = &mut cx;
 
     editor.update(cx, |editor, cx| editor.refresh_inline_values(cx));
 
@@ -1800,7 +1802,7 @@ def process_data(untyped_param, typed_param: int, another_typed: str):
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(
@@ -2059,7 +2061,7 @@ async fn test_inline_values_util(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let project_path = Path::new(path!("/project"));
     let worktree = project
@@ -2082,7 +2084,7 @@ async fn test_inline_values_util(
         buffer.set_language(Some(language), cx);
     });
 
-    let (editor, cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer, cx),
@@ -2091,15 +2093,16 @@ async fn test_inline_values_util(
             cx,
         )
     });
+    let cx = &mut cx;
 
     active_debug_session_panel(workspace, cx).update_in(cx, |_, window, cx| {
         cx.focus_self(window);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update(cx, |editor, cx| editor.refresh_inline_values(cx));
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     editor.update_in(cx, |editor, window, cx| {
         pretty_assertions::assert_eq!(after, editor.snapshot(window, cx).text());

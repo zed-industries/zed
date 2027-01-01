@@ -322,7 +322,7 @@ struct PromptMetadataV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 
     #[test]
     fn opening_a_missing_library_does_not_create_it() -> Result<()> {

@@ -22,8 +22,8 @@ use extension::{
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
 use gpui::{
-    AppContext as _, BackgroundExecutor, BorrowAppContext as _, Entity, EntityId, TaskExt,
-    TestAppContext,
+    AppContext as _, BackgroundExecutor, Entity, EntityId, GlobalContext as _, TaskExt,
+    TestAppContext, TestBackgroundExecutorExt as _,
 };
 use http_client::{FakeHttpClient, Response};
 use language::{
@@ -539,7 +539,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         )
     });
 
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     store.read_with(cx, |store, _| {
         let index = &store.extension_index;
         assert_eq!(index.extensions, expected_index.extensions);
@@ -640,7 +640,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
 
     let _ = store.update(cx, |store, cx| store.reload(None, cx));
 
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     store.read_with(cx, |store, _| {
         let index = &store.extension_index;
 
@@ -688,7 +688,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
         )
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     store.read_with(cx, |store, _| {
         assert_eq!(store.extension_index.extensions, expected_index.extensions);
         assert_eq!(store.extension_index.themes, expected_index.themes);
@@ -745,7 +745,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
             .detach_and_log_err(cx);
     });
 
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     expected_index.extensions.remove("zed-ruby");
     expected_index.languages.remove("Ruby");
     expected_index.languages.remove("ERB");
@@ -1009,7 +1009,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         },
         None,
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut project_events = cx.events(&project);
     let buffer_path = project_dir.join("test.gleam");
@@ -1023,7 +1023,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer_remote_id = buffer.read_with(cx, |buffer, _cx| buffer.remote_id());
 
@@ -1206,7 +1206,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     project.update(cx, |project, cx| {
         project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The extension has cached the binary path, and does not attempt
     // to reinstall it.
@@ -1243,7 +1243,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         }),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     project.update(cx, |project, cx| {
         project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx)
     });
@@ -1415,7 +1415,7 @@ async fn test_register_remote_client_retries_failed_sync(
         "registering a client should attempt an initial sync"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -1423,7 +1423,7 @@ async fn test_register_remote_client_retries_failed_sync(
         "a failed sync should be retried after the retry delay"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(1));
+    cx.advance_clock(remote_sync_retry_delay(1));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -1458,7 +1458,7 @@ async fn test_persistent_sync_failure_retries_with_capped_backoff(
     );
 
     assert_eq!(remote_sync_retry_delay(8), MAX_REMOTE_SYNC_RETRY_DELAY);
-    cx.executor().advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
+    cx.advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -1466,7 +1466,7 @@ async fn test_persistent_sync_failure_retries_with_capped_backoff(
         "a persistently failing sync should keep retrying once per capped backoff period until the attempt limit"
     );
 
-    cx.executor().advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
+    cx.advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -1516,7 +1516,7 @@ async fn test_register_remote_client_drops_stale_retry_after_successful_sync(
         "reconnecting should trigger a sync"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -1628,7 +1628,7 @@ async fn test_register_remote_client_resyncs_after_simulated_reconnect(
 
     let mut reconnected_and_resynced = false;
     for _ in 0..30 {
-        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
         let connected = client.read_with(cx, |client, _cx| {
             client.connection_state() == ConnectionState::Connected
@@ -2022,7 +2022,7 @@ async fn test_extension_index_change_sync_failure_is_retried(
 
     insert_remote_relevant_extension(&fs, "sync-ext").await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2030,7 +2030,7 @@ async fn test_extension_index_change_sync_failure_is_retried(
         "an extension index change should sync extensions to registered clients"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2038,7 +2038,7 @@ async fn test_extension_index_change_sync_failure_is_retried(
         "a failed index-change sync should be retried after the retry delay"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(1));
+    cx.advance_clock(remote_sync_retry_delay(1));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2074,7 +2074,7 @@ async fn test_register_remote_client_reconnect_does_not_start_parallel_retry_cha
         "reconnecting should attempt a sync even while a retry is pending"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2082,7 +2082,7 @@ async fn test_register_remote_client_reconnect_does_not_start_parallel_retry_cha
         "after a reconnect, each backoff period should trigger exactly one retry, not one per chain"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(1));
+    cx.advance_clock(remote_sync_retry_delay(1));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2110,7 +2110,7 @@ async fn test_index_change_during_backoff_neither_preempts_nor_resets_it(
 
     insert_remote_relevant_extension(&fs, "sync-ext").await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2118,7 +2118,7 @@ async fn test_index_change_during_backoff_neither_preempts_nor_resets_it(
         "an index change should not preempt the pending backoff timer"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2126,7 +2126,7 @@ async fn test_index_change_during_backoff_neither_preempts_nor_resets_it(
         "the pending retry should fire on schedule and pick up the index change"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2134,7 +2134,7 @@ async fn test_index_change_during_backoff_neither_preempts_nor_resets_it(
         "an index change should not reset the backoff chain to the initial delay"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(1));
+    cx.advance_clock(remote_sync_retry_delay(1));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2160,13 +2160,13 @@ async fn test_index_change_after_exhaustion_triggers_single_attempt(
     cx.run_until_parked();
 
     advance_through_sync_backoff(cx);
-    cx.executor().advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
+    cx.advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
     cx.run_until_parked();
     assert_eq!(sync_count.load(Ordering::SeqCst), MAX_REMOTE_SYNC_ATTEMPTS);
 
     insert_remote_relevant_extension(&fs, "sync-ext").await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2174,7 +2174,7 @@ async fn test_index_change_after_exhaustion_triggers_single_attempt(
         "after exhaustion, an index change should trigger exactly one attempt"
     );
 
-    cx.executor().advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
+    cx.advance_clock(MAX_REMOTE_SYNC_RETRY_DELAY);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2192,7 +2192,7 @@ async fn test_index_change_after_exhaustion_triggers_single_attempt(
         "a reconnect should restart the retry chain after exhaustion"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2241,7 +2241,7 @@ async fn test_remote_sync_failed_install_is_retried(
         "one failed install should not prevent installing the remaining extensions"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2254,7 +2254,7 @@ async fn test_remote_sync_failed_install_is_retried(
         "the retried sync should reattempt all missing installs"
     );
 
-    cx.executor().advance_clock(remote_sync_retry_delay(1));
+    cx.advance_clock(remote_sync_retry_delay(1));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -2347,9 +2347,9 @@ async fn test_remote_sync_hang_times_out_and_is_retried(
         "registering a client should attempt an initial sync"
     );
 
-    cx.executor().advance_clock(REMOTE_SYNC_TIMEOUT);
+    cx.advance_clock(REMOTE_SYNC_TIMEOUT);
     cx.run_until_parked();
-    cx.executor().advance_clock(remote_sync_retry_delay(0));
+    cx.advance_clock(remote_sync_retry_delay(0));
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -3486,7 +3486,7 @@ async fn test_index_change_without_remote_relevant_extensions_does_not_sync(
     )
     .await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -3496,7 +3496,7 @@ async fn test_index_change_without_remote_relevant_extensions_does_not_sync(
 
     insert_remote_relevant_extension(&fs, "sync-ext").await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
     assert_eq!(
         sync_count.load(Ordering::SeqCst),
@@ -3536,7 +3536,7 @@ async fn test_uninstalling_extension_restores_surviving_extensions_language(
     .await
     .unwrap();
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     assert_eq!(
@@ -3584,7 +3584,7 @@ async fn test_extension_reload_removes_dropped_semantic_token_rules(cx: &mut Tes
     .await
     .unwrap();
     store.update(cx, |store, cx| drop(store.reload(Some("ext-a".into()), cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     assert_eq!(
@@ -3639,7 +3639,7 @@ async fn test_rejected_readded_language_keeps_native_semantic_token_rules(cx: &m
     .await
     .unwrap();
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     assert_eq!(
@@ -3680,7 +3680,7 @@ async fn test_extension_cannot_shadow_language_registered_outside_extensions(
 
     insert_language_extension(&fs, "ext-a", "Shared", "shadowed").await;
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     assert_eq!(
@@ -3704,7 +3704,7 @@ async fn test_extension_cannot_shadow_language_registered_outside_extensions(
     .await
     .unwrap();
     store.update(cx, |store, cx| drop(store.reload(None, cx)));
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     assert_eq!(
@@ -4110,8 +4110,7 @@ fn insert_remote_sync_index_entry(store: &Entity<ExtensionStore>, cx: &mut TestA
 
 fn advance_through_sync_backoff(cx: &mut TestAppContext) {
     for attempts in 0..8 {
-        cx.executor()
-            .advance_clock(remote_sync_retry_delay(attempts));
+        cx.advance_clock(remote_sync_retry_delay(attempts));
         cx.run_until_parked();
     }
 }
@@ -4137,7 +4136,7 @@ fn create_extension_store_with(
         )
     });
     cx.run_until_parked();
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.advance_clock(RELOAD_DEBOUNCE_DURATION);
     cx.run_until_parked();
 
     store

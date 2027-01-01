@@ -809,7 +809,7 @@ mod tests {
             );
         });
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let div_inspector =
             cx.new_window_entity(|window, cx| DivInspector::new(project, window, cx));
         let weak_inspector = div_inspector.downgrade();
@@ -898,12 +898,12 @@ mod tests {
             *pending_project.borrow_mut() = Some(project);
             cx.update(|window, cx| {
                 window.toggle_inspector(cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             });
             let position = point(px(5.), px(5.));
             cx.simulate_mouse_move(position, None, Modifiers::default());
             cx.simulate_click(position, Modifiers::default());
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
             cx.run_until_parked();
             assert_eq!(inspectors.borrow().len(), generation + 1);
             let weak_inspector = inspectors
@@ -951,7 +951,7 @@ mod tests {
                 .expect("live inspector");
             cx.update(|window, cx| {
                 window.focus(&focus_handle, cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert!(focus_handle.is_focused(window));
             });
             assert_inspector_watchers(&fs, &active_baseline);
@@ -965,13 +965,13 @@ mod tests {
             cx.update(|window, cx| {
                 if generation == 1 {
                     window.toggle_inspector(cx);
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                 } else {
                     window.remove_window();
                 }
             });
             flush_teardown(&mut second);
-            second.update(|window, cx| window.draw(cx).clear(cx));
+            second.update(|window, cx| window.draw(cx));
             let editor = surviving_editor.as_ref().expect("second window editor");
             let text = |cx: &TestAppContext| {
                 editor
@@ -987,7 +987,7 @@ mod tests {
         }
         second.update(|window, cx| {
             window.toggle_inspector(cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
         flush_teardown(&mut second);
         assert!(resources.iter().all(|entity| !entity.is_upgradable()));

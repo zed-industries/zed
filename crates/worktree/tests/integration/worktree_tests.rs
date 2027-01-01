@@ -2,10 +2,11 @@ mod worktree_settings_tests;
 
 use anyhow::Result;
 use fs::{FakeFs, Fs, PathEventKind, RealFs, RemoveOptions};
-use futures::channel::oneshot;
+use futures::{FutureExt as _, StreamExt as _, channel::oneshot};
 use git::{DOT_GIT, GITIGNORE, REPO_EXCLUDE};
 use gpui::{
-    AppContext as _, BackgroundExecutor, BorrowAppContext, Context, Entity, Task, TestAppContext,
+    AppContext as _, BackgroundExecutor, Context, Entity, GlobalContext, Task, TestAppContext,
+    TestBackgroundExecutorExt as _,
 };
 use parking_lot::Mutex;
 use postage::stream::Stream;
@@ -42,7 +43,7 @@ use std::{
 #[gpui::test]
 async fn test_traversal(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -100,7 +101,7 @@ async fn test_traversal(cx: &mut TestAppContext) {
 async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut TestAppContext) {
     init_test(cx);
     let result: Result<()> = async {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -187,7 +188,7 @@ async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut T
 #[gpui::test]
 async fn test_entry_id_is_reused_when_rename_events_are_split(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -224,9 +225,9 @@ async fn test_entry_id_is_reused_when_rename_events_are_split(cx: &mut TestAppCo
     .unwrap();
     assert_eq!(fs.buffered_event_count(), 2);
     fs.flush_events(1);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     fs.flush_events(1);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.entry_for_path(rel_path("one.rs")), None);
@@ -241,7 +242,7 @@ async fn test_entry_id_is_reused_when_rename_events_are_split(cx: &mut TestAppCo
 #[gpui::test]
 async fn test_rescan_requests_processed_before_root_creation_events(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
 
     let tree = Worktree::local(
         Path::new(path!("/root")),
@@ -299,7 +300,7 @@ async fn test_rescan_requests_processed_before_root_creation_events(cx: &mut Tes
     });
 
     fs.unpause_events_and_flush();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(
@@ -321,7 +322,7 @@ async fn test_rescan_requests_processed_before_root_creation_events(cx: &mut Tes
 #[gpui::test(iterations = 10)]
 async fn test_circular_symlinks(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -383,7 +384,7 @@ async fn test_circular_symlinks(cx: &mut TestAppContext) {
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree.read_with(cx, |tree, _| {
         assert_eq!(
             tree.entries(false, 0)
@@ -406,7 +407,7 @@ async fn test_circular_symlinks(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_symlinks_pointing_outside(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -710,7 +711,7 @@ async fn test_symlinks_pointing_outside(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_renaming_subdir_under_symlinked_root_keeps_children(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/target",
         json!({
@@ -786,7 +787,7 @@ async fn test_renaming_subdir_under_symlinked_root_keeps_children(cx: &mut TestA
 #[gpui::test]
 async fn test_symlinked_dir_inside_project(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
 
     fs.insert_tree(
         "/root",
@@ -904,7 +905,7 @@ async fn test_scan_symlinks_always(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -976,7 +977,7 @@ async fn test_deleted_external_symlink_before_read_dir_cleans_up_watch(cx: &mut 
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree("/root", json!({})).await;
     fs.insert_tree("/outside", json!({"data": {}})).await;
     fs.create_symlink("/root/link".as_ref(), "/outside/data".into())
@@ -1040,7 +1041,7 @@ async fn test_relative_path_for_external_abs_path(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -1120,7 +1121,7 @@ async fn test_scan_symlinks_expanded(cx: &mut TestAppContext) {
 
     // scan_symlinks defaults to Expanded — no settings change needed.
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -1257,7 +1258,7 @@ async fn test_circular_symlinks_always(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -1332,7 +1333,7 @@ async fn test_scan_symlinks_always_respects_gitignore(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -1702,7 +1703,7 @@ async fn test_real_fs_scan_does_not_block_on_special_git_files(cx: &mut TestAppC
 #[gpui::test]
 async fn test_internal_symlink_updates_preserve_entry_ids(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
 
     fs.insert_tree(
         "/root",
@@ -1855,7 +1856,7 @@ async fn test_renaming_case_only(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_root_rescan_reconciles_stale_state(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -1920,7 +1921,7 @@ async fn test_root_rescan_reconciles_stale_state(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_root_rescan_keeps_root_watcher_registered(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree("/root", json!({})).await;
 
     let tree = Worktree::local(
@@ -1963,7 +1964,7 @@ async fn pause_initial_scan(
     cx: &mut TestAppContext,
 ) -> (Arc<FakeFs>, Entity<Worktree>, oneshot::Sender<()>) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(root, json!({ "existing.txt": "" })).await;
 
     let (started, reading) = oneshot::channel();
@@ -2038,7 +2039,7 @@ async fn test_new_directory_scan_does_not_miss_event_before_adding_watcher(
     cx: &mut TestAppContext,
 ) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree("/root", json!({})).await;
 
     let tree = Worktree::local(
@@ -2086,7 +2087,7 @@ async fn test_new_directory_scan_does_not_miss_event_before_adding_watcher(
 #[gpui::test]
 async fn test_subtree_rescan_reports_unchanged_descendants_as_updated(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -2179,7 +2180,7 @@ async fn test_subtree_rescan_reports_unchanged_descendants_as_updated(cx: &mut T
 #[gpui::test]
 async fn test_open_gitignored_files(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -2330,7 +2331,7 @@ async fn test_open_gitignored_files(cx: &mut TestAppContext) {
     let prev_read_dir_count = fs.read_dir_call_count();
 
     fs.create_dir(path.as_ref()).await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(fs.read_dir_call_count(), prev_read_dir_count);
 }
@@ -2338,7 +2339,7 @@ async fn test_open_gitignored_files(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_dirs_no_longer_ignored(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -2425,7 +2426,7 @@ async fn test_dirs_no_longer_ignored(cx: &mut TestAppContext) {
     fs.save("/root/.gitignore".as_ref(), &"e".into(), Default::default())
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // All of the directories that are no longer ignored are now loaded.
     tree.read_with(cx, |tree, _| {
@@ -2629,7 +2630,7 @@ async fn test_file_scan_inclusions_from_project_settings(cx: &mut TestAppContext
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -2956,7 +2957,7 @@ async fn check_symlink_scanner_restart(
     is_directory: bool,
 ) -> Result<()> {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     let contents = if is_directory {
         json!({ "child.rs": "" })
     } else {
@@ -3143,7 +3144,7 @@ async fn test_file_scan_exclusions(cx: &mut TestAppContext) {
         });
     });
     tree.flush_fs_events(cx).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree.read_with(cx, |tree, _| {
         check_worktree_entries(
             tree,
@@ -3234,7 +3235,7 @@ async fn test_hidden_files(cx: &mut TestAppContext) {
         });
     });
     tree.flush_fs_events(cx).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(
@@ -3262,7 +3263,7 @@ async fn test_hidden_files(cx: &mut TestAppContext) {
 async fn test_hidden_files_from_project_settings(cx: &mut TestAppContext) {
     init_test(cx);
     let worktree_id = WorktreeId::from_proto(0);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -3578,7 +3579,7 @@ async fn test_fs_events_in_dot_git_worktree(cx: &mut TestAppContext) {
 #[gpui::test(iterations = 30)]
 async fn test_create_directory_during_initial_scan(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -3629,7 +3630,7 @@ async fn test_create_directory_during_initial_scan(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.is_dir());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree.read_with(cx, |tree, _| {
         assert_eq!(
             tree.entry_for_path(rel_path("a/e")).unwrap().kind,
@@ -3649,7 +3650,7 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
     init_test(cx);
     cx.executor().allow_parking();
 
-    let fs_fake = FakeFs::new(cx.background_executor.clone());
+    let fs_fake = FakeFs::new(cx.background_executor().clone());
     fs_fake
         .insert_tree(
             "/root",
@@ -3686,7 +3687,7 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.is_file());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree_fake.read_with(cx, |tree, _| {
         assert!(
             tree.entry_for_path(rel_path("a/b/c/d.txt"))
@@ -3729,7 +3730,7 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.is_file());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree_real.read_with(cx, |tree, _| {
         assert!(
             tree.entry_for_path(rel_path("a/b/c/d.txt"))
@@ -3756,7 +3757,7 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.is_file());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree_real.read_with(cx, |tree, _| {
         assert!(
             tree.entry_for_path(rel_path("a/b/c/e.txt"))
@@ -3781,7 +3782,7 @@ async fn test_create_dir_all_on_create_entry(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.is_file());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     tree_real.read_with(cx, |tree, _| {
         assert!(
             tree.entry_for_path(rel_path("d/e/f/g.txt"))
@@ -3799,7 +3800,7 @@ async fn test_create_file_in_expanded_gitignored_dir(cx: &mut TestAppContext) {
     // Tests the behavior of our worktree refresh when a file in a gitignored directory
     // is created.
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -3862,7 +3863,7 @@ async fn test_create_file_in_expanded_gitignored_dir(cx: &mut TestAppContext) {
         .unwrap();
     assert!(entry.into_included().is_some());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     tree.read_with(cx, |tree, _| {
         let ignored_dir = tree.entry_for_path(rel_path("ignored_dir")).unwrap();
@@ -3896,7 +3897,7 @@ async fn test_fs_event_for_gitignored_dir_does_not_lose_contents(cx: &mut TestAp
     // Tests the behavior of our worktree refresh when a directory modification for a gitignored directory
     // is triggered.
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -3981,7 +3982,7 @@ async fn test_random_worktree_operations_during_initial_scan(
         .unwrap_or(20);
 
     let root_dir = Path::new(path!("/test"));
-    let fs = FakeFs::new(cx.background_executor.clone()) as Arc<dyn Fs>;
+    let fs = FakeFs::new(cx.background_executor().clone()) as Arc<dyn Fs>;
     fs.as_fake().insert_tree(root_dir, json!({})).await;
     for _ in 0..initial_entries {
         randomly_mutate_fs(&fs, root_dir, 1.0, &mut rng).await;
@@ -4034,7 +4035,7 @@ async fn test_random_worktree_operations_during_initial_scan(
         .update(cx, |tree, _| tree.as_local_mut().unwrap().scan_complete())
         .await;
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let final_snapshot = worktree.read_with(cx, |tree, _| {
         let tree = tree.as_local().unwrap();
@@ -4071,7 +4072,7 @@ async fn test_random_worktree_changes(cx: &mut TestAppContext, mut rng: StdRng) 
         .unwrap_or(20);
 
     let root_dir = Path::new(path!("/test"));
-    let fs = FakeFs::new(cx.background_executor.clone()) as Arc<dyn Fs>;
+    let fs = FakeFs::new(cx.background_executor().clone()) as Arc<dyn Fs>;
     fs.as_fake().insert_tree(root_dir, json!({})).await;
     for _ in 0..initial_entries {
         randomly_mutate_fs(&fs, root_dir, 1.0, &mut rng).await;
@@ -4140,7 +4141,7 @@ async fn test_random_worktree_changes(cx: &mut TestAppContext, mut rng: StdRng) 
             mutations_len -= 1;
         }
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         if rng.random_bool(0.2) {
             log::info!("storing snapshot {}", snapshots.len());
             let snapshot = worktree.read_with(cx, |tree, _| tree.as_local().unwrap().snapshot());
@@ -4150,7 +4151,7 @@ async fn test_random_worktree_changes(cx: &mut TestAppContext, mut rng: StdRng) 
 
     log::info!("quiescing");
     fs.as_fake().flush_events(usize::MAX);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let snapshot = worktree.read_with(cx, |tree, _| tree.as_local().unwrap().snapshot());
     snapshot.check_invariants(true);
@@ -4239,7 +4240,7 @@ async fn test_random_git_updates_with_watcher_overflows(cx: &mut TestAppContext,
     // Random fs mutations are confined to this subdirectory so that they
     // cannot rename or delete `.git` itself.
     let src_dir = root_dir.join("src");
-    let fs = FakeFs::new(cx.background_executor.clone()) as Arc<dyn Fs>;
+    let fs = FakeFs::new(cx.background_executor().clone()) as Arc<dyn Fs>;
     fs.as_fake()
         .insert_tree(
             root_dir,
@@ -4266,7 +4267,7 @@ async fn test_random_git_updates_with_watcher_overflows(cx: &mut TestAppContext,
     worktree
         .update(cx, |tree, _| tree.as_local_mut().unwrap().scan_complete())
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Set when the fake repository's state is mutated, cleared when the
     // worktree signals a git update. A signal observed after a mutation
@@ -4322,12 +4323,12 @@ async fn test_random_git_updates_with_watcher_overflows(cx: &mut TestAppContext,
                 randomly_mutate_fs(&fs, &src_dir, 1.0, &mut rng).await;
             }
         }
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
     }
 
     log::info!("quiescing");
     fs.as_fake().unpause_events_and_flush();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     worktree.read_with(cx, |tree, _| {
         tree.as_local().unwrap().snapshot().check_invariants(true)
@@ -4604,7 +4605,7 @@ fn random_filename(rng: &mut impl Rng) -> String {
 #[gpui::test]
 async fn test_private_single_file_worktree(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree("/", json!({".env": "PRIVATE=secret\n"}))
         .await;
     let tree = Worktree::local(
@@ -5718,10 +5719,10 @@ async fn test_shared_common_dir_event_updates_all_repositories(
         path!("/project/main_repo/.git/refs/heads/main"),
         Some(PathEventKind::Changed),
     );
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     let mut updated_work_dirs = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    while let Some(Some(event)) = events.next().now_or_never() {
         if let Event::UpdatedGitRepositories(updates) = event {
             updated_work_dirs.extend(
                 updates
@@ -5880,7 +5881,7 @@ async fn test_watcher_overflow_rescan_reloads_git_state(cx: &mut TestAppContext)
     // events may have included changes inside `.git`, so the rescan must
     // trigger a git state reload even though no `.git` event is ever seen.
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -5947,7 +5948,7 @@ async fn test_git_update_in_same_batch_as_rescan_is_not_lost(cx: &mut TestAppCon
     // observe it. The git update must still be signaled via
     // `UpdatedGitRepositories`.
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -6129,7 +6130,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.pause_events();
         fs.emit_fs_event(dot_git.join("index.lock"), Some(PathEventKind::Created));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6144,7 +6145,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.pause_events();
         fs.emit_fs_event(dot_git.clone(), Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6160,7 +6161,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.emit_fs_event(dot_git.clone(), Some(PathEventKind::Changed));
         fs.emit_fs_event(dot_git.join("index"), Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6175,7 +6176,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.pause_events();
         fs.emit_fs_event(dot_git.join("index"), Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6189,7 +6190,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.pause_events();
         fs.emit_fs_event(dot_git, Some(PathEventKind::Rescan));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6203,7 +6204,7 @@ async fn test_dot_git_dir_event_does_not_suppress_children(
         fs.pause_events();
         fs.emit_fs_event(project_dir, Some(PathEventKind::Rescan));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6269,7 +6270,7 @@ async fn test_dot_git_event_explained_by_filtered_sibling_does_not_emit_git_repo
         fs.emit_fs_event(dot_git.clone(), Some(PathEventKind::Changed));
         fs.emit_fs_event(dot_git.join("index.lock"), Some(PathEventKind::Created));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6286,7 +6287,7 @@ async fn test_dot_git_event_explained_by_filtered_sibling_does_not_emit_git_repo
         fs.emit_fs_event(dot_git.join("index.lock"), Some(PathEventKind::Removed));
         fs.emit_fs_event(dot_git.clone(), Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6304,7 +6305,7 @@ async fn test_dot_git_event_explained_by_filtered_sibling_does_not_emit_git_repo
         fs.emit_fs_event(dot_git.join("index.lock"), Some(PathEventKind::Created));
         fs.emit_fs_event(dot_git.join("HEAD"), Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6321,7 +6322,7 @@ async fn test_dot_git_event_explained_by_filtered_sibling_does_not_emit_git_repo
         fs.pause_events();
         fs.emit_fs_event(dot_git, Some(PathEventKind::Changed));
         fs.unpause_events_and_flush();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let got_git_update = drain_git_repo_updates(&mut events);
         assert!(
@@ -6392,7 +6393,7 @@ async fn test_ref_updates_in_dot_git_subdirectories_are_detected(cx: &mut TestAp
 }
 
 async fn expect_git_repo_update(
-    events: &mut futures::channel::mpsc::UnboundedReceiver<Event>,
+    events: &mut gpui::Observation<Event>,
     cx: &mut TestAppContext,
     description: &str,
 ) {
@@ -6400,23 +6401,23 @@ async fn expect_git_repo_update(
     let timeout = std::time::Duration::from_secs(10);
     let poll_interval = std::time::Duration::from_millis(50);
     loop {
-        match events.try_recv() {
-            Ok(Event::UpdatedGitRepositories(_)) => return,
-            Ok(_) => continue,
-            Err(_) => {}
+        match events.next().now_or_never().flatten() {
+            Some(Event::UpdatedGitRepositories(_)) => return,
+            Some(_) => continue,
+            None => {}
         }
         assert!(
             elapsed < timeout,
             "timed out waiting for UpdatedGitRepositories after {description}"
         );
-        cx.background_executor.timer(poll_interval).await;
+        cx.background_executor().timer(poll_interval).await;
         elapsed += poll_interval;
     }
 }
 
-fn drain_git_repo_updates(events: &mut futures::channel::mpsc::UnboundedReceiver<Event>) -> bool {
+fn drain_git_repo_updates(events: &mut gpui::Observation<Event>) -> bool {
     let mut found = false;
-    while let Ok(event) = events.try_recv() {
+    while let Some(Some(event)) = events.next().now_or_never() {
         if matches!(event, Event::UpdatedGitRepositories(_)) {
             found = true;
         }
@@ -6444,8 +6445,8 @@ async fn wait_for_condition(
         if condition(cx) {
             return;
         }
-        cx.executor().run_until_parked();
-        cx.background_executor
+        cx.run_until_parked();
+        cx.background_executor()
             .timer(std::time::Duration::from_millis(10))
             .await;
     }
@@ -6544,7 +6545,7 @@ async fn test_load_file_encoding(cx: &mut TestAppContext) {
         Path::new("/root")
     };
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.create_dir(root_path).await.unwrap();
 
     for case in success_cases.iter().chain(failure_cases.iter()) {
@@ -6737,7 +6738,7 @@ async fn test_write_file_encoding(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 async fn test_refresh_entries_for_paths_creates_ancestors(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -6819,7 +6820,7 @@ async fn test_refresh_entries_for_paths_creates_ancestors(cx: &mut TestAppContex
 #[gpui::test]
 async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
 
     fs.insert_tree(
         "/root",
@@ -6869,10 +6870,9 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
 
     // Trigger filesystem events - the scanner should detect the file is gone immediately
     // and emit a Deleted event
-    cx.background_executor.run_until_parked();
-    cx.background_executor
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
 
     assert!(
         deleted_event_received.get(),
@@ -6883,7 +6883,7 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_root_ancestor_rename_is_detected_without_fs_events(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/code"),
         json!({
@@ -6919,14 +6919,13 @@ async fn test_root_ancestor_rename_is_detected_without_fs_events(cx: &mut TestAp
     )
     .await
     .unwrap();
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.abs_path().as_ref(), Path::new(path!("/code/project")));
     });
 
-    cx.background_executor
-        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
-    cx.background_executor.run_until_parked();
+    cx.advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.run_until_parked();
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.abs_path().as_ref(), Path::new(path!("/src/project")));
@@ -7429,7 +7428,7 @@ async fn test_remote_worktree_root_repo_metadata_cleared_only_by_completed_scan(
 async fn test_remote_worktree_update_entries_carry_changed_paths(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7629,7 +7628,7 @@ async fn test_deferred_watch_repository_above_root(
 #[gpui::test]
 async fn test_deferred_watch_symlinks_pointing_outside(cx: &mut TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root",
         json!({
@@ -7768,7 +7767,7 @@ async fn test_file_scan_depth_outside_repo(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(2));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7829,7 +7828,7 @@ async fn test_file_scan_depth_settings_change(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(1));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7871,7 +7870,7 @@ async fn test_file_scan_depth_inside_repo(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(1));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7903,7 +7902,7 @@ async fn test_file_scan_depth_inside_ancestor_repo(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(1));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7945,7 +7944,7 @@ async fn test_file_scan_depth_pierced_by_inclusions(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -7986,7 +7985,7 @@ async fn test_file_scan_depth_expansion(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(1));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -8042,7 +8041,7 @@ async fn test_file_scan_depth_fs_event_below_horizon(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(1));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -8080,7 +8079,7 @@ async fn test_file_scan_depth_settings_tightening(cx: &mut TestAppContext) {
     init_test(cx);
     set_file_scan_depth(cx, Some(0));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -8143,7 +8142,7 @@ async fn test_file_scan_depth_from_project_settings(cx: &mut TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -8175,7 +8174,7 @@ async fn test_file_scan_depth_git_init_above_deferred_dirs(cx: &mut TestAppConte
     init_test(cx);
     set_file_scan_depth(cx, Some(2));
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({

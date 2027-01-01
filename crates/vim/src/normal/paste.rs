@@ -390,7 +390,7 @@ mod test {
         state::{Mode, Register},
         test::{NeovimBackedTestContext, VimTestContext},
     };
-    use gpui::ClipboardItem;
+    use gpui::{ClipboardItem, ClipboardKind, Platform as _};
     use indoc::indoc;
     use language::{LanguageName, language_settings::LanguageSettingsContent};
     use settings::{SettingsStore, UseSystemClipboard};
@@ -508,7 +508,7 @@ mod test {
                 the lazy dog"},
             Mode::Normal,
         );
-        assert_eq!(cx.read_from_clipboard(), None);
+        assert_eq!(cx.platform().read_clipboard(ClipboardKind::Standard), None);
     }
 
     #[gpui::test]
@@ -547,7 +547,9 @@ mod test {
             Mode::Normal,
         );
         assert_eq!(
-            cx.read_from_clipboard().map(|item| item.text().unwrap()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .map(|item| item.text().unwrap()),
             Some("jumps".into())
         );
         cx.simulate_keystrokes("d d p");
@@ -559,10 +561,15 @@ mod test {
             Mode::Normal,
         );
         assert_eq!(
-            cx.read_from_clipboard().map(|item| item.text().unwrap()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .map(|item| item.text().unwrap()),
             Some("jumps".into())
         );
-        cx.write_to_clipboard(ClipboardItem::new_string("test-copy".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("test-copy".to_string()),
+        );
         cx.simulate_keystrokes("shift-p");
         cx.assert_state(
             indoc! {"
@@ -886,7 +893,10 @@ mod test {
             Mode::Normal,
         );
 
-        cx.write_to_clipboard(ClipboardItem::new_string("something else".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("something else".to_string()),
+        );
 
         cx.simulate_keystrokes("d d");
         cx.assert_state(
@@ -927,7 +937,10 @@ mod test {
         );
 
         // Put known content on the system clipboard
-        cx.write_to_clipboard(ClipboardItem::new_string("from clipboard".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("from clipboard".to_string()),
+        );
 
         // Select "jumps" in visual mode, then editor::Paste (Cmd-V / Ctrl-V)
         cx.simulate_keystrokes("v i w");
@@ -944,7 +957,9 @@ mod test {
 
         // System clipboard must still hold the original value, not "jumps"
         assert_eq!(
-            cx.read_from_clipboard().map(|item| item.text().unwrap()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .map(|item| item.text().unwrap()),
             Some("from clipboard".into()),
         );
     }
@@ -1143,7 +1158,11 @@ mod test {
             "},
             Mode::Normal,
         );
-        let clipboard: Register = cx.read_from_clipboard().unwrap().into();
+        let clipboard: Register = cx
+            .platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .unwrap()
+            .into();
         assert_eq!(clipboard.text, "fish");
 
         cx.set_state(
@@ -1179,7 +1198,11 @@ mod test {
             "},
             Mode::Normal,
         );
-        let clipboard: Register = cx.read_from_clipboard().unwrap().into();
+        let clipboard: Register = cx
+            .platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .unwrap()
+            .into();
         assert_eq!(clipboard.text, "fish");
     }
 
@@ -1245,10 +1268,10 @@ mod test {
                 line_range: None,
             },
         ];
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            clipboard_text,
-            clipboard_selections,
-        ));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string_with_json_metadata(clipboard_text, clipboard_selections),
+        );
 
         cx.simulate_keystrokes("p");
         cx.assert_state(
@@ -1279,10 +1302,13 @@ mod test {
                 line_range: None,
             })
             .collect::<Vec<_>>();
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            "abcdef\nxyz".to_string(),
-            clipboard_selections,
-        ));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string_with_json_metadata(
+                "abcdef\nxyz".to_string(),
+                clipboard_selections,
+            ),
+        );
 
         cx.simulate_keystrokes("p");
         assert_eq!(cx.buffer_text(), "012345678901234567890abcdefxyz");
@@ -1366,7 +1392,10 @@ mod test {
     async fn test_paste_marks_unicode(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.set_state("ˇxy", Mode::Normal);
-        cx.write_to_clipboard(ClipboardItem::new_string("é".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("é".to_string()),
+        );
 
         cx.simulate_keystrokes("p");
         cx.simulate_keystrokes("` ]");
@@ -1378,7 +1407,10 @@ mod test {
     async fn test_paste_marks_normalize_line_endings(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.set_state("ˇxy", Mode::Normal);
-        cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("a\r\nb".to_string()),
+        );
 
         cx.simulate_keystrokes("p");
         cx.simulate_keystrokes("` ]");
@@ -1390,7 +1422,10 @@ mod test {
     async fn test_paste_marks_read_only(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.set_state("ˇx", Mode::Normal);
-        cx.write_to_clipboard(ClipboardItem::new_string("long text".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("long text".to_string()),
+        );
         cx.update_editor(|editor, _window, _cx| editor.set_read_only(true));
 
         cx.simulate_keystrokes("p");

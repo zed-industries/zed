@@ -338,7 +338,8 @@ mod tests {
         add_bookmark(&project, worktree_id, "one.txt", 2, "gamma mark", cx).await;
         add_bookmark(&project, worktree_id, "two.txt", 1, "epsilon mark", cx).await;
 
-        let (picker, workspace, cx) = build_bookmarks_picker(project, cx);
+        let (picker, workspace, mut cx) = build_bookmarks_picker(project, cx);
+        let cx = &mut cx;
 
         picker.update(cx, |picker, _| {
             assert_eq!(picker.delegate.matches.len(), 3);
@@ -431,7 +432,8 @@ mod tests {
             .await
             .expect("serialized bookmarks should load");
 
-        let (picker, _workspace, cx) = build_bookmarks_picker(project, cx);
+        let (picker, _workspace, mut cx) = build_bookmarks_picker(project, cx);
+        let cx = &mut cx;
         picker.read_with(cx, |picker, cx| {
             let project = picker.delegate.project.read(cx);
             assert_eq!(project.visible_worktrees(cx).count(), 1);
@@ -489,7 +491,8 @@ mod tests {
         )
         .await;
 
-        let (picker, workspace, cx) = build_bookmarks_picker(project.clone(), cx);
+        let (picker, workspace, mut cx) = build_bookmarks_picker(project.clone(), cx);
+        let cx = &mut cx;
         let display_paths = |picker: &Entity<Picker<ProjectBookmarksDelegate>>,
                              cx: &VisualTestContext| {
             picker.read_with(cx, |picker, _| {
@@ -584,7 +587,8 @@ mod tests {
         add_bookmark(&project, worktree_id, "b.txt", 1, "epsilon mark", cx).await;
         add_bookmark(&project, worktree_id, "c.txt", 2, "iota mark", cx).await;
 
-        let (picker, workspace, cx) = build_bookmarks_picker(project, cx);
+        let (picker, workspace, mut cx) = build_bookmarks_picker(project, cx);
+        let cx = &mut cx;
         select_bookmark_with_label(&picker, "alpha mark", cx);
         cx.dispatch_action(Confirm);
         cx.run_until_parked();
@@ -655,13 +659,14 @@ mod tests {
     ) -> (
         Entity<Picker<ProjectBookmarksDelegate>>,
         Entity<workspace::Workspace>,
-        &mut VisualTestContext,
+        VisualTestContext,
     ) {
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        let picker = open_bookmarks_picker(&workspace, cx);
+        let workspace = multi_workspace.read_with(&cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
+        let picker = open_bookmarks_picker(&workspace, &mut cx);
         cx.run_until_parked();
         (picker, workspace, cx)
     }

@@ -2818,15 +2818,14 @@ mod tests {
 
         let sessions = vec![alpha.clone(), beta];
 
-        let task = {
-            let mut app = cx.app.borrow_mut();
+        let task = cx.update(|cx| {
             filter_sessions_by_query(
                 "Alpha".into(),
                 Arc::new(AtomicBool::default()),
                 sessions,
-                &mut app,
+                cx,
             )
-        };
+        });
 
         let results = task.await;
         assert_eq!(results.len(), 1);
@@ -2863,8 +2862,9 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let worktree_id = cx.read(|cx| {
@@ -2949,8 +2949,9 @@ mod tests {
             .await
             .unwrap()
             .0;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         workspace
@@ -3027,8 +3028,9 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let buffer = cx.new(|cx| language::Buffer::local("abc\ndef\nghi", cx));

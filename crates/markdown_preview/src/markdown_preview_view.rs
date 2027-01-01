@@ -2810,7 +2810,7 @@ mod tests {
             .await
             .unwrap();
         let preview = open_preview_for_active_editor(cx, &window);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         project.read_with(cx, |project, cx| {
             let worktree = project
@@ -2833,7 +2833,7 @@ mod tests {
                     );
                 })
                 .unwrap();
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
         let has_trust_prompt = |cx: &TestAppContext| {
             workspace.read_with(cx, |workspace, cx| {
@@ -2844,11 +2844,11 @@ mod tests {
         };
 
         click_link(url, cx);
-        assert_eq!(cx.opened_url(), None);
+        assert_eq!(cx.platform().opened_url(), None);
         assert!(has_trust_prompt(cx));
         cx.dispatch_action(window.into(), workspace::ToggleWorktreeSecurity);
         assert!(!has_trust_prompt(cx));
-        assert_eq!(cx.opened_url(), None);
+        assert_eq!(cx.platform().opened_url(), None);
 
         let set_trust_all = |enabled, cx: &mut TestAppContext| {
             cx.update(|cx| {
@@ -2862,11 +2862,11 @@ mod tests {
         };
         set_trust_all(true, cx);
         click_link(auto_trust_url, cx);
-        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(auto_trust_url));
         set_trust_all(false, cx);
 
         click_link(url, cx);
-        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(auto_trust_url));
         assert!(has_trust_prompt(cx));
         window
             .update(cx, |_, window, cx| {
@@ -2874,9 +2874,9 @@ mod tests {
                 window.dispatch_action(confirm, cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(!has_trust_prompt(cx));
-        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(url));
 
         let editor = preview.read_with(cx, |preview, _| {
             preview.active_editor.as_ref().unwrap().editor.clone()
@@ -2885,10 +2885,10 @@ mod tests {
             let end = editor.buffer().read(cx).len(cx);
             editor.edit([(end..end, "\n\nNew paragraph")], cx);
         });
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(199));
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(199));
         click_link(auto_trust_url, cx);
-        assert_eq!(cx.opened_url().as_deref(), Some(auto_trust_url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(auto_trust_url));
     }
 
     #[gpui::test]
@@ -2935,7 +2935,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(url));
         window
             .update(cx, |_, window, cx| {
                 editor.update(cx, |editor, cx| {
@@ -2961,8 +2961,9 @@ mod tests {
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
         register_markdown_language(&project, cx);
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
@@ -3064,7 +3065,7 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert_eq!(cx.opened_url().as_deref(), Some("main.rs:2"));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some("main.rs:2"));
         editor.update_in(cx, |editor, window, cx| {
             let snapshot = editor.snapshot(window, cx);
             assert_eq!(
@@ -3086,7 +3087,7 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        assert_eq!(cx.opened_url().as_deref(), Some("tel:123"));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some("tel:123"));
     }
 
     #[gpui::test]
@@ -3110,8 +3111,9 @@ mod tests {
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
         register_markdown_language(&project, cx);
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
@@ -3127,7 +3129,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let preview = workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
@@ -3158,8 +3160,8 @@ mod tests {
             let end = editor.buffer().read(cx).snapshot(cx).len();
             editor.edit([(end..end, "\nappended\n")], cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(300));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(300));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             preview.read_with(cx, |preview, _| preview.scroll_handle.offset()),
             heading_scroll_offset,
@@ -3177,7 +3179,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
                 workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
@@ -3200,7 +3202,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
                 workspace.items_of_type::<Editor>(cx).count(),
@@ -3231,7 +3233,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
                 workspace.items_of_type::<Editor>(cx).count(),
@@ -3262,7 +3264,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let other_preview = workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
                 workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
@@ -3297,7 +3299,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_modifiers_change(Modifiers::default());
 
         let raw_editor = workspace.read_with(cx, |workspace, cx| {
@@ -3340,8 +3342,9 @@ mod tests {
             .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
         register_markdown_language(&project, cx);
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
@@ -3357,7 +3360,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let preview = workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
@@ -3730,7 +3733,7 @@ mod tests {
         });
         click_tab_menu_target(cx, "TAB-1", MouseButton::Right, 1);
         click_tab_menu_target(cx, "MENU_ITEM-Open Markdown Preview", MouseButton::Left, 1);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let preview = cx.update(|_, cx| {
             assert_eq!(workspace.read(cx).active_pane(), &pane);
             let preview = pane
@@ -3757,7 +3760,7 @@ mod tests {
         });
         click_tab_menu_target(cx, "TAB-1", MouseButton::Right, 1);
         click_tab_menu_target(cx, "MENU_ITEM-Show Source", MouseButton::Left, 1);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
         cx.update(|_, cx| {
@@ -3846,10 +3849,10 @@ mod tests {
         let (multi_workspace, editor) =
             open_markdown_file(cx, "note.md", "# Note\n\nBody text\n").await;
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -3861,7 +3864,7 @@ mod tests {
     ) {
         let (multi_workspace, editor) = open_markdown_file(cx, "note.md", "# Note\n").await;
         let preview = open_preview_for_active_editor(cx, &multi_workspace);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let close_editor_task = multi_workspace
             .update(cx, |multi_workspace, window, cx| {
@@ -3873,7 +3876,7 @@ mod tests {
             })
             .unwrap();
         close_editor_task.await.unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         multi_workspace
             .update(cx, |multi_workspace, window, cx| {
@@ -3896,7 +3899,7 @@ mod tests {
             .unwrap();
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -3924,7 +3927,7 @@ mod tests {
         });
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -3956,7 +3959,7 @@ mod tests {
         });
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -3982,7 +3985,7 @@ mod tests {
                 );
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|cx| {
             let editor_index_after_move = pane.read(cx).index_for_item(&editor).unwrap();
@@ -4019,7 +4022,7 @@ mod tests {
         });
 
         dispatch_close_and_return_to_editor(cx, &multi_workspace, &preview);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -4037,7 +4040,7 @@ mod tests {
                 workspace::move_item(&pane_1, &pane_2, editor.entity_id(), 0, false, window, cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_no_markdown_preview_items(cx, &multi_workspace);
     }
@@ -4460,7 +4463,7 @@ mod tests {
         });
 
         let _preview = open_preview_for_active_editor(cx, &multi_workspace);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let code_block_start = contents.find("```").expect("code block start");
         let code_block_selector: &'static str =
@@ -4479,7 +4482,7 @@ mod tests {
         let code_block_center = bounds_for(visual_cx, code_block_selector).center();
         visual_cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::default());
         visual_cx.simulate_mouse_move(code_block_center, None, Modifiers::default());
-        visual_cx.run_until_parked();
+        visual_cx.run_until_parked_with_frame();
 
         let button_bounds = bounds_for(visual_cx, button_selector);
         let preview_colors = preview_theme.colors();
@@ -4504,7 +4507,7 @@ mod tests {
         };
         assert_button_background(visual_cx, preview_colors.ghost_element_background);
         visual_cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
-        visual_cx.run_until_parked();
+        visual_cx.run_until_parked_with_frame();
         assert_button_background(visual_cx, preview_colors.ghost_element_hover);
 
         let code_block_bounds = bounds_for(visual_cx, code_block_selector);
@@ -5327,8 +5330,9 @@ mod tests {
             buffer.file_updated(file, cx);
             buffer
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
+        let cx = &mut cx;
 
         let folder = editor.read_with(cx, |editor, cx| {
             MarkdownPreviewView::get_folder_for_active_editor(editor, cx)
@@ -5396,7 +5400,7 @@ mod tests {
             })
             .unwrap();
         let item = open.await.unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         item
     }
 
@@ -5460,7 +5464,7 @@ mod tests {
 
     async fn wait_for_preview_serialization(cx: &mut TestAppContext) {
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
     }
 
@@ -5501,7 +5505,7 @@ mod tests {
         button: MouseButton,
         click_count: usize,
     ) {
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let position = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("missing click target: {selector}"))

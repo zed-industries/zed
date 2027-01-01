@@ -362,7 +362,7 @@ mod tests {
 
     #[gpui::test]
     fn test_pending_keybinding_uses_active_vim_style(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             // Toggle Vim notation on and back off to catch stale formatting after a mode change.
             for vim_mode in [false, true, false] {

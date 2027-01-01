@@ -3049,7 +3049,9 @@ impl LspInstaller for PyreflyLspAdapter {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, BorrowAppContext, Context, TestAppContext};
+    use gpui::{
+        AppContext as _, Context, GlobalContext, TestAppContext, TestBackgroundExecutorExt as _,
+    };
     use language::{AutoindentMode, Buffer};
     use settings::SettingsStore;
     use std::num::NonZeroU32;

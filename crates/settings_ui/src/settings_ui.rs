@@ -5459,6 +5459,7 @@ pub mod test {
 
     use super::*;
     use credentials_provider::test_support::FakeCredentialsProvider;
+    use gpui::{ClipboardKind, Platform as _};
     use language_model::{ApiKeyState, EnvVar, LanguageModelProviderState, LanguageModelRegistry};
     use language_models::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
 
@@ -5722,7 +5723,7 @@ pub mod test {
         ($name:ident, before: $before:expr, toggle_page: $toggle_page:expr, after: $after:expr) => {
             #[gpui::test]
             fn $name(cx: &mut gpui::TestAppContext) {
-                let window = cx.add_empty_window();
+                let window = &mut cx.add_empty_window();
                 window.update(|window, cx| {
                     register_settings(cx);
                     check_navbar_toggle($before, $toggle_page, $after, window, cx);
@@ -5733,7 +5734,7 @@ pub mod test {
 
     #[gpui::test]
     fn scroll_selection_requires_a_visible_header(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let settings_window = cx.update(|window, cx| {
             register_settings(cx);
             cx.new(|cx| {
@@ -5775,7 +5776,7 @@ pub mod test {
 
     #[gpui::test]
     fn scroll_selection_tracks_reflow_without_spacer_changes(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let setting = || {
                 test_action_link(
@@ -5794,8 +5795,9 @@ pub mod test {
                 cx,
             )
         });
+        let cx = &mut cx;
         cx.simulate_resize(gpui::size(px(900.), px(500.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let list_state =
             settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
         let first_setting_height = list_state.bounds_for_item(2).unwrap().size.height;
@@ -5808,7 +5810,7 @@ pub mod test {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             list_state.bounds_for_item(3).unwrap().top() - list_state.viewport_bounds().top(),
             px(22.)
@@ -5819,7 +5821,7 @@ pub mod test {
 
         for (width, expected_entry) in [(px(600.), 1), (px(900.), 2)] {
             cx.simulate_resize(gpui::size(width, px(500.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let header_bounds = list_state.bounds_for_item(3).unwrap();
             let viewport = list_state.viewport_bounds();
             if width == px(600.) {
@@ -5865,7 +5867,7 @@ pub mod test {
     #[gpui::test]
     fn tab_in_last_setting_keeps_focused_control_visible(cx: &mut gpui::TestAppContext) {
         let control_handles = Rc::new(RefCell::new(HashMap::<&'static str, FocusHandle>::new()));
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let app_state = AppState::test(cx);
             AppState::set_global(app_state, cx);
@@ -5924,6 +5926,7 @@ pub mod test {
             window.activate_window();
             settings_window
         });
+        let cx = &mut cx;
         let list_state = settings_window.read_with(cx, |settings_window, _| {
             assert_eq!(settings_window.visible_page_items().count(), 4);
             assert_eq!(settings_window.list_state.item_count(), 6);
@@ -5931,12 +5934,12 @@ pub mod test {
         });
         for (height, clipped) in [(500., false), (500., true), (260., true)] {
             cx.simulate_resize(gpui::size(px(900.), px(height)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             settings_window.update(cx, |_, cx| {
                 list_state.scroll_to_reveal_item(4);
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let viewport = list_state.viewport_bounds();
             if clipped {
                 let status_bounds = cx.debug_bounds("Enable Git Status").unwrap();
@@ -5944,7 +5947,7 @@ pub mod test {
                     list_state.scroll_by(status_bounds.bottom() - viewport.bottom() + px(1.));
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             let status_handle = control_handles.borrow()["Enable Git Status"].clone();
             let diff_handle = control_handles.borrow()["Enable Git Diff"].clone();
@@ -5952,7 +5955,7 @@ pub mod test {
                 status_handle.focus(window, cx);
                 window.focus_next(cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.update(|window, cx| assert!(status_handle.contains_focused(window, cx)));
             let status_bounds = cx.debug_bounds("Enable Git Status").unwrap();
             let initial_row_bounds = list_state.bounds_for_item(4).unwrap();
@@ -5976,9 +5979,9 @@ pub mod test {
             }
             for _ in 0..2 {
                 cx.update(|window, cx| {
-                    window.simulate_next_frame(cx);
+                    window.run_next_frame_callbacks(cx);
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             cx.update(|window, cx| assert!(diff_handle.contains_focused(window, cx)));
             let diff_bounds = cx.debug_bounds("Enable Git Diff").unwrap();
@@ -6003,7 +6006,7 @@ pub mod test {
                 move |_: &mut Editor, _, cx| editors.borrow_mut().push(cx.weak_entity())
             })
         });
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let app_state = AppState::test(cx);
             AppState::set_global(app_state, cx);
@@ -6024,6 +6027,7 @@ pub mod test {
                 cx,
             )
         });
+        let cx = &mut cx;
         cx.simulate_resize(gpui::size(px(900.), px(500.)));
         let search_bar =
             settings_window.read_with(cx, |settings_window, _| settings_window.search_bar.clone());
@@ -6055,7 +6059,7 @@ pub mod test {
 
     #[gpui::test]
     fn search_navigation_reaches_last_section(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let mut settings_window =
                 parse("v First*\n- One\nv Second\n- First\n- Last", window, cx);
@@ -6087,15 +6091,16 @@ pub mod test {
             settings_window.reset_list_state();
             settings_window
         });
+        let cx = &mut cx;
         cx.simulate_resize(gpui::size(px(900.), px(500.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         settings_window.update_in(cx, |settings_window, window, cx| {
             settings_window
                 .search_bar
                 .update(cx, |editor, cx| editor.set_text("last", window, cx));
             settings_window.update_matches(cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         settings_window.read_with(cx, |settings_window, _| {
             assert_eq!(settings_window.navbar_entry, 4);
             let header = settings_window.list_state.bounds_for_item(3).unwrap();
@@ -6108,7 +6113,7 @@ pub mod test {
 
     #[gpui::test]
     fn navbar_selection_follows_content_scroll(cx: &mut gpui::TestAppContext) {
-        let window = cx.add_empty_window();
+        let window = &mut cx.add_empty_window();
         window.update(|window, cx| {
             register_settings(cx);
             let mut settings_window = parse(
@@ -6190,7 +6195,7 @@ pub mod test {
 
     #[gpui::test]
     fn settings_content_keeps_a_visible_viewport(cx: &mut gpui::TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let settings_window = cx.update(|window, cx| {
             register_settings(cx);
             cx.new(|cx| {
@@ -6295,7 +6300,7 @@ pub mod test {
             Keyboard,
         }
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let settings_window = cx.update(|window, cx| {
             register_settings(cx);
             cx.new(|cx| {
@@ -6368,7 +6373,7 @@ pub mod test {
     }
     #[gpui::test]
     fn navbar_focus_navigation_reaches_last_section(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let mut this = parse("v First*\n- One\nv Second\n- First\n- Last", window, cx);
             this.pages[0].items = vec![
@@ -6387,8 +6392,9 @@ pub mod test {
             window.activate_window();
             this
         });
+        let cx = &mut cx;
         cx.simulate_resize(gpui::size(px(900.), px(500.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         for target in [4, 1, 4] {
             settings_window.update_in(cx, |settings_window, window, cx| {
                 settings_window.navbar_entries[target]
@@ -6397,9 +6403,9 @@ pub mod test {
             });
             for _ in 0..2 {
                 cx.update(|window, cx| {
-                    window.simulate_next_frame(cx);
+                    window.run_next_frame_callbacks(cx);
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             settings_window.read_with(cx, |settings_window, _| {
                 assert_eq!(settings_window.navbar_entry, target);
@@ -6540,7 +6546,7 @@ pub mod test {
 
     #[gpui::test]
     fn navbar_double_click_toggle(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+        let (settings_window, mut cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
             let mut settings_window = parse(
                 r"
@@ -6556,6 +6562,7 @@ pub mod test {
             settings_window.build_content_handles(window, cx);
             settings_window
         });
+        let cx = &mut cx;
 
         settings_window.update_in(cx, |settings_window, window, cx| {
             let general_idx = settings_window
@@ -6713,7 +6720,7 @@ pub mod test {
             .await
             .expect("Failed to create worktree_c");
 
-        let (_multi_workspace1, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace1, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -6725,8 +6732,9 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
 
-        let (_multi_workspace2, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace2, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -6738,13 +6746,15 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
 
         let workspace2_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
 
         cx.run_until_parked();
 
-        let (settings_window, cx) = cx
+        let (settings_window, mut cx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(Some(workspace2_handle), window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -6858,7 +6868,7 @@ pub mod test {
             .await
             .expect("Failed to create worktree_a");
 
-        let (_multi_workspace1, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace1, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -6870,13 +6880,15 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
 
         let workspace1_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
 
         cx.run_until_parked();
 
-        let (settings_window, cx) = cx
+        let (settings_window, mut cx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(Some(workspace1_handle), window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -6908,7 +6920,7 @@ pub mod test {
             .await
             .expect("Failed to create worktree_b");
 
-        let (_multi_workspace2, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace2, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -6920,6 +6932,7 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -7072,7 +7085,7 @@ pub mod test {
             });
         });
 
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -7084,12 +7097,14 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
 
         cx.run_until_parked();
 
-        let (settings_window, cx) = cx
+        let (settings_window, mut cx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -7148,7 +7163,7 @@ pub mod test {
         cx: &mut gpui::TestAppContext,
     ) -> (
         Entity<SettingsWindow>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
         Arc<fs::FakeFs>,
         Arc<fs::FakeFs>,
         project::WorktreeId,
@@ -7185,7 +7200,7 @@ pub mod test {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
 
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -7228,8 +7243,9 @@ pub mod test {
     async fn test_skills_page_lists_the_remote_global_skills_of_a_remote_project(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         let mut local_skill = project_skill(worktree_id, "local-skill");
         local_skill.source = agent_skills::SkillSource::Global;
         let mut remote_skill = project_skill(worktree_id, "remote-skill");
@@ -7262,8 +7278,9 @@ pub mod test {
 
     #[gpui::test]
     async fn test_project_skill_share_link_reads_through_project(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         let skill = project_skill(worktree_id, "my-skill");
 
         settings_window
@@ -7273,7 +7290,9 @@ pub mod test {
             .await;
 
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(agent_skills::encode_skill_share_link("project copy"))
         );
         settings_window.read_with(cx, |settings_window, _| {
@@ -7288,8 +7307,9 @@ pub mod test {
     async fn test_project_skill_delete_trashes_through_project(cx: &mut gpui::TestAppContext) {
         use fs::Fs as _;
 
-        let (settings_window, cx, project_fs, host_fs, worktree_id) =
+        let (settings_window, mut cx, project_fs, host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         let skill = project_skill(worktree_id, "my-skill");
 
         settings_window
@@ -7314,8 +7334,9 @@ pub mod test {
         cx: &mut gpui::TestAppContext,
     ) {
         // Shares the project's worktree id but not its path, as a collab project can.
-        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         host_fs
             .insert_tree(
                 "/elsewhere",
@@ -7333,15 +7354,18 @@ pub mod test {
             .await;
 
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(agent_skills::encode_skill_share_link("elsewhere copy"))
         );
     }
 
     #[gpui::test]
     async fn test_project_skill_delete_failure_shows_skill_again(cx: &mut gpui::TestAppContext) {
-        let (settings_window, cx, project_fs, _host_fs, worktree_id) =
+        let (settings_window, mut cx, project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         let skill = project_skill(worktree_id, "my-skill");
         project_fs.set_remove_dir_error(&skill.directory_path, "permission denied".into());
 
@@ -7364,8 +7388,9 @@ pub mod test {
     async fn test_project_skill_delete_keeps_already_deleted_skill_hidden(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         let skill = project_skill(worktree_id, "deleted-outside-zed");
 
         settings_window
@@ -7388,8 +7413,9 @@ pub mod test {
         use crate::pages::DeletedSkill;
         use fs::Fs as _;
 
-        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         // This machine has a global skill at the same path as the remote's.
         let mut skill = project_skill(worktree_id, "my-skill");
         skill.source = agent_skills::SkillSource::Global;
@@ -7436,8 +7462,9 @@ pub mod test {
     ) {
         use crate::pages::DeletedSkill;
 
-        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+        let (settings_window, mut cx, _project_fs, _host_fs, worktree_id) =
             init_project_skill_test(cx).await;
+        let cx = &mut cx;
         // The local and remote machines can have a skill at the same path.
         let mut skill = project_skill(worktree_id, "same-path-skill");
         skill.source = agent_skills::SkillSource::Global;
@@ -7534,7 +7561,7 @@ pub mod test {
             .await
             .expect("Failed to create worktree");
 
-        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (_multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -7546,12 +7573,14 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
 
         cx.run_until_parked();
 
-        let (settings_window, cx) = cx
+        let (settings_window, mut cx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -7626,7 +7655,7 @@ pub mod test {
             .await
             .expect("Failed to create worktree");
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     Default::default(),
@@ -7638,6 +7667,7 @@ pub mod test {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -7711,8 +7741,9 @@ pub mod test {
             });
             provider
         });
-        let (settings_window, cx) =
+        let (settings_window, mut cx) =
             cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        let cx = &mut cx;
         cx.run_until_parked();
         for release in [None, Some(release)] {
             if let Some(release) = release {
@@ -7885,7 +7916,7 @@ mod project_settings_update_tests {
         };
 
         cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let buffer_store = setup
             .project
@@ -7919,7 +7950,7 @@ mod project_settings_update_tests {
         };
 
         cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let buffer_store = setup
             .project
@@ -7960,7 +7991,7 @@ mod project_settings_update_tests {
             cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
         }
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let order = update_order.lock().unwrap().clone();
         assert_eq!(order, vec![1, 2, 3], "Updates should be processed in order");
@@ -8036,7 +8067,7 @@ mod project_settings_update_tests {
             cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
         }
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             successful_updates.load(Ordering::SeqCst),
@@ -8077,7 +8108,7 @@ mod project_settings_update_tests {
         };
 
         cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let file_content = setup
             .fs
@@ -8121,7 +8152,7 @@ mod project_settings_update_tests {
             .await
             .expect("save should succeed");
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let has_conflict = buffer.read_with(cx, |buffer, _| buffer.has_conflict());
         assert!(
@@ -8148,7 +8179,7 @@ mod project_settings_update_tests {
         };
 
         cx.update(|cx| ProjectSettingsUpdateQueue::enqueue(cx, entry));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let text = buffer.read_with(cx, |buffer, _| buffer.text());
         assert!(

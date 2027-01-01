@@ -894,7 +894,7 @@ mod tests {
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let fs = project::FakeFs::new(cx.background_executor.clone());
+        let fs = project::FakeFs::new(cx.background_executor().clone());
         let project = project::Project::test(fs, [] as [&Path; 0], cx).await;
         let window =
             cx.add_window(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));

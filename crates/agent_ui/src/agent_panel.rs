@@ -7405,7 +7405,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
         thread_view.update(cx, |thread_view, cx| {
@@ -7424,7 +7424,7 @@ mod tests {
             .debug_bounds("tool-call-output-0-0")
             .expect("tool call output should be rendered");
         cx.simulate_click(output_bounds.center(), Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.update_in(cx, |panel, window, cx| {
             assert!(
@@ -7448,7 +7448,7 @@ mod tests {
         cx.update(|window, cx| {
             title_editor_focus_handle.focus(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.update_in(cx, |panel, window, cx| {
             assert!(
@@ -7500,7 +7500,7 @@ mod tests {
         panel.update_in(cx, |panel, window, cx| {
             panel.toggle_zoom(&ToggleZoom, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
         let user_message_editor = thread_view.read_with(cx, |thread_view, cx| {
@@ -7514,7 +7514,7 @@ mod tests {
                 .clone()
         });
         cx.focus(&user_message_editor);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         user_message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("Edited message", window, cx);
         });
@@ -7526,7 +7526,7 @@ mod tests {
             window.dispatch_action(Box::new(zed_actions::agent::Chat), cx);
         });
         cx.update(|window, cx| window.blur(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             let position = panel.read(cx).position(window, cx);
@@ -9903,7 +9903,7 @@ mod tests {
                 )
             })
             .expect("display-only terminal should be inserted");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.read_with(&cx, |panel, _cx| {
             assert_eq!(panel.active_terminal_id(), Some(terminal_id));
@@ -9923,7 +9923,7 @@ mod tests {
                 )
             })
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let editor = workspace.update(&mut cx, |workspace, cx| {
             workspace
@@ -9933,7 +9933,7 @@ mod tests {
         });
 
         cx.focus(&editor);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let terminal = panel.read_with(&cx, |panel, cx| {
             panel
@@ -9953,7 +9953,7 @@ mod tests {
         workspace.update_in(&mut cx, |_, window, cx| {
             window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let pasted_current_line: String = terminal
             .update(&mut cx, |terminal, _| terminal.take_input_log())
             .into_iter()
@@ -9967,12 +9967,12 @@ mod tests {
                 selections.select_ranges([text::Point::new(1, 0)..text::Point::new(2, 4)]);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(&mut cx, |_, window, cx| {
             window.dispatch_action(AddSelectionToThread.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let pasted: String = terminal
             .update(&mut cx, |terminal, _| terminal.take_input_log())
@@ -10397,12 +10397,12 @@ mod tests {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.focus_panel::<AgentPanel>(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.toggle_options_menu(&ToggleOptionsMenu, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(
             cx.debug_bounds("MENU_ITEM-Skills").is_some(),
@@ -11143,7 +11143,7 @@ mod tests {
                 panel.insert_test_terminal("Claude", true, window, cx)
             })
             .expect("test terminal should be inserted");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, cx| {
             assert!(window.is_window_active());
@@ -11153,7 +11153,7 @@ mod tests {
         panel.update(&mut cx, |panel, cx| {
             panel.emit_test_terminal_bell(terminal_id, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.read_with(&cx, |panel, cx| {
             let terminal = panel
@@ -11163,7 +11163,7 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(!terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11207,7 +11207,7 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(!terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11252,7 +11252,7 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(first_terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11297,7 +11297,8 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(first_terminal.has_notification);
         });
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("terminal bell should notify when the sidebar thread list is hidden");
@@ -11326,7 +11327,8 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("inactive terminal bell should show a notification");
@@ -11350,7 +11352,7 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(first_terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11361,7 +11363,7 @@ mod tests {
                 panel.insert_test_terminal("Claude", true, window, cx)
             })
             .expect("test terminal should be inserted");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, cx| {
             assert!(window.is_window_active());
@@ -11375,7 +11377,7 @@ mod tests {
         panel.update(&mut cx, |panel, cx| {
             panel.emit_test_terminal_bell(terminal_id, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.read_with(&cx, |panel, cx| {
             let terminal = panel
@@ -11385,7 +11387,8 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(terminal.has_notification);
         });
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("background terminal bell should show a notification");
@@ -11417,7 +11420,8 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(terminal.has_notification);
         });
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("background terminal bell should show a notification");
@@ -11435,7 +11439,7 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(!terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11457,12 +11461,12 @@ mod tests {
                 panel.insert_test_terminal("Claude", true, window, cx)
             })
             .expect("test terminal should be inserted");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.update(&mut cx, |panel, cx| {
             panel.emit_test_terminal_bell(terminal_id, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.read_with(&cx, |panel, cx| {
             let terminal = panel
@@ -11472,7 +11476,8 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(terminal.has_notification);
         });
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("hidden terminal bell should show a notification");
@@ -11490,7 +11495,7 @@ mod tests {
             workspace.add_panel(panel.clone(), window, cx);
             workspace.focus_panel::<AgentPanel>(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         panel.read_with(&cx, |panel, cx| {
             let terminal = panel
@@ -11500,7 +11505,7 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert!(!terminal.has_notification);
         });
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11528,7 +11533,8 @@ mod tests {
         });
         cx.run_until_parked();
 
-        cx.delivered_system_notifications()
+        cx.platform()
+            .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("hidden terminal bell should show a notification");
@@ -11541,7 +11547,7 @@ mod tests {
             !weak_panel.is_upgradable(),
             "agent panel should be released after dropping the last handle"
         );
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -11615,15 +11621,17 @@ mod tests {
         cx.run_until_parked();
 
         let notification = cx
+            .platform()
             .delivered_system_notifications()
             .into_iter()
             .next()
             .expect("terminal bell should show a notification");
-        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
-            tag: notification.tag,
-            action_id: None,
-        });
-        assert!(cx.delivered_system_notifications().is_empty());
+        cx.platform()
+            .simulate_system_notification_response(gpui::SystemNotificationResponse {
+                tag: notification.tag,
+                action_id: None,
+            });
+        assert!(cx.platform().delivered_system_notifications().is_empty());
         cx.run_until_parked();
 
         multi_workspace
@@ -13707,7 +13715,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -13769,7 +13777,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -13791,7 +13799,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Verify the worktree directory exists before rollback.
         assert!(
@@ -13843,7 +13851,7 @@ mod tests {
         );
 
         // The successful worktree should have been rolled back by git.
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(
             !fs.is_dir(&success_path).await,
             "successful worktree directory should be removed by rollback"
@@ -13871,7 +13879,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -13935,7 +13943,7 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -13978,7 +13986,7 @@ mod tests {
             .unwrap()
             .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(result.is_err());
         assert!(
@@ -14100,7 +14108,7 @@ mod tests {
         .await;
 
         // Let the worktree scanner discover all `.git` directories.
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let multi_workspace =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -14198,7 +14206,7 @@ mod tests {
                 )
             })
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Add a BufferSearchBar to the center pane's toolbar, as a real
         // workspace would have.
@@ -14225,7 +14233,7 @@ mod tests {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             workspace.focus_panel::<AgentPanel>(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify the agent panel has focus.
         workspace.update_in(&mut cx, |_, window, cx| {

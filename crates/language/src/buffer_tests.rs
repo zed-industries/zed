@@ -4,7 +4,7 @@ use clock::ReplicaId;
 use collections::BTreeMap;
 use futures::FutureExt as _;
 use futures_lite::future::yield_now;
-use gpui::{App, AppContext as _, BorrowAppContext, Entity};
+use gpui::{App, AppContext as _, Entity, GlobalContext};
 use gpui::{HighlightStyle, TestAppContext};
 use indoc::indoc;
 use pretty_assertions::assert_eq;
@@ -460,7 +460,7 @@ async fn test_reregistering_language_during_load_yields_current_language(cx: &mu
     );
 
     let pending_language = registry.language_for_name("TheLanguage");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     registry.register_test_language(LanguageConfig {
         name: LanguageName::new_static("TheLanguage"),
@@ -513,7 +513,7 @@ async fn test_reregistering_language_during_failed_load_yields_current_language(
     );
 
     let pending_language = registry.language_for_name("TheLanguage");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     registry.register_test_language(LanguageConfig {
         name: LanguageName::new_static("TheLanguage"),
@@ -590,7 +590,7 @@ fn local_file(local_root: &str, root_name: &str) -> Arc<dyn File> {
 }
 
 #[gpui::test]
-fn test_edit_events(cx: &mut gpui::App) {
+fn test_edit_events(cx: &mut gpui::TestAppContext) {
     let mut now = Instant::now();
     let buffer_1_events = Arc::new(Mutex::new(Vec::new()));
     let buffer_2_events = Arc::new(Mutex::new(Vec::new()));
@@ -829,7 +829,7 @@ async fn test_reparse(cx: &mut gpui::TestAppContext) {
     let buffer = cx.new(|cx| Buffer::local(text, cx).with_language(rust_lang(), cx));
 
     // Wait for the initial text to parse
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(!buffer.update(cx, |buffer, _| buffer.is_parsing()));
     assert_eq!(
         get_tree_sexp(&buffer, cx),
@@ -859,7 +859,7 @@ async fn test_reparse(cx: &mut gpui::TestAppContext) {
         assert_eq!(buf.text(), "fn a(b: C) { d; }");
         assert!(buf.is_parsing());
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(!buffer.update(cx, |buffer, _| buffer.is_parsing()));
     assert_eq!(
         get_tree_sexp(&buffer, cx),
@@ -892,7 +892,7 @@ async fn test_reparse(cx: &mut gpui::TestAppContext) {
         assert_eq!(buf.text(), "fn a(b: C) { d.e::<G>(f); }");
         assert!(buf.is_parsing());
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         get_tree_sexp(&buffer, cx),
         concat!(
@@ -915,7 +915,7 @@ async fn test_reparse(cx: &mut gpui::TestAppContext) {
         assert!(buf.is_parsing());
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         get_tree_sexp(&buffer, cx),
         concat!(
@@ -933,7 +933,7 @@ async fn test_reparse(cx: &mut gpui::TestAppContext) {
         assert_eq!(buf.text(), "fn a(b: C) { d.e::<G>(f); }");
         assert!(buf.is_parsing());
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         get_tree_sexp(&buffer, cx),
         concat!(
@@ -957,14 +957,14 @@ async fn test_resetting_language(cx: &mut gpui::TestAppContext) {
     });
 
     // Wait for the initial text to parse
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         get_tree_sexp(&buffer, cx),
         "(source_file (expression_statement (block)))"
     );
 
     buffer.update(cx, |buffer, cx| buffer.set_language(Some(json_lang()), cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(get_tree_sexp(&buffer, cx), "(document (object))");
 }
 
@@ -3117,7 +3117,7 @@ async fn test_async_autoindents_preserve_preview(cx: &mut TestAppContext) {
     });
 
     // Now let the autoindent finish
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The auto-indent applied, but didn't dismiss our preview
     buffer.update(cx, |buffer, cx| {
@@ -3142,7 +3142,7 @@ async fn test_async_autoindents_preserve_preview(cx: &mut TestAppContext) {
     });
 
     // Let the async autoindent from the first edit finish.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The autoindent applies, but it shouldn't restore the preview status because we had an edit in the meantime.
     buffer.update(cx, |buffer, _| {
@@ -3751,7 +3751,7 @@ async fn test_markdown_inline_html_highlighting(cx: &mut TestAppContext) {
     markdown_language.set_theme(&syntax_theme);
     markdown_inline_language.set_theme(&syntax_theme);
     html_language.set_theme(&syntax_theme);
-    let language_registry = Arc::new(LanguageRegistry::test(cx.background_executor.clone()));
+    let language_registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
     language_registry.add(markdown_language.clone());
     language_registry.add(markdown_inline_language);
     language_registry.add(html_language);
@@ -4290,7 +4290,7 @@ async fn test_preview_edits(cx: &mut TestAppContext) {
 }
 
 #[gpui::test(iterations = 100)]
-fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
+fn test_random_collaboration(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
     let min_peers = env::var("MIN_PEERS")
         .map(|i| i.parse().expect("invalid `MIN_PEERS` variable"))
         .unwrap_or(1);
@@ -4431,13 +4431,18 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
                 mutation_count -= 1;
             }
             50..=59 if replica_ids.len() < max_peers => {
-                let old_buffer_state = buffer.read(cx).to_proto(cx);
-                let old_buffer_ops = cx
-                    .foreground_executor()
-                    .block_on(buffer.read(cx).serialize_ops(None, cx));
+                let (old_buffer_state, old_buffer_ops, old_replica_id) =
+                    buffer.read_with(cx, |buffer, cx| {
+                        (
+                            buffer.to_proto(cx),
+                            cx.foreground_executor()
+                                .block_on(buffer.serialize_ops(None, cx)),
+                            buffer.replica_id(),
+                        )
+                    });
                 let new_replica_id = (0..=replica_ids.len() as u16)
                     .map(ReplicaId::new)
-                    .filter(|replica_id| *replica_id != buffer.read(cx).replica_id())
+                    .filter(|replica_id| *replica_id != old_replica_id)
                     .choose(&mut rng)
                     .unwrap();
                 log::info!(
@@ -4498,7 +4503,7 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
                             log::info!(
                                 "peer {:?} (version: {:?}) applying {} ops from the network. {:?}",
                                 new_replica_id,
-                                buffer.read(cx).version(),
+                                buffer.read_with(cx, |buffer, _| buffer.version()),
                                 ops.len(),
                                 ops
                             );
@@ -4527,7 +4532,7 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
                     log::info!(
                         "peer {:?} (version: {:?}) applying {} ops from the network. {:?}",
                         replica_id,
-                        buffer.read(cx).version(),
+                        buffer.read_with(cx, |buffer, _| buffer.version()),
                         ops.len(),
                         ops
                     );
@@ -4541,7 +4546,7 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
         buffers.extend(new_buffer);
 
         for buffer in &buffers {
-            buffer.read(cx).check_invariants();
+            buffer.read_with(cx, |buffer, _| buffer.check_invariants());
         }
 
         if mutation_count == 0 && network.lock().is_idle() {
@@ -4549,9 +4554,9 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
         }
     }
 
-    let first_buffer = buffers[0].read(cx).snapshot();
+    let first_buffer = buffers[0].read_with(cx, |buffer, _| buffer.snapshot());
     for buffer in &buffers[1..] {
-        let buffer = buffer.read(cx).snapshot();
+        let buffer = buffer.read_with(cx, |buffer, _| buffer.snapshot());
         assert_eq!(
             buffer.version(),
             first_buffer.version(),
@@ -4577,7 +4582,7 @@ fn test_random_collaboration(cx: &mut App, mut rng: StdRng) {
     }
 
     for buffer in &buffers {
-        let buffer = buffer.read(cx).snapshot();
+        let buffer = buffer.read_with(cx, |buffer, _| buffer.snapshot());
         let actual_remote_selections = buffer
             .selections_in_range(Anchor::min_max_range_for_buffer(buffer.remote_id()), false)
             .map(|(replica_id, _, _, selections)| (replica_id, selections.collect::<Vec<_>>()))

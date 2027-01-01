@@ -222,7 +222,7 @@ impl<T: Clone> Receiver<T> {
 mod tests {
     use super::*;
     use futures::{FutureExt, select_biased};
-    use gpui::{AppContext, TestAppContext};
+    use gpui::{AppContext, TestAppContext, TestBackgroundExecutorExt as _};
     use std::{
         pin::pin,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},

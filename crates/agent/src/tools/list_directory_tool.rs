@@ -751,7 +751,7 @@ mod tests {
         .await;
 
         // Wait for worktrees to be fully scanned
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(ListDirectoryTool::new(project));
 
@@ -889,7 +889,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(ListDirectoryTool::new(project));
 
@@ -957,7 +957,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(ListDirectoryTool::new(project));
 
@@ -1023,7 +1023,7 @@ mod tests {
         });
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(ListDirectoryTool::new(project));
 
@@ -1129,7 +1129,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(ListDirectoryTool::new(project));
 

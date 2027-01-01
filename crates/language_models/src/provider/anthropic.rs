@@ -892,7 +892,7 @@ mod tests {
         cx.update(|cx| provider.set_api_key(Some("test-key".to_string()), cx))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let error = cx.read(|cx| provider.state.read(cx).last_fetch_models_error.clone());
         assert!(
@@ -936,16 +936,16 @@ mod tests {
         cx.update(|cx| provider.set_api_key(Some("test-key".to_string()), cx))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(*call_count.lock().unwrap(), 1);
 
         cx.update(|cx| provider.set_api_key(Some("test-key".to_string()), cx))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         release_tx.send(()).ok();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let error = cx.read(|cx| provider.state.read(cx).last_fetch_models_error.clone());
         assert!(

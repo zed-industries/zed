@@ -732,6 +732,7 @@ mod tests {
             keystroke = to_gpui_keystroke(keystroke);
 
             self.update_input(|input, window, cx| {
+                #[expect(deprecated, reason = "a simulated event would reach the input twice")]
                 window.set_modifiers(real_modifiers);
                 input.handle_keystroke(&keystroke, window, cx);
             });
@@ -760,6 +761,7 @@ mod tests {
             };
 
             self.update_input(|input, window, cx| {
+                #[expect(deprecated, reason = "a simulated event would reach the input twice")]
                 window.set_modifiers(new_modifiers);
                 input.on_modifiers_changed(&event, window, cx);
             });
@@ -929,9 +931,7 @@ mod tests {
                 input.clear_close_keystrokes_timer.take()
             });
             let task = task.expect("No close keystroke capture end timer task");
-            self.cx
-                .executor()
-                .advance_clock(CLOSE_KEYSTROKE_CAPTURE_END_TIMEOUT);
+            self.cx.advance_clock(CLOSE_KEYSTROKE_CAPTURE_END_TIMEOUT);
             task.await;
             self
         }
@@ -1170,9 +1170,9 @@ mod tests {
         };
         helper.cx.update(|window, _| window.activate_window());
         helper.cx.run_until_parked();
-        helper.cx.update(|window, cx| window.draw(cx).clear(cx));
+        helper.cx.update(|window, cx| window.draw(cx));
         helper.start_recording();
-        helper.cx.update(|window, cx| window.draw(cx).clear(cx));
+        helper.cx.update(|window, cx| window.draw(cx));
         helper.input.read_with(&helper.cx, |input, _| {
             assert!(input.intercept_subscription.is_some());
         });
@@ -1208,7 +1208,7 @@ mod tests {
         helper.expect_recorded_keystrokes(&["shift"]);
 
         helper.stop_recording();
-        helper.cx.update(|window, cx| window.draw(cx).clear(cx));
+        helper.cx.update(|window, cx| window.draw(cx));
         simulate_standalone_shift(&mut helper.cx);
         helper.expect_empty();
     }
@@ -1221,7 +1221,7 @@ mod tests {
         helper.expect_recorded_keystrokes(&["shift-f1"]);
 
         helper.stop_recording();
-        helper.cx.update(|window, cx| window.draw(cx).clear(cx));
+        helper.cx.update(|window, cx| window.draw(cx));
         simulate_shift_f1(&mut helper.cx);
         helper.expect_empty();
     }

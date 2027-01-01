@@ -20,7 +20,8 @@ async fn test_reorder_favorite_channels_independently_of_channels(cx: &mut TestA
         .make_channel("channel-c", Some(root), (&client, cx), &mut [])
         .await;
 
-    let (workspace, cx) = client.build_test_workspace(cx).await;
+    let (workspace, mut cx) = client.build_test_workspace(cx).await;
+    let cx = &mut cx;
     let panel = workspace.update_in(cx, |workspace, window, cx| {
         let panel = CollabPanel::new(workspace, window, cx);
         workspace.add_panel(panel.clone(), window, cx);
@@ -257,7 +258,8 @@ async fn test_reorder_channels_independently_of_favorites(cx: &mut TestAppContex
         .make_channel("channel-c", Some(root), (&client, cx), &mut [])
         .await;
 
-    let (workspace, cx) = client.build_test_workspace(cx).await;
+    let (workspace, mut cx) = client.build_test_workspace(cx).await;
+    let cx = &mut cx;
     let panel = workspace.update_in(cx, |workspace, window, cx| {
         let panel = CollabPanel::new(workspace, window, cx);
         workspace.add_panel(panel.clone(), window, cx);

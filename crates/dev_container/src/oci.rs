@@ -199,7 +199,7 @@ mod test {
 
     use anyhow::anyhow;
     use fs::{FakeFs, Fs};
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use http_client::FakeHttpClient;
     use serde::Deserialize;
 

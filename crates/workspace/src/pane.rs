@@ -5208,8 +5208,9 @@ mod tests {
         fs.insert_tree(util::path!("/root"), serde_json::json!({ "file.bin": "" }))
             .await;
         let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let mut original_item_id = None;
 
@@ -5282,8 +5283,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let [live, first_removed, second_removed, retained] = std::array::from_fn(|index| {
             cx.new(|cx| {
@@ -5363,8 +5365,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         for i in 0..7 {
@@ -5413,8 +5416,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -5450,8 +5454,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(1));
@@ -5470,8 +5475,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(1));
@@ -5490,8 +5496,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(3));
@@ -5530,8 +5537,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(3));
@@ -5570,8 +5578,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(3));
@@ -5610,8 +5619,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -5650,8 +5660,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(3));
@@ -5698,8 +5709,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_max_tabs(cx, Some(3));
@@ -5732,8 +5744,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_labeled_items(&pane, ["A", "B*", "C"], cx);
@@ -5756,8 +5769,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Unpin all, in an empty pane
@@ -5828,8 +5842,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -5866,8 +5881,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Enable separate row setting
@@ -5898,8 +5914,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Enable separate row setting
@@ -5931,8 +5948,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Enable separate row setting
@@ -5958,8 +5976,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -5980,7 +5999,7 @@ mod tests {
 
         // Enable - two rows
         set_pinned_tabs_separate_row(cx, true);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let pinned_row_bounds = cx.debug_bounds("pinned_tabs_row");
         assert!(
             pinned_row_bounds.is_some(),
@@ -5989,7 +6008,7 @@ mod tests {
 
         // Disable again - back to single row
         set_pinned_tabs_separate_row(cx, false);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let pinned_row_bounds = cx.debug_bounds("pinned_tabs_row");
         assert!(
             pinned_row_bounds.is_none(),
@@ -6003,8 +6022,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Enable separate row setting
@@ -6020,7 +6040,7 @@ mod tests {
             pane.pin_tab_at(ix, window, cx);
         });
         assert_item_labels(&pane, ["A!", "B", "C*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify two-row layout is active
         let pinned_row_bounds = cx.debug_bounds("pinned_tabs_row");
@@ -6045,8 +6065,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A
@@ -6085,8 +6106,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C
@@ -6118,8 +6140,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B
@@ -6150,8 +6173,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C
@@ -6187,8 +6211,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let source_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&source_pane, "A", false, cx);
@@ -6267,8 +6292,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B. Pin B. Activate A
@@ -6312,8 +6338,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B. Pin both. Activate A
@@ -6361,8 +6388,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A to pane A and pin
@@ -6407,8 +6435,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A to pane A and pin
@@ -6457,8 +6486,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A to pane A and pin
@@ -6501,8 +6531,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         set_max_tabs(cx, Some(2));
 
@@ -6561,8 +6592,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A to pane A and pin it
@@ -6597,8 +6629,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B to pane A and pin both
@@ -6637,8 +6670,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B to pane A and pin A
@@ -6674,8 +6708,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B to pane A and pin A
@@ -6711,8 +6746,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B to pane A and pin A
@@ -6746,8 +6782,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C to pane A and pin A
@@ -6782,8 +6819,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add unpinned item A to pane A
@@ -6824,8 +6862,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add unpinned item A to pane A
@@ -6868,8 +6907,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C and pin all
@@ -6957,8 +6997,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C
@@ -6989,8 +7030,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane_a = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add A, B, C
@@ -7021,8 +7063,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -7030,7 +7073,7 @@ mod tests {
         add_labeled_item(&pane, "C", false, cx);
         add_labeled_item(&pane, "D", false, cx);
         assert_item_labels(&pane, ["A", "B", "C", "D*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tab_a_bounds = cx
             .debug_bounds("TAB-0")
@@ -7046,20 +7089,20 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseMoveEvent {
             position: tab_c_bounds.center(),
             pressed_button: Some(MouseButton::Left),
             modifiers: Modifiers::default(),
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseUpEvent {
             position: tab_c_bounds.center(),
             button: MouseButton::Left,
             modifiers: Modifiers::default(),
             click_count: 1,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_item_labels(&pane, ["B", "C", "A*", "D"], cx);
     }
@@ -7073,8 +7116,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -7105,7 +7149,7 @@ mod tests {
             );
         });
         assert_item_labels(&pane, ["A!", "B!", "C!", "D*!"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tab_a_bounds = cx
             .debug_bounds("TAB-0")
@@ -7121,20 +7165,20 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseMoveEvent {
             position: tab_c_bounds.center(),
             pressed_button: Some(MouseButton::Left),
             modifiers: Modifiers::default(),
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseUpEvent {
             position: tab_c_bounds.center(),
             button: MouseButton::Left,
             modifiers: Modifiers::default(),
             click_count: 1,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_item_labels(&pane, ["B!", "C!", "A*!", "D!"], cx);
     }
@@ -7148,8 +7192,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -7157,7 +7202,7 @@ mod tests {
         add_labeled_item(&pane, "C", false, cx);
         add_labeled_item(&pane, "D", false, cx);
         assert_item_labels(&pane, ["A", "B", "C", "D*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tab_a_bounds = cx
             .debug_bounds("TAB-0")
@@ -7173,20 +7218,20 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseMoveEvent {
             position: tab_c_bounds.center(),
             pressed_button: Some(MouseButton::Left),
             modifiers: Modifiers::default(),
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseUpEvent {
             position: tab_c_bounds.center(),
             button: MouseButton::Left,
             modifiers: Modifiers::default(),
             click_count: 1,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_item_labels(&pane, ["B", "C", "A*", "D"], cx);
     }
@@ -7200,8 +7245,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -7224,7 +7270,7 @@ mod tests {
             );
         });
         assert_item_labels(&pane, ["A!", "B!", "C", "D", "E", "F*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tab_c_bounds = cx
             .debug_bounds("TAB-2")
@@ -7240,20 +7286,20 @@ mod tests {
             click_count: 1,
             first_mouse: false,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseMoveEvent {
             position: tab_e_bounds.center(),
             pressed_button: Some(MouseButton::Left),
             modifiers: Modifiers::default(),
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_event(MouseUpEvent {
             position: tab_e_bounds.center(),
             button: MouseButton::Left,
             modifiers: Modifiers::default(),
             click_count: 1,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_item_labels(&pane, ["A!", "B!", "D", "E", "C*", "F"], cx);
     }
@@ -7264,8 +7310,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -7279,7 +7326,7 @@ mod tests {
             );
         });
         assert_item_labels(&pane, ["A!", "B*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tab_a_bounds = cx
             .debug_bounds("TAB-0")
@@ -7296,7 +7343,7 @@ mod tests {
             first_mouse: false,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_event(MouseUpEvent {
             position: tab_a_bounds.center(),
@@ -7305,7 +7352,7 @@ mod tests {
             click_count: 1,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_event(MouseDownEvent {
             position: tab_b_bounds.center(),
@@ -7315,7 +7362,7 @@ mod tests {
             first_mouse: false,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_event(MouseUpEvent {
             position: tab_b_bounds.center(),
@@ -7324,7 +7371,7 @@ mod tests {
             click_count: 1,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_item_labels(&pane, ["A*!"], cx);
     }
@@ -7335,8 +7382,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // The real NewFile handler lives in editor::init, which isn't initialized
@@ -7364,7 +7412,7 @@ mod tests {
             pane.pin_tab_at(ix, window, cx);
         });
         assert_item_labels(&pane, ["A!", "B*"], cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let pinned_drop_target_bounds = cx
             .debug_bounds("pinned_tabs_border")
@@ -7378,7 +7426,7 @@ mod tests {
             first_mouse: false,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_event(MouseUpEvent {
             position: pinned_drop_target_bounds.center(),
@@ -7387,7 +7435,7 @@ mod tests {
             click_count: 2,
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // TODO: If editor::init is ever available in workspace tests, replace this
         // with an assert_item_labels check that verifies a new tab is actually created.
@@ -7403,8 +7451,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // 1. Add with a destination index
@@ -7486,8 +7535,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // 1. Add with a destination index
@@ -7562,8 +7612,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let [first_item, _, _] = set_labeled_items(&pane, ["A", "B*", "C"], cx);
@@ -7599,8 +7650,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane1 = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         let pane2 = workspace.update_in(cx, |workspace, window, cx| {
             workspace.split_pane(pane1.clone(), SplitDirection::Right, window, cx)
@@ -7672,8 +7724,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // singleton view
@@ -7777,8 +7830,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -7866,8 +7920,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -7956,8 +8011,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -8045,8 +8101,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -8092,8 +8149,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -8129,8 +8187,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -8168,8 +8227,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", true, cx);
@@ -8199,8 +8259,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_labeled_items(&pane, ["A", "B", "C*", "D", "E"], cx);
@@ -8226,8 +8287,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         set_labeled_items(&pane, ["A", "B", "C*", "D", "E"], cx);
@@ -8253,8 +8315,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -8320,8 +8383,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Save all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Save all");
         save.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8340,8 +8403,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard all");
         save.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8370,8 +8433,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard all");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8394,8 +8457,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Cancel");
         close_task.await.unwrap();
         assert_item_labels(&pane, ["Dirty*^"], cx);
     }
@@ -8406,8 +8469,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", true, cx);
@@ -8433,8 +8497,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard all");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8460,8 +8524,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item = add_labeled_item(&pane, "Dirty", true, cx);
@@ -8475,8 +8540,8 @@ mod tests {
             pane.close_item_by_id(item.item_id(), SaveIntent::Close, window, cx)
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Don't Save");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8495,8 +8560,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item = add_labeled_item(&pane, "untitled", true, cx);
@@ -8509,8 +8575,9 @@ mod tests {
             pane.close_item_by_id(item.item_id(), SaveIntent::Save, window, cx)
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_new_path_selection(|_| Some(Default::default()));
+        cx.run_until_parked();
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(Default::default()));
         close_task.await.unwrap();
 
         item.read_with(cx, |item, _| {
@@ -8530,8 +8597,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item = add_labeled_item(&pane, "untitled", true, cx);
@@ -8544,8 +8612,9 @@ mod tests {
             pane.close_item_by_id(item.item_id(), SaveIntent::SaveWithoutFormat, window, cx)
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_new_path_selection(|_| Some(Default::default()));
+        cx.run_until_parked();
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(Default::default()));
         close_task.await.unwrap();
 
         item.read_with(cx, |item, _| {
@@ -8563,8 +8632,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let singleton_item = pane.update_in(cx, |pane, window, cx| {
@@ -8608,8 +8678,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard all");
         close_task.await.unwrap();
         assert_item_labels(&pane, [], cx);
 
@@ -8634,8 +8704,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let add_labeled_item = |pane: &Entity<Pane>,
@@ -8724,8 +8795,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Save all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Save all");
         save.await.unwrap();
         assert_item_labels(&pane, ["C", "A*^"], cx);
 
@@ -8755,8 +8826,8 @@ mod tests {
             )
         });
 
-        cx.executor().run_until_parked();
-        cx.simulate_prompt_answer("Discard all");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Discard all");
         save.await.unwrap();
         assert_item_labels(&pane, ["C", "A*^"], cx);
     }
@@ -8767,8 +8838,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let a = cx.update(|_, cx| TestProjectItem::new_dirty(1, "A.txt", cx));
@@ -8811,8 +8883,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         cx.simulate_resize(size(px(300.), px(300.)));
@@ -8847,8 +8920,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         cx.simulate_resize(size(px(400.), px(300.)));
@@ -8873,7 +8947,7 @@ mod tests {
             cx,
         );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify overflow exists (precondition for scroll test)
         let scroll_handle =
@@ -8888,12 +8962,12 @@ mod tests {
         pane.update_in(cx, |pane, window, cx| {
             pane.activate_item(3, true, true, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         pane.update_in(cx, |pane, window, cx| {
             pane.activate_item(10, true, true, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let scroll_handle =
             pane.update_in(cx, |pane, _window, _cx| pane.tab_bar_scroll_handle.clone());
@@ -8912,8 +8986,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item_a = add_labeled_item(&pane, "A", false, cx);
@@ -8943,8 +9018,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // Non-pinned tabs in same pane
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
@@ -8975,8 +9051,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // No non-pinned tabs in same pane, non-pinned tabs in another pane
         let pane1 = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
@@ -9010,8 +9087,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         // No non-pinned tabs in same pane, non-pinned tabs in another pane
         let pane1 = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
@@ -9056,8 +9134,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         assert_item_labels(&pane, [], cx);
@@ -9146,8 +9225,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
         assert_item_labels(&pane, [], cx);
@@ -9230,8 +9310,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         // Add an item as preview
@@ -9280,8 +9361,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         add_labeled_item(&pane, "A", false, cx);
@@ -9325,8 +9407,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let item = pane.update_in(cx, |pane, window, cx| {
@@ -9541,8 +9624,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None, cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let mut pane_before =
             workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
@@ -9552,7 +9636,7 @@ mod tests {
         pane_before.update_in(cx, |pane, window, cx| {
             pane.split(direction, operation, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let pane_after = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
         let num_labels = pane_labels.len();

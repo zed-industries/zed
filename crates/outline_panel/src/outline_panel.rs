@@ -6035,7 +6035,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
         let (window, workspace) = add_outline_panel(&project, cx).await;
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
@@ -6118,7 +6118,7 @@ mod tests {
     async fn test_project_search_results_toggling(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let root = path!("/rust-analyzer");
         populate_with_test_ra_project(&fs, root).await;
         let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
@@ -6194,8 +6194,7 @@ mod tests {
             )
         };
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6228,8 +6227,7 @@ mod tests {
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6264,8 +6262,7 @@ mod tests {
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.expand_all_entries(&ExpandAllEntries, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.select_parent(&SelectParent, window, cx);
@@ -6298,8 +6295,7 @@ mod tests {
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6326,8 +6322,7 @@ mod tests {
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6347,7 +6342,7 @@ mod tests {
     async fn test_item_filtering(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let root = path!("/rust-analyzer");
         populate_with_test_ra_project(&fs, root).await;
         let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
@@ -6410,8 +6405,7 @@ mod tests {
         search: «param_names_for_lifetime_elision_hints»: self"#
             .to_string();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6432,8 +6426,7 @@ mod tests {
                 filter_editor.set_text(filter_text, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -6459,8 +6452,7 @@ mod tests {
                 filter_editor.set_text("", window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6480,7 +6472,7 @@ mod tests {
     async fn test_item_opening(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let root = path!("/rust-analyzer");
         populate_with_test_ra_project(&fs, root).await;
         let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
@@ -6560,8 +6552,7 @@ mod tests {
                 .replace("»", "")
         };
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         let active_editor = outline_panel.read_with(cx, |outline_panel, _| {
@@ -6606,8 +6597,7 @@ mod tests {
                 select_first_in_all_matches(navigated_outline_selection)
             );
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         outline_panel.update(cx, |_, cx| {
             assert_eq!(
                 selected_row_text(&active_editor, cx),
@@ -6643,8 +6633,7 @@ mod tests {
                 select_first_in_all_matches(next_navigated_outline_selection)
             );
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         outline_panel.update(cx, |_outline_panel, cx| {
             assert_eq!(
                 selected_row_text(&active_editor, cx),
@@ -6656,8 +6645,7 @@ mod tests {
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.open_excerpts(&editor::actions::OpenExcerpts, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         let new_active_editor = outline_panel.read_with(cx, |outline_panel, _| {
             outline_panel
@@ -6692,7 +6680,7 @@ outline: fn hints_lifetimes_named  <==== selected"
     async fn test_multiple_worktrees(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -6764,8 +6752,7 @@ outline: fn hints_lifetimes_named  <==== selected"
                 });
         });
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6791,8 +6778,7 @@ two/
             outline_panel.select_previous(&SelectPrevious, window, cx);
             outline_panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6816,8 +6802,7 @@ two/
             outline_panel.select_next(&SelectNext, window, cx);
             outline_panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6838,8 +6823,7 @@ two/  <==== selected"#
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -6863,7 +6847,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_file_order_matches_diff_multibuffer(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -6955,7 +6939,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_file_order_preserves_interleaved_directory_sections(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/one"),
             json!({ "é": { "子": { "first.txt": "first", "second.txt": "second" } } }),
@@ -7115,7 +7099,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_directory_selection_survives_buffer_reordering(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({ "dir": { "sub": { "a.txt": "a", "b.txt": "b" } }, "z.txt": "z" }),
@@ -7240,7 +7224,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_selected_file_survives_rename_and_deletion(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/root"), json!({ "a.txt": "a", "z.txt": "z" }))
             .await;
         let project = Project::test(fs.clone(), [Path::new(path!("/root"))], cx).await;
@@ -7381,7 +7365,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_directory_state_prunes_paths_after_repeated_renames(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({ "d0": { "file.txt": "retained buffer" }, "z.txt": "z" }),
@@ -7506,7 +7490,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_ignored_directory_expansion_does_not_scan_worktree(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -7683,7 +7667,7 @@ two/  <==== selected
     #[gpui::test]
     async fn test_selected_folded_directory_survives_git_metadata_changes(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -7853,7 +7837,7 @@ two/  <==== selected
     async fn test_deleted_file_nests_under_existing_parent(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -7914,7 +7898,7 @@ two/  <==== selected
     async fn test_directory_collapse_survives_ancestor_changes(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8099,7 +8083,7 @@ two/  <==== selected
     async fn test_only_deleted_files_in_multiple_worktrees(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8227,7 +8211,7 @@ two/  <==== selected
     async fn test_untitled_buffer_still_external(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/root"), json!({ "existing.txt": "hello" }))
             .await;
         let project = Project::test(fs.clone(), [Path::new(path!("/root"))], cx).await;
@@ -8247,7 +8231,7 @@ two/  <==== selected
     async fn test_auto_reveal_expands_ancestor_of_deleted_file(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8365,7 +8349,7 @@ two/  <==== selected
     async fn test_open_deleted_file_entry_navigates_editor(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8460,7 +8444,7 @@ two/  <==== selected
     async fn test_buffer_for_nonexistent_path_not_treated_as_deleted(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/root"), json!({ "existing.txt": "hello" }))
             .await;
         let project = Project::test(fs.clone(), [Path::new(path!("/root"))], cx).await;
@@ -8493,7 +8477,7 @@ two/  <==== selected
     async fn test_deleted_file_ancestor_replaced_by_file(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8631,7 +8615,7 @@ two/  <==== selected
     async fn test_folded_directories_survive_ancestor_changes(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8837,7 +8821,7 @@ two/  <==== selected
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -8917,7 +8901,7 @@ two/  <==== selected
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -9034,7 +9018,7 @@ two/  <==== selected
     async fn test_auto_reveal_ignores_external_file_on_nonexistent_path(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -9138,7 +9122,7 @@ two/  <==== selected
         init_test(cx);
 
         let root = path!("/root");
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             root,
             json!({
@@ -9182,8 +9166,7 @@ struct OutlineEntryExcerpt {
             .downcast::<Editor>()
             .expect("Should open an editor for Rust source file");
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9209,8 +9192,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_next(&SelectNext, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9236,8 +9218,7 @@ outline: struct OutlineEntryExcerpt  <==== selected
                 outline_panel.select_next(&SelectNext, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9263,8 +9244,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_next(&SelectNext, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9290,8 +9270,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_next(&SelectNext, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9317,8 +9296,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_next(&SelectNext, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9344,8 +9322,7 @@ outline: struct OutlineEntryExcerpt  <==== selected
                 outline_panel.select_previous(&SelectPrevious, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9371,8 +9348,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_previous(&SelectPrevious, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9398,8 +9374,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_previous(&SelectPrevious, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9425,8 +9400,7 @@ outline: struct OutlineEntryExcerpt
                 outline_panel.select_previous(&SelectPrevious, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9452,8 +9426,7 @@ outline: struct OutlineEntryExcerpt  <==== selected
                 outline_panel.select_previous(&SelectPrevious, window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9480,7 +9453,7 @@ outline: struct OutlineEntryExcerpt
         init_test(cx);
 
         let root = path!("/frontend-project");
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             root,
             json!({
@@ -9554,8 +9527,7 @@ outline: struct OutlineEntryExcerpt
                 });
         });
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9592,8 +9564,7 @@ outline: struct OutlineEntryExcerpt
             }
             outline_panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9654,8 +9625,7 @@ outline: struct OutlineEntryExcerpt
                     editor.toggle_fold(&editor::actions::ToggleFold, window, cx)
                 });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9686,8 +9656,7 @@ outline: struct OutlineEntryExcerpt
                     editor.toggle_fold(&editor::actions::ToggleFold, window, cx)
                 });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9714,8 +9683,7 @@ outline: struct OutlineEntryExcerpt
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.collapse_all_entries(&CollapseAllEntries, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9733,8 +9701,7 @@ outline: struct OutlineEntryExcerpt
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.expand_all_entries(&ExpandAllEntries, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -9941,7 +9908,7 @@ outline: struct OutlineEntryExcerpt
         outline_panel: &Entity<OutlinePanel>,
         cx: &mut VisualTestContext,
     ) {
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         poll_fn(|task_context| {
             outline_panel.update(cx, |panel, _| {
                 for task in [
@@ -10413,9 +10380,9 @@ outline: struct OutlineEntryExcerpt
     }
 
     fn flush_outline_tasks(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.executor().advance_clock(UPDATE_DEBOUNCE * 3);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(UPDATE_DEBOUNCE * 3);
+        cx.run_until_parked_with_frame();
     }
 
     fn select_directory(
@@ -10506,7 +10473,7 @@ outline: struct OutlineEntryExcerpt
     async fn test_outline_keyboard_expand_collapse(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -10569,8 +10536,7 @@ outline: struct OutlineEntryExcerpt
             .await
             .unwrap();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         // Force another update cycle to ensure outlines are fetched
@@ -10578,8 +10544,7 @@ outline: struct OutlineEntryExcerpt
             panel.update_non_fs_items(window, cx);
             panel.update_cached_entries(Some(UPDATE_DEBOUNCE), window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -10636,8 +10601,7 @@ outline: fn main"
             panel.select_entry(parent_outline.clone(), true, window, cx);
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -10660,8 +10624,7 @@ outline: fn main"
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -10694,8 +10657,7 @@ outline: fn main"
             panel.collapsed_entries.clear();
             panel.update_cached_entries(None, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update_in(cx, |panel, window, cx| {
@@ -10725,8 +10687,7 @@ outline: fn main"
                 panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
             }
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -10757,7 +10718,7 @@ outline: fn main"
     #[gpui::test]
     async fn test_rendered_outline_click_navigation(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({"main.rs": "\nmod parent {\n    fn leaf() {}\n}\n"}),
@@ -10847,7 +10808,7 @@ outline: fn main"
     #[gpui::test]
     async fn test_rendered_multibuffer_click_navigation(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -11128,7 +11089,7 @@ outline: fn main"
     async fn test_outline_click_toggle_behavior(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -11193,8 +11154,7 @@ outline: fn main"
             .await
             .unwrap();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, _cx| {
@@ -11238,8 +11198,7 @@ outline: fn main"
             });
         });
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11274,8 +11233,7 @@ outline: fn main"
             });
         });
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11308,8 +11266,7 @@ outline: fn main"
             });
         });
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11343,7 +11300,7 @@ outline: fn main"
     async fn test_outline_expand_collapse_all(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -11406,8 +11363,7 @@ outline: fn main"
             .await
             .unwrap();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         // Force another update cycle to ensure outlines are fetched
@@ -11415,8 +11371,7 @@ outline: fn main"
             panel.update_non_fs_items(window, cx);
             panel.update_cached_entries(Some(UPDATE_DEBOUNCE), window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11473,8 +11428,7 @@ outline: fn main"
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.collapse_all_entries(&CollapseAllEntries, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         let expected_collapsed_output = indoc!(
@@ -11500,8 +11454,7 @@ outline: fn main"
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.expand_all_entries(&ExpandAllEntries, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         let expected_expanded_output = indoc!(
@@ -11537,7 +11490,7 @@ outline: fn main"
     async fn test_buffer_search(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -11598,8 +11551,7 @@ outline: fn main"
             .await
             .unwrap();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11679,7 +11631,7 @@ search: | Field          | Meaning              «  »|"
         init_test(cx);
 
         let root = path!("/root");
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             root,
             json!({
@@ -11799,9 +11751,8 @@ search: | Field          | Meaning              «  »|"
             .downcast::<Editor>()
             .expect("Should open an editor for Rust source file");
         let _fake_language_server = fake_language_servers.next().await.unwrap();
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         // Step 1: tree-sitter outlines by default
         outline_panel.update(cx, |outline_panel, cx| {
@@ -11859,15 +11810,14 @@ outline: struct Foo  <==== selected
         for _ in 0..2 {
             outline_panel.update(cx, |panel, _| panel.outline_fetch_tasks.clear());
             editor.update(cx, |_, cx| cx.emit(EditorEvent::OutlineSymbolsChanged));
-            cx.run_until_parked();
-            cx.executor()
-                .advance_clock(UPDATE_DEBOUNCE - Duration::from_millis(1));
+            cx.run_until_parked_with_frame();
+            cx.advance_clock(UPDATE_DEBOUNCE - Duration::from_millis(1));
             editor.update(cx, |_, cx| {
                 for _ in 0..8 {
                     cx.emit(EditorEvent::OutlineSymbolsChanged);
                 }
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             outline_panel.read_with(cx, |panel, _| {
                 assert!(panel.outline_fetch_tasks.is_empty());
                 assert!(
@@ -11877,8 +11827,8 @@ outline: struct Foo  <==== selected
                         .all(|buffer| { matches!(buffer.outlines, OutlineState::Outlines(_)) })
                 );
             });
-            cx.executor().advance_clock(Duration::from_millis(1));
-            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(1));
+            cx.run_until_parked_with_frame();
             outline_panel.read_with(cx, |panel, _| {
                 assert_eq!(panel.outline_fetch_tasks.len(), 1);
                 assert!(panel.outline_fetch_tasks.values().all(Task::is_ready));
@@ -11951,7 +11901,7 @@ outline: struct Foo  <==== selected
         });
 
         editor.update(cx, |_, cx| cx.emit(EditorEvent::OutlineSymbolsChanged));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         outline_panel.update_in(cx, |panel, window, cx| {
             assert!(!panel.lsp_outline_refresh_task.is_ready());
             panel.clear_previous(window, cx);
@@ -11963,7 +11913,7 @@ outline: struct Foo  <==== selected
     async fn test_markdown_outline_selection_at_heading_boundaries(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -12092,7 +12042,7 @@ outline: struct Foo  <==== selected
     async fn test_hide_symbols_in_multibuffer(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -12165,9 +12115,8 @@ outline: struct Foo  <==== selected
         update_outline_panel_settings(cx, |settings| {
             settings.multi_buffer_hide_symbols = Some(true);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         outline_panel.update(cx, |panel, _cx| {
             assert!(
@@ -12198,9 +12147,8 @@ outline: struct Foo  <==== selected
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.toggle_symbols(&ToggleSymbols, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         outline_panel.update(cx, |panel, cx| {
             assert!(
@@ -12227,9 +12175,8 @@ outline: struct Foo  <==== selected
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.toggle_symbols(&ToggleSymbols, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         outline_panel.update(cx, |panel, _cx| {
             assert!(
@@ -12251,9 +12198,8 @@ outline: struct Foo  <==== selected
         update_outline_panel_settings(cx, |settings| {
             settings.multi_buffer_hide_symbols = Some(false);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         outline_panel.update(cx, |panel, _cx| {
             assert!(
@@ -12280,9 +12226,8 @@ outline: struct Foo  <==== selected
         });
 
         cx.dispatch_action(ToggleSymbols);
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         outline_panel.update(cx, |panel, _cx| {
             assert!(
@@ -12311,7 +12256,7 @@ outline: struct Foo  <==== selected
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/test",
             json!({
@@ -12374,8 +12319,7 @@ outline: struct Foo  <==== selected
             .await
             .unwrap();
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         // Force another update cycle to ensure outlines are fetched
@@ -12383,8 +12327,7 @@ outline: struct Foo  <==== selected
             panel.update_non_fs_items(window, cx);
             panel.update_cached_entries(Some(UPDATE_DEBOUNCE), window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -12427,7 +12370,7 @@ outline: fn main"
     async fn test_hide_symbols_hides_search_matches(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let root = path!("/rust-analyzer");
         populate_with_test_ra_project(&fs, root).await;
         let project = Project::test(fs.clone(), [Path::new(root)], cx).await;
@@ -12503,8 +12446,7 @@ outline: fn main"
             )
         };
 
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
         outline_panel.update(cx, |outline_panel, cx| {
             assert_eq!(
@@ -12524,8 +12466,7 @@ outline: fn main"
         update_outline_panel_settings(cx, |settings| {
             settings.multi_buffer_hide_symbols = Some(true);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -12567,8 +12508,7 @@ rust-analyzer/
         outline_panel.update_in(cx, |outline_panel, window, cx| {
             outline_panel.toggle_symbols(&ToggleSymbols, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |outline_panel, cx| {
@@ -12601,7 +12541,7 @@ rust-analyzer/
     async fn test_excerpt_outlines_scoped_to_excerpt_range(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -12786,7 +12726,7 @@ test/
     async fn test_simultaneous_hide_symbols_and_depth_settings_change(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -12848,8 +12788,7 @@ test/
             settings.multi_buffer_hide_symbols = Some(true);
             settings.expand_outlines_with_depth = Some(0);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |panel, _cx| {
@@ -12876,8 +12815,7 @@ test/
         update_outline_panel_settings(cx, |settings| {
             settings.multi_buffer_hide_symbols = Some(false);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         cx.run_until_parked();
 
         outline_panel.update(cx, |panel, cx| {
@@ -12908,7 +12846,7 @@ test/
     async fn test_filtered_symbol_selection_survives_hide_symbols(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -12952,8 +12890,7 @@ test/
                 filter_editor.set_text("alpha", window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         let alpha_outline = outline_panel.read_with(cx, |panel, _cx| {
@@ -12977,8 +12914,7 @@ test/
         outline_panel.update_in(cx, |panel, window, cx| {
             panel.toggle_symbols(&ToggleSymbols, window, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update_in(cx, |panel, window, cx| {
@@ -13005,8 +12941,7 @@ test/
                 filter_editor.set_text("", window, cx);
             });
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(100));
         cx.run_until_parked();
 
         outline_panel.update(cx, |panel, cx| {
@@ -13044,7 +12979,7 @@ test/
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -13130,7 +13065,7 @@ test/
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({"src": {"one.rs": "mod alpha {\n    fn a() {}\n}\n"}}),
@@ -13150,8 +13085,7 @@ test/
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         project.read_with(cx, |project, _| project.languages().add(rust_lang()));
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         outline_panel.update(cx, |panel, cx| {
@@ -13190,7 +13124,7 @@ test/
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -13253,8 +13187,7 @@ test/
             let end = buffer.len();
             buffer.edit([(end..end, "!")], None, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         outline_panel.update(cx, |panel, cx| {
@@ -13278,7 +13211,7 @@ test/
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/test"), json!({"src": {"one.rs": ""}}))
             .await;
 
@@ -13298,15 +13231,13 @@ test/
         update_outline_panel_settings(cx, |settings| {
             settings.expand_outlines_with_depth = Some(0);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "mod alpha {\n    fn a() {}\n}\n")], None, cx);
         });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
+        cx.advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
         wait_for_outline_tasks(&outline_panel, cx).await;
 
         outline_panel.update(cx, |panel, cx| {
@@ -13345,7 +13276,7 @@ test/
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/test"),
             json!({
@@ -13428,7 +13359,7 @@ test/
     async fn test_file_and_directory_rows_align_at_non_default_ui_size(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/test"), json!({ "dir": { "a.rs": "" } }))
             .await;
 
@@ -13574,7 +13505,7 @@ test/
             window.replace_root(cx, |_, _| ClickTestRow(panel.clone(), entry.clone()));
             panel.focus_handle(cx).focus(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.debug_bounds("click-test-row").expect("rendered row")
     }
 

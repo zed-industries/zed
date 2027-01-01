@@ -1360,7 +1360,7 @@ mod tests {
     use client::Client;
     use clock::FakeSystemClock;
     use futures::channel::oneshot;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use http_client::{FakeHttpClient, Response};
     use settings::default_settings;
     use std::{
@@ -1399,7 +1399,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_auto_update_downloads(cx: &mut TestAppContext) {
-        cx.background_executor.allow_parking();
+        cx.background_executor().allow_parking();
         zlog::init_test();
         let release_available = Arc::new(AtomicBool::new(false));
 
@@ -1443,7 +1443,7 @@ mod tests {
 
         let auto_updater = cx.update(|cx| AutoUpdater::get(cx).expect("auto updater should exist"));
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         auto_updater.read_with(cx, |updater, _| {
             assert_eq!(updater.status(), AutoUpdateStatus::Idle);
@@ -1451,11 +1451,13 @@ mod tests {
         });
 
         release_available.store(true, atomic::Ordering::SeqCst);
-        cx.background_executor.advance_clock(POLL_INTERVAL);
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
 
         loop {
-            cx.background_executor.timer(Duration::from_millis(0)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(0))
+                .await;
             cx.run_until_parked();
             let status = auto_updater.read_with(cx, |updater, _| updater.status());
             if !matches!(status, AutoUpdateStatus::Idle) {
@@ -1486,7 +1488,9 @@ mod tests {
         });
 
         loop {
-            cx.background_executor.timer(Duration::from_millis(0)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(0))
+                .await;
             cx.run_until_parked();
             let status = auto_updater.read_with(cx, |updater, _| updater.status());
             if !matches!(status, AutoUpdateStatus::Downloading { .. }) {
@@ -1500,7 +1504,7 @@ mod tests {
                 version: semver::Version::new(0, 100, 1)
             }
         );
-        let will_restart = cx.expect_restart();
+        let will_restart = cx.platform().expect_restart();
         cx.update(|cx| cx.restart());
         let (path, arguments) = will_restart.await.unwrap();
         assert!(arguments.is_empty());
@@ -1511,7 +1515,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_download_release_reports_progress(cx: &mut TestAppContext) {
-        cx.background_executor.allow_parking();
+        cx.background_executor().allow_parking();
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();
@@ -1580,7 +1584,7 @@ mod tests {
     async fn test_download_release_without_content_length_reports_no_progress(
         cx: &mut TestAppContext,
     ) {
-        cx.background_executor.allow_parking();
+        cx.background_executor().allow_parking();
 
         let body = vec![0u8; 20_000];
         let content_length = body.len();

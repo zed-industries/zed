@@ -1,4 +1,4 @@
-use gpui::{AppContext as _, UpdateGlobal, px, size};
+use gpui::{AppContext as _, ClipboardKind, Platform as _, UpdateGlobal, px, size};
 use indoc::indoc;
 use settings::SettingsStore;
 use std::{
@@ -138,7 +138,7 @@ impl SharedClipboard {
 impl NeovimBackedTestContext {
     pub async fn new(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         // rust stores the name of the test on the current thread.
         // We use this to automatically name a file that will store
         // the neovim connection's requests/responses so that we can
@@ -162,7 +162,7 @@ impl NeovimBackedTestContext {
 
     pub async fn new_html(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         // rust stores the name of the test on the current thread.
         // We use this to automatically name a file that will store
         // the neovim connection's requests/responses so that we can
@@ -186,7 +186,7 @@ impl NeovimBackedTestContext {
 
     pub async fn new_markdown_with_rust(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let thread = thread::current();
         let test_name = thread
             .name()
@@ -206,7 +206,7 @@ impl NeovimBackedTestContext {
 
     pub async fn new_typescript(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         // rust stores the name of the test on the current thread.
         // We use this to automatically name a file that will store
         // the neovim connection's requests/responses so that we can
@@ -230,7 +230,7 @@ impl NeovimBackedTestContext {
 
     pub async fn new_tsx(cx: &mut gpui::TestAppContext) -> NeovimBackedTestContext {
         #[cfg(feature = "neovim")]
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let thread = thread::current();
         let test_name = thread
             .name()
@@ -321,10 +321,7 @@ impl NeovimBackedTestContext {
             })
             .unwrap();
 
-        self.simulate_window_resize(
-            self.window,
-            size(px(1000.), margin + (rows as f32) * line_height),
-        );
+        self.simulate_resize(size(px(1000.), margin + (rows as f32) * line_height));
     }
 
     pub async fn set_neovim_option(&mut self, option: &str) {
@@ -337,7 +334,12 @@ impl NeovimBackedTestContext {
             register: '"',
             state: self.shared_state().await,
             neovim: self.neovim.read_register('"').await,
-            editor: self.read_from_clipboard().unwrap().text().unwrap(),
+            editor: self
+                .platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .unwrap()
+                .text()
+                .unwrap(),
         }
     }
 

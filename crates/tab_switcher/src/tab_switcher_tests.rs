@@ -37,8 +37,9 @@ async fn test_open_with_prev_tab_selected_and_cycle_on_toggle_action(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab_1 = open_buffer("1.txt", &workspace, cx).await;
@@ -94,8 +95,9 @@ async fn test_open_with_last_tab_selected(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab_1 = open_buffer("1.txt", &workspace, cx).await;
@@ -129,8 +131,9 @@ async fn test_open_item_on_modifiers_release(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab_1 = open_buffer("1.txt", &workspace, cx).await;
@@ -180,8 +183,9 @@ async fn test_open_on_empty_pane(cx: &mut gpui::TestAppContext) {
     app_state.fs.as_fake().insert_tree("/root", json!({})).await;
 
     let project = Project::test(app_state.fs.clone(), ["/root".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     cx.simulate_modifiers_change(Modifiers::control());
@@ -204,8 +208,9 @@ async fn test_open_with_single_item(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab = open_buffer("1.txt", &workspace, cx).await;
@@ -235,8 +240,9 @@ async fn test_close_selected_item(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab_1 = open_buffer("1.txt", &workspace, cx).await;
@@ -251,7 +257,7 @@ async fn test_close_selected_item(cx: &mut gpui::TestAppContext) {
     // With 3.txt being the active item in the pane.
     cx.dispatch_action(ActivatePreviousItem::default());
     cx.dispatch_action(ActivatePreviousItem::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     cx.simulate_modifiers_change(Modifiers::control());
     let tab_switcher = open_tab_switcher(false, &workspace, cx);
@@ -409,8 +415,9 @@ async fn test_open_in_active_pane_deduplicates_files_by_path(cx: &mut gpui::Test
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_buffer("1.txt", &workspace, cx).await;
@@ -447,8 +454,9 @@ async fn test_open_in_active_pane_clones_files_to_current_pane(cx: &mut gpui::Te
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_buffer("1.txt", &workspace, cx).await;
@@ -495,8 +503,9 @@ async fn test_open_in_active_pane_clones_files_to_current_pane(cx: &mut gpui::Te
 async fn test_open_in_active_pane_moves_terminals_to_current_pane(cx: &mut gpui::TestAppContext) {
     let app_state = init_test(cx);
     let project = Project::test(app_state.fs.clone(), [], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let test_item = cx.new(|cx| TestItem::new(cx).with_label("terminal"));
@@ -521,7 +530,7 @@ async fn test_open_in_active_pane_moves_terminals_to_current_pane(cx: &mut gpui:
     });
 
     cx.dispatch_action(menu::Confirm);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert!(
         !panes[0].read_with(cx, |pane, _| {
@@ -549,8 +558,9 @@ async fn test_open_in_active_pane_closes_file_in_all_panes(cx: &mut gpui::TestAp
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_buffer("1.txt", &workspace, cx).await;
@@ -600,8 +610,9 @@ async fn test_open_in_active_pane_lists_multibuffer_and_its_files(cx: &mut gpui:
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // With both files open, we'll also open a multibuffer with excerpts for
@@ -678,8 +689,9 @@ async fn test_close_by_path_keeps_multibuffers_and_files_apart(cx: &mut gpui::Te
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
@@ -755,8 +767,9 @@ async fn test_toggle_all_stays_open_after_closing_last_tab_in_active_pane(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let tab_a = open_buffer("a.txt", &workspace, cx).await;
@@ -809,8 +822,9 @@ async fn test_show_file_preview_false(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_buffer("1.txt", &workspace, cx).await;

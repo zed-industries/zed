@@ -1707,7 +1707,7 @@ mod tests {
     async fn open_test_commit_view(
         file_filter: Option<RepoPath>,
         cx: &mut TestAppContext,
-    ) -> (Entity<CommitView>, &mut VisualTestContext) {
+    ) -> (Entity<CommitView>, VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
@@ -1722,7 +1722,7 @@ mod tests {
                 .expect("project should have a repository")
         });
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
 
@@ -1742,7 +1742,7 @@ mod tests {
                 .into(),
             is_shallow_boundary: false,
         };
-        let commit_view = workspace.update_in(cx, |workspace, window, cx| {
+        let commit_view = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_entity = cx.entity();
             let commit_view = cx.new(|cx| {
                 CommitView::new(
@@ -1786,7 +1786,8 @@ mod tests {
     #[gpui::test]
     async fn test_commit_view_opens_with_defaults(cx: &mut TestAppContext) {
         init_test(cx);
-        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+        let (commit_view, mut cx) = open_test_commit_view(None, cx).await;
+        let cx = &mut cx;
 
         commit_view.read_with(cx, |commit_view, cx| {
             assert!(!commit_view.message_expanded);
@@ -1812,7 +1813,8 @@ mod tests {
                 })
             });
         });
-        let (commit_view, cx) = open_test_commit_view(None, cx).await;
+        let (commit_view, mut cx) = open_test_commit_view(None, cx).await;
+        let cx = &mut cx;
 
         commit_view.read_with(cx, |commit_view, cx| {
             assert!(commit_view.message_expanded);
@@ -1836,7 +1838,8 @@ mod tests {
             });
         });
         let file_filter = RepoPath::new("a.txt").expect("valid repository path");
-        let (commit_view, cx) = open_test_commit_view(Some(file_filter), cx).await;
+        let (commit_view, mut cx) = open_test_commit_view(Some(file_filter), cx).await;
+        let cx = &mut cx;
 
         commit_view.read_with(cx, |commit_view, cx| {
             assert_eq!(folded_files(commit_view, cx), 0);
@@ -1982,9 +1985,10 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
 
         let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
             multi_workspace.workspace().clone()
@@ -2133,8 +2137,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
             multi_workspace.workspace().clone()

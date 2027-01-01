@@ -2625,10 +2625,11 @@ mod tests {
         init_test(cx, |_| {});
 
         let buffer = cx.new(|cx| Buffer::local("text", cx));
-        let (singleton_editor, cx) = cx.add_window_view({
+        let (singleton_editor, mut cx) = cx.add_window_view({
             let buffer = buffer.clone();
             |window, cx| Editor::for_buffer(buffer, None, window, cx)
         });
+        let cx = &mut cx;
         let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
         let multibuffer_editor = cx.new_window_entity(|window, cx| {
             Editor::for_multibuffer(multibuffer.clone(), None, window, cx)
@@ -2778,8 +2779,9 @@ mod tests {
         let buffer = cx.update(|cx| {
             cx.new(|cx| Buffer::local("", cx).with_language(languages::rust_lang(), cx))
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let cx = &mut cx;
 
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.suggested_filename(cx).as_ref(), "untitled.rs");
@@ -2797,8 +2799,9 @@ mod tests {
                 Buffer::local("sadsdsads\nmore text", cx).with_language(languages::rust_lang(), cx)
             })
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let cx = &mut cx;
 
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.tab_content_text(0, cx).as_ref(), "sadsdsads");
@@ -2815,8 +2818,9 @@ mod tests {
                 Buffer::local("main.rs\nfn main() {}", cx).with_language(languages::rust_lang(), cx)
             })
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let cx = &mut cx;
 
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.suggested_filename(cx).as_ref(), "main.rs");
@@ -2835,8 +2839,9 @@ mod tests {
                     .with_language(language::PLAIN_TEXT.clone(), cx)
             })
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let cx = &mut cx;
 
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.suggested_filename(cx).as_ref(), "shopping list");
@@ -2850,8 +2855,9 @@ mod tests {
         init_test(cx, |_| {});
 
         let buffer = cx.update(|cx| cx.new(|cx| Buffer::local("shopping list\nmilk", cx)));
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, None, window, cx));
+        let cx = &mut cx;
 
         editor.read_with(cx, |editor, cx| {
             assert_eq!(editor.suggested_filename(cx).as_ref(), "shopping list");
@@ -2893,9 +2899,10 @@ mod tests {
         // Test case 1: Deserialize with path and contents
         {
             let project = Project::test(fs.clone(), [path!("/file.rs").as_ref()], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let workspace_id = db.next_id().await.unwrap();
@@ -2935,9 +2942,10 @@ mod tests {
         // Test case 2: Deserialize with only path
         {
             let project = Project::test(fs.clone(), [path!("/file.rs").as_ref()], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -2978,9 +2986,10 @@ mod tests {
                 project.languages().add(languages::rust_lang())
             });
 
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -3020,9 +3029,10 @@ mod tests {
         // Test case 4: Deserialize with path, content, and old mtime
         {
             let project = Project::test(fs.clone(), [path!("/file.rs").as_ref()], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -3055,9 +3065,10 @@ mod tests {
         // Test case 5: Deserialize with no path, no content, no language, and no old mtime (new, empty, unsaved buffer)
         {
             let project = Project::test(fs.clone(), [path!("/file.rs").as_ref()], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -3101,9 +3112,10 @@ mod tests {
 
             // Create an empty project with no worktrees
             let project = Project::test(fs.clone(), [], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
             let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
             let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -3171,7 +3183,7 @@ mod tests {
             .unwrap();
 
         let received_file_handle_changed = Rc::new(RefCell::new(false));
-        let (editor, cx) = cx.add_window_view({
+        let (editor, mut cx) = cx.add_window_view({
             let project = project.clone();
             let received_file_handle_changed = received_file_handle_changed.clone();
             move |window, cx| {
@@ -3187,6 +3199,7 @@ mod tests {
                 editor
             }
         });
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -3236,8 +3249,9 @@ mod tests {
 
         // Project with a different root — settings.json is NOT in any worktree
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
         let editor_db = cx.update(|_, cx| EditorDb::global(cx));
@@ -3308,8 +3322,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let open_target = OpenTarget::Path(

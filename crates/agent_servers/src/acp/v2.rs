@@ -2264,7 +2264,7 @@ mod tests {
         v1::schema::{self as acp_v1, ErrorCode},
         v2::Responder,
     };
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestEntityExt as _};
     #[cfg(unix)]
     use project::agent_server_store::AgentServerCommand;
     use serde_json::json;
@@ -4376,7 +4376,7 @@ mod tests {
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let client = bounded(AcpV2Connection::stdio(
@@ -6416,7 +6416,7 @@ done
             .expect("parent request");
         let store = harness.client.request_elicitations();
         let input = {
-            let timeout = cx.background_executor.timer(Duration::from_secs(5));
+            let timeout = cx.background_executor().timer(Duration::from_secs(5));
             let registered = store.next_event::<acp_thread::ElicitationStoreEvent>(cx);
             let input = harness
                 .agent
@@ -6528,14 +6528,9 @@ done
             .new_responses
             .try_send(Ok(initial_response()))
             .expect("creation response");
-        let executor = cx.executor();
-        let dispatcher = executor
-            .dispatcher()
-            .as_test()
-            .expect("deterministic dispatcher");
         for _ in 0..1000 {
-            dispatcher.tick(true);
-            dispatcher.tick(false);
+            cx.driver().tick_background_only();
+            cx.tick();
             if !harness.client.sessions.borrow().is_empty() {
                 break;
             }
@@ -6595,7 +6590,7 @@ done
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let command = AgentServerCommand {
@@ -6664,7 +6659,7 @@ done
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let command = AgentServerCommand {
@@ -6767,7 +6762,7 @@ done
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let command = AgentServerCommand {
@@ -7813,7 +7808,7 @@ done
     }
 
     async fn bounded<T>(future: impl std::future::Future<Output = T>, cx: &TestAppContext) -> T {
-        let timeout = cx.background_executor.timer(Duration::from_secs(5));
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
         futures::pin_mut!(future, timeout);
         match futures::future::select(future, timeout).await {
             futures::future::Either::Left((result, _)) => result,
@@ -7981,7 +7976,7 @@ done
 
         async fn registered(&self, cx: &mut TestAppContext) {
             let store = self.client.request_elicitations();
-            let timeout = cx.background_executor.timer(Duration::from_secs(5));
+            let timeout = cx.background_executor().timer(Duration::from_secs(5));
             let update = store.next_event::<acp_thread::ElicitationStoreEvent>(cx);
             futures::pin_mut!(update, timeout);
             match futures::future::select(update, timeout).await {
@@ -8720,7 +8715,7 @@ done
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         for quitting in [false, true] {
@@ -8794,7 +8789,7 @@ exec sleep 60
     #[cfg(unix)]
     #[gpui::test]
     async fn v2_shutdown_terminates_a_process_during_initialization(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "IFS= read -r request"]);
         let child = util::process::Child::spawn(
@@ -8848,7 +8843,7 @@ exec sleep 60
             cx.set_global(store);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         for (response, expected) in [
@@ -8940,7 +8935,7 @@ exec sleep 60
             cx.set_global(settings);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("working directory");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         let command = AgentServerCommand {

@@ -207,6 +207,7 @@ fn match_candidates<T: Borrow<StringMatchCandidate>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestBackgroundExecutorExt as _;
 
     #[gpui::test]
     async fn match_subsets_and_segments_agree(executor: BackgroundExecutor) {

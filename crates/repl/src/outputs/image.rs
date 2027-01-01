@@ -220,7 +220,7 @@ mod tests {
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let cx: &mut VisualTestContext = cx.add_empty_window();
+        let cx: &mut VisualTestContext = &mut cx.add_empty_window();
         cx.update(|window, _| window.set_scale_factor(scale_factor));
         let image_views = images
             .iter()

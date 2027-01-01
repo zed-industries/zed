@@ -408,7 +408,7 @@ mod tests {
     async fn init_test(
         user_settings_json: serde_json::Value,
         cx: &mut TestAppContext,
-    ) -> (Entity<Workspace>, &mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         cx.update(|cx| {
             let state = AppState::test(cx);
             let settings_store = SettingsStore::test(cx);
@@ -431,9 +431,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, ["/test".as_ref()], cx).await;
         let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let mut cx = VisualTestContext::from_window(*window, cx);
         let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
+            .read_with(&cx, |mw, _| mw.workspace().clone())
             .unwrap();
 
         cx.update(|_, cx| {
@@ -478,7 +478,8 @@ mod tests {
                 }
             }
         });
-        let (workspace, cx) = init_test(user_settings_json, cx).await;
+        let (workspace, mut cx) = init_test(user_settings_json, cx).await;
+        let cx = &mut cx;
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);
@@ -563,7 +564,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_settings_profile_selector_preview(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(
+        let (workspace, mut cx) = init_test(
             json!({
                 "profiles": {
                     "Preview": {
@@ -574,6 +575,7 @@ mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
         let assert_active = |cx: &mut VisualTestContext, expected| {
             cx.update(|_, cx| {
                 assert_eq!(ProfilePreview::active_profile(cx).name(), expected);
@@ -624,7 +626,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_keybindings(cx: &mut TestAppContext) {
-        let (_, cx) = init_test(
+        let (_, mut cx) = init_test(
             json!({
                 "profiles": {
                     "Preview": {
@@ -635,6 +637,7 @@ mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         for (keymap, keystroke) in [
             ("keymaps/specific-overrides-macos.json", "cmd-alt-p"),
@@ -665,7 +668,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_rollback_on_dismiss(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(
+        let (workspace, mut cx) = init_test(
             json!({
                 "profiles": {
                     "Preview": {
@@ -679,6 +682,7 @@ mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         enum Dismissal {
             Toggle,
@@ -739,7 +743,8 @@ mod tests {
                 }
             }
         });
-        let (workspace, cx) = init_test(user_settings_json, cx).await;
+        let (workspace, mut cx) = init_test(user_settings_json, cx).await;
+        let cx = &mut cx;
 
         // Select "Explicit User" (index 1) — profile applies on top of user settings.
         cx.dispatch_action(settings_profile_selector::Toggle);
@@ -796,7 +801,8 @@ mod tests {
                 }
             }
         });
-        let (workspace, cx) = init_test(user_settings_json, cx).await;
+        let (workspace, mut cx) = init_test(user_settings_json, cx).await;
+        let cx = &mut cx;
 
         // User has buffer_font_size: 10, factory default is 15.
         cx.update(|_, cx| {
@@ -866,7 +872,8 @@ mod tests {
                 "!": { "settings": {} },
             }
         });
-        let (workspace, cx) = init_test(user_settings_json, cx).await;
+        let (workspace, mut cx) = init_test(user_settings_json, cx).await;
+        let cx = &mut cx;
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         let picker = active_settings_profile_picker(&workspace, cx);

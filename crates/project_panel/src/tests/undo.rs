@@ -4,7 +4,7 @@ use client::proto;
 use collections::HashSet;
 use editor::Editor;
 use fs::{FakeFs, Fs};
-use gpui::{App, BorrowAppContext, Context, Entity, VisualTestContext, Window};
+use gpui::{App, Context, Entity, GlobalContext, VisualTestContext, Window};
 use project::{Project, ProjectPath};
 use serde_json::{Value, json};
 use settings::{SettingsStore, SplicingVec};
@@ -73,6 +73,7 @@ impl TestContext {
         let (prompt, _) = self
             .cx
             .cx
+            .platform()
             .pending_prompt()
             .expect("should have pending prompt");
         assert!(
@@ -84,11 +85,11 @@ impl TestContext {
     #[track_caller]
     fn answer(&self, answer: &str) {
         assert!(
-            self.cx.cx.has_pending_prompt(),
+            self.cx.cx.platform().has_pending_prompt(),
             "should have pending prompt"
         );
 
-        self.cx.cx.simulate_prompt_answer(answer);
+        self.cx.cx.platform().simulate_prompt_answer(answer);
         self.cx.run_until_parked();
     }
 
@@ -286,7 +287,7 @@ impl TestContext {
             workspace.focus_panel::<ProjectPanel>(window, cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         TestContext { panel, fs, cx }
     }

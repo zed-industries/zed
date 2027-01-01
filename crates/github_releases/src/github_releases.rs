@@ -328,6 +328,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for HashingWriter<W> {
 mod tests {
     use super::*;
     use futures::future::BoxFuture;
+    use gpui::TestBackgroundExecutorExt as _;
     use http_client::{AsyncBody, Response, Url, http::HeaderValue};
 
     struct StaticResponseClient {

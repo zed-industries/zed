@@ -889,7 +889,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.editor(|editor, _, cx| {
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
@@ -907,9 +907,8 @@ mod tests {
             .await
             .into_response()
             .expect("code lens refresh request failed");
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
-        cx.run_until_parked();
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked_with_frame();
         cx.editor(|editor, _, cx| {
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
@@ -960,9 +959,8 @@ mod tests {
         // Drain any debounced refresh scheduled before the capability exists, so
         // the post-registration re-query can only come from the dynamic
         // registration handling itself.
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
-        cx.run_until_parked();
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked_with_frame();
         cx.editor(|editor, _, cx| {
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
@@ -990,9 +988,8 @@ mod tests {
             .await
             .into_response()
             .expect("register capability request failed");
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
-        cx.run_until_parked();
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.run_until_parked_with_frame();
         cx.editor(|editor, _, cx| {
             assert_eq!(
                 code_lens_assertion_text(editor, cx),
@@ -1074,8 +1071,7 @@ mod tests {
             editor.move_to_end(&crate::actions::MoveToEnd, window, cx);
             editor.handle_input("\n// trailing comment", window, cx);
         });
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(50));
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(50));
         assert!(
             code_lens_request.next().await.is_some(),
             "should have received another code lens request after edit"
@@ -1159,7 +1155,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let initial = cx.editor(|editor, _, cx| {
             assert_eq!(
@@ -1188,13 +1184,12 @@ mod tests {
                 editor.move_to_end(&crate::actions::MoveToEnd, window, cx);
                 editor.handle_input(keystroke, window, cx);
             });
-            cx.executor()
-                .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(50));
+            cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(50));
             assert!(
                 code_lens_request.next().await.is_some(),
                 "should have received another (shallow) code lens request after edit"
             );
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             let after = cx.editor(|editor, _, cx| {
                 assert_eq!(
@@ -1279,7 +1274,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.editor(|editor, _, cx| {
             assert_eq!(
@@ -1293,7 +1288,7 @@ mod tests {
         });
 
         resolve_tx.send(()).ok();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.editor(|editor, _, cx| {
             assert_eq!(
@@ -1356,7 +1351,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.editor(|editor, _, cx| {
             assert_eq!(
@@ -1444,7 +1439,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let calls = resolve_calls.lock().unwrap().clone();
         assert_eq!(
@@ -1511,7 +1506,7 @@ mod tests {
             code_lens_request.next().await.is_some(),
             "should have received the initial code lens request"
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.editor(|editor, _, cx| {
             assert_eq!(
@@ -1734,9 +1729,10 @@ mod tests {
             .await;
 
         let project = project::Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
@@ -1827,8 +1823,8 @@ mod tests {
             );
         }
 
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         let initial_resolved = resolved_lines
             .lock()
@@ -1844,8 +1840,8 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.move_to_end(&crate::actions::MoveToEnd, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         let after_scroll_resolved = resolved_lines
             .lock()
@@ -1878,8 +1874,8 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked_with_frame();
 
         let after_remote_scroll_resolved = resolved_lines
             .lock()
@@ -1967,9 +1963,10 @@ mod tests {
             .await
             .unwrap();
         let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             build_editor_with_project(project, multibuffer.clone(), window, cx)
         });
+        let cx = &mut cx;
         multibuffer.update(cx, |multibuffer, cx| {
             for (index, buffer) in [&first_buffer, &second_buffer].into_iter().enumerate() {
                 multibuffer.set_excerpts_for_path(
@@ -1982,7 +1979,7 @@ mod tests {
             }
         });
         let _server = servers.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -2075,7 +2072,7 @@ mod tests {
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 1, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 4, cx);
@@ -2084,7 +2081,7 @@ mod tests {
         multibuffer.update(cx, |multibuffer, cx| {
             multibuffer.remove_excerpts_for_buffer(first_buffer.read(cx).remote_id(), cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 3, cx);
@@ -2099,7 +2096,7 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 6, cx);
@@ -2107,7 +2104,7 @@ mod tests {
 
         multibuffer.update(cx, |multibuffer, cx| multibuffer.clear(cx));
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
         editor.update(cx, |editor, cx| {
             assert_code_lens_block_count(editor, 0, cx);

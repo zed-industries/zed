@@ -3609,7 +3609,7 @@ pub mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -3680,7 +3680,7 @@ pub mod tests {
     #[gpui::test]
     async fn test_unignored_dot_git_directory_results_are_included(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -3720,7 +3720,7 @@ pub mod tests {
     #[gpui::test]
     async fn test_nested_gitignore_results_follow_include_ignored_option(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -3874,7 +3874,7 @@ pub mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -3897,7 +3897,7 @@ pub mod tests {
         });
 
         perform_search(search_view, "TWO", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         search_view
             .update(cx, |search_view, _window, cx| {
@@ -3924,7 +3924,7 @@ pub mod tests {
             ],
         );
         select_match(&search_view, cx, Direction::Next);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_active_match_index(&search_view, cx, 1);
         assert_selection_range(&search_view, cx, dp(2, 37)..dp(2, 40));
@@ -3940,7 +3940,7 @@ pub mod tests {
             ],
         );
         select_match(&search_view, cx, Direction::Next);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_active_match_index(&search_view, cx, 2);
         assert_selection_range(&search_view, cx, dp(5, 6)..dp(5, 9));
@@ -3956,7 +3956,7 @@ pub mod tests {
             ],
         );
         select_match(&search_view, cx, Direction::Next);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_active_match_index(&search_view, cx, 0);
         assert_selection_range(&search_view, cx, dp(2, 32)..dp(2, 35));
@@ -3972,7 +3972,7 @@ pub mod tests {
             ],
         );
         select_match(&search_view, cx, Direction::Prev);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_active_match_index(&search_view, cx, 2);
         assert_selection_range(&search_view, cx, dp(5, 6)..dp(5, 9));
@@ -3988,7 +3988,7 @@ pub mod tests {
             ],
         );
         select_match(&search_view, cx, Direction::Prev);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_active_match_index(&search_view, cx, 1);
         assert_selection_range(&search_view, cx, dp(2, 37)..dp(2, 40));
@@ -4010,7 +4010,7 @@ pub mod tests {
                 })
             })
             .expect("Should fold fine");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let results_collapsed = search_view
             .read_with(cx, |search_view, cx| {
@@ -4029,7 +4029,7 @@ pub mod tests {
                 })
             })
             .expect("Should unfold fine");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let results_collapsed = search_view
             .read_with(cx, |search_view, cx| {
@@ -4047,7 +4047,7 @@ pub mod tests {
     async fn test_search_results_do_not_read_closed_untitled_buffer(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -4142,7 +4142,7 @@ pub mod tests {
     async fn test_search_results_keep_peer_shared_untitled_buffers(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -4226,7 +4226,7 @@ pub mod tests {
     async fn test_collapse_state_syncs_after_manual_buffer_fold(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -4371,7 +4371,7 @@ pub mod tests {
     async fn test_deploy_project_search_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/dir",
             json!({
@@ -4437,7 +4437,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -4482,7 +4482,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -4506,7 +4506,7 @@ pub mod tests {
             })
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                 assert!(
@@ -4526,7 +4526,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                 assert_eq!(
@@ -4550,7 +4550,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                 assert!(
@@ -4593,7 +4593,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                 assert!(
@@ -4609,7 +4609,7 @@ pub mod tests {
     async fn test_filters_consider_toggle_state(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/dir",
             json!({
@@ -4661,7 +4661,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -4679,7 +4679,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, _, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -4699,7 +4699,7 @@ pub mod tests {
             })
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, _, cx| {
@@ -4709,7 +4709,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, _, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -4730,7 +4730,7 @@ pub mod tests {
     async fn test_new_project_search_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -4791,7 +4791,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
@@ -4837,7 +4837,7 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -4861,7 +4861,7 @@ pub mod tests {
             })
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                     assert!(
@@ -4881,7 +4881,7 @@ pub mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window.update(cx, |_, window, cx|
         search_view.update(cx, |search_view, cx| {
                 assert_eq!(
@@ -4904,7 +4904,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window.update(cx, |_, window, cx| {
             search_view.update(cx, |search_view, cx| {
                     assert!(
@@ -4917,7 +4917,7 @@ pub mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             ProjectSearchView::new_search(workspace, &workspace::NewSearch, window, cx)
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         let Some(search_view_2) = cx.read(|cx| {
             workspace
                 .read(cx)
@@ -4982,7 +4982,7 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window.update(cx, |_, window, cx| {
             search_view_2.update(cx, |search_view_2, cx| {
                     assert_eq!(
@@ -5007,7 +5007,7 @@ pub mod tests {
                 .unwrap();
         })
         .detach();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window.update(cx, |_, window, cx| {
             search_view_2.update(cx, |search_view_2, cx| {
                     assert!(
@@ -5022,7 +5022,7 @@ pub mod tests {
     async fn test_new_project_search_in_directory(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -5104,7 +5104,7 @@ pub mod tests {
         }) else {
             panic!("Search view expected to appear after new search in directory event trigger")
         };
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5138,7 +5138,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         window
             .update(cx, |_, _, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5159,7 +5159,7 @@ pub mod tests {
     async fn test_search_query_history(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -5214,7 +5214,7 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5225,7 +5225,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5236,7 +5236,7 @@ pub mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5246,7 +5246,7 @@ pub mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Ensure that the latest input with search settings is active.
         window
@@ -5399,7 +5399,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, _, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -5502,7 +5502,7 @@ pub mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Navigate up into history — the draft should be stashed.
         window
@@ -5561,7 +5561,7 @@ pub mod tests {
     async fn test_search_query_history_with_multiple_views(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -5715,10 +5715,10 @@ pub mod tests {
             };
 
         update_search_view(&search_view_1, "ONE", cx);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         update_search_view(&search_view_2, "TWO", cx);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(active_query(&search_view_1, cx), "ONE");
         assert_eq!(active_query(&search_view_2, cx), "TWO");
@@ -5736,7 +5736,7 @@ pub mod tests {
 
         // Deploying a new search in search view 2
         update_search_view(&search_view_2, "THREE", cx);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         select_next_history_item(&search_bar_2, cx);
         assert_eq!(active_query(&search_view_2, cx), "THREE");
@@ -5782,7 +5782,7 @@ pub mod tests {
         init_test(cx);
 
         // Setup 2 panes, both with a file open and one with a project search.
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -5861,7 +5861,7 @@ pub mod tests {
             }
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.update(|_, cx| second_pane.read(cx).items_len()), 2);
         assert_eq!(cx.update(|_, cx| first_pane.read(cx).items_len()), 1);
 
@@ -5933,7 +5933,7 @@ pub mod tests {
         init_test(cx);
 
         // We need many lines in the search results to be able to scroll the window
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6022,7 +6022,7 @@ pub mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6114,7 +6114,7 @@ pub mod tests {
     async fn test_buffer_search_query_reused(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6143,7 +6143,7 @@ pub mod tests {
             .unwrap();
 
         // Wait for the unstaged changes to be loaded
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let buffer_search_bar = cx.new_window_entity(|window, cx| {
             let mut search_bar =
@@ -6174,7 +6174,7 @@ pub mod tests {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             ProjectSearchView::new_search(workspace, &workspace::NewSearch, window, cx)
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let project_search_view = pane
             .read_with(&cx, |pane, _| {
                 pane.active_item()
@@ -6194,7 +6194,7 @@ pub mod tests {
     async fn test_search_dismisses_modal(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6266,7 +6266,7 @@ pub mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             // `\n` , a trailing line on the end, is important for the test case
@@ -6327,8 +6327,8 @@ pub mod tests {
 
         perform_search(search_view, "let ", cx);
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         search_view
             .update(cx, |search_view, _, cx| {
                 assert_eq!(
@@ -6347,8 +6347,8 @@ pub mod tests {
 
         // Can do the 2nd search without any panics
         perform_search(search_view, "let ", cx);
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         search_view
             .update(cx, |search_view, _, cx| {
                 assert_eq!(
@@ -6378,8 +6378,8 @@ pub mod tests {
             .unwrap()
             .downcast::<Editor>()
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         singleton_editor.update(cx, |editor, cx| {
             assert_eq!(
                 editor.display_text(cx),
@@ -6401,8 +6401,8 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         singleton_editor.update(cx, |editor, cx| {
             assert_eq!(
                 editor.display_text(cx),
@@ -6423,8 +6423,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             requests_count.load(atomic::Ordering::Acquire),
             3,
@@ -6442,8 +6442,8 @@ pub mod tests {
             .await
             .into_response()
             .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             requests_count.load(atomic::Ordering::Acquire),
             4,
@@ -6451,8 +6451,8 @@ pub mod tests {
         );
 
         perform_search(search_view, "let ", cx);
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             requests_count.load(atomic::Ordering::Acquire),
             4,
@@ -6474,7 +6474,7 @@ pub mod tests {
     async fn test_deleted_file_removed_from_search_results(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6559,7 +6559,7 @@ pub mod tests {
     async fn test_deploy_search_applies_and_resets_options(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6736,7 +6736,7 @@ pub mod tests {
         let file_a_after = format!("{replacement_text}\n- a\n\n{replacement_text}\n- b\n");
         let file_b_after = format!("# Daily\n\n{replacement_text}\n- c\n");
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6813,7 +6813,7 @@ pub mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -6933,17 +6933,15 @@ pub mod tests {
             })
             .unwrap();
         // Ensure editor highlights appear after the search is done
-        cx.executor().advance_clock(
-            editor::SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(100),
-        );
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(editor::SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
     async fn test_incremental_search_narrows_and_widens(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7018,7 +7016,7 @@ pub mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7081,9 +7079,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7109,7 +7106,7 @@ pub mod tests {
 
         // Confirming the search shifts focus to the results editor.
         cx.dispatch_action(Confirm);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7158,7 +7155,7 @@ pub mod tests {
             })
             .unwrap();
         cx.dispatch_action(Confirm);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7187,7 +7184,7 @@ pub mod tests {
         // Tab must stay within the search inputs: inside the results editor, Shift+Tab
         // outdents the matched line instead of cycling focus back.
         cx.dispatch_action(Tab);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7201,7 +7198,7 @@ pub mod tests {
             .unwrap();
 
         cx.dispatch_action(ToggleFocus);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7249,12 +7246,11 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
 
         cx.dispatch_action(Confirm);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -7307,9 +7303,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
 
         // Change the query but confirm before the debounce fires: `confirm` starts a reusing
         // search that is still pending, so `match_ranges` still holds "ONE" results.
@@ -7343,7 +7338,7 @@ pub mod tests {
             .unwrap();
 
         // Once the confirmed search resolves, focus shifts to the fresh results.
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         window
             .update(cx, |_, window, cx| {
                 search_view.update(cx, |search_view, cx| {
@@ -7375,7 +7370,7 @@ pub mod tests {
     async fn test_incremental_search_reuses_unchanged_excerpts(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7520,9 +7515,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(read_query_history(cx), Vec::<String>::new());
 
         // Confirming records the query into the history.
@@ -7533,7 +7527,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(read_query_history(cx), vec!["ONE".to_string()]);
 
         window
@@ -7545,9 +7539,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(read_query_history(cx), vec!["ONE".to_string()]);
 
         window
@@ -7557,7 +7550,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             read_query_history(cx),
             vec!["TWO".to_string(), "ONE".to_string()]
@@ -7598,9 +7591,8 @@ pub mod tests {
 
         // Let the debounced searches triggered by history navigation run: they must
         // not add new history entries or reset the cursor.
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(
             read_query_history(cx),
             vec!["TWO".to_string(), "ONE".to_string()]
@@ -7620,7 +7612,7 @@ pub mod tests {
     async fn test_select_next_match_during_pending_incremental_search(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7666,7 +7658,7 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 5);
     }
 
@@ -7674,7 +7666,7 @@ pub mod tests {
     async fn test_incremental_search_preserves_scroll_position(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7747,7 +7739,7 @@ pub mod tests {
         init_test(cx);
         enable_search_on_type(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -7783,9 +7775,8 @@ pub mod tests {
                     });
                 })
                 .unwrap();
-            cx.executor()
-                .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-            cx.background_executor.run_until_parked();
+            cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+            cx.run_until_parked();
         };
 
         type_query("A", cx);
@@ -7853,7 +7844,7 @@ pub mod tests {
         init_test(cx);
         enable_search_on_type(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "one.rs": "const ONE: usize = 1;" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -7913,9 +7904,8 @@ pub mod tests {
                     .update(cx, |query_editor, cx| query_editor.set_text("", window, cx));
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         search_view
             .update(cx, |search_view, _, cx| {
                 assert_eq!(
@@ -7933,7 +7923,7 @@ pub mod tests {
     async fn test_no_results_verdict_lifecycle(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "one.rs": "const ONE: usize = 1;" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -7971,7 +7961,7 @@ pub mod tests {
             "a pending re-search must hold the previous no-results verdict instead of \
              flickering through an indeterminate state"
         );
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(no_results_so_far(cx));
 
         search_view
@@ -7987,7 +7977,7 @@ pub mod tests {
             "typing a different query must drop the stale no-results verdict: the new query \
              may well have matches, so asserting 'No Results' for it would be a lie"
         );
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(
             no_results_so_far(cx),
             "the new query has no matches either, so the verdict returns once the search settles"
@@ -8028,9 +8018,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 2);
 
         window
@@ -8046,7 +8035,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
         assert_eq!(matched_file_names(&search, cx), vec!["two.rs"]);
 
@@ -8059,9 +8048,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 2);
         assert_eq!(matched_file_names(&search, cx), vec!["one.rs", "two.rs"]);
     }
@@ -8097,9 +8085,8 @@ pub mod tests {
                     });
                 })
                 .unwrap();
-            cx.background_executor
-                .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-            cx.background_executor.run_until_parked();
+            cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+            cx.run_until_parked();
         };
 
         type_query("ONE", cx);
@@ -8120,7 +8107,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
         window
             .update(cx, |_, window, cx| {
@@ -8166,9 +8153,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         let initial_search_id = cx.read(|cx| search_view.read(cx).entity.read(cx).search_id);
 
         window
@@ -8183,13 +8169,12 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         let search_id_after_toggle = cx.read(|cx| search_view.read(cx).entity.read(cx).search_id);
         assert_eq!(search_id_after_toggle, initial_search_id + 1);
 
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE * 2);
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE * 2);
+        cx.run_until_parked();
         assert_eq!(
             cx.read(|cx| search_view.read(cx).entity.read(cx).search_id),
             search_id_after_toggle,
@@ -8238,7 +8223,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 2);
         assert_eq!(read_query_history(cx), vec!["one".to_string()]);
 
@@ -8249,7 +8234,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
         assert_eq!(
             search.read_with(cx, |search, _| search.phase),
@@ -8277,7 +8262,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         let buffer_text = search.read_with(cx, |search, cx| {
             search
                 .excerpts
@@ -8297,7 +8282,7 @@ pub mod tests {
     async fn test_opened_only_search_is_ordered_and_reuses_excerpts(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -8388,7 +8373,7 @@ pub mod tests {
     async fn test_opened_only_search_deduplicates_buffers(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "one.rs": "fn needle() {}" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -8427,7 +8412,7 @@ pub mod tests {
     async fn test_pruning_stale_excerpts_keeps_scroll_at_seam(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -8488,7 +8473,7 @@ pub mod tests {
         init_test(cx);
         enable_search_on_type(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -8523,9 +8508,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 10);
         search_view
             .update(cx, |search_view, window, cx| {
@@ -8553,9 +8537,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
 
         assert_eq!(match_count(&search, cx), 10);
         search_view
@@ -8601,9 +8584,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert!(cx.read(|cx| !search_view.read(cx).entity.read(cx).match_ranges.is_empty()));
 
         window
@@ -8617,7 +8599,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -8674,9 +8656,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
         assert_eq!(matched_file_names(&search, cx), vec!["two.rs"]);
 
@@ -8687,7 +8668,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             match_count(&search, cx),
             2,
@@ -8730,9 +8711,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked_with_frame();
         assert_eq!(read_query_history(cx), Vec::<String>::new());
 
         window
@@ -8748,7 +8728,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             read_query_history(cx),
             vec!["ONE".to_string()],
@@ -8776,7 +8756,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             read_query_history(cx),
             vec!["ONE".to_string()],
@@ -8807,9 +8787,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         let search_id_after_typing = cx.read(|cx| search_view.read(cx).entity.read(cx).search_id);
 
         window
@@ -8824,7 +8803,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             cx.read(|cx| search_view.read(cx).entity.read(cx).search_id),
             search_id_after_typing + 1,
@@ -8868,9 +8847,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
 
         let buffer = project
@@ -8890,7 +8868,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             match_count(&search, cx),
             2,
@@ -8928,16 +8906,14 @@ pub mod tests {
         };
 
         type_query("ONE", cx);
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         let search_id_after_typing = read_search_id(cx);
 
         type_query("ON", cx);
         type_query("ONE", cx);
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(
             read_search_id(cx),
             search_id_after_typing,
@@ -8952,7 +8928,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             read_search_id(cx),
             search_id_after_typing + 1,
@@ -8964,7 +8940,7 @@ pub mod tests {
     async fn test_replace_next_defers_while_search_is_pending(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -9015,7 +8991,7 @@ pub mod tests {
                 );
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             buffer_text(cx),
             Some("const ONE: usize = 1;".to_string()),
@@ -9035,7 +9011,7 @@ pub mod tests {
             "the replacement must wait for the pending search instead of silently doing nothing"
         );
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             buffer_text(cx),
             Some("const NEW: usize = 1;".to_string()),
@@ -9048,7 +9024,7 @@ pub mod tests {
         init_test(cx);
         enable_search_on_type(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -9076,9 +9052,8 @@ pub mod tests {
                     });
                 })
                 .unwrap();
-            cx.executor()
-                .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-            cx.background_executor.run_until_parked();
+            cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+            cx.run_until_parked();
         };
 
         type_query("ONE", cx);
@@ -9121,9 +9096,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(
             match_texts(&search, cx),
             vec!["TWO"],
@@ -9136,7 +9110,7 @@ pub mod tests {
         init_test(cx);
         enable_search_on_type(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "one.rs": "const ONE: usize = 1;" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -9157,9 +9131,8 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(match_count(&search, cx), 1);
 
         search_view
@@ -9177,9 +9150,8 @@ pub mod tests {
                 assert!(search_view.is_dirty(cx));
             })
             .unwrap();
-        cx.executor()
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
         assert_eq!(
             match_count(&search, cx),
             1,
@@ -9205,7 +9177,7 @@ pub mod tests {
                 json!(format!("needle {index:03}")),
             );
         }
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), serde_json::Value::Object(files))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -9246,7 +9218,7 @@ pub mod tests {
     async fn test_scroll_range_held_while_search_is_pending(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "one.rs": "const ONE: usize = 1;" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -9293,7 +9265,7 @@ pub mod tests {
              scrollbars cannot blink while excerpts churn"
         );
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             scroll_range_held(cx),
             Some(false),
@@ -9307,7 +9279,7 @@ pub mod tests {
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -9371,7 +9343,7 @@ pub mod tests {
             });
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -9462,7 +9434,7 @@ pub mod tests {
     async fn test_reusing_search_tolerates_out_of_order_results(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({
@@ -9593,9 +9565,8 @@ pub mod tests {
             assert_eq!(model.match_ranges.len(), 0);
         });
 
-        cx.background_executor
-            .advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(SEARCH_ON_TYPE_DEBOUNCE + Duration::from_millis(50));
+        cx.run_until_parked();
 
         window
             .update(cx, |_, window, cx| {
@@ -9637,7 +9608,7 @@ pub mod tests {
     async fn test_on_type_search_keeps_selection_on_first_match(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let mut files = serde_json::Map::new();
         for ix in 0..50 {
             files.insert(
@@ -9697,7 +9668,7 @@ pub mod tests {
                 search_view.search(SearchMode::Manual, cx);
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             selection_head(cx),
             first_match_head(cx),
@@ -9705,7 +9676,7 @@ pub mod tests {
         );
 
         perform_incremental_search(search_view, "needle 4", cx);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             selection_head(cx),
             first_match_head(cx),
@@ -9721,7 +9692,7 @@ pub mod tests {
         );
 
         perform_incremental_search(search_view, "needle 41", cx);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             selection_head(cx),
             first_match_head(cx),
@@ -9742,10 +9713,8 @@ pub mod tests {
                 search_view.search(SearchMode::OnType, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(
-            editor::SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(100),
-        );
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(editor::SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+        cx.run_until_parked();
     }
 
     fn match_count(search: &Entity<ProjectSearch>, cx: &mut TestAppContext) -> usize {
@@ -9866,7 +9835,7 @@ pub mod tests {
         files: serde_json::Value,
         cx: &mut TestAppContext,
     ) -> SearchBarTest {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), files).await;
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
         let window =

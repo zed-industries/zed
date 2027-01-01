@@ -2576,7 +2576,7 @@ mod tests {
     async fn test_keep_edits_on_commit(cx: &mut gpui::TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({

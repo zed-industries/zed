@@ -1321,7 +1321,7 @@ mod tests {
                 ResourceAcquisition::Ready { resource, action } => {
                     assert_eq!(
                         TestCommand::Read
-                            .run(&resource, &cx.background_executor)
+                            .run(&resource, &cx.background_executor())
                             .await,
                         Ok(17)
                     );
@@ -1332,7 +1332,7 @@ mod tests {
             let resource = action().await.expect("acquisition action");
             assert_eq!(
                 TestCommand::Read
-                    .run(&resource, &cx.background_executor)
+                    .run(&resource, &cx.background_executor())
                     .await,
                 Ok(41)
             );

@@ -774,9 +774,7 @@ mod tests {
         });
     }
 
-    async fn setup_workspace(
-        cx: &mut TestAppContext,
-    ) -> (Entity<Workspace>, &mut VisualTestContext) {
+    async fn setup_workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, VisualTestContext) {
         let app_state = init_test(cx);
         register_test_themes(cx);
         app_state
@@ -788,8 +786,9 @@ mod tests {
         let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
 
         (workspace, cx)
     }
@@ -801,7 +800,7 @@ mod tests {
         cx.dispatch_action(zed_actions::theme_selector::Toggle {
             themes_filter: None,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |workspace, cx| {
             workspace
                 .active_modal::<ThemeSelector>(cx)
@@ -860,12 +859,13 @@ mod tests {
         picker.update_in(cx, |picker, window, cx| {
             picker.set_selected_index(target_index, None, true, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
     async fn test_theme_selector_shows_original_while_alt_is_held(cx: &mut TestAppContext) {
-        let (workspace, cx) = setup_workspace(cx).await;
+        let (workspace, mut cx) = setup_workspace(cx).await;
+        let cx = &mut cx;
         let original_theme_name = shown_theme_name(cx);
         let picker = open_theme_selector(&workspace, cx);
 
@@ -897,7 +897,8 @@ mod tests {
 
     #[gpui::test]
     async fn shows_selected_theme_when_binding_starts_with_alt(cx: &mut TestAppContext) {
-        let (workspace, cx) = setup_workspace(cx).await;
+        let (workspace, mut cx) = setup_workspace(cx).await;
+        let cx = &mut cx;
         let original_theme_name = shown_theme_name(cx);
 
         // With a binding that starts with a lone `alt`, releasing `alt` is
@@ -927,7 +928,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_theme_selector_shows_original_while_button_is_held(cx: &mut TestAppContext) {
-        let (workspace, cx) = setup_workspace(cx).await;
+        let (workspace, mut cx) = setup_workspace(cx).await;
+        let cx = &mut cx;
         let original_theme_name = shown_theme_name(cx);
         let picker = open_theme_selector(&workspace, cx);
 
@@ -957,7 +959,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_theme_selector_preserves_selection_on_empty_filter(cx: &mut TestAppContext) {
-        let (workspace, cx) = setup_workspace(cx).await;
+        let (workspace, mut cx) = setup_workspace(cx).await;
+        let cx = &mut cx;
         let picker = open_theme_selector(&workspace, cx);
 
         let target_index = picker.read_with(cx, |picker, _| {
@@ -999,7 +1002,8 @@ mod tests {
 
     #[gpui::test]
     async fn does_not_revert_ui_font_size_setting(cx: &mut TestAppContext) {
-        let (workspace, cx) = setup_workspace(cx).await;
+        let (workspace, mut cx) = setup_workspace(cx).await;
+        let cx = &mut cx;
         let original_theme_name = shown_theme_name(cx);
         let picker = open_theme_selector(&workspace, cx);
 

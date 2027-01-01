@@ -19,7 +19,7 @@ use git::{
 };
 use gpui::{
     App, BackgroundExecutor, Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext,
-    UpdateGlobal, px, size,
+    TestBackgroundExecutorExt as _, UpdateGlobal, px, size,
 };
 use language::{
     Buffer, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSourceKind, FakeLspAdapter,
@@ -63,11 +63,8 @@ fn init_logger() {
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_database_failure_during_client_reconnection(
-    executor: BackgroundExecutor,
-    cx: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_database_failure_during_client_reconnection(cx: &mut TestAppContext) {
+    let mut server = TestServer::start(cx).await;
     let client = server.create_client(cx, "user_a").await;
 
     // Keep disconnecting the client until a database failure prevents it from
@@ -75,7 +72,7 @@ async fn test_database_failure_during_client_reconnection(
     server.test_db.set_query_failure_probability(0.3);
     loop {
         server.disconnect_client(client.peer_id().unwrap());
-        executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+        cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
         if !client.status().borrow().is_connected() {
             break;
         }
@@ -83,7 +80,7 @@ async fn test_database_failure_during_client_reconnection(
 
     // Make the database healthy again and ensure the client can finally connect.
     server.test_db.set_query_failure_probability(0.);
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
     assert!(
         matches!(*client.status().borrow(), client::Status::Connected { .. }),
         "status was {:?}",
@@ -93,13 +90,12 @@ async fn test_database_failure_during_client_reconnection(
 
 #[gpui::test(iterations = 10)]
 async fn test_basic_calls(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_b2: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -120,7 +116,7 @@ async fn test_basic_calls(
         .await
         .unwrap();
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -140,7 +136,7 @@ async fn test_basic_calls(
     let active_call_b2 = cx_b2.read(ActiveCall::global);
 
     let mut incoming_call_b2 = active_call_b2.read_with(cx_b2, |call, _| call.incoming());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let call_b2 = incoming_call_b2.next().await.unwrap().unwrap();
     assert_eq!(call_b2.calling_user.username, "user_a");
 
@@ -153,7 +149,7 @@ async fn test_basic_calls(
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
     assert!(incoming_call_b.next().await.unwrap().is_none());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -179,7 +175,7 @@ async fn test_basic_calls(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -201,7 +197,7 @@ async fn test_basic_calls(
     active_call_c.update(cx_c, |call, cx| call.decline_incoming(cx).unwrap());
     assert!(incoming_call_c.next().await.unwrap().is_none());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -225,7 +221,7 @@ async fn test_basic_calls(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -252,7 +248,7 @@ async fn test_basic_calls(
 
     let room_c = active_call_c.read_with(cx_c, |call, _| call.room().unwrap().clone());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -297,7 +293,7 @@ async fn test_basic_calls(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User B observes the remote screen sharing track.
     assert_eq!(events_b.borrow().len(), 1);
@@ -344,7 +340,7 @@ async fn test_basic_calls(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -374,7 +370,7 @@ async fn test_basic_calls(
         .test_livekit_server
         .disconnect_client(client_b.user_id().unwrap().to_string())
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     active_call_b.read_with(cx_b, |call, _| assert!(call.room().is_none()));
 
@@ -404,13 +400,12 @@ async fn test_basic_calls(
 
 #[gpui::test(iterations = 10)]
 async fn test_calling_multiple_users_simultaneously(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
     cx_d: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -441,7 +436,7 @@ async fn test_calling_multiple_users_simultaneously(
     c_invite.await.unwrap();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -457,7 +452,7 @@ async fn test_calling_multiple_users_simultaneously(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -478,7 +473,7 @@ async fn test_calling_multiple_users_simultaneously(
     accept_c.await.unwrap();
     accept_d.await.unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
 
@@ -533,12 +528,11 @@ async fn test_calling_multiple_users_simultaneously(
 
 #[gpui::test(iterations = 10)]
 async fn test_joining_channels_and_calling_multiple_users_simultaneously(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -576,7 +570,7 @@ async fn test_joining_channels_and_calling_multiple_users_simultaneously(
     join_channel_2.await.unwrap();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_eq!(channel_id(&room_a, cx_a), Some(channel_2));
 
@@ -601,7 +595,7 @@ async fn test_joining_channels_and_calling_multiple_users_simultaneously(
     join_channel.await.unwrap();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_eq!(
         room_participants(&room_a, cx_a),
@@ -634,19 +628,18 @@ async fn test_joining_channels_and_calling_multiple_users_simultaneously(
     c_invite.await.unwrap();
 
     active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 }
 
 #[gpui::test(iterations = 10)]
 async fn test_room_uniqueness(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_a2: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_b2: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let _client_a2 = server.create_client(cx_a2, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -737,25 +730,21 @@ async fn test_room_uniqueness(
         .update(cx_b, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_c
         .update(cx_c, |call, cx| {
             call.invite(client_b.user_id().unwrap(), None, cx)
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let call_b2 = incoming_call_b.next().await.unwrap().unwrap();
     assert_eq!(call_b2.calling_user.username, "user_c");
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_client_disconnecting_from_room(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_client_disconnecting_from_room(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -785,7 +774,7 @@ async fn test_client_disconnecting_from_room(
         .unwrap();
 
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -803,8 +792,8 @@ async fn test_client_disconnecting_from_room(
 
     // User A automatically reconnects to the room upon disconnection.
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -823,7 +812,7 @@ async fn test_client_disconnecting_from_room(
     // When user A disconnects, both client A and B clear their room on the active call.
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     active_call_a.read_with(cx_a, |call, _| assert!(call.room().is_none()));
 
@@ -845,7 +834,7 @@ async fn test_client_disconnecting_from_room(
 
     // Allow user A to reconnect to the server.
     server.allow_connections();
-    executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
 
     // Call user B again from client A.
     active_call_a
@@ -867,7 +856,7 @@ async fn test_client_disconnecting_from_room(
         .unwrap();
 
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -889,7 +878,7 @@ async fn test_client_disconnecting_from_room(
         .test_livekit_server
         .disconnect_client(client_b.user_id().unwrap().to_string())
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_a.update(cx_a, |call, _| assert!(call.room().is_none()));
     active_call_b.update(cx_b, |call, _| assert!(call.room().is_none()));
     assert_eq!(
@@ -910,13 +899,12 @@ async fn test_client_disconnecting_from_room(
 
 #[gpui::test(iterations = 10)]
 async fn test_server_restarts(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
     cx_d: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     client_a
         .fs()
@@ -992,7 +980,7 @@ async fn test_server_restarts(
     let mut incoming_call_d = active_call_d.read_with(cx_d, |call, _| call.incoming());
     assert!(incoming_call_d.next().await.unwrap().is_some());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1020,7 +1008,7 @@ async fn test_server_restarts(
 
     // Users A and B reconnect to the call. User C has troubles reconnecting, so it leaves the room.
     client_c.override_establish_connection(|_, cx| cx.spawn(async |_| future::pending().await));
-    executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1049,7 +1037,7 @@ async fn test_server_restarts(
         .update(cx_d, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let room_d = active_call_d.read_with(cx_d, |call, _| call.room().unwrap().clone());
     assert_eq!(
@@ -1095,7 +1083,7 @@ async fn test_server_restarts(
 
     // The server finishes restarting, cleaning up stale connections.
     server.start().await.unwrap();
-    executor.advance_clock(CLEANUP_TIMEOUT);
+    cx_a.advance_clock(CLEANUP_TIMEOUT);
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1130,7 +1118,7 @@ async fn test_server_restarts(
         .update(cx_d, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1172,7 +1160,7 @@ async fn test_server_restarts(
 
     let mut incoming_call_d = active_call_d.read_with(cx_d, |call, _| call.incoming());
     assert!(incoming_call_d.next().await.unwrap().is_some());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1195,7 +1183,7 @@ async fn test_server_restarts(
     client_a.override_establish_connection(|_, cx| cx.spawn(async |_| future::pending().await));
     client_b.override_establish_connection(|_, cx| cx.spawn(async |_| future::pending().await));
     client_c.override_establish_connection(|_, cx| cx.spawn(async |_| future::pending().await));
-    executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -1217,18 +1205,17 @@ async fn test_server_restarts(
     // The server finishes restarting, cleaning up stale connections and canceling the
     // call to user D because the room has become empty.
     server.start().await.unwrap();
-    executor.advance_clock(CLEANUP_TIMEOUT);
+    cx_a.advance_clock(CLEANUP_TIMEOUT);
     assert!(incoming_call_d.next().await.unwrap().is_none());
 }
 
 #[gpui::test(iterations = 10)]
 async fn test_calls_on_multiple_connections(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b1: &mut TestAppContext,
     cx_b2: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b1 = server.create_client(cx_b1, "user_b").await;
     let client_b2 = server.create_client(cx_b2, "user_b").await;
@@ -1253,14 +1240,14 @@ async fn test_calls_on_multiple_connections(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
     // User B declines the call on one of the two connections, causing both connections
     // to stop ringing.
     active_call_b2.update(cx_b2, |call, cx| call.decline_incoming(cx).unwrap());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_none());
     assert!(incoming_call_b2.next().await.unwrap().is_none());
 
@@ -1271,7 +1258,7 @@ async fn test_calls_on_multiple_connections(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
@@ -1281,13 +1268,13 @@ async fn test_calls_on_multiple_connections(
         .update(cx_b2, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_none());
     assert!(incoming_call_b2.next().await.unwrap().is_none());
 
     // User B disconnects the client that is not on the call. Everything should be fine.
     client_b1.disconnect(&cx_b1.to_async());
-    executor.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
     client_b1
         .connect(false, &cx_b1.to_async())
         .await
@@ -1299,14 +1286,14 @@ async fn test_calls_on_multiple_connections(
         .update(cx_b2, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_a
         .update(cx_a, |call, cx| {
             call.invite(client_b1.user_id().unwrap(), None, cx)
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
@@ -1317,7 +1304,7 @@ async fn test_calls_on_multiple_connections(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_none());
     assert!(incoming_call_b2.next().await.unwrap().is_none());
 
@@ -1328,7 +1315,7 @@ async fn test_calls_on_multiple_connections(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
@@ -1337,7 +1324,7 @@ async fn test_calls_on_multiple_connections(
         .update(cx_a, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_none());
     assert!(incoming_call_b2.next().await.unwrap().is_none());
 
@@ -1348,27 +1335,27 @@ async fn test_calls_on_multiple_connections(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
     // User A disconnects, causing both connections to stop ringing.
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
     assert!(incoming_call_b1.next().await.unwrap().is_none());
     assert!(incoming_call_b2.next().await.unwrap().is_none());
 
     // User A reconnects automatically, then calls user B again.
     server.allow_connections();
-    executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
     active_call_a
         .update(cx_a, |call, cx| {
             call.invite(client_b1.user_id().unwrap(), None, cx)
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(incoming_call_b1.next().await.unwrap().is_some());
     assert!(incoming_call_b2.next().await.unwrap().is_some());
 
@@ -1376,19 +1363,18 @@ async fn test_calls_on_multiple_connections(
     server.forbid_connections();
     server.disconnect_client(client_b1.peer_id().unwrap());
     server.disconnect_client(client_b2.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     active_call_a.read_with(cx_a, |call, _| assert!(call.room().is_none()));
 }
 
 #[gpui::test(iterations = 10)]
 async fn test_unshare_project(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -1418,7 +1404,7 @@ async fn test_unshare_project(
 
     let worktree_a = project_a.read_with(cx_a, |project, cx| project.worktrees(cx).next().unwrap());
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert!(worktree_a.read_with(cx_a, |tree, _| tree.has_update_observer()));
 
@@ -1434,7 +1420,7 @@ async fn test_unshare_project(
         .update(cx_b, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert!(project_b.read_with(cx_b, |project, cx| project.is_disconnected(cx)));
 
@@ -1445,7 +1431,7 @@ async fn test_unshare_project(
     project_a
         .update(cx_a, |project, cx| project.unshare(cx))
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert!(worktree_a.read_with(cx_a, |tree, _| !tree.has_update_observer()));
 
@@ -1457,7 +1443,7 @@ async fn test_unshare_project(
         .await
         .unwrap();
     let project_c2 = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert!(worktree_a.read_with(cx_a, |tree, _| tree.has_update_observer()));
     project_c2
@@ -1472,7 +1458,7 @@ async fn test_unshare_project(
         .update(cx_a, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| assert!(!project.is_shared()));
 
@@ -1484,12 +1470,10 @@ async fn test_unshare_project(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_guest_first(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::BothPeers { guest_first: true },
@@ -1499,12 +1483,10 @@ async fn test_lsp_log_streams_reconnect_guest_first(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_host_first(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::BothPeers { guest_first: false },
@@ -1514,12 +1496,10 @@ async fn test_lsp_log_streams_reconnect_host_first(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_guest_only_switch_to_trace(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::SwitchToTraceWhileOffline,
@@ -1529,12 +1509,10 @@ async fn test_lsp_log_streams_reconnect_guest_only_switch_to_trace(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_guest_only_close(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::CloseWhileOffline,
@@ -1544,12 +1522,10 @@ async fn test_lsp_log_streams_reconnect_guest_only_close(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_guest_only_close_one_view(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::CloseOneViewWhileOffline,
@@ -1559,12 +1535,10 @@ async fn test_lsp_log_streams_reconnect_guest_only_close_one_view(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_without_views_does_not_exhaust_handlers(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::ManyServersWithoutViews,
@@ -1574,12 +1548,10 @@ async fn test_lsp_log_streams_reconnect_without_views_does_not_exhaust_handlers(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_enable_during_replay(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::EnableDuringReplay,
@@ -1589,12 +1561,10 @@ async fn test_lsp_log_streams_reconnect_enable_during_replay(
 
 #[gpui::test(iterations = 10)]
 async fn test_lsp_log_streams_reconnect_disable_during_replay(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
 ) {
     assert_lsp_log_streams_reconnect(
-        executor,
         cx_host,
         cx_guest,
         LspLogStreamsReconnectScenario::DisableDuringReplay,
@@ -1614,12 +1584,11 @@ enum LspLogStreamsReconnectScenario {
 }
 
 async fn assert_lsp_log_streams_reconnect(
-    executor: BackgroundExecutor,
     cx_host: &mut TestAppContext,
     cx_guest: &mut TestAppContext,
     scenario: LspLogStreamsReconnectScenario,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_host).await;
     let host = server.create_client(cx_host, "host").await;
     let guest = server.create_client(cx_guest, "guest").await;
     let host_logs = cx_host.update(|cx| log_store::init(false, cx));
@@ -1670,10 +1639,10 @@ async fn assert_lsp_log_streams_reconnect(
         .await
         .expect("host should share the project");
     // Sharing publishes language servers asynchronously; include them in the join snapshot.
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     let guest_project = guest.join_remote_project(project_id, cx_guest).await;
     guest_logs.update(cx_guest, |store, cx| store.add_project(&guest_project, cx));
-    executor.run_until_parked();
+    cx_host.run_until_parked();
 
     let server_id = language_server.server.server_id();
     let host_key = LanguageServerLogKey::new(
@@ -1731,7 +1700,7 @@ async fn assert_lsp_log_streams_reconnect(
             }
         }
     });
-    executor.run_until_parked();
+    cx_host.run_until_parked();
 
     let send_marker = |marker: &str| {
         language_server.notify::<lsp::notification::LogMessage>(lsp::LogMessageParams {
@@ -1772,7 +1741,7 @@ async fn assert_lsp_log_streams_reconnect(
         })
     };
     send_marker("before reconnect");
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     assert_eq!(
         guest_received("before reconnect", cx_guest),
         [LogKind::Logs, LogKind::Trace, LogKind::Rpc].map(|kind| initial_log_kinds.contains(&kind)),
@@ -1844,8 +1813,8 @@ async fn assert_lsp_log_streams_reconnect(
         server.disconnect_client(old_host_peer);
     }
     server.disconnect_client(old_guest_peer);
-    executor.advance_clock(RECEIVE_TIMEOUT);
-    executor.run_until_parked();
+    cx_host.advance_clock(RECEIVE_TIMEOUT);
+    cx_host.run_until_parked();
     assert!(!guest.status().borrow().is_connected());
 
     if let LspLogStreamsReconnectScenario::BothPeers { guest_first } = scenario {
@@ -1861,7 +1830,7 @@ async fn assert_lsp_log_streams_reconnect(
             .await
             .into_response()
             .expect("first peer should reconnect without losing room membership");
-        executor.run_until_parked();
+        first_context.run_until_parked();
         assert!(!second.status().borrow().is_connected());
         assert_ne!(
             first.peer_id().expect("first peer should be connected"),
@@ -1916,7 +1885,7 @@ async fn assert_lsp_log_streams_reconnect(
                 }
             });
         }
-        executor.run_until_parked();
+        cx_host.run_until_parked();
         assert!(!guest.status().borrow().is_connected());
         server.allow_connections();
         guest
@@ -1925,7 +1894,7 @@ async fn assert_lsp_log_streams_reconnect(
             .into_response()
             .expect("guest should reconnect without losing room membership");
     }
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     assert!(rejoined.get());
     let new_host_peer = host.peer_id().expect("host should have reconnected");
     let new_guest_peer = guest.peer_id().expect("guest should have reconnected");
@@ -1954,7 +1923,7 @@ async fn assert_lsp_log_streams_reconnect(
         let open_buffer = guest_project.update(cx_guest, |project, cx| {
             project.open_buffer((worktree_id, rel_path("main.rs")), cx)
         });
-        executor.run_until_parked();
+        cx_host.run_until_parked();
         open_buffer
             .now_or_never()
             .expect("a normal guest request must not stall behind unacknowledged log toggles")
@@ -2013,7 +1982,7 @@ async fn assert_lsp_log_streams_reconnect(
         );
     });
     send_marker("after reconnect");
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     let received_after_reconnect = guest_received("after reconnect", cx_guest);
     for (kind, received) in [LogKind::Logs, LogKind::Trace, LogKind::Rpc]
         .into_iter()
@@ -2035,9 +2004,9 @@ async fn assert_lsp_log_streams_reconnect(
                 .expect("one release should disable the retained stream");
         }
     });
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     send_marker("after disabling");
-    executor.run_until_parked();
+    cx_host.run_until_parked();
     host_logs.read_with(cx_host, |store, _| {
         assert!(
             store
@@ -2090,12 +2059,8 @@ async fn assert_lsp_log_streams_reconnect(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_project_reconnect(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_project_reconnect(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2175,7 +2140,7 @@ async fn test_project_reconnect(
     let project_b1 = client_b.join_remote_project(project1_id, cx_b).await;
     let project_b2 = client_b.join_remote_project(project2_id, cx_b).await;
     let project_b3 = client_b.join_remote_project(project3_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let worktree1_id = worktree_a1.read_with(cx_a, |worktree, _| {
         assert!(worktree.has_update_observer());
@@ -2187,13 +2152,13 @@ async fn test_project_reconnect(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let worktree2_id = worktree_a2.read_with(cx_a, |tree, _| {
         assert!(tree.has_update_observer());
         tree.id()
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_b1.read_with(cx_b, |project, cx| {
         assert!(project.worktree_for_id(worktree2_id, cx).is_some())
@@ -2215,7 +2180,7 @@ async fn test_project_reconnect(
     // Drop client A's connection.
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
 
     project_a1.read_with(cx_a, |project, _| {
         assert!(project.is_shared());
@@ -2272,7 +2237,7 @@ async fn test_project_reconnect(
         assert!(!tree.has_update_observer());
         tree.id()
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // While client A is disconnected, close project 2
     cx_a.update(|_| drop(project_a2));
@@ -2280,7 +2245,7 @@ async fn test_project_reconnect(
     // While client A is disconnected, mutate a buffer on both the host and the guest.
     buffer_a1.update(cx_a, |buf, cx| buf.edit([(0..0, "W")], None, cx));
     buffer_b1.update(cx_b, |buf, cx| buf.edit([(1..1, "Z")], None, cx));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client A reconnects. Their project is re-shared, and client B re-joins it.
     server.allow_connections();
@@ -2289,7 +2254,7 @@ async fn test_project_reconnect(
         .await
         .into_response()
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a1.read_with(cx_a, |project, cx| {
         assert!(project.is_shared());
@@ -2357,7 +2322,7 @@ async fn test_project_reconnect(
     // Drop client B's connection.
     server.forbid_connections();
     server.disconnect_client(client_b.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
 
     // While client B is disconnected, add and remove files from client A's project
     client_a
@@ -2380,7 +2345,7 @@ async fn test_project_reconnect(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let worktree4_id = worktree_a4.read_with(cx_a, |tree, _| {
         assert!(tree.has_update_observer());
@@ -2389,16 +2354,16 @@ async fn test_project_reconnect(
     project_a1.update(cx_a, |project, cx| {
         project.remove_worktree(worktree3_id, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // While client B is disconnected, mutate a buffer on both the host and the guest.
     buffer_a1.update(cx_a, |buf, cx| buf.edit([(1..1, "X")], None, cx));
     buffer_b1.update(cx_b, |buf, cx| buf.edit([(2..2, "Y")], None, cx));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // While disconnected, close project 3
     cx_a.update(|_| drop(project_a3));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B reconnects. They re-join the room and the remaining shared project.
     server.allow_connections();
@@ -2407,7 +2372,7 @@ async fn test_project_reconnect(
         .await
         .into_response()
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_b1.read_with(cx_b, |project, cx| {
         assert!(!project.is_disconnected(cx));
@@ -2451,12 +2416,8 @@ async fn test_project_reconnect(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_active_call_events(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_active_call_events(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     client_a.fs().insert_tree("/a", json!({})).await;
@@ -2468,7 +2429,7 @@ async fn test_active_call_events(
     server
         .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let active_call_a = cx_a.read(ActiveCall::global);
     let active_call_b = cx_b.read(ActiveCall::global);
@@ -2480,7 +2441,7 @@ async fn test_active_call_events(
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(mem::take(&mut *events_a.borrow_mut()), vec![]);
     assert_eq!(
         mem::take(&mut *events_b.borrow_mut()),
@@ -2500,7 +2461,7 @@ async fn test_active_call_events(
         .update(cx_b, |call, cx| call.share_project(project_b.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         mem::take(&mut *events_a.borrow_mut()),
         vec![room::Event::RemoteProjectShared {
@@ -2522,7 +2483,7 @@ async fn test_active_call_events(
         .await
         .unwrap();
     assert_eq!(project_b_id_2, project_b_id);
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(mem::take(&mut *events_a.borrow_mut()), vec![]);
     assert_eq!(mem::take(&mut *events_b.borrow_mut()), vec![]);
 
@@ -2531,7 +2492,7 @@ async fn test_active_call_events(
         .update(cx_a, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_eq!(
         mem::take(&mut *events_a.borrow_mut()),
@@ -2562,12 +2523,11 @@ fn active_call_events(cx: &mut TestAppContext) -> Rc<RefCell<Vec<room::Event>>> 
 
 #[gpui::test]
 async fn test_mute_deafen(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -2587,12 +2547,12 @@ async fn test_mute_deafen(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_b
         .update(cx_b, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
@@ -2620,7 +2580,7 @@ async fn test_mute_deafen(
 
     // User A mutes
     room_a.update(cx_a, |room, cx| room.toggle_mute(cx));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User A hears user B, but B doesn't hear A.
     room_a.read_with(cx_a, |room, _| assert!(room.is_muted()));
@@ -2644,7 +2604,7 @@ async fn test_mute_deafen(
 
     // User A deafens
     room_a.update(cx_a, |room, cx| room.toggle_deafen(cx));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User A does not hear user B.
     room_a.read_with(cx_a, |room, _| assert!(room.is_muted()));
@@ -2673,12 +2633,12 @@ async fn test_mute_deafen(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_c
         .update(cx_c, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User A does not hear users B or C.
     assert_eq!(
@@ -2741,12 +2701,8 @@ async fn test_mute_deafen(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_room_location(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_room_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     client_a.fs().insert_tree("/a", json!({})).await;
@@ -2787,7 +2743,7 @@ async fn test_room_location(
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
 
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(a_notified.take());
     assert_eq!(
         participant_locations(&room_a, cx_a),
@@ -2803,7 +2759,7 @@ async fn test_room_location(
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(a_notified.take());
     assert_eq!(
         participant_locations(&room_a, cx_a),
@@ -2824,7 +2780,7 @@ async fn test_room_location(
         .update(cx_b, |call, cx| call.share_project(project_b.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(a_notified.take());
     assert_eq!(
         participant_locations(&room_a, cx_a),
@@ -2845,7 +2801,7 @@ async fn test_room_location(
         .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(a_notified.take());
     assert_eq!(
         participant_locations(&room_a, cx_a),
@@ -2871,7 +2827,7 @@ async fn test_room_location(
         .update(cx_b, |call, cx| call.set_location(None, cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(a_notified.take());
     assert_eq!(
         participant_locations(&room_a, cx_a),
@@ -2903,12 +2859,11 @@ async fn test_room_location(
 
 #[gpui::test(iterations = 10)]
 async fn test_propagate_saves_and_fs_changes(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -3005,14 +2960,14 @@ async fn test_propagate_saves_and_fs_changes(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buf, _| assert_eq!(buf.text(), "i-am-c, i-am-b, "));
     buffer_a.update(cx_a, |buf, cx| {
         buf.edit([(buf.len()..buf.len(), "i-am-a")], None, cx)
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buf, _| {
         assert_eq!(buf.text(), "i-am-c, i-am-b, i-am-a");
@@ -3037,7 +2992,7 @@ async fn test_propagate_saves_and_fs_changes(
         "hi-a, i-am-c, i-am-b, i-am-a"
     );
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buf, _| assert!(!buf.is_dirty()));
 
@@ -3068,7 +3023,7 @@ async fn test_propagate_saves_and_fs_changes(
         .fs()
         .insert_file(path!("/a/file4"), "4".into())
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     worktree_a.read_with(cx_a, |tree, _| {
         assert_eq!(
@@ -3138,7 +3093,7 @@ async fn test_propagate_saves_and_fs_changes(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     new_buffer_b.read_with(cx_b, |buffer_b, _| {
         assert_eq!(
@@ -3155,11 +3110,10 @@ async fn test_propagate_saves_and_fs_changes(
 
 #[gpui::test(iterations = 10)]
 async fn test_unloaded_entries_sync_to_guests(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3195,10 +3149,10 @@ async fn test_unloaded_entries_sync_to_guests(
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let worktree_b = project_b.read_with(cx_b, |p, cx| p.worktrees(cx).next().unwrap());
     worktree_b.read_with(cx_b, |tree, _| {
@@ -3213,12 +3167,8 @@ async fn test_unloaded_entries_sync_to_guests(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_git_diff_base_change(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_git_diff_base_change(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3309,7 +3259,7 @@ async fn test_git_diff_base_change(
         .unwrap();
 
     // Wait for it to catch up to the new diff
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     local_unstaged_diff_a.read_with(cx_a, |diff, cx| {
         let buffer = buffer_local_a.read(cx);
         assert_eq!(
@@ -3339,7 +3289,7 @@ async fn test_git_diff_base_change(
         .unwrap();
 
     // Wait remote buffer to catch up to the new diff
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     remote_unstaged_diff_a.read_with(cx_b, |diff, cx| {
         let buffer = remote_buffer_a.read(cx);
         assert_eq!(
@@ -3361,7 +3311,7 @@ async fn test_git_diff_base_change(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     remote_uncommitted_diff_a.read_with(cx_b, |diff, cx| {
         let buffer = remote_buffer_a.read(cx);
         assert_eq!(
@@ -3393,7 +3343,7 @@ async fn test_git_diff_base_change(
     );
 
     // Wait for buffer_local_a to receive it
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     local_unstaged_diff_a.read_with(cx_a, |diff, cx| {
         let buffer = buffer_local_a.read(cx);
         assert_eq!(
@@ -3475,7 +3425,7 @@ async fn test_git_diff_base_change(
         .unwrap();
 
     // Wait for it to catch up to the new diff
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     local_unstaged_diff_b.read_with(cx_a, |diff, cx| {
         let buffer = buffer_local_b.read(cx);
         assert_eq!(
@@ -3504,7 +3454,7 @@ async fn test_git_diff_base_change(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     remote_unstaged_diff_b.read_with(cx_b, |diff, cx| {
         let buffer = remote_buffer_b.read(cx);
         assert_eq!(
@@ -3526,7 +3476,7 @@ async fn test_git_diff_base_change(
     );
 
     // Wait for buffer_local_b to receive it
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     local_unstaged_diff_b.read_with(cx_a, |diff, cx| {
         let buffer = buffer_local_b.read(cx);
         assert_eq!(
@@ -3557,12 +3507,8 @@ async fn test_git_diff_base_change(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_git_diff_index_matches_head(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_git_diff_index_matches_head(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3621,7 +3567,7 @@ async fn test_git_diff_index_matches_head(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // The guest's index and head texts share one allocation, which is only
     // possible if the host detected that the index matches the head and sent
@@ -3659,12 +3605,11 @@ async fn test_git_diff_index_matches_head(
 
 #[gpui::test(iterations = 10)]
 async fn test_git_branch_name(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -3697,7 +3642,7 @@ async fn test_git_branch_name(
         .set_branch_name(Path::new("/dir/.git"), Some("branch-1"));
 
     // Wait for it to catch up to the new branch
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     #[track_caller]
     fn assert_branch(branch_name: Option<impl Into<String>>, project: &Project, cx: &App) {
@@ -3730,7 +3675,7 @@ async fn test_git_branch_name(
         .set_branch_name(Path::new("/dir/.git"), Some("branch-2"));
 
     // Wait for buffer_local_a to receive it
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Smoke test branch reading
 
@@ -3743,7 +3688,7 @@ async fn test_git_branch_name(
     });
 
     let project_remote_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_remote_c.read_with(cx_c, |project, cx| {
         assert_branch(Some("branch-2"), project, cx)
@@ -3752,12 +3697,11 @@ async fn test_git_branch_name(
 
 #[gpui::test]
 async fn test_git_status_sync(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -3825,7 +3769,7 @@ async fn test_git_status_sync(
     let project_remote = client_b.join_remote_project(project_id, cx_b).await;
 
     // Wait for it to catch up to the new status
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     #[track_caller]
     fn assert_status(file: &str, status: Option<FileStatus>, project: &Project, cx: &App) {
@@ -3886,7 +3830,7 @@ async fn test_git_status_sync(
         .unwrap();
 
     // Wait for buffer_local_a to receive it
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Smoke test status reading
     project_local.read_with(cx_a, |project, cx| {
@@ -3903,7 +3847,7 @@ async fn test_git_status_sync(
 
     // And synchronization while joining
     let project_remote_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_remote_c.read_with(cx_c, |project, cx| {
         assert_status("a.txt", Some(A_STATUS_END), project, cx);
@@ -3918,7 +3862,7 @@ async fn test_git_status_sync(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_remote.update(cx_b, |project, cx| {
         pretty_assertions::assert_eq!(
             project.git_store().read(cx).repo_snapshots(cx),
@@ -3934,12 +3878,8 @@ async fn test_git_status_sync(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_fs_operations(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_fs_operations(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4152,7 +4092,7 @@ async fn test_fs_operations(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     worktree_a.read_with(cx_a, |worktree, _| {
         assert_eq!(
@@ -4204,11 +4144,10 @@ async fn test_fs_operations(
 
 #[gpui::test]
 async fn test_guests_can_trash_but_cannot_restore_entries(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "mario").await;
     let client_b = server.create_client(cx_b, "luigi").await;
     let active_call_a = cx_a.read(ActiveCall::global);
@@ -4276,12 +4215,8 @@ async fn test_guests_can_trash_but_cannot_restore_entries(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_local_settings(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_local_settings(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4311,18 +4246,18 @@ async fn test_local_settings(
         )
         .await;
     let (project_a, _) = client_a.build_local_project("/dir", cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // As client B, join that project and observe the local settings.
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     let worktree_b = project_b.read_with(cx_b, |project, cx| project.worktrees(cx).next().unwrap());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     cx_b.read(|cx| {
         let store = cx.global::<SettingsStore>();
         assert_eq!(
@@ -4345,7 +4280,7 @@ async fn test_local_settings(
         .fs()
         .insert_file("/dir/.zed/settings.json", r#"{}"#.into())
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     cx_b.read(|cx| {
         let store = cx.global::<SettingsStore>();
         assert_eq!(
@@ -4375,7 +4310,7 @@ async fn test_local_settings(
         .fs()
         .insert_file("/dir/b/.zed/settings.json", r#"{"tab_size": 4}"#.into())
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     cx_b.read(|cx| {
         let store = cx.global::<SettingsStore>();
         assert_eq!(
@@ -4407,11 +4342,11 @@ async fn test_local_settings(
         .remove_file("/dir/b/.zed/settings.json".as_ref(), Default::default())
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // As client B, reconnect and see the changed settings.
     server.allow_connections();
-    executor.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
     cx_b.read(|cx| {
         let store = cx.global::<SettingsStore>();
         assert_eq!(
@@ -4426,12 +4361,11 @@ async fn test_local_settings(
 
 #[gpui::test(iterations = 10)]
 async fn test_local_settings_after_host_adds_worktree_and_reconnects(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -4463,12 +4397,12 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         )
         .await;
     let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
     let buffer_b = project_b
@@ -4477,7 +4411,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let guest_settings = |buffer: &Entity<Buffer>, cx: &TestAppContext| {
         cx.read(|cx| {
             let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
@@ -4496,7 +4430,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         project_b.read_with(cx_b, |project, cx| project.worktrees(cx).count()),
         2
@@ -4505,7 +4439,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
 
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
     client_a
         .fs()
         .remove_file(
@@ -4514,7 +4448,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         )
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     server.allow_connections();
     client_a
@@ -4522,7 +4456,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         .await
         .into_response()
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_b.read_with(cx_b, |project, cx| assert!(!project.is_disconnected(cx)));
     assert_eq!(guest_settings(&buffer_b, cx_b), (4, false, 42));
 
@@ -4533,7 +4467,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(guest_settings(&buffer_c, cx_c), (4, false, 42));
 
     client_a
@@ -4543,7 +4477,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
             Vec::from(r#"{ "preferred_line_length": 43 }"#),
         )
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(guest_settings(&buffer_b, cx_b), (4, false, 43));
     assert_eq!(guest_settings(&buffer_c, cx_c), (4, false, 43));
 
@@ -4553,7 +4487,7 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         project_b.read_with(cx_b, |project, cx| project.worktrees(cx).count()),
         3
@@ -4562,12 +4496,8 @@ async fn test_local_settings_after_host_adds_worktree_and_reconnects(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_buffer_conflict_after_save(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_buffer_conflict_after_save(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4628,12 +4558,8 @@ async fn test_buffer_conflict_after_save(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_buffer_reloading(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_buffer_reloading(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4682,7 +4608,7 @@ async fn test_buffer_reloading(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_b.read_with(cx_b, |buf, _| {
         assert_eq!(buf.text(), new_contents.to_string());
@@ -4694,11 +4620,10 @@ async fn test_buffer_reloading(
 
 #[gpui::test(iterations = 10)]
 async fn test_editing_while_guest_opens_buffer(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4739,18 +4664,17 @@ async fn test_editing_while_guest_opens_buffer(
 
     let text = buffer_a.read_with(cx_a, |buf, _| buf.text());
     let buffer_b = buffer_b.await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_b.read_with(cx_b, |buf, _| assert_eq!(buf.text(), text));
 }
 
 #[gpui::test(iterations = 10)]
 async fn test_leaving_worktree_while_opening_buffer(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4770,7 +4694,7 @@ async fn test_leaving_worktree_while_opening_buffer(
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     // See that a guest has joined as client A.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |p, _| assert_eq!(p.collaborators().len(), 1));
 
@@ -4783,7 +4707,7 @@ async fn test_leaving_worktree_while_opening_buffer(
     drop(buffer_b);
 
     // See that the guest has left.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |p, _| assert!(p.collaborators().is_empty()));
 }
@@ -4794,7 +4718,7 @@ async fn test_canceling_buffer_opening(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4846,12 +4770,11 @@ async fn test_canceling_buffer_opening(
 
 #[gpui::test(iterations = 10)]
 async fn test_leaving_project(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -4879,7 +4802,7 @@ async fn test_leaving_project(
     let project_c = client_c.join_remote_project(project_id, cx_c).await;
 
     // Client A sees that a guest has joined.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         assert_eq!(project.collaborators().len(), 2);
@@ -4906,7 +4829,7 @@ async fn test_leaving_project(
 
     // Drop client B's project and ensure client A and client C observe client B leaving.
     cx_b.update(|_| drop(project_b1));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         assert_eq!(project.collaborators().len(), 1);
@@ -4918,7 +4841,7 @@ async fn test_leaving_project(
 
     // Client B re-joins the project and can open buffers as before.
     let project_b2 = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         assert_eq!(project.collaborators().len(), 2);
@@ -4948,7 +4871,7 @@ async fn test_leaving_project(
 
     // Drop client B's connection and ensure client A and client C observe client B leaving.
     client_b.disconnect(&cx_b.to_async());
-    executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
 
     project_a.read_with(cx_a, |project, _| {
         assert_eq!(project.collaborators().len(), 1);
@@ -4980,8 +4903,8 @@ async fn test_leaving_project(
     client_c.wait_for_current_user(cx_c).await;
     server.forbid_connections();
     server.disconnect_client(client_c.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         assert_eq!(project.collaborators().len(), 0);
@@ -4998,12 +4921,11 @@ async fn test_leaving_project(
 
 #[gpui::test(iterations = 10)]
 async fn test_collaborating_with_diagnostics(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -5091,7 +5013,7 @@ async fn test_collaborating_with_diagnostics(
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     // Wait for server to see the diagnostics update.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Ensure client B observes the new diagnostics.
 
@@ -5114,7 +5036,7 @@ async fn test_collaborating_with_diagnostics(
 
     // Join project as client C and observe the diagnostics.
     let project_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let project_c_diagnostic_summaries =
         Rc::new(RefCell::new(project_c.read_with(cx_c, |project, cx| {
             project.diagnostic_summaries(false, cx).collect::<Vec<_>>()
@@ -5131,7 +5053,7 @@ async fn test_collaborating_with_diagnostics(
         .detach();
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         project_c_diagnostic_summaries.borrow().as_slice(),
         &[(
@@ -5178,7 +5100,7 @@ async fn test_collaborating_with_diagnostics(
     );
 
     // Clients B and C get the updated summaries
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_b.read_with(cx_b, |project, cx| {
         assert_eq!(
@@ -5261,7 +5183,7 @@ async fn test_collaborating_with_diagnostics(
             diagnostics: Vec::new(),
         },
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, cx| {
         assert_eq!(
@@ -5287,11 +5209,10 @@ async fn test_collaborating_with_diagnostics(
 
 #[gpui::test(iterations = 10)]
 async fn test_collaborating_with_lsp_progress_updates_and_diagnostics_ordering(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5344,7 +5265,7 @@ async fn test_collaborating_with_lsp_progress_updates_and_diagnostics_ordering(
 
     // Simulate a language server reporting errors for a file.
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     fake_language_server
         .request::<lsp::request::WorkDoneProgressCreate>(
             lsp::WorkDoneProgressCreateParams {
@@ -5414,17 +5335,13 @@ async fn test_collaborating_with_lsp_progress_updates_and_diagnostics_ordering(
         }
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert!(disk_based_diagnostics_finished.load(SeqCst));
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_reloading_buffer_manually(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_reloading_buffer_manually(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5461,7 +5378,7 @@ async fn test_reloading_buffer_manually(
         assert!(buffer.is_dirty());
         assert!(!buffer.has_conflict());
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| assert_eq!(buffer.text(), "let six = 6;"));
 
@@ -5474,7 +5391,7 @@ async fn test_reloading_buffer_manually(
         )
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| assert!(buffer.has_conflict()));
 
@@ -5516,12 +5433,8 @@ async fn test_reloading_buffer_manually(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_formatting_buffer(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_formatting_buffer(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5560,7 +5473,7 @@ async fn test_formatting_buffer(
         project.register_buffer_with_language_servers(&buffer_b, cx)
     });
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     fake_language_server.set_request_handler::<lsp::request::Formatting, _, _>(|_, _| async move {
         Ok(Some(vec![
             lsp::TextEdit {
@@ -5610,7 +5523,7 @@ async fn test_formatting_buffer(
             });
         });
 
-        executor.allow_parking();
+        cx_a.driver().allow_parking();
         project_b
             .update(cx_b, |project, cx| {
                 project.format(
@@ -5631,12 +5544,8 @@ async fn test_formatting_buffer(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_range_formatting_buffer(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_range_formatting_buffer(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5679,7 +5588,7 @@ async fn test_range_formatting_buffer(
         project.register_buffer_with_language_servers(&buffer_b, cx)
     });
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     fake_language_server.set_request_handler::<lsp::request::RangeFormatting, _, _>(
         |params, _| async move {
@@ -5722,12 +5631,8 @@ async fn test_range_formatting_buffer(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_prettier_formatting_buffer(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_prettier_formatting_buffer(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5823,7 +5728,7 @@ async fn test_prettier_formatting_buffer(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
         buffer_text.to_string() + "\n" + prettier_format_suffix,
@@ -5843,7 +5748,7 @@ async fn test_prettier_formatting_buffer(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
         buffer_text.to_string() + "\n" + prettier_format_suffix + "\n" + prettier_format_suffix,
@@ -5852,12 +5757,8 @@ async fn test_prettier_formatting_buffer(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_definition(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_definition(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6029,12 +5930,8 @@ async fn test_definition(
 }
 
 #[gpui::test]
-async fn test_edit_prediction_definition(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_edit_prediction_definition(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6132,12 +6029,8 @@ async fn test_edit_prediction_definition(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_references(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_references(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6225,7 +6118,7 @@ async fn test_references(
     let references = project_b.update(cx_b, |p, cx| p.references(&buffer_b, 7, cx));
 
     // User is informed that a request is pending.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_b.read_with(cx_b, |project, cx| {
         let status = project.language_server_statuses(cx).next().unwrap().1;
         assert_eq!(status.name.0, "my-fake-lsp-adapter");
@@ -6254,7 +6147,7 @@ async fn test_references(
         .unwrap();
 
     let references = references.await.unwrap().unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_b.read_with(cx_b, |project, cx| {
         // User is informed that a request is no longer pending.
         let status = project.language_server_statuses(cx).next().unwrap().1;
@@ -6283,7 +6176,7 @@ async fn test_references(
     let references = project_b.update(cx_b, |p, cx| p.references(&buffer_b, 7, cx));
 
     // User is informed that a request is pending.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_b.read_with(cx_b, |project, cx| {
         let status = project.language_server_statuses(cx).next().unwrap().1;
         assert_eq!(status.name.0, "my-fake-lsp-adapter");
@@ -6300,7 +6193,7 @@ async fn test_references(
     assert_eq!(references.await.unwrap().unwrap(), []);
 
     // User is informed that the request is no longer pending.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     project_b.read_with(cx_b, |project, cx| {
         let status = project.language_server_statuses(cx).next().unwrap().1;
         assert!(status.pending_work.is_empty());
@@ -6309,12 +6202,11 @@ async fn test_references(
 
 #[gpui::test]
 async fn test_concurrent_guest_lsp_requests_do_not_cancel_each_other(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -6409,12 +6301,8 @@ async fn test_concurrent_guest_lsp_requests_do_not_cancel_each_other(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_project_search(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_project_search(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6567,12 +6455,8 @@ async fn test_project_search(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_document_highlights(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_document_highlights(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6685,12 +6569,8 @@ async fn test_document_highlights(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_lsp_hover(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_lsp_hover(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6902,12 +6782,8 @@ async fn test_lsp_hover(
 }
 
 #[gpui::test(iterations = 10)]
-async fn test_project_symbols(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_project_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6962,7 +6838,7 @@ async fn test_project_symbols(
         .unwrap();
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     fake_language_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
         |_, _| async move {
             Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
@@ -7023,12 +6899,11 @@ async fn test_project_symbols(
 
 #[gpui::test(iterations = 10)]
 async fn test_open_buffer_while_getting_definition_pointing_to_it(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     mut rng: StdRng,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7128,13 +7003,12 @@ async fn test_open_buffer_while_getting_definition_pointing_to_it(
 
 #[gpui::test(iterations = 10)]
 async fn test_contacts(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
     cx_d: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -7147,7 +7021,7 @@ async fn test_contacts(
     let active_call_c = cx_c.read(ActiveCall::global);
     let _active_call_d = cx_d.read(ActiveCall::global);
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7173,7 +7047,7 @@ async fn test_contacts(
 
     server.disconnect_client(client_c.peer_id().unwrap());
     server.forbid_connections();
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7198,7 +7072,7 @@ async fn test_contacts(
         .into_response()
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7228,7 +7102,7 @@ async fn test_contacts(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7256,7 +7130,7 @@ async fn test_contacts(
     server
         .make_contacts(&mut [(&client_b, cx_b), (&client_d, cx_d)])
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7285,7 +7159,7 @@ async fn test_contacts(
     );
 
     active_call_b.update(cx_b, |call, cx| call.decline_incoming(cx).unwrap());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7319,7 +7193,7 @@ async fn test_contacts(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7351,7 +7225,7 @@ async fn test_contacts(
         .update(cx_a, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7385,7 +7259,7 @@ async fn test_contacts(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7417,7 +7291,7 @@ async fn test_contacts(
         .update(cx_a, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7451,7 +7325,7 @@ async fn test_contacts(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_a, cx_a),
         [
@@ -7481,7 +7355,7 @@ async fn test_contacts(
 
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
     assert_eq!(contacts(&client_a, cx_a), []);
     assert_eq!(
         contacts(&client_b, cx_b),
@@ -7511,7 +7385,7 @@ async fn test_contacts(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         contacts(&client_b, cx_b),
         [
@@ -7546,7 +7420,6 @@ async fn test_contacts(
 
 #[gpui::test(iterations = 10)]
 async fn test_contact_requests(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_a2: &mut TestAppContext,
     cx_b: &mut TestAppContext,
@@ -7555,7 +7428,7 @@ async fn test_contact_requests(
     cx_c2: &mut TestAppContext,
 ) {
     // Connect to a server as 3 clients.
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_a2 = server.create_client(cx_a2, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -7582,7 +7455,7 @@ async fn test_contact_requests(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // All users see the pending request appear in all their clients.
     assert_eq!(
@@ -7614,7 +7487,7 @@ async fn test_contact_requests(
     disconnect_and_reconnect(&client_a, cx_a).await;
     disconnect_and_reconnect(&client_b, cx_b).await;
     disconnect_and_reconnect(&client_c, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         client_a.summarize_contacts(cx_a).outgoing_requests,
         &["user_b"]
@@ -7637,7 +7510,7 @@ async fn test_contact_requests(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User B sees user A as their contact now in all client, and the incoming request from them is removed.
     let contacts_b = client_b.summarize_contacts(cx_b);
@@ -7659,7 +7532,7 @@ async fn test_contact_requests(
     disconnect_and_reconnect(&client_a, cx_a).await;
     disconnect_and_reconnect(&client_b, cx_b).await;
     disconnect_and_reconnect(&client_c, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(client_a.summarize_contacts(cx_a).current, &["user_b"]);
     assert_eq!(client_b.summarize_contacts(cx_b).current, &["user_a"]);
     assert_eq!(
@@ -7681,7 +7554,7 @@ async fn test_contact_requests(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User B doesn't see user C as their contact, and the incoming request from them is removed.
     let contacts_b = client_b.summarize_contacts(cx_b);
@@ -7703,7 +7576,7 @@ async fn test_contact_requests(
     disconnect_and_reconnect(&client_a, cx_a).await;
     disconnect_and_reconnect(&client_b, cx_b).await;
     disconnect_and_reconnect(&client_c, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(client_a.summarize_contacts(cx_a).current, &["user_b"]);
     assert_eq!(client_b.summarize_contacts(cx_b).current, &["user_a"]);
     assert!(
@@ -7733,11 +7606,10 @@ async fn test_contact_requests(
 
 #[gpui::test(iterations = 10)]
 async fn test_join_call_after_screen_was_shared(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -7757,7 +7629,7 @@ async fn test_join_call_after_screen_was_shared(
         .unwrap();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -7806,7 +7678,7 @@ async fn test_join_call_after_screen_was_shared(
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
     assert!(incoming_call_b.next().await.unwrap().is_none());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         room_participants(&room_a, cx_a),
         RoomParticipants {
@@ -7838,12 +7710,8 @@ async fn test_join_call_after_screen_was_shared(
 
 #[cfg(target_os = "linux")]
 #[gpui::test(iterations = 10)]
-async fn test_share_screen_wayland(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_share_screen_wayland(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -7864,7 +7732,7 @@ async fn test_share_screen_wayland(
 
     // User B accepts.
     let mut incoming_call_b = active_call_b.read_with(cx_b, |call, _| call.incoming());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     incoming_call_b.next().await.unwrap().unwrap();
     active_call_b
         .update(cx_b, |call, cx| call.accept_incoming(cx))
@@ -7873,7 +7741,7 @@ async fn test_share_screen_wayland(
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
     let room_b = active_call_b.read_with(cx_b, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User A shares their screen via the Wayland path.
     let events_b = active_call_events(cx_b);
@@ -7886,7 +7754,7 @@ async fn test_share_screen_wayland(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Room A is sharing and has a nonzero synthetic screen ID.
     room_a.read_with(cx_a, |room, _| {
@@ -7917,12 +7785,8 @@ async fn test_share_screen_wayland(
 
 #[cfg(target_os = "linux")]
 #[gpui::test(iterations = 10)]
-async fn test_unshare_screen_wayland(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_unshare_screen_wayland(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -7943,7 +7807,7 @@ async fn test_unshare_screen_wayland(
 
     // User B accepts.
     let mut incoming_call_b = active_call_b.read_with(cx_b, |call, _| call.incoming());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     incoming_call_b.next().await.unwrap().unwrap();
     active_call_b
         .update(cx_b, |call, cx| call.accept_incoming(cx))
@@ -7951,7 +7815,7 @@ async fn test_unshare_screen_wayland(
         .unwrap();
 
     let room_a = active_call_a.read_with(cx_a, |call, _| call.room().unwrap().clone());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // User A shares their screen via the Wayland path.
     active_call_a
@@ -7962,7 +7826,7 @@ async fn test_unshare_screen_wayland(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     room_a.read_with(cx_a, |room, _| {
         assert!(room.is_sharing_screen());
@@ -7972,7 +7836,7 @@ async fn test_unshare_screen_wayland(
     room_a
         .update(cx_a, |room, cx| room.unshare_screen(true, cx))
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Room A is no longer sharing, screen ID is gone.
     room_a.read_with(cx_a, |room, _| {
@@ -7983,9 +7847,10 @@ async fn test_unshare_screen_wayland(
 
 #[gpui::test]
 async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
-    let mut server = TestServer::start(cx.executor().clone()).await;
+    let mut server = TestServer::start(cx).await;
     let client_a = server.create_client(cx, "user_a").await;
-    let (_workspace_a, cx) = client_a.build_test_workspace(cx).await;
+    let (_workspace_a, mut cx) = client_a.build_test_workspace(cx).await;
+    let cx = &mut cx;
 
     cx.simulate_resize(size(px(300.), px(300.)));
 
@@ -8019,7 +7884,8 @@ async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_pane_split_left(cx: &mut TestAppContext) {
     let (_, client) = TestServer::start1(cx).await;
-    let (workspace, cx) = client.build_test_workspace(cx).await;
+    let (workspace, mut cx) = client.build_test_workspace(cx).await;
+    let cx = &mut cx;
 
     cx.simulate_keystrokes("cmd-n");
     workspace.update(cx, |workspace, cx| {
@@ -8032,7 +7898,7 @@ async fn test_pane_split_left(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-k");
     // Sleep past the historical timeout to ensure the multi-stroke binding
     // still fires now that unambiguous prefixes no longer auto-expire.
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
     cx.simulate_keystrokes("left");
     workspace.update(cx, |workspace, cx| {
         assert!(workspace.items(cx).collect::<Vec<_>>().len() == 3);
@@ -8055,7 +7921,8 @@ async fn test_join_after_restart(cx1: &mut TestAppContext, cx2: &mut TestAppCont
 #[gpui::test]
 async fn test_preview_tabs(cx: &mut TestAppContext) {
     let (_server, client) = TestServer::start1(cx).await;
-    let (workspace, cx) = client.build_test_workspace(cx).await;
+    let (workspace, mut cx) = client.build_test_workspace(cx).await;
+    let cx = &mut cx;
     let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
 
     let worktree_id = project.update(cx, |project, cx| {
@@ -8232,7 +8099,7 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             cx,
         );
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let right_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
 
     right_pane.update(cx, |pane, cx| {
@@ -8336,12 +8203,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_remote_git_branches(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_remote_git_branches(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -8371,7 +8234,7 @@ async fn test_remote_git_branches(
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     // Client A sees that a guest has joined and the repo has been populated
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
@@ -8400,7 +8263,7 @@ async fn test_remote_git_branches(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_branch = cx_a.update(|cx| {
         project_a.update(cx, |project, cx| {
@@ -8438,7 +8301,7 @@ async fn test_remote_git_branches(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_branch = cx_a.update(|cx| {
         project_a.update(cx, |project, cx| {
@@ -8474,12 +8337,11 @@ async fn test_remote_git_branches(
 
 #[gpui::test]
 async fn test_guest_can_rejoin_shared_project_after_leaving_call(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -8506,18 +8368,18 @@ async fn test_guest_can_rejoin_shared_project_after_leaving_call(
         .unwrap();
 
     let _project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // third client joins call to prevent room from being torn down
     let _project_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let active_call_b = cx_b.read(ActiveCall::global);
     active_call_b
         .update(cx_b, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let user_id_b = client_b.current_user_id(cx_b).to_proto();
     let active_call_a = cx_a.read(ActiveCall::global);
@@ -8525,16 +8387,16 @@ async fn test_guest_can_rejoin_shared_project_after_leaving_call(
         .update(cx_a, |call, cx| call.invite(user_id_b, None, cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let active_call_b = cx_b.read(ActiveCall::global);
     active_call_b
         .update(cx_b, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let _project_b2 = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         let guest_count = project
@@ -8562,11 +8424,10 @@ async fn test_guest_can_rejoin_shared_project_after_leaving_call(
 /// private.
 #[gpui::test]
 async fn test_project_search_excludes_private_files(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server

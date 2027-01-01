@@ -1020,8 +1020,9 @@ mod tests {
         let db = cx.update(|cx| persistence::CommandPaletteDB::global(cx));
         db.clear_all().await.unwrap();
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let editor = cx.new_window_entity(|window, cx| {
@@ -1109,7 +1110,7 @@ mod tests {
 
         cx.simulate_mouse_move(history_button.center(), None, gpui::Modifiers::default());
         cx.simulate_click(history_button.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(db.get_command_usage("editor: backspace").unwrap(), None);
         workspace.update_in(cx, |workspace, window, cx| {
@@ -1174,8 +1175,9 @@ mod tests {
             .unwrap();
 
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.simulate_keystrokes("cmd-n");
@@ -1213,8 +1215,9 @@ mod tests {
         let db = cx.update(|cx| persistence::CommandPaletteDB::global(cx));
 
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.dispatch_action(workspace::NewFile);
@@ -1353,8 +1356,9 @@ mod tests {
     async fn test_intercepted_commands_are_not_history(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let picker = open_palette_with_history(&workspace, &[], cx);
 
@@ -1427,8 +1431,9 @@ mod tests {
     async fn test_selected_command_none_when_no_matches(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.simulate_keystrokes("cmd-shift-p");
@@ -1442,7 +1447,7 @@ mod tests {
         });
 
         cx.simulate_input("definitely-no-command-should-match-this");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         cx.dispatch_action(RemoveSelected);
 
         picker.read_with(cx, |picker, _cx| {
@@ -1454,8 +1459,9 @@ mod tests {
     async fn test_normalized_matches(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let editor = cx.new_window_entity(|window, cx| {
@@ -1491,8 +1497,9 @@ mod tests {
     async fn test_go_to_line(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.simulate_keystrokes("cmd-n");
@@ -1531,8 +1538,9 @@ mod tests {
     async fn test_reopen_command_palette_over_another_modal(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
 
@@ -1604,8 +1612,9 @@ mod tests {
     async fn test_history_navigation_basic(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette = open_palette_with_history(&workspace, &["backspace", "select all"], cx);
@@ -1617,28 +1626,28 @@ mod tests {
 
         // Press up - should load most recent query "select all"
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select all");
         });
 
         // Press up again - should load "backspace"
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "backspace");
         });
 
         // Press down - should go back to "select all"
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select all");
         });
 
         // Press down again - should clear query (exit history mode)
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "");
         });
@@ -1648,22 +1657,23 @@ mod tests {
     async fn test_history_mode_exit_on_typing(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette = open_palette_with_history(&workspace, &["backspace"], cx);
 
         // Press up to enter history mode
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "backspace");
         });
 
         // Type something - should append to the history query
         cx.simulate_input("x");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "backspacex");
         });
@@ -1673,15 +1683,16 @@ mod tests {
     async fn test_history_navigation_with_suggestions(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette = open_palette_with_history(&workspace, &["editor: close", "editor: open"], cx);
 
         // Open palette with a query that has multiple matches
         cx.simulate_input("editor");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Should have multiple matches, selected_ix should be 0
         palette.read_with(cx, |palette, _| {
@@ -1691,14 +1702,14 @@ mod tests {
 
         // Press down - should navigate to next suggestion (not history)
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, _| {
             assert_eq!(palette.delegate.selected_ix, 1);
         });
 
         // Press up - should go back to first suggestion
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, _| {
             assert_eq!(palette.delegate.selected_ix, 0);
         });
@@ -1706,7 +1717,7 @@ mod tests {
         // Press up again at top - should enter history mode and show previous query
         // that matches the "editor" prefix
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "editor: open");
         });
@@ -1716,8 +1727,9 @@ mod tests {
     async fn test_history_prefix_search(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette = open_palette_with_history(
@@ -1728,39 +1740,39 @@ mod tests {
 
         // Type "sel" as a prefix
         cx.simulate_input("sel");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Press up - should get "select line" (most recent matching "sel")
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select line");
         });
 
         // Press up again - should get "select all" (next matching "sel")
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select all");
         });
 
         // Press up again - should stay at "select all" (no more matches for "sel")
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select all");
         });
 
         // Press down - should go back to "select line"
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "select line");
         });
 
         // Press down again - should return to original prefix "sel"
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "sel");
         });
@@ -1770,8 +1782,9 @@ mod tests {
     async fn test_history_prefix_search_no_matches(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette =
@@ -1779,11 +1792,11 @@ mod tests {
 
         // Type "xyz" as a prefix that doesn't match anything
         cx.simulate_input("xyz");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Press up - should stay at "xyz" (no matches)
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "xyz");
         });
@@ -1793,50 +1806,51 @@ mod tests {
     async fn test_history_empty_prefix_searches_all(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let palette = open_palette_with_history(&workspace, &["alpha", "beta", "gamma"], cx);
 
         // With empty query, press up - should get "gamma" (most recent)
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "gamma");
         });
 
         // Press up - should get "beta"
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "beta");
         });
 
         // Press up - should get "alpha"
         cx.simulate_keystrokes("up");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "alpha");
         });
 
         // Press down - should get "beta"
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "beta");
         });
 
         // Press down - should get "gamma"
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "gamma");
         });
 
         // Press down - should return to empty string (exit history mode)
         cx.simulate_keystrokes("down");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         palette.read_with(cx, |palette, cx| {
             assert_eq!(palette.query(cx), "");
         });

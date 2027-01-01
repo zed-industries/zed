@@ -243,7 +243,7 @@ mod tests {
                 .expect("retained input")
         });
         drop(runtime);
-        let timeout = cx.background_executor.timer(Duration::from_secs(5));
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
         futures::pin_mut!(response, timeout);
         let response = match futures::future::select(response, timeout).await {
             futures::future::Either::Left((response, _)) => response,
@@ -336,7 +336,7 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn shared_runtime_child_guard_kills_an_abandoned_process(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", "IFS= read -r request"]);
         let child = util::process::Child::spawn(
@@ -351,7 +351,7 @@ mod tests {
         let stdin = child.0.stdin.take().expect("child stdin");
         let status = child.0.status();
         drop(child);
-        let timeout = cx.background_executor.timer(Duration::from_secs(5));
+        let timeout = cx.background_executor().timer(Duration::from_secs(5));
         futures::pin_mut!(status, timeout);
         let status = match futures::future::select(status, timeout).await {
             futures::future::Either::Left((status, _)) => status.expect("wait for killed child"),

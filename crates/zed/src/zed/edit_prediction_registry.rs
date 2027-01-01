@@ -290,7 +290,7 @@ fn assign_edit_prediction_provider(
 mod tests {
     use super::*;
     use editor::MultiBuffer;
-    use gpui::{BorrowAppContext, TestAppContext};
+    use gpui::{GlobalContext, TestAppContext};
     use settings::{EditPredictionPromptFormatContent, EditPredictionProvider, SettingsStore};
     use workspace::AppState;
 

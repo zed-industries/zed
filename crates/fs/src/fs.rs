@@ -3071,7 +3071,7 @@ impl FakeFs {
     }
 
     fn simulate_random_delay(&self) -> impl futures::Future<Output = ()> {
-        self.executor.simulate_random_delay()
+        gpui::TestBackgroundExecutorExt::simulate_random_delay(&self.executor)
     }
 
     fn held_file_lock(&self, inode: u64, kind: FileLockKind) -> FileLock {
@@ -4037,12 +4037,13 @@ fn atomic_replace<P: AsRef<Path>>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use gpui::BackgroundExecutor;
+    use gpui::TestAppContext;
     use std::os::unix::fs::OpenOptionsExt as _;
 
     #[gpui::test]
-    async fn test_git_command_times_out_and_kills_git(executor: BackgroundExecutor) {
-        executor.allow_parking();
+    async fn test_git_command_times_out_and_kills_git(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        cx.driver().allow_parking();
         let fs = RealFs::new(None, executor.clone());
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repository = temp_dir.path().join("repository");
@@ -4085,7 +4086,7 @@ mod tests {
                 .custom_flags(libc::O_NONBLOCK)
                 .open(&fifo_path)
         };
-        executor.run_until_parked();
+        cx.run_until_parked();
         let mut writers = Vec::new();
         for _ in 0..50 {
             if let Ok(writer) = open_writer() {
@@ -4095,8 +4096,8 @@ mod tests {
             executor.timer(Duration::from_millis(10)).await;
         }
         assert_eq!(writers.len(), 1, "git never opened the included config");
-        executor.advance_clock(Duration::from_secs(5));
-        executor.run_until_parked();
+        cx.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
         let error = git_command
             .now_or_never()
             .expect("git command is still running")

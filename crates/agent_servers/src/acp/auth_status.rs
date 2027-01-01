@@ -141,7 +141,7 @@ mod tests {
             cx.set_global(settings);
             release_channel::init("0.0.0".parse().expect("version"), cx);
         });
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         let directory = tempfile::tempdir().expect("project");
         let project = Project::example([directory.path()], &mut cx.to_async()).await;
         for (version, beta, advertised) in [

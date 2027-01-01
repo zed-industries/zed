@@ -945,6 +945,7 @@ impl Vim {
 }
 #[cfg(test)]
 mod test {
+    use gpui::{ClipboardKind, Platform as _};
     use std::time::Duration;
 
     use editor::HighlightKey;
@@ -1276,7 +1277,8 @@ mod test {
                     fox jumps over
                     the lazy dog"});
         assert_eq!(
-            cx.read_from_clipboard()
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
                 .map(|item| item.text().unwrap())
                 .unwrap(),
             "The q"
@@ -1332,7 +1334,7 @@ mod test {
                 fox jumps over
                 the lazy dog"},
         );
-        cx.executor().advance_clock(highlight_duration);
+        cx.advance_clock(highlight_duration);
         cx.run_until_parked();
         cx.assert_editor_background_highlights(
             HighlightKey::HighlightOnYank,
@@ -1350,7 +1352,7 @@ mod test {
                 fox jumps overˇ»
                 the lazy dog"},
         );
-        cx.executor().advance_clock(highlight_duration);
+        cx.advance_clock(highlight_duration);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("ctrl-v j l y");

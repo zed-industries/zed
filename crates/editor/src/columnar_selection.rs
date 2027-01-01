@@ -611,8 +611,8 @@ mod tests {
     };
     use collections::HashSet;
     use gpui::{
-        AppContext as _, BorrowAppContext as _, Element as _, Entity, Pixels, SharedString,
-        TestAppContext, div, px,
+        AppContext as _, Element as _, Entity, GlobalContext as _, Pixels, SharedString,
+        TestAppContext, TestBackgroundExecutorExt as _, div, px,
     };
     use language::{Buffer, Capability};
     use multi_buffer::{Anchor, ExcerptRange, MultiBuffer, MultiBufferOffset, PathKey};
@@ -1881,7 +1881,7 @@ mod tests {
     #[gpui::test(iterations = 20)]
     fn test_columnar_selection_during_pending_rewrap(cx: &mut TestAppContext, mut rng: StdRng) {
         init_test(cx);
-        cx.background_executor.set_block_on_ticks(0..=0);
+        cx.background_executor().set_block_on_ticks(0..=0);
         let text = (0..120)
             .map(|row| format!("row{row} {}", random_text(&mut rng, 6)))
             .collect::<Vec<_>>()
@@ -1932,7 +1932,7 @@ mod tests {
     #[gpui::test(iterations = 100)]
     fn test_random_columnar_selections(cx: &mut TestAppContext, mut rng: StdRng) {
         init_test(cx);
-        cx.background_executor.set_block_on_ticks(0..=50);
+        cx.background_executor().set_block_on_ticks(0..=50);
         let operations = env::var("OPERATIONS")
             .map(|value| value.parse::<usize>().expect("invalid OPERATIONS"))
             .unwrap_or(15);

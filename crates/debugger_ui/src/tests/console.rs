@@ -84,13 +84,13 @@ async fn test_handle_output_event(executor: BackgroundExecutor, cx: &mut TestApp
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     active_debug_session_panel(workspace, cx).update_in(cx, |_, window, cx| {
         cx.focus_self(window);
     });
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert we have output from before the thread stopped
     workspace
@@ -135,7 +135,7 @@ async fn test_handle_output_event(executor: BackgroundExecutor, cx: &mut TestApp
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert we have output from before and after the thread stopped
     workspace

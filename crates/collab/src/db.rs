@@ -290,6 +290,8 @@ impl Database {
     {
         #[cfg(feature = "test-support")]
         {
+            use gpui::TestBackgroundExecutorExt as _;
+
             if tokio::runtime::Handle::try_current().is_ok() {
                 return future.await;
             }

@@ -999,7 +999,7 @@ mod tests {
     use command_palette_hooks::CommandPaletteFilter;
     use db::kvp::KeyValueStore;
     use editor::actions::AcceptEditPrediction;
-    use gpui::{BorrowAppContext, TestAppContext, px};
+    use gpui::{GlobalContext, TestAppContext, px};
     use project::DisableAiSettings;
     use settings::{
         DockPosition, NotifyWhenAgentWaiting, PlaySoundWhenAgentDone, Settings, SettingsStore,
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     async fn setup_backfill_test(cx: &mut TestAppContext) -> Arc<dyn Fs> {
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         fs.save(
             paths::settings_file().as_path(),
             &"{}".into(),

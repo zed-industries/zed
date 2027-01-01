@@ -189,9 +189,9 @@ mod tests {
 
     use collections::HashMap;
     use gpui::{
-        BorrowAppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-        InteractiveElement, IntoElement, KeyBinding, PlatformKeyboardMapper, Render,
-        TestAppContext, VisualTestContext, actions, div,
+        Context, Entity, EventEmitter, FocusHandle, Focusable, GlobalContext, InteractiveElement,
+        IntoElement, KeyBinding, PlatformKeyboardMapper, Render, TestAppContext, VisualTestContext,
+        actions, div,
     };
     use workspace::{AppState, ModalView};
 
@@ -313,7 +313,7 @@ mod tests {
 
     async fn init_workspace_test(
         cx: &mut TestAppContext,
-    ) -> (Entity<MultiWorkspace>, &mut VisualTestContext) {
+    ) -> (Entity<MultiWorkspace>, VisualTestContext) {
         let app_state = cx.update(|cx| {
             let app_state = AppState::test(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -333,7 +333,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_which_key_shows_for_pending_chord(cx: &mut TestAppContext) {
-        let (multi_workspace, cx) = init_workspace_test(cx).await;
+        let (multi_workspace, mut cx) = init_workspace_test(cx).await;
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-k");
         cx.run_until_parked();
@@ -350,7 +351,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_which_key_shows_above_open_modal(cx: &mut TestAppContext) {
-        let (multi_workspace, cx) = init_workspace_test(cx).await;
+        let (multi_workspace, mut cx) = init_workspace_test(cx).await;
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         workspace.update_in(cx, |workspace, window, cx| {
@@ -387,7 +389,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_keystroke_without_pending_chord_does_not_notify(cx: &mut TestAppContext) {
-        let (multi_workspace, cx) = init_workspace_test(cx).await;
+        let (multi_workspace, mut cx) = init_workspace_test(cx).await;
+        let cx = &mut cx;
         let notify_count = std::rc::Rc::new(Cell::new(0));
         let _subscription = cx.update(|_, cx| {
             let notify_count = notify_count.clone();

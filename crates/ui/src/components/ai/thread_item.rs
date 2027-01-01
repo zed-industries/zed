@@ -1023,7 +1023,8 @@ mod tests {
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let (view, cx) = cx.add_window_view(|_, _| ThreadItemTestView { clicks: 0 });
+        let (view, mut cx) = cx.add_window_view(|_, _| ThreadItemTestView { clicks: 0 });
+        let cx = &mut cx;
         let action_bounds = cx.debug_bounds("ACTION_SLOT").expect("action bounds");
         let position = point(action_bounds.left() + px(2.), action_bounds.center().y);
         cx.simulate_mouse_move(position, None, Modifiers::default());

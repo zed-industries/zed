@@ -2262,10 +2262,11 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let active_project = Project::test(fs.clone(), [], cx).await;
         let originating_project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::test_new(active_project, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let active = multi_workspace.read_with(cx, |view, _| view.workspace().clone());
         let origin = cx.update(|window, cx| {
             cx.new(|cx| Workspace::test_new(originating_project.clone(), window, cx))
@@ -2362,8 +2363,9 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
 
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let count_notifications = |workspace: &Entity<Workspace>, cx: &mut TestAppContext| {
             workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
@@ -2389,23 +2391,23 @@ mod tests {
         show_notification(&workspace, cx, "Lsp1");
         assert_eq!(count_notifications(&workspace, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
 
         show_notification(&workspace, cx, "Lsp2");
         assert_eq!(count_notifications(&workspace, cx), 2);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
 
         show_notification(&workspace, cx, "Lsp3");
         assert_eq!(count_notifications(&workspace, cx), 3);
 
-        cx.executor().advance_clock(Duration::from_millis(3000));
+        cx.advance_clock(Duration::from_millis(3000));
         assert_eq!(count_notifications(&workspace, cx), 2);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 0);
     }
 
@@ -2419,8 +2421,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let count_notifications = |workspace: &Entity<Workspace>, cx: &mut TestAppContext| {
             workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
@@ -2448,15 +2451,15 @@ mod tests {
         show_notification(lsp_name, &workspace, cx);
         assert_eq!(count_notifications(&workspace, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
 
         show_notification(lsp_name, &workspace, cx);
         assert_eq!(count_notifications(&workspace, cx), 2);
 
-        cx.executor().advance_clock(Duration::from_millis(4000));
+        cx.advance_clock(Duration::from_millis(4000));
         assert_eq!(count_notifications(&workspace, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 0);
     }
 
@@ -2475,8 +2478,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let count_notifications = |workspace: &Entity<Workspace>, cx: &mut TestAppContext| {
             workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
@@ -2498,7 +2502,7 @@ mod tests {
         assert_eq!(count_notifications(&workspace, cx), 1);
 
         // Advance time beyond the default auto-dismiss duration
-        cx.executor().advance_clock(Duration::from_millis(10000));
+        cx.advance_clock(Duration::from_millis(10000));
         assert_eq!(count_notifications(&workspace, cx), 1);
     }
 
@@ -2518,8 +2522,9 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let count_notifications = |workspace: &Entity<Workspace>, cx: &mut TestAppContext| {
             workspace.read_with(cx, |workspace, _| workspace.notification_ids().len())
@@ -2541,12 +2546,11 @@ mod tests {
         assert_eq!(count_notifications(&workspace, cx), 1);
 
         // Advance time less than custom duration
-        cx.executor()
-            .advance_clock(Duration::from_millis(custom_duration_ms - 500));
+        cx.advance_clock(Duration::from_millis(custom_duration_ms - 500));
         assert_eq!(count_notifications(&workspace, cx), 1);
 
         // Advance time past the custom duration
-        cx.executor().advance_clock(Duration::from_millis(1000));
+        cx.advance_clock(Duration::from_millis(1000));
         assert_eq!(count_notifications(&workspace, cx), 0);
     }
 
@@ -2555,8 +2559,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         workspace.update(cx, |workspace, cx| {
             workspace.show_notification(NotificationId::unique::<()>(), cx, |cx| {
@@ -2632,8 +2637,9 @@ mod tests {
         });
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let emit_prompt = |cx: &mut VisualTestContext| {
             emit_language_server_prompt(
                 &project,
@@ -2649,10 +2655,10 @@ mod tests {
         };
 
         let original_id = emit_prompt(cx);
-        cx.executor().advance_clock(Duration::from_micros(999));
+        cx.advance_clock(Duration::from_micros(999));
         emit_prompt(cx);
         assert_eq!(notification_ids(cx), vec![original_id]);
-        cx.executor().advance_clock(Duration::from_micros(1));
+        cx.advance_clock(Duration::from_micros(1));
         assert_eq!(notification_ids(cx), Vec::new());
 
         let id = emit_prompt(cx);
@@ -2675,7 +2681,7 @@ mod tests {
         });
         let id = emit_prompt(cx);
         emit_prompt(cx);
-        cx.executor().advance_clock(Duration::from_millis(10000));
+        cx.advance_clock(Duration::from_millis(10000));
         assert_eq!(notification_ids(cx), vec![id]);
     }
 

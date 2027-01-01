@@ -392,7 +392,7 @@ impl Render for MultiDiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::BorrowAppContext;
+    use gpui::GlobalContext;
     use gpui::TestAppContext;
     use language::{Language, LanguageConfig};
     use project::{FakeFs, Project};
@@ -432,8 +432,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let diff_view = workspace

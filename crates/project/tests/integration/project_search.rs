@@ -20,7 +20,7 @@ use worktree::WorktreeSettings;
 async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({

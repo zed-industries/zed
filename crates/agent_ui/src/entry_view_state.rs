@@ -973,8 +973,9 @@ mod tests {
         .await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         for sync_mode in [ToolCallSync::Live, ToolCallSync::Materialize] {
@@ -1108,8 +1109,9 @@ mod tests {
         fs.insert_tree("/project", json!({})).await;
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let connection = Rc::new(StubAgentConnection::new());

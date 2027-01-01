@@ -572,7 +572,7 @@ mod tests {
             let focus_handle = visual.update(|window, cx| {
                 let focus_handle = preview.read(cx).focus_handle.clone();
                 window.focus(&focus_handle, cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 focus_handle
             });
             let trigger = match example {
@@ -587,8 +587,8 @@ mod tests {
                 visual.run_until_parked();
                 for _ in 0..2 {
                     visual.update(|window, cx| {
-                        window.simulate_next_frame(cx);
-                        window.draw(cx).clear(cx);
+                        window.run_next_frame_callbacks(cx);
+                        window.draw(cx);
                     });
                 }
                 visual.update(|window, _| {
@@ -619,7 +619,7 @@ mod tests {
                     visual.dispatch_action(menu::Cancel);
                 }
                 visual.run_until_parked();
-                visual.update(|window, cx| window.draw(cx).clear(cx));
+                visual.update(|window, cx| window.draw(cx));
                 visual.update(|window, _| {
                     assert!(focus_handle.is_focused(window), "{}", example.title());
                 });

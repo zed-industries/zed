@@ -5,7 +5,7 @@ use collab::{
     rpc::{CLEANUP_TIMEOUT, RECONNECT_TIMEOUT},
 };
 use futures::StreamExt;
-use gpui::{BackgroundExecutor, Task, TestAppContext};
+use gpui::{Task, TestAppContext, TestBackgroundExecutorExt as _};
 use parking_lot::Mutex;
 use rand::prelude::*;
 use rpc::RECEIVE_TIMEOUT;
@@ -136,12 +136,8 @@ pub trait RandomizedTest: 'static + Sized {
     async fn on_quiesce(server: &mut TestServer, client: &mut [(Rc<TestClient>, TestAppContext)]);
 }
 
-pub async fn run_randomized_test<T: RandomizedTest>(
-    cx: &mut TestAppContext,
-    executor: BackgroundExecutor,
-    rng: StdRng,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+pub async fn run_randomized_test<T: RandomizedTest>(cx: &mut TestAppContext, rng: StdRng) {
+    let mut server = TestServer::start(cx).await;
     let plan = TestPlan::<T>::new(&mut server, rng).await;
 
     LAST_PLAN.lock().replace({
@@ -159,7 +155,6 @@ pub async fn run_randomized_test<T: RandomizedTest>(
         applied.store(true, SeqCst);
         let did_apply = TestPlan::apply_server_operation(
             plan.clone(),
-            executor.clone(),
             &mut server,
             &mut clients,
             &mut client_tasks,
@@ -176,7 +171,7 @@ pub async fn run_randomized_test<T: RandomizedTest>(
     drop(operation_channels);
     futures::future::join_all(client_tasks).await;
 
-    executor.run_until_parked();
+    cx.run_until_parked();
     T::on_quiesce(&mut server, &mut clients).await;
 
     for (client, cx) in clients {
@@ -189,12 +184,16 @@ pub async fn run_randomized_test<T: RandomizedTest>(
         });
         cx.update(|cx| {
             let settings = cx.remove_global::<SettingsStore>();
+            #[expect(
+                deprecated,
+                reason = "every global must be dropped before the client so that it can be released"
+            )]
             cx.clear_globals();
             cx.set_global(settings);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             drop(client);
         });
-        executor.run_until_parked();
+        cx.run_until_parked();
     }
 
     if let Some(path) = plan_save_path() {
@@ -461,7 +460,6 @@ impl<T: RandomizedTest> TestPlan<T> {
 
     async fn apply_server_operation(
         plan: Arc<Mutex<Self>>,
-        deterministic: BackgroundExecutor,
         server: &mut TestServer,
         clients: &mut Vec<(Rc<TestClient>, TestAppContext)>,
         client_tasks: &mut Vec<Task<()>>,
@@ -520,7 +518,7 @@ impl<T: RandomizedTest> TestPlan<T> {
                 operation_channels.remove(client_ix);
                 server.forbid_connections();
                 server.disconnect_client(removed_peer_id);
-                deterministic.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+                cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
                 log::info!("waiting for user {} to exit...", removed_user_id);
                 client_task.await;
                 server.allow_connections();
@@ -563,7 +561,11 @@ impl<T: RandomizedTest> TestPlan<T> {
                     }
                 });
                 client_cx.update(|cx| {
-                    cx.clear_globals();
+                    #[expect(
+            deprecated,
+            reason = "every global must be dropped before the client so that it can be released"
+        )]
+        cx.clear_globals();
                     drop(client);
                 });
             }
@@ -581,15 +583,15 @@ impl<T: RandomizedTest> TestPlan<T> {
                 assert_eq!(user_connection_ids.len(), 1);
                 let peer_id = user_connection_ids[0].into();
                 server.disconnect_client(peer_id);
-                deterministic.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+                cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
             }
 
             ServerOperation::RestartServer => {
                 log::info!("simulating server restart");
                 server.reset().await;
-                deterministic.advance_clock(RECEIVE_TIMEOUT);
+                cx.advance_clock(RECEIVE_TIMEOUT);
                 server.start().await.unwrap();
-                deterministic.advance_clock(CLEANUP_TIMEOUT);
+                cx.advance_clock(CLEANUP_TIMEOUT);
                 let environment = &server.app_state.config.zed_environment;
                 let (stale_room_ids, _) = server
                     .app_state
@@ -618,7 +620,7 @@ impl<T: RandomizedTest> TestPlan<T> {
                 }
 
                 if quiesce && applied {
-                    deterministic.run_until_parked();
+                    cx.run_until_parked();
                     T::on_quiesce(server, clients).await;
                 }
 

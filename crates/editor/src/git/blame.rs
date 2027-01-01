@@ -871,7 +871,7 @@ fn build_blame_entry_sum_tree(entries: Vec<BlameEntry>, max_row: u32) -> SumTree
 mod tests {
     use super::*;
     use git::repository::repo_path;
-    use gpui::Context;
+    use gpui::{Context, TestEntityExt as _};
     use language::{Capability, Point, Rope};
     use project::FakeFs;
     use rand::prelude::*;
@@ -1036,7 +1036,7 @@ mod tests {
 
         let blame = cx.new(|cx| GitBlame::new(buffer.clone(), project.clone(), true, true, cx));
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(events.lock().expect("events mutex poisoned").is_empty());
 
@@ -1112,7 +1112,7 @@ mod tests {
 
         let git_blame = cx.new(|cx| GitBlame::new(buffer.clone(), project, false, true, cx));
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         git_blame.update(cx, |blame, cx| {
             // All lines
@@ -1227,7 +1227,7 @@ mod tests {
             );
             multi_buffer
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project
@@ -1374,7 +1374,7 @@ mod tests {
 
         let git_blame = cx.new(|cx| GitBlame::new(buffer.clone(), project, false, true, cx));
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         git_blame.update(cx, |blame, cx| {
             // Sanity check before edits: make sure that we get the same blame entry for all
@@ -1540,14 +1540,14 @@ mod tests {
         let mbuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
 
         let git_blame = cx.new(|cx| GitBlame::new(mbuffer.clone(), project, false, true, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         git_blame.update(cx, |blame, cx| blame.check_invariants(cx));
 
         for _ in 0..operations {
             match rng.random_range(0..100) {
                 0..=19 => {
                     log::info!("quiescing");
-                    cx.executor().run_until_parked();
+                    cx.run_until_parked();
                 }
                 20..=69 => {
                     log::info!("editing buffer");
@@ -1668,9 +1668,10 @@ mod tests {
             .unwrap();
         let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
 
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             crate::test::build_editor_with_project(project, multi_buffer, window, cx)
         });
+        let cx = &mut cx;
 
         // Verify blame is not loaded yet
         editor.update(cx, |editor, _cx| {

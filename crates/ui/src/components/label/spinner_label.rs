@@ -238,18 +238,19 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
         let renders = Rc::new(Cell::new(0));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let renders = renders.clone();
             |_, _| SpinnerView { renders }
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
         let initial_renders = renders.get();
 
         // One second of a 100 Hz display, during which the glyph changes 10 times.
         for _ in 0..100 {
-            cx.executor().advance_clock(Duration::from_millis(10));
-            cx.update(|window, cx| window.simulate_next_frame(cx));
-            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(10));
+            cx.update(|window, cx| window.run_next_frame_callbacks(cx));
+            cx.run_until_parked_with_frame();
         }
 
         assert_eq!(renders.get() - initial_renders, 10);

@@ -2589,7 +2589,7 @@ mod tests {
         ));
         assert!(outgoing_rx.next().now_or_never().is_none());
 
-        cx.background_executor
+        cx.background_executor()
             .timer(RECONNECT_HANDSHAKE_TIMEOUT - Duration::from_secs(1))
             .await;
 
@@ -2597,7 +2597,7 @@ mod tests {
             .unbounded_send(proto::Ack {}.into_envelope(100, Some(reconnect_handshake.id), None))
             .unwrap();
 
-        cx.background_executor.timer(RESYNC_TIMEOUT / 2).await;
+        cx.background_executor().timer(RESYNC_TIMEOUT / 2).await;
         assert_eq!(
             remote.read_with(cx, |remote, _| remote.connection_state()),
             ConnectionState::Reconnecting

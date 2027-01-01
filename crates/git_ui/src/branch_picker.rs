@@ -2644,9 +2644,9 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
 
-        cx.simulate_prompt_answer("Force Delete");
+        cx.platform().simulate_prompt_answer("Force Delete");
         cx.run_until_parked();
 
         let repo_branches = branch_list
@@ -2723,11 +2723,11 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
 
         let repo_branches = branch_list
             .update(cx, |branch_list, cx| {
@@ -2809,7 +2809,7 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
 
         let repo_branches = branch_list
             .update(cx, |branch_list, cx| {

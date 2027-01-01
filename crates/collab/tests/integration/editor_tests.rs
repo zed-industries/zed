@@ -25,8 +25,8 @@ use futures::{
 };
 use git::repository::repo_path;
 use gpui::{
-    App, AppContext as _, Entity, Rgba, SharedString, TestAppContext, UpdateGlobal, VisualContext,
-    VisualTestContext,
+    App, AppContext as _, ClipboardKind, Entity, Platform as _, Rgba, SharedString, TestAppContext,
+    UpdateGlobal, VisualTestContext, WindowContext,
 };
 use indoc::indoc;
 use language::{
@@ -79,7 +79,7 @@ async fn test_host_disconnect(
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -111,7 +111,7 @@ async fn test_host_disconnect(
         .unwrap();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    cx_a.background_executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert!(worktree_a.read_with(cx_a, |tree, _| tree.has_update_observer()));
 
@@ -160,8 +160,7 @@ async fn test_host_disconnect(
     // Drop client A's connection. Collaborators should disappear and the project should not be shown as shared.
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    cx_a.background_executor
-        .advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     project_a.read_with(cx_a, |project, _| project.collaborators().is_empty());
 
@@ -188,7 +187,7 @@ async fn test_host_disconnect(
 
     // Allow client A to reconnect to the server.
     server.allow_connections();
-    cx_a.background_executor.advance_clock(RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECONNECT_TIMEOUT);
 
     // Client B calls client A again after they reconnected.
     let active_call_b = cx_b.read(ActiveCall::global);
@@ -198,7 +197,7 @@ async fn test_host_disconnect(
         })
         .await
         .unwrap();
-    cx_a.background_executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_a
         .update(cx_a, |call, cx| call.accept_incoming(cx))
         .await
@@ -212,8 +211,7 @@ async fn test_host_disconnect(
     // Drop client A's connection again. We should still unshare it successfully.
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    cx_a.background_executor
-        .advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     project_a.read_with(cx_a, |project, _| assert!(!project.is_shared()));
 }
@@ -223,10 +221,9 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
-    let executor = cx_a.executor();
     server
         .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
         .await;
@@ -251,7 +248,7 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
         })
         .await
         .unwrap();
-    let cx_a = cx_a.add_empty_window();
+    let cx_a = &mut cx_a.add_empty_window();
     let editor_a = cx_a
         .new_window_entity(|window, cx| Editor::for_buffer(buffer_a, Some(project_a), window, cx));
 
@@ -262,7 +259,7 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
         assertion_cx: AssertionContextManager::new(),
     };
 
-    let cx_b = cx_b.add_empty_window();
+    let cx_b = &mut cx_b.add_empty_window();
     // Open a buffer as client B
     let buffer_b = project_b
         .update(cx_b, |p, cx| {
@@ -290,7 +287,7 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
     editor_cx_a.update_editor(|editor, window, cx| {
         editor.newline_above(&editor::actions::NewlineAbove, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     editor_cx_a.assert_editor_state(indoc! {"
         ˇ
         Some text
@@ -312,7 +309,7 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
     editor_cx_a.update_editor(|editor, window, cx| {
         editor.newline_below(&editor::actions::NewlineBelow, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     editor_cx_a.assert_editor_state(indoc! {"
 
         Some text
@@ -327,7 +324,7 @@ async fn test_newline_above_or_below_does_not_move_guest_cursor(
 
 #[gpui::test]
 async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -450,15 +447,15 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
         })
         .await
         .unwrap();
-    let cx_b = cx_b.add_empty_window();
+    let cx_b = &mut cx_b.add_empty_window();
     let editor_b = cx_b.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer_b.clone(), Some(project_b.clone()), window, cx)
     });
 
     let fake_language_server = fake_language_servers[0].next().await.unwrap();
     let second_fake_language_server = fake_language_servers[1].next().await.unwrap();
-    cx_a.background_executor.run_until_parked();
-    cx_b.background_executor.run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     buffer_b.read_with(cx_b, |buffer, _| {
         assert!(!buffer.completion_triggers().is_empty())
@@ -519,8 +516,8 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
     cx_b.focus(&editor_b);
 
     // Allow the completion request to propagate from guest to host to LSP.
-    cx_b.background_executor.run_until_parked();
-    cx_a.background_executor.run_until_parked();
+    cx_b.run_until_parked();
+    cx_a.run_until_parked();
 
     // Wait for the completion requests to be received by the fake language servers.
     first_completion_request.next().await.unwrap();
@@ -533,7 +530,7 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
         })
         .await
         .unwrap();
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a. }")
@@ -569,8 +566,8 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
     );
 
     // The additional edit is applied.
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(
@@ -657,7 +654,7 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
             })
         });
 
-    cx_b.executor().run_until_parked();
+    cx_b.run_until_parked();
 
     completion_response.next().await.unwrap();
     second_completion_response.next().await.unwrap();
@@ -668,7 +665,7 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
     });
 
     resolve_completion_response.next().await.unwrap();
-    cx_b.executor().run_until_parked();
+    cx_b.run_until_parked();
 
     // When accepting the completion, the snippet is insert.
     editor_b.update_in(cx_b, |editor, window, cx| {
@@ -681,8 +678,8 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
     });
 
     // Ensure buffer is synced before proceeding with the next test
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     // Test completions from the second fake language server
     // Add another completion trigger to test the second language server
@@ -737,7 +734,7 @@ async fn test_collaborating_with_completion(cx_a: &mut TestAppContext, cx_b: &mu
     first_lsp_completion.next().await.unwrap();
     second_lsp_completion.next().await.unwrap();
 
-    cx_b.executor().run_until_parked();
+    cx_b.run_until_parked();
 
     // Confirm the completion from the second language server works
     editor_b.update_in(cx_b, |editor, window, cx| {
@@ -755,7 +752,7 @@ async fn test_collaborating_with_code_actions(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     //
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -793,7 +790,8 @@ async fn test_collaborating_with_code_actions(
 
     // Join the project as client B.
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -814,8 +812,7 @@ async fn test_collaborating_with_code_actions(
             assert_eq!(params.range.end, lsp::Position::new(0, 0));
             Ok(None)
         });
-    cx_a.background_executor
-        .advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx_a.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
     requests.next().await;
 
     // Move cursor to a location that contains code actions.
@@ -879,8 +876,7 @@ async fn test_collaborating_with_code_actions(
                 },
             )]))
         });
-    cx_a.background_executor
-        .advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx_a.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
     requests.next().await;
 
     // Toggle code actions and wait for them to display.
@@ -894,7 +890,7 @@ async fn test_collaborating_with_code_actions(
             cx,
         );
     });
-    cx_a.background_executor.run_until_parked();
+    cx_a.run_until_parked();
 
     editor_b.update(cx_b, |editor, _| assert!(editor.context_menu_visible()));
 
@@ -968,7 +964,7 @@ async fn test_collaborating_with_code_actions(
 
 #[gpui::test(iterations = 10)]
 async fn test_collaborating_with_renames(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1019,7 +1015,8 @@ async fn test_collaborating_with_renames(cx_a: &mut TestAppContext, cx_b: &mut T
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -1216,7 +1213,7 @@ async fn test_remote_rename_uses_server_that_prepared_it(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1284,7 +1281,8 @@ async fn test_remote_rename_uses_server_that_prepared_it(
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -1376,7 +1374,7 @@ async fn test_remote_rename_with_stale_server_id_falls_back_to_capable_server(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1482,7 +1480,7 @@ async fn test_remote_dynamic_call_hierarchy_followups_use_prepared_server(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1518,7 +1516,8 @@ async fn test_remote_dynamic_call_hierarchy_followups_use_prepared_server(
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -1620,7 +1619,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1678,7 +1677,8 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -1693,7 +1693,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
             .lsp_highlight_debounce
             .0
     }));
-    cx_a.executor().advance_clock(debounce);
+    cx_a.advance_clock(debounce);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
     assert_eq!(
@@ -1718,7 +1718,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
         .await
         .into_response()
         .unwrap();
-    cx_a.executor().advance_clock(debounce);
+    cx_a.advance_clock(debounce);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
     assert_eq!(
@@ -1743,7 +1743,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
         .await
         .into_response()
         .unwrap();
-    cx_a.executor().advance_clock(debounce);
+    cx_a.advance_clock(debounce);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
     assert_eq!(
@@ -1774,7 +1774,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
         .await
         .into_response()
         .unwrap();
-    cx_a.executor().advance_clock(debounce);
+    cx_a.advance_clock(debounce);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
     assert_eq!(request_count.load(atomic::Ordering::SeqCst), 2);
@@ -1792,7 +1792,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
     project_a.update(cx_a, |project, cx| {
         project.stop_language_servers_for_buffers(vec![buffer_a], HashSet::default(), cx);
     });
-    cx_a.executor().advance_clock(debounce);
+    cx_a.advance_clock(debounce);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
     assert_eq!(
@@ -1820,7 +1820,7 @@ async fn test_remote_dynamic_document_highlight_registration_refreshes_guest_edi
 
 #[gpui::test]
 async fn test_slow_lsp_server(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1880,7 +1880,8 @@ async fn test_slow_lsp_server(cx_a: &mut TestAppContext, cx_b: &mut TestAppConte
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -2040,7 +2041,7 @@ async fn test_collaborating_with_code_lens_resolve(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2121,7 +2122,8 @@ async fn test_collaborating_with_code_lens_resolve(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("one.rs")), None, true, window, cx)
@@ -2163,8 +2165,7 @@ async fn test_collaborating_with_code_lens_resolve(
             s.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
         });
     });
-    cx_a.background_executor
-        .advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx_a.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
     cx_a.run_until_parked();
     cx_b.run_until_parked();
 
@@ -2198,8 +2199,7 @@ async fn test_collaborating_with_code_lens_resolve(
 
 #[gpui::test(iterations = 10)]
 async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2237,10 +2237,10 @@ async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut Tes
         .unwrap();
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     fake_language_server.start_progress("the-token").await;
 
-    executor.advance_clock(SERVER_PROGRESS_THROTTLE_TIMEOUT);
+    cx_a.advance_clock(SERVER_PROGRESS_THROTTLE_TIMEOUT);
     fake_language_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
         token: lsp::NumberOrString::String("the-token".to_string()),
         value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Report(
@@ -2250,7 +2250,7 @@ async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut Tes
             },
         )),
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let token = ProgressToken::String(SharedString::from("the-token"));
 
@@ -2268,7 +2268,7 @@ async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut Tes
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     project_b.read_with(cx_b, |project, cx| {
@@ -2276,7 +2276,7 @@ async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut Tes
         assert_eq!(status.name.0, "the-language-server");
     });
 
-    executor.advance_clock(SERVER_PROGRESS_THROTTLE_TIMEOUT);
+    cx_a.advance_clock(SERVER_PROGRESS_THROTTLE_TIMEOUT);
     fake_language_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
         token: lsp::NumberOrString::String("the-token".to_string()),
         value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Report(
@@ -2286,7 +2286,7 @@ async fn test_language_server_statuses(cx_a: &mut TestAppContext, cx_b: &mut Tes
             },
         )),
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, cx| {
         let status = project.language_server_statuses(cx).next().unwrap().1;
@@ -2314,8 +2314,7 @@ async fn test_local_registration_for_new_available_server_from_remote(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2353,7 +2352,7 @@ async fn test_local_registration_for_new_available_server_from_remote(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
     // Client A starts the language server.
@@ -2373,7 +2372,7 @@ async fn test_local_registration_for_new_available_server_from_remote(
         .unwrap();
 
     let _fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify client B has registered the adapter for Rust locally
     project_b.read_with(cx_b, |project, cx| {
@@ -2397,8 +2396,7 @@ async fn test_local_registration_for_existing_available_server_from_remote(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2449,18 +2447,18 @@ async fn test_local_registration_for_existing_available_server_from_remote(
         .unwrap();
 
     let _fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B joins the remote project.
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify client B has registered the adapter for Rust locally.
     let rust_adapters = client_b
@@ -2486,9 +2484,8 @@ async fn test_share_project(
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let cx_b = cx_b.add_empty_window();
-    let mut server = TestServer::start(executor.clone()).await;
+    let cx_b = &mut cx_b.add_empty_window();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -2527,7 +2524,7 @@ async fn test_share_project(
     // Join that project as client B
 
     let incoming_call_b = active_call_b.read_with(cx_b, |call, _| call.incoming());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let call = incoming_call_b.borrow().clone().unwrap();
     assert_eq!(call.calling_user.username, "user_a");
     let initial_project = call.initial_project.unwrap();
@@ -2540,7 +2537,7 @@ async fn test_share_project(
 
     let replica_id_b = project_b.read_with(cx_b, |project, _| project.replica_id());
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, _| {
         let client_b_collaborator = project.collaborators().get(&client_b_peer_id).unwrap();
@@ -2611,7 +2608,7 @@ async fn test_share_project(
         cx_b.new_window_entity(|window, cx| Editor::for_buffer(buffer_b, None, window, cx));
 
     // Client A sees client B's selection
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         buffer
@@ -2628,7 +2625,7 @@ async fn test_share_project(
     editor_b.update_in(cx_b, |editor, window, cx| {
         editor.handle_input("ok, ", window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(buffer.text(), "ok, b-contents")
@@ -2643,7 +2640,7 @@ async fn test_share_project(
         .unwrap();
 
     let incoming_call_c = active_call_c.read_with(cx_c, |call, _| call.incoming());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let call = incoming_call_c.borrow().clone().unwrap();
     assert_eq!(call.calling_user.username, "user_b");
     let initial_project = call.initial_project.unwrap();
@@ -2655,7 +2652,7 @@ async fn test_share_project(
 
     // Client B closes the editor, and client A sees client B's selections removed.
     cx_b.update(move |_, _| drop(editor_b));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         buffer
@@ -2674,8 +2671,7 @@ async fn test_on_input_format_from_host_to_guest(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2722,13 +2718,13 @@ async fn test_on_input_format_from_host_to_guest(
         })
         .await
         .unwrap();
-    let cx_a = cx_a.add_empty_window();
+    let cx_a = &mut cx_a.add_empty_window();
     let editor_a = cx_a.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer_a, Some(project_a.clone()), window, cx)
     });
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Receive an OnTypeFormatting request as the host's language server.
     // Return some formatting from the host's language server.
@@ -2767,7 +2763,7 @@ async fn test_on_input_format_from_host_to_guest(
         editor.handle_input(">", window, cx);
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_b.read_with(cx_b, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a>~< }")
@@ -2779,7 +2775,7 @@ async fn test_on_input_format_from_host_to_guest(
         editor.undo(&Undo, window, cx);
         assert_eq!(editor.text(cx), "fn main() { a> }");
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_b.read_with(cx_b, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a> }")
@@ -2790,7 +2786,7 @@ async fn test_on_input_format_from_host_to_guest(
         editor.undo(&Undo, window, cx);
         assert_eq!(editor.text(cx), "fn main() { a }");
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_b.read_with(cx_b, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a }")
@@ -2802,8 +2798,7 @@ async fn test_on_input_format_from_guest_to_host(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2859,13 +2854,13 @@ async fn test_on_input_format_from_guest_to_host(
         })
         .await
         .unwrap();
-    let cx_b = cx_b.add_empty_window();
+    let cx_b = &mut cx_b.add_empty_window();
     let editor_b = cx_b.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer_b, Some(project_b.clone()), window, cx)
     });
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Type a on type formatting trigger character as the guest.
     cx_b.focus(&editor_b);
@@ -2905,7 +2900,7 @@ async fn test_on_input_format_from_guest_to_host(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a:~: }")
@@ -2917,7 +2912,7 @@ async fn test_on_input_format_from_guest_to_host(
         editor.undo(&Undo, window, cx);
         assert_eq!(editor.text(cx), "fn main() { a: }");
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a: }")
@@ -2928,7 +2923,7 @@ async fn test_on_input_format_from_guest_to_host(
         editor.undo(&Undo, window, cx);
         assert_eq!(editor.text(cx), "fn main() { a }");
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.read_with(cx_a, |buffer, _| {
         assert_eq!(buffer.text(), "fn main() { a }")
@@ -2940,8 +2935,7 @@ async fn test_mutual_editor_inlay_hint_cache_update(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3055,7 +3049,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     // The host opens a rust file.
     let file_a = workspace_a.update_in(cx_a, |workspace, window, cx| {
@@ -3063,8 +3058,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
     });
     let fake_language_server = fake_language_servers.next().await.unwrap();
     let editor_a = file_a.await.unwrap().downcast::<Editor>().unwrap();
-    executor.advance_clock(Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
 
     let initial_edit = edits_made.load(atomic::Ordering::Acquire);
     editor_a.update(cx_a, |editor, cx| {
@@ -3074,7 +3069,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
             "Host should get its first hints when opens an editor"
         );
     });
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -3084,8 +3080,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
         .downcast::<Editor>()
         .unwrap();
 
-    executor.advance_clock(Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
             vec![initial_edit.to_string()],
@@ -3103,8 +3099,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
     });
     cx_b.focus(&editor_b);
 
-    executor.advance_clock(Duration::from_secs(1));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_secs(1));
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert_eq!(
             vec![after_client_edit.to_string()],
@@ -3127,8 +3123,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
     });
     cx_a.focus(&editor_a);
 
-    executor.advance_clock(Duration::from_secs(1));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_secs(1));
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert_eq!(
             vec![after_host_edit.to_string()],
@@ -3149,8 +3145,8 @@ async fn test_mutual_editor_inlay_hint_cache_update(
         .into_response()
         .expect("inlay refresh request failed");
 
-    executor.advance_clock(Duration::from_secs(1));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_secs(1));
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert_eq!(
             vec![after_special_edit_for_refresh.to_string()],
@@ -3172,8 +3168,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3376,8 +3371,10 @@ async fn test_inlay_hint_refresh_is_forwarded(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -3399,7 +3396,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert!(
             extract_hint_labels(editor, cx).is_empty(),
@@ -3407,7 +3404,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         );
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
             vec!["initial hint".to_string()],
@@ -3422,7 +3419,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         .await
         .into_response()
         .expect("inlay refresh request failed");
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert!(
             extract_hint_labels(editor, cx).is_empty(),
@@ -3430,7 +3427,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         );
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
             vec!["other hint".to_string()],
@@ -3469,7 +3466,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
     buffer_a.update(cx_a, |buffer, cx| {
         buffer.edit([(0..buffer.len(), resolve_text)], None, cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b.update_in(cx_b, |editor, window, cx| {
         assert_eq!(extract_hint_labels(editor, cx), vec!["resolve hint"]);
         editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
@@ -3516,7 +3513,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
     let response_version = buffer_a.read_with(cx_a, |buffer, _| buffer.version());
     assert!(response_version.changed_since(&resolve_version));
     release_resolve.send(()).await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.version()),
         resolve_version,
@@ -3547,7 +3544,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
         .message_handlers
         .insert(update_message_type, update_handler);
     release_updates.send(()).unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.version()),
         response_version,
@@ -3584,8 +3581,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         b: 0.33,
         a: 0.33,
     };
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3660,7 +3656,8 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     // The host opens a rust file.
     let _buffer_a = project_a
@@ -3679,8 +3676,8 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .unwrap();
 
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    cx_a.run_until_parked();
-    cx_b.run_until_parked();
+    cx_a.run_until_parked_with_frame();
+    cx_b.run_until_parked_with_frame();
 
     let requests_made = Arc::new(AtomicUsize::new(0));
     let closure_requests_made = Arc::clone(&requests_made);
@@ -3713,7 +3710,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
                 }])
             }
         });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         0,
@@ -3728,7 +3725,8 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         );
     });
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -3739,8 +3737,8 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .unwrap();
 
     color_request_handle.next().await.unwrap();
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         1,
@@ -3762,7 +3760,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         editor.handle_input(":", window, cx);
     });
     color_request_handle.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         2,
         requests_made.load(atomic::Ordering::Acquire),
@@ -3786,7 +3784,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
             });
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         2,
         requests_made.load(atomic::Ordering::Acquire),
@@ -3814,7 +3812,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
             });
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         2,
         requests_made.load(atomic::Ordering::Acquire),
@@ -3843,7 +3841,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         });
     });
     color_request_handle.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         3,
         requests_made.load(atomic::Ordering::Acquire),
@@ -3867,8 +3865,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
 
 #[gpui::test]
 async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -3947,7 +3944,8 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let _editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -4023,8 +4021,8 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         });
 
     document_link_handle.next().await.unwrap();
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         1,
@@ -4037,7 +4035,8 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         "No resolve happens until a hover triggers it"
     );
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -4047,8 +4046,8 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .downcast::<Editor>()
         .unwrap();
 
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         1,
@@ -4089,7 +4088,7 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         resolved_links.len(),
         "`document_links_at` should yield the single matching link"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         1,
@@ -4152,7 +4151,7 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         editor::Navigated::Yes,
         "Clicking a resolved file:// document link should navigate",
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     let other_editor = workspace_b.update(cx_b, |workspace, cx| {
         workspace.active_item_as::<Editor>(cx).unwrap()
@@ -4181,8 +4180,7 @@ async fn test_lsp_pull_diagnostics(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -4457,7 +4455,8 @@ async fn test_lsp_pull_diagnostics(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     // The host opens a rust file.
     let _buffer_a = project_a
@@ -4502,7 +4501,7 @@ async fn test_lsp_pull_diagnostics(
         diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "Host should query pull diagnostics when the editor is opened"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     editor_a_main.update(cx_a, |editor, cx| {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
         let all_diagnostics = snapshot
@@ -4636,7 +4635,7 @@ async fn test_lsp_pull_diagnostics(
     let mut workspace_diagnostic_start_count =
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire);
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     editor_a_main.update(cx_a, |editor, cx| {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
         let all_diagnostics = snapshot
@@ -4661,7 +4660,8 @@ async fn test_lsp_pull_diagnostics(
         }
     });
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b_main = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -4678,7 +4678,7 @@ async fn test_lsp_pull_diagnostics(
         diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "Client should query pull diagnostics when its editor is opened"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         workspace_diagnostic_start_count,
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire),
@@ -4725,7 +4725,7 @@ async fn test_lsp_pull_diagnostics(
         diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "Client should query pull diagnostics when its another editor is opened"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         workspace_diagnostic_start_count,
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire),
@@ -4797,7 +4797,7 @@ async fn test_lsp_pull_diagnostics(
             workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire);
         workspace_diagnostic_cancel_tx.send(()).await.unwrap();
         workspace_diagnostics_pulls_handle.next().await.unwrap();
-        executor.run_until_parked();
+        cx_a.run_until_parked();
         editor_b_lib.update(cx_b, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             let all_diagnostics = snapshot
@@ -4857,7 +4857,7 @@ async fn test_lsp_pull_diagnostics(
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "After client lib.rs edits, the workspace diagnostics request should follow"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     editor_b_main.update_in(cx_b, |editor, window, cx| {
         editor.move_to_end(&MoveToEnd, window, cx);
@@ -4877,7 +4877,7 @@ async fn test_lsp_pull_diagnostics(
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "After client main.rs edits, the workspace diagnostics pull should follow"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     editor_a_main.update_in(cx_a, |editor, window, cx| {
         editor.move_to_end(&MoveToEnd, window, cx);
@@ -4897,7 +4897,7 @@ async fn test_lsp_pull_diagnostics(
         workspace_diagnostics_pulls_made.load(atomic::Ordering::Acquire),
         "After host main.rs edits, the workspace diagnostics pull should follow"
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let diagnostic_pulls_result_ids = diagnostics_pulls_result_ids.lock().await.len();
     let workspace_pulls_result_ids = workspace_diagnostics_pulls_result_ids.lock().await.len();
     {
@@ -5012,7 +5012,7 @@ async fn test_streamed_lsp_pull_diagnostics(cx_a: &mut TestAppContext, cx_b: &mu
 
 #[gpui::test(iterations = 10)]
 async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5086,7 +5086,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
         .unwrap();
 
     // Create editor_a
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("file.txt")), None, true, window, cx)
@@ -5098,7 +5099,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
 
     // Join the project as client B.
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("file.txt")), None, true, window, cx)
@@ -5123,8 +5125,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
         editor_b.toggle_git_blame(&git::Blame {}, window, cx);
     });
 
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     editor_b.update(cx_b, |editor_b, cx| {
         let blame = editor_b.blame().expect("editor_b should have blame now");
@@ -5171,8 +5173,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
         editor_b.edit([(Point::new(0, 3)..Point::new(0, 3), "FOO")], cx);
     });
 
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     editor_b.update(cx_b, |editor_b, cx| {
         let blame = editor_b.blame().expect("editor_b should have blame now");
@@ -5207,8 +5209,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
         editor_a.edit([(Point::new(1, 3)..Point::new(1, 3), "FOO")], cx);
     });
 
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     editor_b.update(cx_b, |editor_b, cx| {
         let blame = editor_b.blame().expect("editor_b should have blame now");
@@ -5270,8 +5272,8 @@ async fn test_git_blame_is_forwarded(cx_a: &mut TestAppContext, cx_b: &mut TestA
         })
         .unwrap();
 
-    cx_a.executor().run_until_parked();
-    cx_b.executor().run_until_parked();
+    cx_a.run_until_parked();
+    cx_b.run_until_parked();
 
     let repository_b = project_b.read_with(cx_b, |project, cx| {
         project
@@ -5300,7 +5302,7 @@ async fn test_git_blame_for_requested_version(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5368,7 +5370,8 @@ async fn test_git_blame_for_requested_version(
     buffer_a.read_with(cx_a, |buffer, _| assert_eq!(buffer.text(), shift_jis_text));
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path(
@@ -5392,7 +5395,7 @@ async fn test_git_blame_for_requested_version(
         let second_row = Point::new(1, 0)..Point::new(1, buffer.line_len(1));
         buffer.edit([(second_row, "changed")], None, cx);
     });
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked();
 
     // The host moves past the version that the guest asks for.
     buffer_a.update(cx_a, |buffer, cx| {
@@ -5404,7 +5407,7 @@ async fn test_git_blame_for_requested_version(
     editor_b.update_in(cx_b, |editor, window, cx| {
         editor.toggle_git_blame(&git::Blame {}, window, cx);
     });
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked();
 
     let commit_rows = |blame: git::blame::Blame| {
         blame
@@ -5472,7 +5475,7 @@ async fn test_collaborating_with_editorconfig(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5517,7 +5520,7 @@ async fn test_collaborating_with_editorconfig(
         })
         .await
         .unwrap();
-    let cx_a = cx_a.add_empty_window();
+    let cx_a = &mut cx_a.add_empty_window();
     let main_editor_a = cx_a.new_window_entity(|window, cx| {
         Editor::for_buffer(main_buffer_a, Some(project_a.clone()), window, cx)
     });
@@ -5551,7 +5554,7 @@ async fn test_collaborating_with_editorconfig(
         })
         .await
         .unwrap();
-    let cx_b = cx_b.add_empty_window();
+    let cx_b = &mut cx_b.add_empty_window();
     let main_editor_b = cx_b.new_window_entity(|window, cx| {
         Editor::for_buffer(main_buffer_b, Some(project_b.clone()), window, cx)
     });
@@ -5723,7 +5726,7 @@ async fn test_collaborating_with_external_editorconfig(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5823,8 +5826,7 @@ async fn test_collaborating_with_external_editorconfig(
 
 #[gpui::test]
 async fn test_add_breakpoints(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -5868,8 +5870,10 @@ async fn test_add_breakpoints(cx_a: &mut TestAppContext, cx_b: &mut TestAppConte
         .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
         .await
         .unwrap();
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     // Client A opens an editor.
     let editor_a = workspace_a
@@ -6010,7 +6014,7 @@ async fn test_add_breakpoints(cx_a: &mut TestAppContext, cx_b: &mut TestAppConte
 
 #[gpui::test]
 async fn test_client_can_query_lsp_ext(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6064,8 +6068,10 @@ async fn test_client_can_query_lsp_ext(cx_a: &mut TestAppContext, cx_b: &mut Tes
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -6168,7 +6174,7 @@ async fn test_client_can_wrap_with_emmet_abbreviation(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6249,7 +6255,8 @@ async fn test_client_can_wrap_with_emmet_abbreviation(
         .await
         .unwrap();
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
@@ -6316,7 +6323,7 @@ async fn test_copy_file_name_without_extension(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6350,8 +6357,10 @@ async fn test_copy_file_name_without_extension(
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -6391,7 +6400,9 @@ async fn test_copy_file_name_without_extension(
     });
 
     assert_eq!(
-        cx_a.read_from_clipboard().and_then(|item| item.text()),
+        cx_a.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some("main".to_string())
     );
 
@@ -6400,14 +6411,16 @@ async fn test_copy_file_name_without_extension(
     });
 
     assert_eq!(
-        cx_b.read_from_clipboard().and_then(|item| item.text()),
+        cx_b.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some("main".to_string())
     );
 }
 
 #[gpui::test]
 async fn test_copy_file_name(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6441,8 +6454,10 @@ async fn test_copy_file_name(cx_a: &mut TestAppContext, cx_b: &mut TestAppContex
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -6482,7 +6497,9 @@ async fn test_copy_file_name(cx_a: &mut TestAppContext, cx_b: &mut TestAppContex
     });
 
     assert_eq!(
-        cx_a.read_from_clipboard().and_then(|item| item.text()),
+        cx_a.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some("main.rs".to_string())
     );
 
@@ -6491,14 +6508,16 @@ async fn test_copy_file_name(cx_a: &mut TestAppContext, cx_b: &mut TestAppContex
     });
 
     assert_eq!(
-        cx_b.read_from_clipboard().and_then(|item| item.text()),
+        cx_b.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some("main.rs".to_string())
     );
 }
 
 #[gpui::test]
 async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6532,8 +6551,10 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -6576,7 +6597,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_a.read_from_clipboard().and_then(|item| item.text()),
+        cx_a.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2", path!("src/main.rs")))
     );
 
@@ -6588,7 +6611,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_b.read_from_clipboard().and_then(|item| item.text()),
+        cx_b.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2", path!("src/main.rs")))
     );
 
@@ -6600,7 +6625,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_a.read_from_clipboard().and_then(|item| item.text()),
+        cx_a.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2-3", path!("src/main.rs")))
     );
 
@@ -6612,7 +6639,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_b.read_from_clipboard().and_then(|item| item.text()),
+        cx_b.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2-3", path!("src/main.rs")))
     );
 
@@ -6624,7 +6653,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_a.read_from_clipboard().and_then(|item| item.text()),
+        cx_a.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2", path!("src/main.rs")))
     );
 
@@ -6636,7 +6667,9 @@ async fn test_copy_file_location(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
     });
 
     assert_eq!(
-        cx_b.read_from_clipboard().and_then(|item| item.text()),
+        cx_b.platform()
+            .read_clipboard(ClipboardKind::Standard)
+            .and_then(|item| item.text()),
         Some(format!("{}:2", path!("src/main.rs")))
     );
 }
@@ -6741,8 +6774,7 @@ async fn test_mutual_editor_semantic_token_cache_update(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -6857,15 +6889,16 @@ async fn test_mutual_editor_semantic_token_cache_update(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     let file_a = workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
     });
     let _fake_language_server = fake_language_servers.next().await.unwrap();
     let editor_a = file_a.await.unwrap().downcast::<Editor>().unwrap();
-    executor.advance_clock(Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
 
     let initial_edit = edits_made.load(atomic::Ordering::Acquire);
     editor_a.update(cx_a, |editor, cx| {
@@ -6877,7 +6910,8 @@ async fn test_mutual_editor_semantic_token_cache_update(
         );
     });
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -6887,8 +6921,8 @@ async fn test_mutual_editor_semantic_token_cache_update(
         .downcast::<Editor>()
         .unwrap();
 
-    executor.advance_clock(Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         let ranges = extract_semantic_token_ranges(editor, cx);
         assert_eq!(
@@ -6907,8 +6941,8 @@ async fn test_mutual_editor_semantic_token_cache_update(
     });
     cx_b.focus(&editor_b);
 
-    executor.advance_clock(Duration::from_secs(1));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_secs(1));
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         let ranges = extract_semantic_token_ranges(editor, cx);
         assert_eq!(
@@ -6933,8 +6967,8 @@ async fn test_mutual_editor_semantic_token_cache_update(
     });
     cx_a.focus(&editor_a);
 
-    executor.advance_clock(Duration::from_secs(1));
-    executor.run_until_parked();
+    cx_a.advance_clock(Duration::from_secs(1));
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         let ranges = extract_semantic_token_ranges(editor, cx);
         assert_eq!(
@@ -7042,8 +7076,7 @@ async fn test_semantic_token_refresh_is_forwarded(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7129,8 +7162,10 @@ async fn test_semantic_token_refresh_is_forwarded(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -7181,7 +7216,7 @@ async fn test_semantic_token_refresh_is_forwarded(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert!(
             extract_semantic_token_ranges(editor, cx).is_empty(),
@@ -7189,7 +7224,7 @@ async fn test_semantic_token_refresh_is_forwarded(
         );
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
             vec![MultiBufferOffset(3)..MultiBufferOffset(7)],
@@ -7205,8 +7240,8 @@ async fn test_semantic_token_refresh_is_forwarded(
         .into_response()
         .expect("semantic tokens refresh request failed");
     // wait out the debounce timeout
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx_a.run_until_parked_with_frame();
     editor_a.update(cx_a, |editor, cx| {
         assert!(
             extract_semantic_token_ranges(editor, cx).is_empty(),
@@ -7214,7 +7249,7 @@ async fn test_semantic_token_refresh_is_forwarded(
         );
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
             vec![MultiBufferOffset(0)..MultiBufferOffset(2)],
@@ -7226,8 +7261,7 @@ async fn test_semantic_token_refresh_is_forwarded(
 
 #[gpui::test]
 async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7285,7 +7319,8 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     let _buffer_a = project_a
         .update(cx_a, |project, cx| {
@@ -7322,7 +7357,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
             }
         });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         0,
@@ -7336,7 +7371,8 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
         );
     });
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -7345,7 +7381,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     editor_b.update(cx_b, |editor, cx| {
         assert!(
@@ -7365,9 +7401,9 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
             });
         });
     });
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
     folding_request_handle.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert!(
         folding_request_count.load(atomic::Ordering::Acquire) > 0,
@@ -7394,7 +7430,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
         );
         editor.fold_at(MultiBufferRow(0), window, cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     editor_b.update(cx_b, |editor, cx| {
         let snapshot = editor.display_snapshot(cx);
@@ -7425,7 +7461,7 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
         project::trusted_worktrees::init(HashMap::default(), cx);
     });
 
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7445,7 +7481,8 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
     let (project_a, worktree_id) = client_a
         .build_local_project_with_trust(path!("/a"), cx_a)
         .await;
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let active_call_a = cx_a.read(ActiveCall::global);
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
@@ -7453,7 +7490,8 @@ async fn test_remote_project_worktree_trust(cx_a: &mut TestAppContext, cx_b: &mu
         .unwrap();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let _editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -7523,7 +7561,7 @@ async fn test_collab_guest_ignores_project_context_servers(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7621,7 +7659,8 @@ async fn test_collab_guest_ignores_project_context_servers(
         .unwrap();
 
     let project_b = client_b.join_remote_project(shared_project_id, cx_b).await;
-    let (_workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (_workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let guest_store = project_b.read_with(cx_b, |project, _| project.context_server_store());
     let expected_guest_servers = [(user_server_id.clone(), PathBuf::from("guest-user"))];
 
@@ -7683,8 +7722,7 @@ async fn test_collab_guest_ignores_project_context_servers(
 
 #[gpui::test]
 async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7783,7 +7821,8 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     let editor_a = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -7795,7 +7834,7 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .unwrap();
 
     let _fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     cx_a.update(|_, cx| {
         SettingsStore::update_global(cx, |store, cx| {
@@ -7805,8 +7844,8 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             });
         });
     });
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
 
     editor_a.update(cx_a, |editor, cx| {
         let (breadcrumbs, _) = editor
@@ -7828,7 +7867,8 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             });
         });
     });
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let editor_b = workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("main.rs")), None, true, window, cx)
@@ -7837,8 +7877,8 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
-    executor.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
-    executor.run_until_parked();
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    cx_a.run_until_parked_with_frame();
 
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
@@ -7898,8 +7938,7 @@ async fn run_guest_semantic_tokens_document_selector_test(
         expect_unstyled_tokens,
         expected_token_type,
     } = config;
-    let mut server = TestServer::start(cx_a.executor()).await;
-    let executor = cx_a.executor();
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -7966,7 +8005,7 @@ async fn run_guest_semantic_tokens_document_selector_test(
         .await
         .unwrap();
     let fake_language_server = fake_language_servers.next().await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let semantic_tokens_registration =
         |scheme: &str, full: lsp::SemanticTokensFullOptions, token_type: &str| {
@@ -8035,7 +8074,7 @@ async fn run_guest_semantic_tokens_document_selector_test(
             }
         }
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let project_id = match project_id {
         Some(project_id) => project_id,
@@ -8051,7 +8090,7 @@ async fn run_guest_semantic_tokens_document_selector_test(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let requests_before_guest_fetch = semantic_token_requests.load(atomic::Ordering::SeqCst);
     let lsp_store_b = project_b.read_with(cx_b, |project, _| project.lsp_store());

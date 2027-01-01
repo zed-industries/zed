@@ -237,7 +237,7 @@ mod tests {
     };
     use fs::FakeFs;
     use futures::StreamExt;
-    use gpui::{AppContext as _, BackgroundExecutor, TestAppContext, UpdateGlobal};
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
     use indoc::indoc;
     use language::{
         Point,
@@ -256,7 +256,7 @@ mod tests {
     const COPILOT_TEST_DEBOUNCE: Duration = Duration::from_millis(75);
 
     #[gpui::test(iterations = 10)]
-    async fn test_copilot(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    async fn test_copilot(cx: &mut TestAppContext) {
         // flaky
         init_test(cx, |settings| {
             settings.defaults.completions = Some(CompletionSettingsContent {
@@ -316,7 +316,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, window, cx| {
             assert!(editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -365,7 +365,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, _, cx| {
             assert!(!editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -376,7 +376,7 @@ mod tests {
 
         // Ensure existing edit prediction is interpolated when inserting again.
         cx.simulate_keystroke("c");
-        executor.run_until_parked();
+        cx.run_until_parked();
         cx.update_editor(|editor, _, cx| {
             assert!(!editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -397,7 +397,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, window, cx| {
             assert!(!editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -422,7 +422,7 @@ mod tests {
             assert_eq!(editor.display_text(cx), "one.c\ntwo\nthree\n");
             assert_eq!(editor.text(cx), "one.c\ntwo\nthree\n");
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.editor(|editor, _, cx| {
             assert!(editor.has_active_edit_prediction());
             assert_eq!(editor.display_text(cx), "one.copilot2\ntwo\nthree\n");
@@ -466,10 +466,7 @@ mod tests {
     }
 
     #[gpui::test(iterations = 10)]
-    async fn test_accept_partial_copilot_suggestion(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_accept_partial_copilot_suggestion(cx: &mut TestAppContext) {
         // flaky
         init_test(cx, |settings| {
             settings.defaults.completions = Some(CompletionSettingsContent {
@@ -530,7 +527,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, window, cx| {
             assert!(editor.has_active_edit_prediction());
 
@@ -577,7 +574,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, window, cx| {
             assert!(editor.has_active_edit_prediction());
 
@@ -611,10 +608,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_copilot_completion_invalidation(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_copilot_completion_invalidation(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
 
         let (copilot, copilot_lsp) = Copilot::fake(cx);
@@ -660,7 +654,7 @@ mod tests {
         cx.update_editor(|editor, window, cx| {
             editor.show_edit_prediction(&Default::default(), window, cx)
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, window, cx| {
             assert!(editor.has_active_edit_prediction());
             assert_eq!(editor.display_text(cx), "one\ntwo.foo()\nthree\n");
@@ -668,7 +662,7 @@ mod tests {
 
             editor.backspace(&Default::default(), window, cx);
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.run_until_parked();
         cx.update_editor(|editor, window, cx| {
             assert!(editor.has_active_edit_prediction());
@@ -677,7 +671,7 @@ mod tests {
 
             editor.backspace(&Default::default(), window, cx);
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.run_until_parked();
         cx.update_editor(|editor, window, cx| {
             assert!(editor.has_active_edit_prediction());
@@ -698,7 +692,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_copilot_multibuffer(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    async fn test_copilot_multibuffer(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
 
         let (copilot, copilot_lsp) = Copilot::fake(cx);
@@ -723,8 +717,9 @@ mod tests {
             );
             multibuffer
         });
-        let (editor, cx) =
+        let (editor, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_multibuffer(multibuffer, None, window, cx));
+        let cx = &mut cx;
         editor.update_in(cx, |editor, window, cx| {
             use gpui::Focusable;
             window.focus(&editor.focus_handle(cx), cx);
@@ -758,7 +753,7 @@ mod tests {
             });
             editor.show_edit_prediction(&Default::default(), window, cx);
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         editor.update_in(cx, |editor, _, _| {
             assert!(editor.has_active_edit_prediction());
         });
@@ -827,7 +822,7 @@ mod tests {
         );
 
         // Ensure the new suggestion is displayed when the debounce timeout expires.
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         editor.update(cx, |editor, _| {
             assert!(editor.has_active_edit_prediction());
         });
@@ -846,10 +841,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_copilot_does_not_prevent_completion_triggers(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_copilot_does_not_prevent_completion_triggers(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
 
         let (copilot, copilot_lsp) = Copilot::fake(cx);
@@ -904,7 +896,7 @@ mod tests {
         cx.update_editor(|editor, window, cx| {
             editor.show_edit_prediction(&Default::default(), window, cx)
         });
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, _, cx| {
             assert!(!editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -934,7 +926,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, _, cx| {
             assert!(!editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -964,7 +956,7 @@ mod tests {
                 },
             }],
         );
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         cx.update_editor(|editor, _, cx| {
             assert!(editor.context_menu_visible());
             assert!(editor.has_active_edit_prediction());
@@ -974,7 +966,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_copilot_disabled_globs(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    async fn test_copilot_disabled_globs(cx: &mut TestAppContext) {
         init_test(cx, |settings| {
             settings
                 .edit_predictions
@@ -1079,7 +1071,7 @@ mod tests {
             );
         });
 
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         assert!(copilot_requests.try_recv().is_err());
 
         _ = editor.update(cx, |editor, window, cx| {
@@ -1095,7 +1087,7 @@ mod tests {
             );
         });
 
-        executor.advance_clock(COPILOT_TEST_DEBOUNCE);
+        cx.advance_clock(COPILOT_TEST_DEBOUNCE);
         assert!(copilot_requests.try_recv().is_ok());
     }
 

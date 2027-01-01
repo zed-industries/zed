@@ -1822,8 +1822,9 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_basic(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) =
+        let (workspace, fake_server, test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -1846,7 +1847,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -1872,8 +1873,9 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_incoming_mode(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) =
+        let (workspace, fake_server, test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -1905,7 +1907,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -1928,8 +1930,7 @@ mod tests {
         let editor = workspace
             .update(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
             .expect("editor should be open");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(200));
+        cx.advance_clock(std::time::Duration::from_millis(200));
         cx.dispatch_action(menu::SelectNext);
         let highlighted_rows = highlighted_display_rows(&editor, cx);
         assert_eq!(
@@ -1950,11 +1951,12 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_filtering(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) = setup_modal_test(
+        let (workspace, fake_server, test_uri, mut cx) = setup_modal_test(
             "fn main() { foo(); bar(); baz(); }\nfn foo() {}\nfn bar() {}\nfn baz() {}\n",
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -1992,7 +1994,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace.update(cx, |workspace, cx| {
             workspace.active_modal::<CallHierarchyView>(cx)
@@ -2012,7 +2014,7 @@ mod tests {
             })
         });
         task.await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let match_count_after =
             modal.read_with(cx, |view, cx| view.picker.read(cx).delegate.matches.len());
@@ -2025,8 +2027,9 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_direction_toggle(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) =
+        let (workspace, fake_server, test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -2060,8 +2063,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(200));
+        cx.advance_clock(std::time::Duration::from_millis(200));
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -2084,8 +2086,7 @@ mod tests {
         assert!(picker_focused, "opening the modal should focus the picker");
 
         cx.dispatch_action(ToggleDirection);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(200));
+        cx.advance_clock(std::time::Duration::from_millis(200));
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(delegate.mode, CallHierarchyMode::Incoming);
@@ -2101,8 +2102,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(200));
+        cx.advance_clock(std::time::Duration::from_millis(200));
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(delegate.mode, CallHierarchyMode::Outgoing);
@@ -2110,8 +2110,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(200));
+        cx.advance_clock(std::time::Duration::from_millis(200));
         let has_modal = workspace.update(cx, |workspace, cx| {
             workspace.active_modal::<CallHierarchyView>(cx).is_some()
         });
@@ -2124,11 +2123,12 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_expand_and_back(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) = setup_modal_test(
+        let (workspace, fake_server, test_uri, mut cx) = setup_modal_test(
             "fn main() { alpha(); helper(); zeta(); }\nfn alpha() {}\nfn helper() { leaf(); }\nfn zeta() {}\nfn leaf() {}\n",
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -2164,7 +2164,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowOutgoingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -2203,7 +2203,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("down cmd-k right");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2227,7 +2227,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("cmd-k right");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2246,7 +2246,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("cmd-k left");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2266,7 +2266,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("cmd-k left");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2294,7 +2294,7 @@ mod tests {
 
         cx.simulate_input("he");
         cx.simulate_keystrokes("right");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2309,7 +2309,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("cmd-k right");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2327,8 +2327,9 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_refreshes_on_buffer_registration(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) =
+        let (workspace, fake_server, test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         let server_ready = Arc::new(AtomicBool::new(false));
         let prepare_requests = Arc::new(AtomicUsize::new(0));
@@ -2369,7 +2370,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = workspace
             .update(cx, |workspace, cx| {
                 workspace.active_modal::<CallHierarchyView>(cx)
@@ -2399,7 +2400,7 @@ mod tests {
         };
 
         emit_registered(cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(cx), prepare_requests.load(Ordering::Acquire)),
             (FetchState::Loading, 1),
@@ -2407,7 +2408,7 @@ mod tests {
         );
 
         unblock_first_prepare.send(()).unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(cx), prepare_requests.load(Ordering::Acquire)),
             (FetchState::NoSymbol, 2),
@@ -2416,7 +2417,7 @@ mod tests {
 
         server_ready.store(true, Ordering::Release);
         emit_registered(cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(prepare_requests.load(Ordering::Acquire), 3);
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
@@ -2429,7 +2430,7 @@ mod tests {
         });
 
         emit_registered(cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             prepare_requests.load(Ordering::Acquire),
             3,
@@ -2445,7 +2446,7 @@ mod tests {
         let server_ready = Arc::new(AtomicBool::new(false));
         let prepare_requests = Arc::new(AtomicUsize::new(0));
         let test_uri = lsp::Uri::from_file_path(path!("/test/src/main.rs")).unwrap();
-        let (workspace, mut fake_servers, cx) = open_modal_test_editor(
+        let (workspace, mut fake_servers, mut cx) = open_modal_test_editor(
             "fn main() { helper(); }\nfn helper() {}\n",
             vec![call_hierarchy_adapter(Some(Box::new({
                 let server_ready = server_ready.clone();
@@ -2486,6 +2487,7 @@ mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         let registered_servers = workspace.update(cx, |workspace, cx| {
             let editor = workspace
@@ -2511,7 +2513,7 @@ mod tests {
         );
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = workspace
             .update(cx, |workspace, cx| {
                 workspace.active_modal::<CallHierarchyView>(cx)
@@ -2531,10 +2533,10 @@ mod tests {
             .await
             .expect("server should have started");
         fake_server.start_progress("indexing").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         server_ready.store(true, Ordering::Release);
         fake_server.end_progress("indexing");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2550,8 +2552,9 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_limits_retries_after_server_work(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, _test_uri, cx) =
+        let (workspace, fake_server, _test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         let prepare_requests = Arc::new(AtomicUsize::new(0));
         let (unblock_first_prepare, first_prepare_blocked) =
@@ -2581,7 +2584,7 @@ mod tests {
         });
         let open_modal = |cx: &mut VisualTestContext| {
             cx.dispatch_action(ShowIncomingCalls);
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.active_modal::<CallHierarchyView>(cx)
@@ -2594,21 +2597,21 @@ mod tests {
         let prepare_count = || prepare_requests.load(Ordering::Acquire);
 
         fake_server.start_progress("indexing").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = open_modal(cx);
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::Loading, 1)
         );
         fake_server.end_progress("indexing");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::Loading, 1),
             "a server finishing work should not replace the pending preparation"
         );
         unblock_first_prepare.send(()).unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 2),
@@ -2616,7 +2619,7 @@ mod tests {
         );
         fake_server.start_progress("after-retry").await;
         fake_server.end_progress("after-retry");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 3),
@@ -2624,7 +2627,7 @@ mod tests {
         );
         fake_server.start_progress("after-second-retry").await;
         fake_server.end_progress("after-second-retry");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             prepare_count(),
             3,
@@ -2634,7 +2637,7 @@ mod tests {
         cx.dispatch_action(menu::Cancel);
         drop(modal);
         fake_server.start_progress("indexing-again").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = open_modal(cx);
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
@@ -2642,16 +2645,16 @@ mod tests {
         );
         fake_server.end_progress("indexing-again");
         fake_server.start_progress("background").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         unblock_fourth_prepare.send(()).unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 4),
             "a server that is busy again when the result arrives should be waited for"
         );
         fake_server.end_progress("background");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 5),
@@ -2661,7 +2664,7 @@ mod tests {
         cx.dispatch_action(menu::Cancel);
         drop(modal);
         fake_server.start_progress("rebuilding").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = open_modal(cx);
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
@@ -2669,14 +2672,14 @@ mod tests {
         );
         fake_server.start_progress("short-task").await;
         fake_server.end_progress("short-task");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             prepare_count(),
             6,
             "a server that is still busy should not be asked again"
         );
         fake_server.end_progress("rebuilding");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 7),
@@ -2692,7 +2695,7 @@ mod tests {
         );
         fake_server.start_progress("own-request").await;
         fake_server.end_progress("own-request");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 9)
@@ -2719,21 +2722,21 @@ mod tests {
             "indexing-before-join",
             cx,
         );
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             prepare_count(),
             9,
             "work of a server without the buffer should not retry"
         );
         emit_work_end(fake_server.server.server_id(), "indexing-before-join", cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             (fetch_state(&modal, cx), prepare_count()),
             (FetchState::NoSymbol, 10),
             "work this client never saw starting should retry even after the shared retry was used"
         );
         emit_work_end(fake_server.server.server_id(), "loading-before-join", cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             prepare_count(),
             10,
@@ -2746,7 +2749,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (workspace, fake_server, _test_uri, cx) = setup_modal_test("fn main() {}\n", cx).await;
+        let (workspace, fake_server, _test_uri, mut cx) =
+            setup_modal_test("fn main() {}\n", cx).await;
+        let cx = &mut cx;
 
         let prepare_requests = Arc::new(AtomicUsize::new(0));
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
@@ -2767,7 +2772,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = workspace
             .update(cx, |workspace, cx| {
                 workspace.active_modal::<CallHierarchyView>(cx)
@@ -2788,7 +2793,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (workspace, mut fake_servers, cx) = open_modal_test_editor(
+        let (workspace, mut fake_servers, mut cx) = open_modal_test_editor(
             "fn main() { helper(); }\nfn helper() {}\n",
             vec![
                 call_hierarchy_adapter(None),
@@ -2800,9 +2805,10 @@ mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
         let call_hierarchy_server = fake_servers[0].next().await.unwrap();
         let other_server = fake_servers[1].next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let test_uri = lsp::Uri::from_file_path(path!("/test/src/main.rs")).unwrap();
 
         let server_ready = Arc::new(AtomicBool::new(false));
@@ -2837,9 +2843,9 @@ mod tests {
 
         call_hierarchy_server.start_progress("indexing").await;
         other_server.start_progress("other-indexing").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let modal = workspace
             .update(cx, |workspace, cx| {
                 workspace.active_modal::<CallHierarchyView>(cx)
@@ -2855,7 +2861,7 @@ mod tests {
 
         server_ready.store(true, Ordering::Release);
         call_hierarchy_server.end_progress("indexing");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         modal.read_with(cx, |view, cx| {
             let delegate = &view.picker.read(cx).delegate;
             assert_eq!(
@@ -2873,8 +2879,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) =
+        let (workspace, fake_server, test_uri, mut cx) =
             setup_modal_test("fn main() { helper(); }\nfn helper() {}\n", cx).await;
+        let cx = &mut cx;
 
         let prepare_requests = Arc::new(AtomicUsize::new(0));
         let incoming_requests = Arc::new(AtomicUsize::new(0));
@@ -2938,9 +2945,9 @@ mod tests {
         };
 
         fake_server.start_progress("indexing").await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let pending_modal = active_modal(cx).expect("modal should be open");
         assert_eq!(
             pending_modal.read_with(cx, |view, cx| view.picker.read(cx).delegate.state),
@@ -2949,7 +2956,7 @@ mod tests {
         assert_eq!(request_counts(), (1, 0, 0));
 
         fake_server.end_progress("indexing");
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             request_counts(),
             (1, 0, 0),
@@ -2957,7 +2964,7 @@ mod tests {
         );
 
         cx.dispatch_action(menu::Cancel);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(active_modal(cx), None);
         assert_eq!(
             unblock_first_prepare.send(()),
@@ -2965,7 +2972,7 @@ mod tests {
             "dismissing should cancel the pending preparation"
         );
         cx.dispatch_action(workspace::ReopenLastPicker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             active_modal(cx),
             None,
@@ -2974,15 +2981,15 @@ mod tests {
         assert_eq!(request_counts(), (1, 0, 0));
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let loaded_modal = active_modal(cx).expect("modal should be open");
         assert_eq!(request_counts(), (2, 1, 0));
 
         cx.dispatch_action(menu::Cancel);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(active_modal(cx), None);
         cx.dispatch_action(workspace::ReopenLastPicker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             active_modal(cx),
             Some(loaded_modal.clone()),
@@ -3002,7 +3009,7 @@ mod tests {
             window.dispatch_action(Box::new(ToggleDirection), cx);
             window.dispatch_action(Box::new(menu::Cancel), cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(active_modal(cx), None);
         assert_eq!(
             request_counts(),
@@ -3010,7 +3017,7 @@ mod tests {
             "closing before the calls are requested should not request them"
         );
         cx.dispatch_action(workspace::ReopenLastPicker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             active_modal(cx),
             None,
@@ -3022,14 +3029,16 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_no_symbol(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, _test_uri, cx) = setup_modal_test("fn main() {}\n", cx).await;
+        let (workspace, fake_server, _test_uri, mut cx) =
+            setup_modal_test("fn main() {}\n", cx).await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(
             move |_, _| async move { Ok(Some(Vec::new())) },
         );
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -3043,9 +3052,9 @@ mod tests {
         });
 
         cx.dispatch_action(menu::Cancel);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.dispatch_action(workspace::ReopenLastPicker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             workspace.update(cx, |workspace, cx| {
                 workspace.active_modal::<CallHierarchyView>(cx)
@@ -3058,11 +3067,12 @@ mod tests {
     #[gpui::test]
     async fn test_call_hierarchy_modal_groups_call_sites(cx: &mut TestAppContext) {
         init_test(cx);
-        let (workspace, fake_server, test_uri, cx) = setup_modal_test(
+        let (workspace, fake_server, test_uri, mut cx) = setup_modal_test(
             "fn main() { helper(); helper(); helper(); }\nfn helper() {}\n",
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>({
             let uri = test_uri.clone();
@@ -3094,7 +3104,7 @@ mod tests {
         });
 
         cx.dispatch_action(ShowIncomingCalls);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let modal = workspace
             .update(cx, |workspace, cx| {
@@ -3271,19 +3281,19 @@ mod tests {
         })
     }
 
-    async fn setup_modal_test<'a>(
+    async fn setup_modal_test(
         source_text: &str,
-        cx: &'a mut TestAppContext,
+        cx: &mut TestAppContext,
     ) -> (
         Entity<Workspace>,
         lsp::FakeLanguageServer,
         lsp::Uri,
-        &'a mut VisualTestContext,
+        VisualTestContext,
     ) {
         let (workspace, mut fake_servers, cx) =
             open_modal_test_editor(source_text, vec![call_hierarchy_adapter(None)], cx).await;
         let fake_server = fake_servers[0].next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let test_uri = lsp::Uri::from_file_path(path!("/test/src/main.rs")).unwrap();
         (workspace, fake_server, test_uri, cx)
     }
@@ -3301,14 +3311,14 @@ mod tests {
         }
     }
 
-    async fn open_modal_test_editor<'a>(
+    async fn open_modal_test_editor(
         source_text: &str,
         adapters: Vec<FakeLspAdapter>,
-        cx: &'a mut TestAppContext,
+        cx: &mut TestAppContext,
     ) -> (
         Entity<Workspace>,
         Vec<futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>>,
-        &'a mut VisualTestContext,
+        VisualTestContext,
     ) {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/test"), json!({"src": {"main.rs": source_text}}))
@@ -3324,19 +3334,20 @@ mod tests {
                 .collect::<Vec<_>>()
         });
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
 
-        let worktree_id = workspace.update(cx, |workspace, cx| {
+        let worktree_id = workspace.update(&mut cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {
                 project.worktrees(cx).next().unwrap().read(cx).id()
             })
         });
 
         workspace
-            .update_in(cx, |workspace, window, cx| {
+            .update_in(&mut cx, |workspace, window, cx| {
                 workspace.open_path(
                     (worktree_id, rel_path("src/main.rs")),
                     None,

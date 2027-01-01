@@ -103,7 +103,7 @@ async fn test_module_list(executor: BackgroundExecutor, cx: &mut TestAppContext)
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
@@ -116,7 +116,7 @@ async fn test_module_list(executor: BackgroundExecutor, cx: &mut TestAppContext)
         cx.refresh_windows();
     });
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert!(
         called_modules.load(std::sync::atomic::Ordering::SeqCst),
@@ -156,7 +156,7 @@ async fn test_module_list(executor: BackgroundExecutor, cx: &mut TestAppContext)
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     active_debug_session_panel(workspace, cx).update(cx, |_, cx| {
         let actual_modules = running_state.update(cx, |state, cx| {
@@ -186,7 +186,7 @@ async fn test_module_list(executor: BackgroundExecutor, cx: &mut TestAppContext)
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     active_debug_session_panel(workspace, cx).update(cx, |_, cx| {
         let actual_modules = running_state.update(cx, |state, cx| {
@@ -204,7 +204,7 @@ async fn test_module_list(executor: BackgroundExecutor, cx: &mut TestAppContext)
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     active_debug_session_panel(workspace, cx).update(cx, |_, cx| {
         let actual_modules = running_state.update(cx, |state, cx| {

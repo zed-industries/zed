@@ -22,8 +22,7 @@ use util::shell_builder::ShellBuilder;
 
 #[test]
 fn tcp_command_keeps_adapter_logs_out_of_dap() -> Result<()> {
-    let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()))
-        .background_executor();
+    let executor = Arc::new(gpui::ThreadedDispatcher::new()).background_executor();
     smol::block_on(smol::future::race(
         async {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -852,8 +851,7 @@ fn test_remote_command_launcher_survives_local_nushell() -> Result<()> {
 
 #[test]
 fn test_staged_remote_command() -> Result<()> {
-    let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()))
-        .background_executor();
+    let executor = Arc::new(gpui::ThreadedDispatcher::new()).background_executor();
     smol::block_on(async {
         let home = tempfile::tempdir()?;
         install_helper(home.path())?;

@@ -1880,7 +1880,7 @@ mod tests {
     fn test_hover_markdown_soft_breaks_reflow_per_commonmark(cx: &mut gpui::TestAppContext) {
         init_test(cx, |_| {});
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         // JSDoc / Rust doc comment / Go doc style: single newlines inside a
         // paragraph. Per CommonMark §6.7 these are soft breaks and must render
         // as spaces, producing one reflowing paragraph. See issue #60777.
@@ -1904,7 +1904,7 @@ mod tests {
     fn test_hover_markdown_explicit_hard_breaks_preserved(cx: &mut gpui::TestAppContext) {
         init_test(cx, |_| {});
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         // The spec-correct way for an LSP server to request line preservation
         // is to emit CommonMark hard breaks. PR #54165 also maps `<br>` tags to
         // hard breaks. Both must continue to render as forced line breaks under
@@ -2173,8 +2173,7 @@ mod tests {
                     range: Some(symbol_range),
                 }))
             });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         cx.editor(|editor, _window, cx| {
@@ -2254,8 +2253,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         request.next().await;
 
         // verify that the information popover is no longer visible
@@ -2289,7 +2287,7 @@ mod tests {
         });
 
         editor_cx.update_editor(|editor, window, cx| hover(editor, &Hover, window, cx));
-        editor_cx.run_until_parked();
+        editor_cx.run_until_parked_with_frame();
 
         editor_cx.update_editor(|editor, _, cx| {
             assert_eq!(editor.hover_state.info_popovers.len(), 2);
@@ -2331,7 +2329,7 @@ mod tests {
                 touch_phase: gpui::TouchPhase::Moved,
                 source: gpui::ScrollSource::Pointer,
             });
-            editor_cx.run_until_parked();
+            editor_cx.run_until_parked_with_frame();
             assert_eq!(handle.offset(), before + gpui::point(px(0.), px(-20.)));
             assert_eq!(handle.bounds(), viewport);
             assert_eq!(handle.max_offset(), max_offset);
@@ -2461,8 +2459,7 @@ mod tests {
                     range: Some(symbol_range),
                 }))
             });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         cx.editor(|editor, _, cx| {
@@ -2499,8 +2496,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         request.next().await;
         cx.editor(|editor, _, _| {
             assert!(!editor.hover_state.visible());
@@ -2554,9 +2550,8 @@ mod tests {
             }
         });
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.run_until_parked();
         cx.run_until_parked();
 
         assert_eq!(request_count.load(atomic::Ordering::Acquire), 0);
@@ -3332,7 +3327,7 @@ mod tests {
             })
             .next()
             .await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             let expected_layers = vec![entire_hint_label.to_string()];
             assert_eq!(expected_layers, cached_hint_labels(editor, cx));
@@ -3372,8 +3367,7 @@ mod tests {
                     cx,
                 );
             });
-            cx.background_executor
-                .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+            cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
             cx.update_editor(|editor, _, cx| {
                 assert!(editor.hover_state.diagnostic_popover.is_none());
                 assert_eq!(editor.hover_state.info_popovers.len(), 1);
@@ -3509,7 +3503,7 @@ mod tests {
         cx.set_state(
             "fn main() { let aˇ = 1; let b = 2; let c = 3; let d = 4; let e = 5; let f = 6; let g = 7; let h = 8; }\n",
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 visible_hint_labels(editor, cx),
@@ -3523,7 +3517,7 @@ mod tests {
 
         let hint_a_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 18));
         cx.simulate_mouse_move(hint_a_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip a"]);
         });
@@ -3532,12 +3526,12 @@ mod tests {
         *resolve_gate.lock() = Some(gate);
         let hint_b_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 33));
         cx.simulate_mouse_move(hint_b_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hiding_delay);
+        cx.advance_clock(hiding_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), Vec::<String>::new());
         });
         release_resolve.send(()).expect("pending resolve gate");
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip b"]);
         });
@@ -3548,13 +3542,13 @@ mod tests {
         cx.simulate_mouse_move(hint_c_point, None, Modifiers::none());
         cx.dispatch_action(Cancel);
         release_resolve.send(()).expect("pending resolve gate");
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), Vec::<String>::new());
         });
 
         cx.simulate_mouse_move(hint_a_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         let popover_a_center = cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip a"]);
             editor.hover_state.info_popovers[0]
@@ -3572,7 +3566,7 @@ mod tests {
         });
         cx.simulate_mouse_move(popover_a_center, None, Modifiers::none());
         release_resolve.send(()).expect("pending resolve gate");
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 rendered_popovers(editor, cx),
@@ -3587,7 +3581,7 @@ mod tests {
             assert!(editor.hover_state.hint_hover_task.is_some());
         });
         cx.simulate_mouse_move(popover_a_center, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 rendered_popovers(editor, cx),
@@ -3601,13 +3595,13 @@ mod tests {
         let hint_f_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 88));
         cx.simulate_mouse_move(hint_f_point, None, Modifiers::none());
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert!(editor.hover_state.hint_hover_task.is_some());
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip a"]);
         });
         cx.simulate_mouse_move(hint_a_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 rendered_popovers(editor, cx),
@@ -3618,7 +3612,7 @@ mod tests {
 
         let text_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 4));
         cx.simulate_mouse_move(text_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["text hover"]);
         });
@@ -3627,13 +3621,13 @@ mod tests {
         let hint_g_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 102));
         cx.simulate_mouse_move(hint_g_point, None, Modifiers::none());
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert!(editor.hover_state.hint_hover_task.is_some());
             assert_eq!(rendered_popovers(editor, cx), vec!["text hover"]);
         });
         cx.simulate_mouse_move(text_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 rendered_popovers(editor, cx),
@@ -3655,9 +3649,9 @@ mod tests {
                 }],
                 version: None,
             });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_mouse_move(text_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         let diagnostic_popover_center = cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["text hover"]);
             editor
@@ -3675,13 +3669,13 @@ mod tests {
         let hint_h_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 116));
         cx.simulate_mouse_move(hint_h_point, None, Modifiers::none());
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, _| {
             assert!(editor.hover_state.hint_hover_task.is_some());
             assert!(editor.hover_state.diagnostic_popover.is_some());
         });
         cx.simulate_mouse_move(diagnostic_popover_center, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert!(
                 editor.hover_state.diagnostic_popover.is_some(),
@@ -3694,18 +3688,18 @@ mod tests {
         let (release_hover, gate) = oneshot::channel();
         *hover_gate.lock() = Some(gate);
         cx.simulate_mouse_move(text_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert!(editor.hover_state.info_task.is_some());
             assert_eq!(rendered_popovers(editor, cx), Vec::<String>::new());
         });
         cx.simulate_mouse_move(hint_e_point, None, Modifiers::none());
-        cx.background_executor.advance_clock(hover_delay);
+        cx.advance_clock(hover_delay);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip e"]);
         });
         release_hover.send(()).ok();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(
                 rendered_popovers(editor, cx),
@@ -3809,8 +3803,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         // Hover should be visible
@@ -3822,8 +3815,7 @@ mod tests {
         cx.update_editor(|editor, window, cx| hover_at(editor, None, None, window, cx));
 
         // Popover should still be visible before the custom hiding delay expires
-        cx.background_executor
-            .advance_clock(Duration::from_millis(custom_delay_ms - 100));
+        cx.advance_clock(Duration::from_millis(custom_delay_ms - 100));
         cx.editor(|editor, _, _| {
             assert!(
                 editor.hover_state.visible(),
@@ -3832,8 +3824,7 @@ mod tests {
         });
 
         // After the full custom delay, the popover should be hidden
-        cx.background_executor
-            .advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.editor(|editor, _, _| {
             assert!(
                 !editor.hover_state.visible(),
@@ -3891,8 +3882,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         // Hover should be visible
@@ -3964,8 +3954,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         cx.editor(|editor, _, _| {
@@ -3992,9 +3981,8 @@ mod tests {
         };
         cx.update_editor(|editor, window, cx| hover_at(editor, None, Some(far_point), window, cx));
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(400));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
 
         let closer_point = gpui::Point {
             x: px(220.0),
@@ -4004,9 +3992,8 @@ mod tests {
             hover_at(editor, None, Some(closer_point), window, cx)
         });
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(250));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
 
         cx.editor(|editor, _, _| {
             assert!(
@@ -4015,9 +4002,8 @@ mod tests {
             );
         });
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(350));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(350));
+        cx.run_until_parked();
 
         cx.editor(|editor, _, _| {
             assert!(
@@ -4077,8 +4063,7 @@ mod tests {
                 .anchor_before(hover_point.to_offset(&snapshot, Bias::Left));
             hover_at(editor, Some(anchor), None, window, cx)
         });
-        cx.background_executor
-            .advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
+        cx.advance_clock(Duration::from_millis(get_hover_popover_delay(&cx) + 100));
         requests.next().await;
 
         cx.editor(|editor, _, _| {
@@ -4088,9 +4073,8 @@ mod tests {
         // Move mouse away — starts the 500ms hide timer
         cx.update_editor(|editor, window, cx| hover_at(editor, None, None, window, cx));
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(300));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
         cx.editor(|editor, _, _| {
             assert!(
                 editor.hover_state.visible(),
@@ -4109,9 +4093,8 @@ mod tests {
 
         // Advance past the original deadline — popover should still be visible
         // because re-hovering cleared the hiding_delay_task
-        cx.background_executor
-            .advance_clock(Duration::from_millis(300));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
         cx.editor(|editor, _, _| {
             assert!(
                 editor.hover_state.visible(),
@@ -4126,9 +4109,8 @@ mod tests {
         // Move away again — starts a fresh 500ms timer
         cx.update_editor(|editor, window, cx| hover_at(editor, None, None, window, cx));
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(custom_delay_ms + 100));
-        cx.background_executor.run_until_parked();
+        cx.advance_clock(Duration::from_millis(custom_delay_ms + 100));
+        cx.run_until_parked();
         cx.editor(|editor, _, _| {
             assert!(
                 !editor.hover_state.visible(),
@@ -4264,8 +4246,7 @@ mod tests {
                 }
             });
             let delay = get_hover_popover_delay(cx);
-            cx.background_executor
-                .advance_clock(Duration::from_millis(delay + 100));
+            cx.advance_clock(Duration::from_millis(delay + 100));
             cx.run_until_parked();
 
             let symbol = cx.editor(|editor, window, cx| {

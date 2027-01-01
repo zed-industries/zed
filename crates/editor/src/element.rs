@@ -12512,7 +12512,10 @@ mod tests {
                         (2., 16, 47, 62, (7, 23), [0, 0, 1, 2, 6]),
                         (3., 23, 70, 94, (11, 34), [0, 1, 1, 2, 10]),
                     ] {
-                        cx.simulate_window_scale_factor_change(window.into(), scale);
+                        cx.platform()
+                            .window(window.into())
+                            .expect("window should be open")
+                            .simulate_scale_factor_change(scale);
                         for (offset, root_start) in
                             [0., 0.2, 0.5, 0.8, 3.25].into_iter().zip(root_origins)
                         {
@@ -12810,7 +12813,10 @@ mod tests {
 
         let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
         let (window, editor) = point_diagnostic_editor(multi_buffer, cx);
-        cx.simulate_window_resize(window.into(), size(px(500.), px(50.)));
+        cx.platform()
+            .window(window.into())
+            .expect("window should be open")
+            .simulate_resize(size(px(500.), px(50.)));
         let cx = &mut VisualTestContext::from_window(*window, cx);
         cx.cx.run_until_parked();
         editor.update_in(cx, |editor, window, cx| {
@@ -12994,7 +13000,7 @@ mod tests {
                 .clone()
                 .update(cx, |blame, cx| blame.focus(cx))
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Ensure the blame entry actually loaded, so a broken setup can't let this
         // test pass vacuously with a zero-width blame reservation on both draws.
@@ -13523,7 +13529,7 @@ mod tests {
                 });
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window
             .update(cx, |editor, _window, cx| {
@@ -13603,7 +13609,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.scroll_manager.show_scrollbars(window, cx)
         });
-        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
 
         let layout_scrollbars = |cursor_row: u32, cx: &mut VisualTestContext| {
@@ -14658,10 +14664,13 @@ mod tests {
                 let window = cx.open_window(size(px(32.), px(16.)), |_, _| {
                     PointDiagnosticPaintTestView(inputs)
                 });
-                cx.simulate_window_scale_factor_change(window.into(), 2.);
+                cx.platform()
+                    .window(window.into())
+                    .expect("window should be open")
+                    .simulate_scale_factor_change(2.);
                 let mut painted = cx
                     .update_window(window.into(), |_, window, cx| {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                         window.painted_underlines()
                     })
                     .expect("completed diagnostic canvas");
@@ -14808,7 +14817,7 @@ mod tests {
             .expect("diagnostic colors");
         let (underlines, scale) = cx
             .update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 (window.painted_underlines(), window.scale_factor())
             })
             .expect("completed diagnostic scene");

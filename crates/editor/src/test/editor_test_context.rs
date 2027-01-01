@@ -270,7 +270,7 @@ impl EditorTestContext {
     }
 
     pub fn run_until_parked(&mut self) {
-        self.cx.background_executor.run_until_parked();
+        self.cx.run_until_parked();
     }
 
     #[track_caller]

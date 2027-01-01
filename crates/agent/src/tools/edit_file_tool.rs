@@ -2396,8 +2396,7 @@ mod tests {
         .unwrap();
 
         // Simulate external modification
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(2));
+        cx.advance_clock(std::time::Duration::from_secs(2));
         fs.save(
             path!("/root/test.txt").as_ref(),
             &"externally modified content".into(),
@@ -2421,7 +2420,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let result = cx
             .update(|cx| {
@@ -2479,8 +2478,7 @@ mod tests {
         .await
         .unwrap();
 
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(2));
+        cx.advance_clock(std::time::Duration::from_secs(2));
         fs.save(
             path!("/root/test.txt").as_ref(),
             &"externally modified content".into(),
@@ -2503,7 +2501,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let result = cx
             .update(|cx| {

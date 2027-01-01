@@ -1448,11 +1448,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_edit_predictions_enabled_for_file(cx: &mut TestAppContext) {
+    fn test_edit_predictions_enabled_for_file(cx: &mut App) {
         use crate::TestFile;
         use std::path::PathBuf;
-
-        let cx = cx.app.borrow_mut();
 
         let build_settings = |globs: &[&str]| -> EditPredictionSettings {
             EditPredictionSettings {
@@ -1505,74 +1503,74 @@ mod tests {
 
         // Test relative globs
         let settings = build_settings(&["*.rs"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["*.txt"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test absolute globs
         let settings = build_settings(&["/absolute/**/*.rs"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["/other/**/*.rs"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test exact path match relative
         let settings = build_settings(&["src/test/file.rs"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["src/test/otherfile.rs"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test exact path match absolute
         let settings = build_settings(&[&format!("/absolute/{}/src/test/file.rs", WORKTREE_NAME)]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["/other/test/otherfile.rs"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test * glob
         let settings = build_settings(&["*"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["*.txt"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test **/* glob
         let settings = build_settings(&["**/*"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["other/**/*"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test directory/** glob
         let settings = build_settings(&["src/**"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
 
         let test_file_root: Arc<dyn File> = Arc::new(TestFile {
             path: rel_path("file.rs").into(),
             root_name: WORKTREE_NAME.to_string(),
             local_root: Some(PathBuf::from("/absolute/")),
         });
-        assert!(settings.enabled_for_file(&test_file_root, &cx));
+        assert!(settings.enabled_for_file(&test_file_root, cx));
 
         let settings = build_settings(&["other/**"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test **/directory/* glob
         let settings = build_settings(&["**/test/*"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["**/other/*"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test multiple globs
         let settings = build_settings(&["*.rs", "*.txt", "src/**"]);
-        assert!(!settings.enabled_for_file(&test_file, &cx));
+        assert!(!settings.enabled_for_file(&test_file, cx));
         let settings = build_settings(&["*.txt", "*.md", "other/**"]);
-        assert!(settings.enabled_for_file(&test_file, &cx));
+        assert!(settings.enabled_for_file(&test_file, cx));
 
         // Test dot files
         let dot_file = make_test_file(&[".config", "settings.json"]);
         let settings = build_settings(&[".*/**"]);
-        assert!(!settings.enabled_for_file(&dot_file, &cx));
+        assert!(!settings.enabled_for_file(&dot_file, cx));
 
         let dot_env_file = make_test_file(&[".env"]);
         let settings = build_settings(&[".env"]);
-        assert!(!settings.enabled_for_file(&dot_env_file, &cx));
+        assert!(!settings.enabled_for_file(&dot_env_file, cx));
 
         // Test tilde expansion
         let home = shellexpand::tilde("~").into_owned();
@@ -1582,7 +1580,7 @@ mod tests {
             local_root: Some(PathBuf::from(home)),
         }) as Arc<dyn File>;
         let settings = build_settings(&["~/the-dir/test.rs"]);
-        assert!(!settings.enabled_for_file(&home_file, &cx));
+        assert!(!settings.enabled_for_file(&home_file, cx));
     }
 
     #[test]

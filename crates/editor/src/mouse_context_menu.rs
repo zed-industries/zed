@@ -434,7 +434,7 @@ mod tests {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, window, cx| {
             assert_eq!(window.scale_factor(), 1.25);
@@ -456,7 +456,7 @@ mod tests {
             );
             assert!(editor.mouse_context_menu.is_some());
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(cx.debug_bounds("MENU_ITEM-Copy").is_some());
     }

@@ -199,7 +199,7 @@ mod tests {
 
         let (multi_workspace, cx) = app_cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
 
         let terminal = app_cx.new(|cx| {
             TerminalBuilder::new_display_only(
@@ -214,7 +214,7 @@ mod tests {
         });
 
         let workspace_a = workspace.clone();
-        let (terminal_view, cx) = app_cx.add_window_view(|window, cx| {
+        let (terminal_view, mut cx) = app_cx.add_window_view(|window, cx| {
             TerminalView::new(
                 terminal,
                 workspace_a.downgrade(),
@@ -231,7 +231,7 @@ mod tests {
                     -> (Option<HoverTarget>, Option<OpenTarget>) {
             let workspace_a = workspace.clone();
             terminal_view
-                .update(cx, |_, cx| {
+                .update(&mut cx, |_, cx| {
                     possible_hover_target(
                         &workspace_a.downgrade(),
                         hovered_word,
@@ -243,10 +243,10 @@ mod tests {
                 .await;
 
             let hover_target =
-                terminal_view.read_with(cx, |terminal_view, _| terminal_view.hover.clone());
+                terminal_view.read_with(&cx, |terminal_view, _| terminal_view.hover.clone());
 
             let open_target = terminal_view
-                .update_in(cx, |terminal_view, window, cx| {
+                .update_in(&mut cx, |terminal_view, window, cx| {
                     possibly_open_target(
                         &workspace.downgrade(),
                         terminal_view,

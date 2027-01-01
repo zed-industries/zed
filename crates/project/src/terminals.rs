@@ -855,7 +855,7 @@ fn quote_cmd_command_arg_for_outer_shell(arg: &str, shell_kind: ShellKind) -> Op
 mod tests {
     use super::*;
     use futures::channel::oneshot;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use parking_lot::Mutex;
     use pretty_assertions::assert_eq;
     use remote::{ConnectionState, RemoteConnectionOptions};
@@ -1200,7 +1200,7 @@ mod tests {
         });
         drop(connect_guard);
         let remote_client = RemoteClient::connect_mock(opts, cx).await;
-        cx.executor().advance_clock(Duration::from_secs(6));
+        cx.advance_clock(Duration::from_secs(6));
         cx.run_until_parked();
         assert!(ping_count.load(Ordering::SeqCst) >= 2);
 
@@ -1216,7 +1216,7 @@ mod tests {
             }
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(60));
+        cx.advance_clock(Duration::from_millis(60));
         shutdown_task.await;
         cx.run_until_parked();
         drop(remote_client);

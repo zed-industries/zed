@@ -8,8 +8,8 @@ use collab_ui::{
 use editor::{Editor, MultiBuffer, MultiBufferOffset, PathKey, SelectionEffects};
 use gpui::proptest::prelude::*;
 use gpui::{
-    Action, AppContext as _, BackgroundExecutor, BorrowAppContext, Entity, SharedString,
-    TestAppContext, VisualContext, VisualTestContext, point,
+    Action, AppContext as _, Entity, GlobalContext, SharedString, TestAppContext,
+    VisualTestContext, WindowContext, point,
 };
 use language::Capability;
 use rpc::proto::PeerId;
@@ -31,8 +31,7 @@ async fn test_basic_following(
     cx_c: &mut TestAppContext,
     cx_d: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -78,8 +77,10 @@ async fn test_basic_following(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     cx_b.update(|window, _| {
         assert!(window.is_window_active());
@@ -145,7 +146,7 @@ async fn test_basic_following(
         workspace.follow(peer_id_a, window, cx)
     });
 
-    cx_c.executor().run_until_parked();
+    cx_c.run_until_parked_with_frame();
     let editor_b2 = workspace_b.update(cx_b, |workspace, cx| {
         workspace
             .active_item(cx)
@@ -170,10 +171,11 @@ async fn test_basic_following(
         vec![MultiBufferOffset(3)..MultiBufferOffset(3)]
     );
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     let active_call_c = cx_c.read(ActiveCall::global);
     let project_c = client_c.join_remote_project(project_id, cx_c).await;
-    let (workspace_c, cx_c) = client_c.build_workspace(&project_c, cx_c);
+    let (workspace_c, mut cx_c) = client_c.build_workspace(&project_c, cx_c);
+    let cx_c = &mut cx_c;
     active_call_c
         .update(cx_c, |call, cx| call.set_location(Some(&project_c), cx))
         .await
@@ -185,10 +187,11 @@ async fn test_basic_following(
         workspace.follow(peer_id_a, window, cx)
     });
 
-    cx_d.executor().run_until_parked();
+    cx_d.run_until_parked_with_frame();
     let active_call_d = cx_d.read(ActiveCall::global);
     let project_d = client_d.join_remote_project(project_id, cx_d).await;
-    let (workspace_d, cx_d) = client_d.build_workspace(&project_d, cx_d);
+    let (workspace_d, mut cx_d) = client_d.build_workspace(&project_d, cx_d);
+    let cx_d = &mut cx_d;
     active_call_d
         .update(cx_d, |call, cx| call.set_location(Some(&project_d), cx))
         .await
@@ -196,7 +199,7 @@ async fn test_basic_following(
     drop(project_d);
 
     // All clients see that clients B and C are following client A.
-    cx_c.executor().run_until_parked();
+    cx_c.run_until_parked_with_frame();
     for (name, cx) in [("A", &cx_a), ("B", &cx_b), ("C", &cx_c), ("D", &cx_d)] {
         assert_eq!(
             followers_by_leader(project_id, cx),
@@ -211,7 +214,7 @@ async fn test_basic_following(
     });
 
     // All clients see that clients B is following client A.
-    cx_c.executor().run_until_parked();
+    cx_c.run_until_parked_with_frame();
     for (name, cx) in [("A", &cx_a), ("B", &cx_b), ("C", &cx_c), ("D", &cx_d)] {
         assert_eq!(
             followers_by_leader(project_id, cx),
@@ -226,7 +229,7 @@ async fn test_basic_following(
     });
 
     // All clients see that clients B and C are following client A.
-    cx_c.executor().run_until_parked();
+    cx_c.run_until_parked_with_frame();
     for (name, cx) in [("A", &cx_a), ("B", &cx_b), ("C", &cx_c), ("D", &cx_d)] {
         assert_eq!(
             followers_by_leader(project_id, cx),
@@ -239,13 +242,13 @@ async fn test_basic_following(
     workspace_d.update_in(cx_d, |workspace, window, cx| {
         workspace.follow(peer_id_b, window, cx)
     });
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_d.update_in(cx_d, |workspace, window, cx| {
         workspace.follow(peer_id_c, window, cx)
     });
 
     // All clients see that D is following C
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked_with_frame();
     for (name, cx) in [("A", &cx_a), ("B", &cx_b), ("C", &cx_c), ("D", &cx_d)] {
         assert_eq!(
             followers_by_leader(project_id, cx),
@@ -262,19 +265,20 @@ async fn test_basic_following(
     workspace_c.update_in(cx_c, |_, window, cx| {
         window.dispatch_action(Box::new(CloseWindow) as Box<dyn Action>, cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     // are you sure you want to leave the call?
-    cx_c.simulate_prompt_answer("Close window and hang up");
+    cx_c.platform()
+        .simulate_prompt_answer("Close window and hang up");
     cx_c.cx.update(|_| {
         drop(workspace_c);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     cx_c.cx.update(|_| {});
 
     weak_workspace_c.assert_released();
 
     // Clients A and B see that client B is following A, and client C is not present in the followers.
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     for (name, cx) in [("A", &cx_a), ("B", &cx_b), ("D", &cx_d)] {
         assert_eq!(
             followers_by_leader(project_id, cx),
@@ -287,7 +291,7 @@ async fn test_basic_following(
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.activate_item(&editor_a1, true, true, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.active_item(cx).unwrap().item_id(),
@@ -330,7 +334,7 @@ async fn test_basic_following(
         workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
         editor
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     let multibuffer_editor_b = workspace_b.update(cx_b, |workspace, cx| {
         workspace
             .active_item(cx)
@@ -350,7 +354,7 @@ async fn test_basic_following(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.active_item(cx).unwrap().item_id(),
@@ -364,7 +368,7 @@ async fn test_basic_following(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.active_item(cx).unwrap().item_id(),
@@ -378,7 +382,7 @@ async fn test_basic_following(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.active_item(cx).unwrap().item_id(),
@@ -395,9 +399,9 @@ async fn test_basic_following(
             ])
         });
     });
-    executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
-    executor.run_until_parked();
-    cx_b.background_executor.run_until_parked();
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.run_until_parked_with_frame();
+    cx_b.run_until_parked_with_frame();
 
     editor_b1.update(cx_b, |editor, cx| {
         assert_eq!(
@@ -412,7 +416,7 @@ async fn test_basic_following(
     editor_a1.update_in(cx_a, |editor, window, cx| {
         editor.set_text("TWO", window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     editor_b1.update(cx_b, |editor, cx| assert_eq!(editor.text(cx), "TWO"));
 
     editor_a1.update_in(cx_a, |editor, window, cx| {
@@ -421,8 +425,8 @@ async fn test_basic_following(
         });
         editor.set_scroll_position(point(0., 100.), window, cx);
     });
-    executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
-    executor.run_until_parked();
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.run_until_parked_with_frame();
     editor_b1.update(cx_b, |editor, cx| {
         assert_eq!(
             editor.selections.ranges(&editor.display_snapshot(cx)),
@@ -437,7 +441,7 @@ async fn test_basic_following(
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.activate_item(&editor_a2, true, true, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, cx| workspace
             .active_item(cx)
@@ -450,7 +454,7 @@ async fn test_basic_following(
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.follow(peer_id_b, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_a.update(cx_a, |workspace, _| workspace.leader_for_pane(&pane_a)),
         Some(peer_id_b.into())
@@ -496,7 +500,7 @@ async fn test_basic_following(
             })
             .await
             .unwrap();
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
 
         let shared_screen = workspace_a.update(cx_a, |workspace, cx| {
             workspace
@@ -511,7 +515,7 @@ async fn test_basic_following(
             .update(cx_b, |call, cx| call.set_location(Some(&project_b), cx))
             .await
             .unwrap();
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
         workspace_a.update(cx_a, |workspace, cx| {
             assert_eq!(
                 workspace.active_item(cx).unwrap().item_id(),
@@ -523,7 +527,7 @@ async fn test_basic_following(
         workspace_b.update_in(cx_b, |workspace, window, cx| {
             workspace.activate_item(&multibuffer_editor_b, true, true, window, cx)
         });
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
         workspace_a.update(cx_a, |workspace, cx| {
             assert_eq!(
                 workspace.active_item(cx).unwrap().item_id(),
@@ -537,7 +541,7 @@ async fn test_basic_following(
             workspace.add_panel(panel, window, cx);
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
         assert_eq!(
             workspace_a.update(cx_a, |workspace, cx| workspace
                 .active_item(cx)
@@ -550,7 +554,7 @@ async fn test_basic_following(
         workspace_b.update_in(cx_b, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
         workspace_a.update(cx_a, |workspace, cx| {
             assert_eq!(
                 workspace.active_item(cx).unwrap().item_id(),
@@ -566,7 +570,7 @@ async fn test_basic_following(
                 pane.add_item(Box::new(unfollowable_item), true, true, None, window, cx)
             })
         });
-        executor.run_until_parked();
+        cx_a.run_until_parked_with_frame();
         assert_eq!(
             workspace_a.update(cx_a, |workspace, cx| workspace
                 .active_item(cx)
@@ -577,7 +581,7 @@ async fn test_basic_following(
 
         // Following interrupts when client B disconnects.
         client_b.disconnect(&cx_b.to_async());
-        executor.advance_clock(RECONNECT_TIMEOUT);
+        cx_a.advance_clock(RECONNECT_TIMEOUT);
         assert_eq!(
             workspace_a.update(cx_a, |workspace, _| workspace.leader_for_pane(&pane_a)),
             None
@@ -586,12 +590,8 @@ async fn test_basic_following(
 }
 
 #[gpui::test]
-async fn test_following_tab_order(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_following_tab_order(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -630,10 +630,12 @@ async fn test_following_tab_order(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let pane_a = workspace_a.update(cx_a, |workspace, _| workspace.active_pane().clone());
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let pane_b = workspace_b.update(cx_b, |workspace, _| workspace.active_pane().clone());
 
     let client_b_id = project_a.update(cx_a, |project, _| {
@@ -672,7 +674,7 @@ async fn test_following_tab_order(
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.follow(client_b_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     //Open just 2 on client B
     workspace_b
@@ -681,7 +683,7 @@ async fn test_following_tab_order(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify that newly opened followed file is at the end
     assert_eq!(
@@ -704,7 +706,7 @@ async fn test_following_tab_order(
         &pane_paths(&pane_b, cx_b),
         &[rel_path("2.txt").into(), rel_path("1.txt").into()]
     );
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify that following into 1 did not reorder
     assert_eq!(
@@ -719,8 +721,7 @@ async fn test_following_tab_order(
 
 #[gpui::test(iterations = 10)]
 async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -763,7 +764,8 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
         .unwrap();
 
     // Client A opens a file.
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     workspace_a
         .update_in(cx_a, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("1.txt")), None, true, window, cx)
@@ -774,7 +776,8 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
         .unwrap();
 
     // Client B opens a different file.
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("2.txt")), None, true, window, cx)
@@ -798,7 +801,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.follow(client_b.peer_id().unwrap(), window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b
         .update_in(cx_b, |workspace, window, cx| {
             workspace.split_and_clone(
@@ -812,7 +815,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(client_a.peer_id().unwrap(), window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Clients A and B return focus to the original files they had open
     workspace_a.update_in(cx_a, |workspace, window, cx| {
@@ -821,7 +824,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Both clients see the other client's focused file in their right pane.
     assert_eq!(
@@ -869,7 +872,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Both client's see the other client open the new file, but keep their
     // focus on their own active pane.
@@ -916,7 +919,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Client B sees that client A is now looking at the same file as them.
     assert_eq!(
@@ -964,7 +967,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Client A sees that client B is now looking at the same file as them.
     assert_eq!(
@@ -1014,7 +1017,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
             pane.activate_previous_item(&Default::default(), window, cx);
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Both clients see that client B is looking at that previous file.
     assert_eq!(
@@ -1067,7 +1070,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
         });
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Both clients see that Client B is looking at the previous tab.
     assert_eq!(
@@ -1110,14 +1113,14 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(client_a.peer_id().unwrap(), window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     // Client A cycles through some tabs.
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.active_pane().update(cx, |pane, cx| {
             pane.activate_previous_item(&Default::default(), window, cx);
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     // Client B follows client A into those tabs.
     assert_eq!(
@@ -1161,7 +1164,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
             pane.activate_previous_item(&Default::default(), window, cx);
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         pane_summaries(&workspace_a, cx_a),
@@ -1208,7 +1211,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
             pane.activate_previous_item(&Default::default(), window, cx);
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     assert_eq!(
         pane_summaries(&workspace_a, cx_a),
@@ -1255,8 +1258,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
 #[gpui::test(iterations = 10)]
 async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
     // 2 clients connect to a server.
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1296,8 +1298,10 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let _editor_a1 = workspace_a
         .update_in(cx_a, |workspace, window, cx| {
@@ -1316,7 +1320,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(leader_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())
@@ -1341,7 +1345,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(leader_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())
@@ -1357,7 +1361,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(leader_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())
@@ -1375,7 +1379,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(leader_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())
@@ -1418,8 +1422,7 @@ async fn test_peers_simultaneously_following_each_other(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1432,16 +1435,18 @@ async fn test_peers_simultaneously_following_each_other(
 
     client_a.fs().insert_tree("/a", json!({})).await;
     let (project_a, _) = client_a.build_local_project("/a", cx_a).await;
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let client_a_id = project_b.update(cx_b, |project, _| {
         project.collaborators().values().next().unwrap().peer_id
     });
@@ -1455,7 +1460,7 @@ async fn test_peers_simultaneously_following_each_other(
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(client_a_id, window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     workspace_a.update(cx_a, |workspace, _| {
         assert_eq!(
@@ -1481,8 +1486,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
     // b opens a different file in project 2, a follows b
     // b opens a different file in project 1, a cannot follow b
     // b shares the project, a joins the project and follows b
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -1517,8 +1521,10 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
     let (project_a, worktree_id_a) = client_a.build_local_project(path!("/a"), cx_a).await;
     let (project_b, worktree_id_b) = client_b.build_local_project(path!("/b"), cx_b).await;
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
@@ -1541,14 +1547,14 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(visible_push_notifications(cx_b).len(), 1);
 
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(client_a.peer_id().unwrap(), window, cx)
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let window_b_project_a = *cx_b
         .windows()
         .iter()
@@ -1594,7 +1600,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     workspace_b_project_a.update(&mut cx_b2, |workspace, cx| {
         let item = workspace.active_item(cx).unwrap();
         assert_eq!(item.tab_content_text(0, cx), SharedString::from("x.rs"));
@@ -1604,7 +1610,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
         workspace.follow(client_b.peer_id().unwrap(), window, cx)
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     workspace_a.update(cx_a, |workspace, cx| {
         assert!(workspace.is_being_followed(client_b.peer_id().unwrap()));
         assert_eq!(
@@ -1637,7 +1643,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(visible_push_notifications(cx_a).len(), 1);
     cx_a.update(|_, cx| {
         workspace::join_in_room_project(
@@ -1650,7 +1656,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
     .await
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_eq!(visible_push_notifications(cx_a).len(), 0);
     let window_a_project_b = *cx_a
@@ -1665,7 +1671,7 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
         .read_with(cx_a, |mw, _| mw.workspace().clone())
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     workspace_a_project_b.update(cx_a2, |workspace, cx| {
         assert_eq!(workspace.project().read(cx).remote_id(), Some(project_b_id));
@@ -1683,11 +1689,13 @@ async fn test_following_across_workspaces(cx_a: &mut TestAppContext, cx_b: &mut 
 async fn test_following_stops_on_unshare(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
     let (_server, client_a, client_b, channel_id) = TestServer::start2(cx_a, cx_b).await;
 
-    let (workspace_a, cx_a) = client_a.build_test_workspace(cx_a).await;
+    let (workspace_a, mut cx_a) = client_a.build_test_workspace(cx_a).await;
+    let cx_a = &mut cx_a;
     client_a
         .host_workspace(&workspace_a, channel_id, cx_a)
         .await;
-    let (workspace_b, cx_b) = client_b.join_workspace(channel_id, cx_b).await;
+    let (workspace_b, mut cx_b) = client_b.join_workspace(channel_id, cx_b).await;
+    let cx_b = &mut cx_b;
 
     cx_a.simulate_keystrokes("cmd-p");
     cx_a.run_until_parked();
@@ -1706,8 +1714,7 @@ async fn test_following_stops_on_unshare(cx_a: &mut TestAppContext, cx_b: &mut T
             s.select_ranges([MultiBufferOffset(1)..MultiBufferOffset(1)])
         })
     });
-    cx_a.executor()
-        .advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
     cx_a.run_until_parked();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
@@ -1731,8 +1738,7 @@ async fn test_following_stops_on_unshare(cx_a: &mut TestAppContext, cx_b: &mut T
             s.select_ranges([MultiBufferOffset(2)..MultiBufferOffset(2)])
         })
     });
-    cx_a.executor()
-        .advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
     cx_a.run_until_parked();
     editor_b.update(cx_b, |editor, cx| {
         assert_eq!(
@@ -1752,8 +1758,7 @@ async fn test_following_into_excluded_file(
     mut cx_a: &mut TestAppContext,
     mut cx_b: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     for cx in [&mut cx_a, &mut cx_b] {
@@ -1803,8 +1808,10 @@ async fn test_following_into_excluded_file(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     // Client A opens editors for a regular file and an excluded file.
     let editor_for_regular = workspace_a
@@ -1855,8 +1862,8 @@ async fn test_following_into_excluded_file(
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(peer_id_a, window, cx)
     });
-    executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
-    executor.run_until_parked();
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.run_until_parked();
 
     let editor_for_excluded_b = workspace_b.update(cx_b, |workspace, cx| {
         workspace
@@ -1879,14 +1886,14 @@ async fn test_following_into_excluded_file(
     editor_for_excluded_a.update_in(cx_a, |editor, window, cx| {
         editor.select_right(&Default::default(), window, cx);
     });
-    executor.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
-    executor.run_until_parked();
+    cx_a.advance_clock(workspace::item::LEADER_UPDATE_THROTTLE);
+    cx_a.run_until_parked();
 
     // Changes from B to the excluded file are replicated in A's editor
     editor_for_excluded_b.update_in(cx_b, |editor, window, cx| {
         editor.handle_input("\nCo-Authored-By: B <b@b.b>", window, cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     editor_for_excluded_a.update(cx_a, |editor, cx| {
         assert_eq!(
             editor.text(cx),
@@ -1971,12 +1978,11 @@ fn pane_summaries(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> 
 
 #[gpui::test(iterations = 10)]
 async fn test_following_to_channel_notes_without_a_shared_project(
-    deterministic: BackgroundExecutor,
     mut cx_a: &mut TestAppContext,
     mut cx_b: &mut TestAppContext,
     mut cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(deterministic.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -2018,7 +2024,7 @@ async fn test_following_to_channel_notes_without_a_shared_project(
             .await
             .unwrap();
     }
-    deterministic.run_until_parked();
+    cx_a.run_until_parked();
 
     // Clients A, B, and C all open their own unshared projects.
     client_a
@@ -2030,8 +2036,10 @@ async fn test_following_to_channel_notes_without_a_shared_project(
     let (project_a, worktree_id) = client_a.build_local_project("/a", cx_a).await;
     let (project_b, _) = client_b.build_local_project("/b", cx_b).await;
     let (project_c, _) = client_b.build_local_project("/c", cx_c).await;
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let (_workspace_c, _cx_c) = client_c.build_workspace(&project_c, cx_c);
 
     active_call_a
@@ -2055,7 +2063,7 @@ async fn test_following_to_channel_notes_without_a_shared_project(
     });
 
     // Ensure client A's edits are synced to the server before client B starts following.
-    deterministic.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B follows client A.
     workspace_b
@@ -2069,7 +2077,7 @@ async fn test_following_to_channel_notes_without_a_shared_project(
 
     // Client B is taken to the notes for channel 1, with the same
     // text selected as client A.
-    deterministic.run_until_parked();
+    cx_a.run_until_parked();
     let channel_notes_1_b = workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.leader_for_pane(workspace.active_pane()),
@@ -2104,7 +2112,7 @@ async fn test_following_to_channel_notes_without_a_shared_project(
     });
 
     // Client B is taken to the notes for channel 2.
-    deterministic.run_until_parked();
+    cx_a.run_until_parked();
     let channel_notes_2_b = workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.leader_for_pane(workspace.active_pane()),
@@ -2133,7 +2141,7 @@ async fn test_following_to_channel_notes_without_a_shared_project(
     // This does not send any leader update message to client B.
     // If it did, an error would occur on client B, since this buffer
     // is not shared with them.
-    deterministic.run_until_parked();
+    cx_a.run_until_parked();
     workspace_b.update(cx_b, |workspace, cx| {
         assert_eq!(
             workspace.active_item(cx).expect("no active item").item_id(),
@@ -2242,8 +2250,7 @@ async fn test_active_multi_workspace_determines_participant_location(
     cx_b: &mut TestAppContext,
     #[strategy = participant_location_actions()] actions: Vec<ParticipantLocationAction>,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     cx_a.update(title_bar::init);
@@ -2271,7 +2278,8 @@ async fn test_active_multi_workspace_determines_participant_location(
     let mut second_project_id = None;
 
     let mut second_window_context = cx_a.clone();
-    let (first_window_first_workspace, cx_a) = client_a.build_workspace(&first_project, cx_a);
+    let (first_window_first_workspace, mut cx_a) = client_a.build_workspace(&first_project, cx_a);
+    let cx_a = &mut cx_a;
     let first_multi_workspace = cx_a
         .window_handle()
         .downcast::<MultiWorkspace>()
@@ -2291,8 +2299,9 @@ async fn test_active_multi_workspace_determines_participant_location(
         })
         .unwrap();
 
-    let (second_window_first_workspace, cx_a_second) =
+    let (second_window_first_workspace, mut cx_a_second) =
         client_a.build_workspace(&first_project, &mut second_window_context);
+    let cx_a_second = &mut cx_a_second;
     let second_multi_workspace = cx_a_second
         .window_handle()
         .downcast::<MultiWorkspace>()
@@ -2313,12 +2322,12 @@ async fn test_active_multi_workspace_determines_participant_location(
         .unwrap();
 
     cx_a.update(|window, _| window.activate_window());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_a
         .update(cx_a, |call, cx| call.set_location(Some(&first_project), cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         participant_location(&room_b, user_id_a, cx_b),
         ParticipantLocation::SharedProject {
@@ -2420,7 +2429,7 @@ async fn test_active_multi_workspace_determines_participant_location(
             }
         }
 
-        executor.run_until_parked();
+        cx_a.run_until_parked();
         let expected_location = match active_window {
             Some(active_window) => {
                 let active_project = match active_window {
@@ -2454,8 +2463,7 @@ async fn test_active_multi_workspace_determines_follower_view(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     cx_a.update(editor::init);
@@ -2492,15 +2500,17 @@ async fn test_active_multi_workspace_determines_follower_view(
         .await
         .unwrap();
 
-    let (first_workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (first_workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     first_workspace_a
         .update_in(cx_a, |workspace, window, cx| {
             workspace.open_path((worktree_id, rel_path("first.txt")), None, true, window, cx)
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 
     let peer_id_a = client_a.peer_id().unwrap();
     workspace_b
@@ -2509,7 +2519,7 @@ async fn test_active_multi_workspace_determines_follower_view(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         let active_item = workspace
             .active_item(cx)
@@ -2542,7 +2552,7 @@ async fn test_active_multi_workspace_determines_follower_view(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         let active_item = workspace
             .active_item(cx)
@@ -2562,7 +2572,7 @@ async fn test_active_multi_workspace_determines_follower_view(
             multi_workspace.activate(first_workspace_a.clone(), None, window, cx)
         })
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         let active_item = workspace
             .active_item(cx)
@@ -2571,7 +2581,7 @@ async fn test_active_multi_workspace_determines_follower_view(
     });
 
     cx_a.update(|window, _| window.activate_window());
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
     workspace_b.update(cx_b, |workspace, cx| {
         assert!(workspace.is_being_followed(peer_id_a));
         assert_eq!(
@@ -2594,14 +2604,15 @@ async fn test_active_multi_workspace_determines_follower_view(
     second_workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.close_all_items_and_panes(&Default::default(), window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked_with_frame();
 }
 
 #[gpui::test]
 async fn test_following_after_replacement(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
     let (_server, client_a, client_b, channel) = TestServer::start2(cx_a, cx_b).await;
 
-    let (workspace, cx_a) = client_a.build_test_workspace(cx_a).await;
+    let (workspace, mut cx_a) = client_a.build_test_workspace(cx_a).await;
+    let cx_a = &mut cx_a;
     join_channel(channel, &client_a, cx_a).await.unwrap();
     share_workspace(&workspace, cx_a).await.unwrap();
     let buffer = workspace.update(cx_a, |workspace, cx| {
@@ -2661,7 +2672,8 @@ async fn test_following_after_replacement(cx_a: &mut TestAppContext, cx_b: &mut 
         );
     });
 
-    let (workspace_b, cx_b) = client_b.join_workspace(channel, cx_b).await;
+    let (workspace_b, mut cx_b) = client_b.join_workspace(channel, cx_b).await;
+    let cx_b = &mut cx_b;
     cx_b.run_until_parked();
     let editor_b = workspace_b
         .update(cx_b, |workspace, cx| {
@@ -2695,7 +2707,8 @@ async fn test_following_to_channel_notes_other_workspace(
     let (_server, client_a, client_b, channel) = TestServer::start2(cx_a, cx_b).await;
 
     let mut cx_a2 = cx_a.clone();
-    let (workspace_a, cx_a) = client_a.build_test_workspace(cx_a).await;
+    let (workspace_a, mut cx_a) = client_a.build_test_workspace(cx_a).await;
+    let cx_a = &mut cx_a;
     join_channel(channel, &client_a, cx_a).await.unwrap();
     share_workspace(&workspace_a, cx_a).await.unwrap();
 
@@ -2712,14 +2725,16 @@ async fn test_following_to_channel_notes_other_workspace(
     // b joins channel and is following a
     join_channel(channel, &client_b, cx_b).await.unwrap();
     cx_b.run_until_parked();
-    let (workspace_b, cx_b) = client_b.active_workspace(cx_b);
+    let (workspace_b, mut cx_b) = client_b.active_workspace(cx_b);
+    let cx_b = &mut cx_b;
     workspace_b.update(cx_b, |workspace, cx| {
         let editor = workspace.active_item(cx).unwrap();
         assert_eq!(editor.tab_content_text(0, cx), "1.txt");
     });
 
     // a opens a second workspace and the channel notes
-    let (workspace_a2, cx_a2) = client_a.build_test_workspace(&mut cx_a2).await;
+    let (workspace_a2, mut cx_a2) = client_a.build_test_workspace(&mut cx_a2).await;
+    let cx_a2 = &mut cx_a2;
     cx_a2.update(|window, _| window.activate_window());
     cx_a2
         .update(|window, cx| ChannelView::open(channel, None, workspace_a2, window, cx))
@@ -2754,7 +2769,8 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     let (_server, client_a, client_b, channel) = TestServer::start2(cx_a, cx_b).await;
 
     let mut cx_a2 = cx_a.clone();
-    let (workspace_a, cx_a) = client_a.build_test_workspace(cx_a).await;
+    let (workspace_a, mut cx_a) = client_a.build_test_workspace(cx_a).await;
+    let cx_a = &mut cx_a;
     join_channel(channel, &client_a, cx_a).await.unwrap();
     share_workspace(&workspace_a, cx_a).await.unwrap();
 
@@ -2771,7 +2787,8 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     // b joins channel and is following a
     join_channel(channel, &client_b, cx_b).await.unwrap();
     cx_b.run_until_parked();
-    let (workspace_b, cx_b) = client_b.active_workspace(cx_b);
+    let (workspace_b, mut cx_b) = client_b.active_workspace(cx_b);
+    let cx_b = &mut cx_b;
     workspace_b.update(cx_b, |workspace, cx| {
         let editor = workspace.active_item(cx).unwrap();
         assert_eq!(editor.tab_content_text(0, cx), "1.txt");
@@ -2791,7 +2808,8 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     });
 
     // a opens a file in a new window
-    let (_, cx_a2) = client_a.build_test_workspace(&mut cx_a2).await;
+    let (_, mut cx_a2) = client_a.build_test_workspace(&mut cx_a2).await;
+    let cx_a2 = &mut cx_a2;
     cx_a2.update(|window, _| window.activate_window());
     cx_a2.simulate_keystrokes("cmd-p");
     cx_a2.run_until_parked();
@@ -2823,8 +2841,7 @@ async fn test_following_with_multibuffer_excerpts_at_unobserved_lamport(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -2856,8 +2873,10 @@ async fn test_following_with_multibuffer_excerpts_at_unobserved_lamport(
         .await
         .unwrap();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let buffer_a = project_a
         .update(cx_a, |p, cx| {
@@ -2877,7 +2896,7 @@ async fn test_following_with_multibuffer_excerpts_at_unobserved_lamport(
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.follow(client_a.peer_id().unwrap(), window, cx)
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     buffer_a.update(cx_a, |buf, cx| {
         for i in 0..30 {
@@ -2903,7 +2922,7 @@ async fn test_following_with_multibuffer_excerpts_at_unobserved_lamport(
         workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let active_text = |workspace: &Entity<Workspace>, cx: &mut VisualTestContext| {
         workspace.update(cx, |workspace, cx| {

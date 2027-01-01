@@ -787,8 +787,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let tasks_picker = open_spawn_tasks(&workspace, cx);
@@ -961,8 +962,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let tasks_picker = open_spawn_tasks(&workspace, cx);
@@ -975,7 +977,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let _ = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -991,7 +993,7 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let tasks_picker = open_spawn_tasks(&workspace, cx);
         assert_eq!(
             task_names(&tasks_picker, cx),
@@ -1005,7 +1007,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let second_item = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -1030,7 +1032,7 @@ mod tests {
                 s.select_ranges(Some(Point::new(1, 2)..Point::new(1, 5)))
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let tasks_picker = open_spawn_tasks(&workspace, cx);
         assert_eq!(
             task_names(&tasks_picker, cx),
@@ -1044,7 +1046,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
@@ -1088,8 +1090,9 @@ mod tests {
             },
         );
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let _item = workspace
@@ -1106,7 +1109,7 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let fake_server = fake_servers
             .try_recv()
             .expect("fake LSP server should have started");
@@ -1194,8 +1197,9 @@ mod tests {
                 ))),
             ));
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let _ts_file_1 = workspace
@@ -1245,7 +1249,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let _ts_file_2 = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -1276,7 +1280,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let _rs_file = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -1383,7 +1387,7 @@ mod tests {
             cx.emit(DismissEvent);
         });
         drop(tasks_picker);
-        cx.executor().run_until_parked()
+        cx.run_until_parked()
     }
 
     fn open_spawn_tasks(

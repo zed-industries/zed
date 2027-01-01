@@ -43,7 +43,7 @@ async fn test_edit_prediction_context(cx: &mut TestAppContext) {
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     related_excerpt_store.update(cx, |store, cx| {
         let excerpts = store.related_files(cx);
         assert_related_files(
@@ -517,7 +517,7 @@ async fn test_type_definitions_in_related_files(cx: &mut TestAppContext) {
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     // config.rs appears ONLY because the fake LSP resolves the type annotation
     // `config: Config` to `pub struct Config` via GotoTypeDefinition.
     // widget.rs appears from regular definitions of Widget / render.
@@ -617,7 +617,7 @@ async fn test_type_definition_deduplication(cx: &mut TestAppContext) {
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     // types.rs appears because `TypeA` has a regular definition there.
     // `item`'s type definition also resolves to TypeA in types.rs, but
     // deduplication removes it since it points to the same location.
@@ -695,7 +695,7 @@ async fn test_edit_prediction_filters_raw_definitions_before_opening_buffers(
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     related_excerpt_store.update(cx, |store, cx| {
         assert_related_files(
             &store.related_files(cx),
@@ -802,7 +802,7 @@ async fn test_definitions_ranked_by_cursor_proximity(cx: &mut TestAppContext) {
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     related_excerpt_store.update(cx, |store, cx| {
         let files = store.related_files(cx);
 
@@ -861,7 +861,7 @@ async fn test_definitions_ranked_by_cursor_proximity(cx: &mut TestAppContext) {
         store.refresh(buffer.clone(), position, cx);
     });
 
-    cx.executor().advance_clock(DEBOUNCE_DURATION);
+    cx.advance_clock(DEBOUNCE_DURATION);
     related_excerpt_store.update(cx, |store, cx| {
         let files = store.related_files(cx);
 

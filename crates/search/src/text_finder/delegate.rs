@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     async fn project_with_file(cx: &mut TestAppContext, contents: String) -> Entity<Project> {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({ "sample.js": contents }))
             .await;
         Project::test(fs, [path!("/dir").as_ref()], cx).await
@@ -1568,8 +1568,7 @@ mod tests {
         });
 
         // Search is debounced; advance past the debounce and let results stream in.
-        cx.executor()
-            .advance_clock(SEARCH_DEBOUNCE + Duration::from_millis(50));
+        cx.advance_clock(SEARCH_DEBOUNCE + Duration::from_millis(50));
         cx.run_until_parked();
 
         picker.read_with(cx, |picker, _| {
@@ -1665,7 +1664,7 @@ mod tests {
 
         // Since search is debounced, we need to advance the clock and let the
         // results stream in.
-        cx.executor().advance_clock(duration);
+        cx.advance_clock(duration);
         cx.run_until_parked();
         picker.read_with(cx, |picker, _cx| {
             assert_eq!(picker.delegate.matches.len(), 1);
@@ -1677,7 +1676,7 @@ mod tests {
 
         // Since search is debounced, we need to advance the clock and let the
         // results stream in.
-        cx.executor().advance_clock(duration);
+        cx.advance_clock(duration);
         cx.run_until_parked();
         picker.read_with(cx, |picker, _cx| {
             assert!(picker.delegate.matches.is_empty());

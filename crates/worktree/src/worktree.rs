@@ -6544,6 +6544,7 @@ impl BackgroundScanner {
 
         #[cfg(feature = "test-support")]
         if self.fs.is_fake() {
+            use gpui::TestBackgroundExecutorExt as _;
             return self.executor.simulate_random_delay().await;
         }
 
@@ -6902,7 +6903,7 @@ impl WorktreeModelHandle for Entity<Worktree> {
             while !file_exists() {
                 futures::select_biased! {
                     _ = events.next() => {}
-                    _ = futures::FutureExt::fuse(cx.background_executor.timer(std::time::Duration::from_millis(10))) => {
+                    _ = futures::FutureExt::fuse(cx.background_executor().timer(std::time::Duration::from_millis(10))) => {
                         ticks += 1;
                         if ticks % SENTINEL_RETRY_TICKS == 0 {
                             retouch_sentinel(fs.as_ref(), &root_path.join(file_name)).await;
@@ -6928,7 +6929,7 @@ impl WorktreeModelHandle for Entity<Worktree> {
             while !file_gone() {
                 futures::select_biased! {
                     _ = events.next() => {}
-                    _ = futures::FutureExt::fuse(cx.background_executor.timer(std::time::Duration::from_millis(10))) => {
+                    _ = futures::FutureExt::fuse(cx.background_executor().timer(std::time::Duration::from_millis(10))) => {
                         ticks += 1;
                         if ticks % SENTINEL_RETRY_TICKS == 0 {
                             retouch_and_remove_sentinel(fs.as_ref(), &root_path.join(file_name)).await;
@@ -7002,7 +7003,7 @@ impl WorktreeModelHandle for Entity<Worktree> {
             while !tree.update(cx, |tree, _| scan_id_increased(tree, &mut git_dir_scan_id)) {
                 futures::select_biased! {
                     _ = events.next() => {}
-                    _ = futures::FutureExt::fuse(cx.background_executor.timer(std::time::Duration::from_millis(10))) => {
+                    _ = futures::FutureExt::fuse(cx.background_executor().timer(std::time::Duration::from_millis(10))) => {
                         ticks += 1;
                         if ticks % SENTINEL_RETRY_TICKS == 0 {
                             retouch_sentinel(fs.as_ref(), &root_path.join(file_name)).await;
@@ -7020,7 +7021,7 @@ impl WorktreeModelHandle for Entity<Worktree> {
             while !tree.update(cx, |tree, _| scan_id_increased(tree, &mut git_dir_scan_id)) {
                 futures::select_biased! {
                     _ = events.next() => {}
-                    _ = futures::FutureExt::fuse(cx.background_executor.timer(std::time::Duration::from_millis(10))) => {
+                    _ = futures::FutureExt::fuse(cx.background_executor().timer(std::time::Duration::from_millis(10))) => {
                         ticks += 1;
                         if ticks % SENTINEL_RETRY_TICKS == 0 {
                             retouch_and_remove_sentinel(fs.as_ref(), &root_path.join(file_name)).await;
@@ -8109,7 +8110,7 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({ ".gitignore": "directory/\n", "directory": { "file": "" } }),
@@ -8144,7 +8145,7 @@ mod tests {
             cx.set_global(settings_store);
         });
         for initially_ignored in [false, true] {
-            let fs = FakeFs::new(cx.background_executor.clone());
+            let fs = FakeFs::new(cx.background_executor().clone());
             fs.insert_tree(
                 path!("/root"),
                 json!({
@@ -8290,7 +8291,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_is_dot_git(cx: &mut TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({

@@ -874,7 +874,7 @@ mod tests {
             cx.set_global(settings_store);
         });
 
-        FakeFs::new(cx.background_executor.clone())
+        FakeFs::new(cx.background_executor().clone())
     }
 
     #[test]

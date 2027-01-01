@@ -457,7 +457,7 @@ mod tests {
         };
 
         // Node discovery uses a process-global data directory.
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         if std::env::var_os("ZED_VTSLS_TEST_CHILD").is_none() {
             let output =
                 smol::process::Command::new(std::env::current_exe().expect("test executable"))

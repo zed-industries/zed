@@ -2,7 +2,7 @@
 //! out of the selection, pinning the selection to the top across query
 //! changes, and the various ways of opening the whole selection.
 
-use gpui::{BorrowAppContext, Entity, TestAppContext, VisualTestContext};
+use gpui::{Entity, GlobalContext, TestAppContext, VisualTestContext};
 use picker::{MultiSelectNext, Picker, PickerDelegate as _};
 use pretty_assertions::assert_eq;
 use project::Project;
@@ -71,7 +71,7 @@ impl TestContext {
         self.picker.update_in(&mut self.cx, |picker, window, cx| {
             picker.set_query(query, window, cx)
         });
-        self.cx.executor().advance_clock(SEARCH_DEBOUNCE);
+        self.cx.advance_clock(SEARCH_DEBOUNCE);
         self.cx.run_until_parked();
     }
 

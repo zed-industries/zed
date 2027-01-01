@@ -7,7 +7,10 @@ use anyhow::{Context as _, Result};
 use client::{Client, RefreshLlmTokenListener, UserStore};
 use fs::FakeFs;
 use futures::{FutureExt as _, StreamExt};
-use gpui::{AppContext as _, AsyncApp, Entity, TestAppContext, UpdateGlobal as _};
+use gpui::{
+    AppContext as _, AsyncApp, Entity, TestAppContext, TestBackgroundExecutorExt as _,
+    UpdateGlobal as _,
+};
 use language::language_settings::FormatOnSave;
 use language_model::{
     LanguageModel, LanguageModelCompletionEvent, LanguageModelRegistry, LanguageModelRequest,

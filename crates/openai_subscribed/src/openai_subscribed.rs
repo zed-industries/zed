@@ -2024,8 +2024,7 @@ mod tests {
             );
         });
 
-        cx.executor()
-            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
         cx.read(|cx| {
@@ -2036,7 +2035,7 @@ mod tests {
             );
         });
 
-        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 3);
         cx.read(|cx| {
@@ -2069,8 +2068,7 @@ mod tests {
             .update(cx, |state, cx| state.sign_out(cx))
             .await
             .expect("sign-out should succeed");
-        cx.executor()
-            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
         cx.run_until_parked();
         refresh_task.await.expect("obsolete refresh should stop");
 
@@ -2137,7 +2135,7 @@ mod tests {
 
         let refresh_task = state.update(cx, |state, cx| state.refresh_model_catalog(cx));
         cx.run_until_parked();
-        cx.executor().advance_clock(MODEL_CATALOG_REQUEST_TIMEOUT);
+        cx.advance_clock(MODEL_CATALOG_REQUEST_TIMEOUT);
         cx.run_until_parked();
 
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
@@ -2151,8 +2149,7 @@ mod tests {
             );
         });
 
-        cx.executor()
-            .advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
+        cx.advance_clock(MODEL_CATALOG_INITIAL_RETRY_DELAY);
         cx.run_until_parked();
         refresh_task.await.expect("model discovery should recover");
         assert_eq!(request_count.load(Ordering::SeqCst), 2);
@@ -2228,7 +2225,7 @@ mod tests {
         };
 
         cx.run_until_parked();
-        cx.executor().advance_clock(MODEL_CATALOG_WAIT_TIMEOUT);
+        cx.advance_clock(MODEL_CATALOG_WAIT_TIMEOUT);
         cx.run_until_parked();
         cx.read(|cx| {
             let state = state.read(cx);
@@ -2242,7 +2239,7 @@ mod tests {
         load_task.await.expect("load should succeed");
         assert_eq!(available_model_ids(cx), fallback_model_ids);
 
-        cx.executor().advance_clock(Duration::from_secs(25));
+        cx.advance_clock(Duration::from_secs(25));
         release_catalog
             .send(())
             .expect("catalog request should still be pending");

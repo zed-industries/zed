@@ -407,9 +407,8 @@ async fn test_diagnostics_with_folds(cx: &mut TestAppContext) {
     });
 
     // Only the first language server's diagnostics are shown.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
-    cx.executor().run_until_parked();
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
     editor.update_in(cx, |editor, window, cx| {
         editor.fold_ranges(vec![Point::new(0, 0)..Point::new(3, 0)], false, window, cx);
     });
@@ -507,9 +506,8 @@ async fn test_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     });
 
     // Only the first language server's diagnostics are shown.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
-    cx.executor().run_until_parked();
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -547,9 +545,8 @@ async fn test_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     });
 
     // Both language server's diagnostics are shown.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
-    cx.executor().run_until_parked();
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -604,9 +601,8 @@ async fn test_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     });
 
     // Only the first language server's diagnostics are updated.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
-    cx.executor().run_until_parked();
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -646,9 +642,8 @@ async fn test_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     });
 
     // Both language servers' diagnostics are updated.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
-    cx.executor().run_until_parked();
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.run_until_parked();
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -779,8 +774,7 @@ async fn test_random_diagnostics_blocks(cx: &mut TestAppContext, mut rng: StdRng
                         )
                         .unwrap()
                 });
-                cx.executor()
-                    .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+                cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
 
                 cx.run_until_parked();
             }
@@ -796,8 +790,7 @@ async fn test_random_diagnostics_blocks(cx: &mut TestAppContext, mut rng: StdRng
     let reference_diagnostics = window.build_entity(cx, |window, cx| {
         ProjectDiagnosticsEditor::new(true, project.clone(), workspace.downgrade(), window, cx)
     });
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
     cx.run_until_parked();
 
     let mutated_excerpts =
@@ -981,8 +974,7 @@ async fn test_random_diagnostics_with_inlays(cx: &mut TestAppContext, mut rng: S
                         )
                         .unwrap()
                 });
-                cx.executor()
-                    .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+                cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
 
                 cx.run_until_parked();
             }
@@ -994,8 +986,7 @@ async fn test_random_diagnostics_with_inlays(cx: &mut TestAppContext, mut rng: S
         diagnostics.update_stale_excerpts(window, cx)
     });
 
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
     cx.run_until_parked();
 }
 
@@ -1618,8 +1609,7 @@ async fn test_diagnostics_views_update_when_only_markdown_changes(cx: &mut TestA
     project_diagnostics
         .next_notification(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10), cx)
         .await;
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
     cx.run_until_parked();
 
     let expected_content = indoc! {"
@@ -1663,8 +1653,7 @@ async fn test_diagnostics_views_update_when_only_markdown_changes(cx: &mut TestA
     project_diagnostics
         .next_notification(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10), cx)
         .await;
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
     cx.run_until_parked();
 
     let expected_content = indoc! {"
@@ -1731,7 +1720,7 @@ async fn test_hover_diagnostic_and_info_popovers(cx: &mut gpui::TestAppContext) 
 
     // Hover pops diagnostic immediately
     cx.update_editor(|editor, window, cx| editor::hover_popover::hover(editor, &Hover, window, cx));
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
 
     cx.editor(|Editor { hover_state, .. }, _, _| {
         assert!(hover_state.diagnostic_popover.is_some());
@@ -1752,10 +1741,9 @@ async fn test_hover_diagnostic_and_info_popovers(cx: &mut gpui::TestAppContext) 
         }))
     });
     let delay = cx.update(|_, cx| EditorSettings::get_global(cx).hover_popover_delay.0 + 1);
-    cx.background_executor
-        .advance_clock(Duration::from_millis(delay));
+    cx.advance_clock(Duration::from_millis(delay));
 
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
     cx.editor(|Editor { hover_state, .. }, _, _| {
         hover_state.diagnostic_popover.is_some() && hover_state.info_task.is_some()
     });
@@ -2127,8 +2115,7 @@ async fn test_buffer_diagnostics(cx: &mut TestAppContext) {
     // Since the excerpt updates is handled by a background task, we need to
     // wait a little bit to ensure that the buffer diagnostic's editor content
     // is rendered.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -2264,8 +2251,7 @@ async fn test_buffer_diagnostics_without_warnings(cx: &mut TestAppContext) {
     // Since the excerpt updates is handled by a background task, we need to
     // wait a little bit to ensure that the buffer diagnostic's editor content
     // is rendered.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),
@@ -2402,8 +2388,7 @@ async fn test_buffer_diagnostics_multiple_servers(cx: &mut TestAppContext) {
     // Since the excerpt updates is handled by a background task, we need to
     // wait a little bit to ensure that the buffer diagnostic's editor content
     // is rendered.
-    cx.executor()
-        .advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
+    cx.advance_clock(DIAGNOSTICS_UPDATE_DEBOUNCE + Duration::from_millis(10));
 
     pretty_assertions::assert_eq!(
         editor_content_with_blocks(&editor, cx),

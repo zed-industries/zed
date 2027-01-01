@@ -1077,8 +1077,9 @@ mod tests {
         project
             .update(cx, |project, cx| project.git_scans_complete(cx))
             .await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         cx.focus(&workspace);
@@ -1091,7 +1092,7 @@ mod tests {
                 });
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         project.read_with(cx, |project, cx| {
             assert_eq!(
                 project.git_store().read(cx).diff_base(),
@@ -1102,7 +1103,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(ToggleDiffBase.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         project.read_with(cx, |project, cx| {
             assert_eq!(
                 project.git_store().read(cx).diff_base(),
@@ -1113,7 +1114,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(ToggleDiffBase.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         project.read_with(cx, |project, cx| {
             assert_eq!(
                 project.git_store().read(cx).diff_base(),
@@ -1124,12 +1125,12 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(ToggleDiffBase.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, cx| {
             window.dispatch_action(Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.active_item_as::<BranchDiff>(cx).is_some());
             assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
@@ -1138,7 +1139,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(DiffHead.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |workspace, cx| {
             assert!(workspace.active_item_as::<ProjectDiff>(cx).is_some());
         });
@@ -1150,7 +1151,7 @@ mod tests {
                 });
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let repository_id = project.read_with(cx, |project, cx| {
             assert_eq!(
                 project.git_store().read(cx).diff_base(),
@@ -1162,7 +1163,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(DeployBranchDiff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         project.read_with(cx, |project, cx| {
             assert!(
                 project
@@ -1201,16 +1202,17 @@ mod tests {
             &[("bug.txt", "old text\n".into())],
         );
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(git_actions::ViewUncommittedChanges.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let project_diff = workspace.read_with(cx, |workspace, cx| {
             workspace
                 .active_item_as::<ProjectDiff>(cx)
@@ -1237,7 +1239,7 @@ mod tests {
                     workspace.activate_item(&project_diff, true, true, window, cx);
                 });
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let editor = project_diff.read_with(cx, |diff, cx| {
                 let editor = diff.editor(cx);
                 let editor = editor.read(cx);
@@ -1252,7 +1254,7 @@ mod tests {
             });
             let mut editor_cx = EditorTestContext::for_editor_in(editor, cx).await;
             editor_cx.set_selections_state(selection);
-            editor_cx.cx.run_until_parked();
+            editor_cx.cx.run_until_parked_with_frame();
             editor_cx.dispatch_action(workspace::DeploySearch::default());
             workspace.read_with(&editor_cx.cx, |workspace, cx| {
                 let search = workspace
@@ -1284,10 +1286,11 @@ mod tests {
         let worktree_id = project.read_with(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let _editor = workspace
             .update_in(cx, |workspace, window, cx| {
@@ -1302,7 +1305,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
@@ -1316,7 +1319,7 @@ mod tests {
                 "# My cool project\nDetails to come.\n".to_owned(),
             )],
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let mut cx = EditorTestContext::for_editor_in(editor, cx).await;
 
@@ -1370,10 +1373,11 @@ mod tests {
             (worktrees[0].read(cx).id(), worktrees[1].read(cx).id())
         });
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Select project A explicitly and open the diff.
         workspace.update(cx, |workspace, cx| {
@@ -1386,7 +1390,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let diff_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1406,7 +1410,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let same_diff_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1479,16 +1483,17 @@ mod tests {
         );
 
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let diff_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1513,7 +1518,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(git_actions::ViewUnstagedChanges.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let unstaged_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<UnstagedDiff>(cx).unwrap()
@@ -1546,7 +1551,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(git_actions::ViewUncommittedChanges.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let uncommitted_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1576,7 +1581,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(git_actions::ViewStagedChanges.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let staged_editor = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<StagedDiff>(cx).unwrap();
@@ -1630,16 +1635,17 @@ mod tests {
         fs.set_head_and_index_for_repo(Path::new(path!("/project/.git")), &head);
 
         let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1694,8 +1700,9 @@ mod tests {
         project
             .update(cx, |project, cx| project.git_scans_complete(cx))
             .await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let branch_diff = cx
@@ -1773,18 +1780,19 @@ mod tests {
             };
             (entry_id(path!("/a/a.txt")), entry_id(path!("/a/b.txt")))
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -1852,7 +1860,7 @@ mod tests {
                 });
             });
         });
-        cx.cx.run_until_parked();
+        cx.cx.run_until_parked_with_frame();
 
         let lhs_editor = item.read_with(&cx.cx, |item, cx| {
             item.editor(cx)
@@ -1903,8 +1911,9 @@ mod tests {
             &[("foo.txt", "foo\n".into())],
         );
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx.new_window_entity(|window, cx| {
             ProjectDiff::new(project.clone(), workspace, window, cx)
@@ -1952,8 +1961,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx.new_window_entity(|window, cx| {
             ProjectDiff::new(project.clone(), workspace, window, cx)
@@ -2027,8 +2037,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         fs.set_head_for_repo(
             path!("/project/.git").as_ref(),
@@ -2156,8 +2167,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx.new_window_entity(|window, cx| {
             ProjectDiff::new(project.clone(), workspace, window, cx)
@@ -2282,8 +2294,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx.new_window_entity(|window, cx| {
             ProjectDiff::new(project.clone(), workspace, window, cx)
@@ -2336,8 +2349,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx.new_window_entity(|window, cx| {
             ProjectDiff::new(project.clone(), workspace, window, cx)
@@ -2414,8 +2428,9 @@ mod tests {
         );
 
         let project = Project::test(fs, [Path::new(path!("/a"))], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         cx.run_until_parked();

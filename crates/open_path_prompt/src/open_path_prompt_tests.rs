@@ -46,7 +46,8 @@ async fn test_open_path_prompt(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, cx) = build_open_path_prompt(project, false, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, false, cx);
+    let cx = &mut cx;
 
     insert_query(path!("sadjaoislkdjasldj"), &picker, cx).await;
     assert_eq!(collect_match_candidates(&picker, cx), Vec::<String>::new());
@@ -155,7 +156,8 @@ async fn test_open_path_prompt_completion(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, cx) = build_open_path_prompt(project, false, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, false, cx);
+    let cx = &mut cx;
 
     // Confirm completion for the query "/root", since it's a directory, it should add a trailing slash.
     let query = path!("/root");
@@ -263,7 +265,8 @@ async fn test_open_path_prompt_on_windows(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, cx) = build_open_path_prompt(project, false, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, false, cx);
+    let cx = &mut cx;
 
     // Support both forward and backward slashes.
     let query = "C:/root/";
@@ -358,7 +361,8 @@ async fn test_new_path_prompt(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, cx) = build_open_path_prompt(project, true, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, true, false, cx);
+    let cx = &mut cx;
 
     insert_query(path!("/root"), &picker, cx).await;
     assert_eq!(collect_match_candidates(&picker, cx), vec!["root"]);
@@ -389,7 +393,8 @@ async fn test_create_confirmation_keeps_the_checked_destination(cx: &mut TestApp
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, cx) = build_open_path_prompt(project, true, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, true, false, cx);
+    let cx = &mut cx;
     picker.update_in(cx, |picker, _, _| {
         picker.delegate.path_style = util::paths::PathStyle::Windows;
     });
@@ -429,7 +434,8 @@ async fn test_create_confirmation_of_relative_query_against_verbatim_base(cx: &m
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, cx) = build_open_path_prompt(project, true, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, true, false, cx);
+    let cx = &mut cx;
     picker.update_in(cx, |picker, _, _| {
         picker.delegate.path_style = util::paths::PathStyle::Windows;
         picker.delegate.relative_to = PathBuf::from(r"\\?\C:\root");
@@ -461,7 +467,8 @@ async fn test_open_path_prompt_panics_with_stale_highlight_positions(cx: &mut Te
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, cx) = build_open_path_prompt(project, false, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, false, cx);
+    let cx = &mut cx;
 
     picker.update_in(cx, |picker, window, cx| {
         picker.delegate.prompt_root = "/".to_string();
@@ -502,7 +509,8 @@ async fn test_open_path_prompt_with_show_hidden(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, cx) = build_open_path_prompt(project, false, true, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, true, cx);
+    let cx = &mut cx;
 
     #[cfg(not(windows))]
     let expected_separator = "./";
@@ -536,7 +544,8 @@ async fn test_dismiss_cancels_in_flight_match(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, cx) = build_open_path_prompt(project, false, false, cx);
+    let (picker, mut cx) = build_open_path_prompt(project, false, false, cx);
+    let cx = &mut cx;
 
     insert_query(path!("/root/a"), &picker, cx).await;
 
@@ -614,8 +623,9 @@ async fn test_open_file_selections_preserve_workspace_and_dirty_items(cx: &mut T
     ] {
         cx.update(|cx| DisableAiSettings::override_global(DisableAiSettings { disable_ai }, cx));
         let project = Project::test(app_state.fs.clone(), [root.as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |multi_workspace, cx| {
             assert_eq!(multi_workspace.multi_workspace_enabled(cx), !disable_ai);
             multi_workspace.workspace().clone()
@@ -649,7 +659,7 @@ async fn test_open_file_selections_preserve_workspace_and_dirty_items(cx: &mut T
             expected_paths.sort();
             prompt_and_select_paths(&workspace, selected_paths, false, cx);
 
-            assert!(!cx.has_pending_prompt());
+            assert!(!cx.platform().has_pending_prompt());
             assert_eq!(cx.update(|_, cx| cx.windows().len()), window_count);
             multi_workspace.read_with(cx, |multi_workspace, _| {
                 assert_eq!(multi_workspace.workspace(), &workspace);
@@ -704,8 +714,9 @@ async fn test_open_project_stays_in_window(cx: &mut TestAppContext) {
     ] {
         cx.update(|cx| DisableAiSettings::override_global(DisableAiSettings { disable_ai }, cx));
         let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let window_count = cx.update(|_, cx| cx.windows().len());
@@ -761,8 +772,9 @@ async fn test_open_path_prompt_window_choices(cx: &mut TestAppContext) {
         .insert_tree(path!("/root"), json!({ "file.txt": "" }))
         .await;
     let project = Project::test(app_state.fs.clone(), [], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
     workspace.update_in(cx, |workspace, window, cx| {
@@ -788,7 +800,7 @@ async fn test_open_path_prompt_window_choices(cx: &mut TestAppContext) {
         let window_count = cx.update(|_, cx| cx.windows().len());
         open_path_prompt(&workspace, default_new_window, cx);
         if system_prompt {
-            cx.simulate_path_prompt_response(|options| {
+            cx.platform().simulate_path_prompt_response(|options| {
                 assert_eq!(
                     options.prompt.as_deref(),
                     Some(if default_new_window {
@@ -848,15 +860,15 @@ fn build_open_path_prompt(
     creating_path: bool,
     show_hidden: bool,
     cx: &mut TestAppContext,
-) -> (Entity<Picker<OpenPathDelegate>>, &mut VisualTestContext) {
+) -> (Entity<Picker<OpenPathDelegate>>, VisualTestContext) {
     let (tx, _) = futures::channel::oneshot::channel();
     let lister = project::DirectoryLister::Project(project.clone());
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
     (
-        workspace.update_in(cx, |workspace, window, cx| {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
             let relative_to = OpenPathPrompt::relative_to(workspace, &lister, creating_path, cx);
             let delegate =
                 OpenPathDelegate::new(tx, lister.clone(), creating_path, relative_to.directory, cx);
@@ -916,7 +928,7 @@ fn prompt_and_select_paths(
     cx: &mut VisualTestContext,
 ) {
     open_path_prompt(workspace, create_new_window, cx);
-    cx.simulate_path_prompt_response(|_| Some(paths));
+    cx.platform().simulate_path_prompt_response(|_| Some(paths));
     cx.run_until_parked();
 }
 
@@ -935,6 +947,7 @@ fn open_path_prompt(
                 directories: true,
                 multiple: true,
                 prompt: None,
+                starting_directory: None,
             },
             if create_new_window {
                 OpenPathPromptMode::NewWindow
@@ -971,8 +984,9 @@ async fn test_open_path_prompt_relative_to(cx: &mut TestAppContext) {
     });
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     workspace.update_in(cx, |workspace, window, cx| {
         OpenPathPrompt::register(workspace, Some(window), cx)
@@ -1033,8 +1047,9 @@ async fn test_open_path_prompt_relative_to_file_root(cx: &mut TestAppContext) {
     // worktree has no root entry.
     for root in [path!("/repro/a.txt"), path!("/repro/missing.txt")] {
         let project = Project::test(app_state.fs.clone(), [root.as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         for creating_path in [false, true] {

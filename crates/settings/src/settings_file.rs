@@ -10,7 +10,7 @@ mod tests {
     use super::*;
     use fs::FakeFs;
 
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use serde_json::json;
     use std::path::Path;
 
@@ -18,7 +18,7 @@ mod tests {
     async fn test_watch_config_dir_reloads_tracked_file_on_rescan(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let config_dir = PathBuf::from("/root/config");
         let settings_path = PathBuf::from("/root/config/settings.json");
 
@@ -33,7 +33,7 @@ mod tests {
         .await;
 
         let mut rx = watch_config_dir(
-            &cx.background_executor,
+            &cx.background_executor(),
             fs.clone(),
             config_dir.clone(),
             HashSet::from_iter([settings_path.clone()]),
@@ -62,7 +62,7 @@ mod tests {
     #[gpui::test]
     async fn test_watch_config_file_reloads_when_parent_dir_is_symlink(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let config_settings_path = PathBuf::from("/root/.config/zed/settings.json");
         let target_settings_path = PathBuf::from("/root/dotfiles/zed/settings.json");
 
@@ -87,7 +87,7 @@ mod tests {
         .unwrap();
 
         let (mut rx, _task) =
-            watch_config_file(&cx.background_executor, fs.clone(), config_settings_path);
+            watch_config_file(&cx.background_executor(), fs.clone(), config_settings_path);
         assert_eq!(rx.next().await.as_deref(), Some("A"));
 
         fs.insert_file(&target_settings_path, b"B".to_vec()).await;

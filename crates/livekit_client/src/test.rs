@@ -693,7 +693,7 @@ impl TestServer {
 
     async fn simulate_random_delay(&self) {
         #[cfg(any(test, feature = "test-support"))]
-        self.executor.simulate_random_delay().await;
+        gpui::TestBackgroundExecutorExt::simulate_random_delay(&self.executor).await;
     }
 }
 

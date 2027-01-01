@@ -2237,7 +2237,7 @@ fn first_project_directory(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ScrollDelta, TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{ClipboardKind, ScrollDelta, TestAppContext, UpdateGlobal, VisualTestContext};
     use project::{Entry, Project, ProjectPath, Worktree};
     use remote::RemoteClient;
     use std::path::{Path, PathBuf};
@@ -2349,12 +2349,12 @@ mod tests {
                 terminal.get_content()
             })
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(OpenOutputInEditor), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|_, cx| {
             let editor = workspace
@@ -2388,12 +2388,12 @@ mod tests {
                     .expect("select all should produce a selection")
             })
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(OpenSelectionInEditor), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|_, cx| {
             let editor = workspace
@@ -2439,7 +2439,7 @@ mod tests {
                     );
                 });
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(cx.debug_bounds("MENU_ITEM-Copy").is_some());
             cx.debug_bounds("MENU_ITEM-Add to Agent Thread").is_some()
         };
@@ -2548,7 +2548,10 @@ mod tests {
             assert!(window.is_action_available(&editor::actions::Copy, cx));
             assert!(window.is_action_available(&editor::actions::Paste, cx));
 
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("foo".to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string("foo".to_string()),
+            );
             terminal.update(cx, |terminal, _| terminal.take_input_log());
             window.dispatch_action(Box::new(editor::actions::Paste), cx);
         });
@@ -2588,7 +2591,10 @@ mod tests {
             });
             cx.simulate_keystrokes("a enter ctrl-v shift-up");
             cx.update(|_, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string("clipboard input".into()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    gpui::ClipboardItem::new_string("clipboard input".into()),
+                );
             });
 
             let actions: Vec<Box<dyn Action>> = vec![
@@ -2603,7 +2609,7 @@ mod tests {
             ];
             for action in actions {
                 cx.update(|window, cx| window.dispatch_action(action, cx));
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             cx.update(|window, cx| {
                 let paths = ExternalPaths(vec![PathBuf::from(util::path!("/root.txt"))].into());
@@ -2637,7 +2643,7 @@ mod tests {
             });
             window.dispatch_action(Box::new(ToggleViMode), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let cursor = terminal.read_with(&cx, |terminal, _| {
             assert!(terminal.vi_mode_enabled());
             terminal.last_content.cursor.point
@@ -2645,7 +2651,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(SendKeystroke("k".into())), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             terminal.read_with(&cx, |terminal, _| terminal.last_content.cursor.point.line),
             cursor.line - 1,
@@ -2660,7 +2666,9 @@ mod tests {
         );
         cx.simulate_keystrokes("y");
         assert!(
-            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            cx.update(|_, cx| cx
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()))
                 .is_some_and(|text| !text.is_empty()),
         );
         cx.simulate_keystrokes("i");
@@ -2669,7 +2677,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(SendKeystroke("enter".into())), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             terminal
                 .update(&mut cx, |terminal, _| terminal.take_input_log())
@@ -2691,7 +2699,7 @@ mod tests {
             });
             window.blur(cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let bounds = terminal.read_with(&cx, |terminal, _| terminal.last_content.terminal_bounds);
         let start =
             bounds.bounds.origin + gpui::point(bounds.cell_width * 0.1, bounds.line_height * 0.5);
@@ -2702,13 +2710,15 @@ mod tests {
         cx.simulate_mouse_move(end, Some(MouseButton::Left), gpui::Modifiers::default());
         cx.simulate_mouse_up(end, MouseButton::Left, gpui::Modifiers::default());
         cx.update(|window, cx| window.dispatch_action(Box::new(Copy), cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
-            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            cx.update(|_, cx| cx
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text())),
             Some("hello".into()),
         );
         cx.update(|window, cx| window.blur(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             terminal
                 .update(&mut cx, |terminal, _| terminal.take_pty_write_log())
@@ -3617,7 +3627,7 @@ mod tests {
             terminal.write_output(output, cx);
         });
 
-        let (terminal_view, cx) = cx.add_window_view(|window, cx| {
+        let (terminal_view, mut cx) = cx.add_window_view(|window, cx| {
             TerminalView::new(
                 terminal.clone(),
                 workspace.downgrade(),
@@ -3627,6 +3637,7 @@ mod tests {
                 cx,
             )
         });
+        let cx = &mut cx;
 
         let draw_size = gpui::size(px(400.), px(201.));
         cx.simulate_resize(draw_size);
@@ -3684,7 +3695,7 @@ mod tests {
             )
             .subscribe(cx)
         });
-        let (terminal_view, cx) = cx.add_window_view(|window, cx| {
+        let (terminal_view, mut cx) = cx.add_window_view(|window, cx| {
             let mut terminal_view = TerminalView::new(
                 terminal.clone(),
                 workspace.downgrade(),
@@ -3696,6 +3707,7 @@ mod tests {
             terminal_view.set_embedded_mode(None, cx);
             terminal_view
         });
+        let cx = &mut cx;
 
         for _ in 1..=20 {
             terminal.update(cx, |terminal, cx| {
@@ -3726,7 +3738,7 @@ mod tests {
             )
             .subscribe(cx)
         });
-        let (terminal_view, cx) = cx.add_window_view(|window, cx| {
+        let (terminal_view, mut cx) = cx.add_window_view(|window, cx| {
             let mut terminal_view = TerminalView::new(
                 terminal.clone(),
                 workspace.downgrade(),
@@ -3738,6 +3750,7 @@ mod tests {
             terminal_view.set_embedded_mode(None, cx);
             terminal_view
         });
+        let cx = &mut cx;
 
         for _ in 1..=20 {
             terminal.update(cx, |terminal, cx| {

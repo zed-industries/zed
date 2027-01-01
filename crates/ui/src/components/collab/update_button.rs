@@ -330,7 +330,7 @@ mod tests {
         });
         let tooltip_built = Rc::new(Cell::new(false));
         let tooltip_rendered = Rc::new(Cell::new(0));
-        let (_view, cx) = cx.add_window_view({
+        let (_view, mut cx) = cx.add_window_view({
             let tooltip_built = tooltip_built.clone();
             let tooltip_rendered = tooltip_rendered.clone();
             |_, _| PreviewLikeButtons {
@@ -338,20 +338,21 @@ mod tests {
                 tooltip_rendered,
             }
         });
+        let cx = &mut cx;
 
         cx.simulate_mouse_move(point(px(30.), px(30.)), None, gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_mouse_move(point(px(31.), px(30.)), None, gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
-        cx.executor().advance_clock(Duration::from_millis(600));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(600));
+        cx.run_until_parked_with_frame();
 
         assert!(tooltip_built.get(), "tooltip should have been built");
 
         tooltip_rendered.set(0);
         cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             tooltip_rendered.get() > 0,
             "tooltip should still be rendered after another frame"

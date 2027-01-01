@@ -385,13 +385,11 @@ mod tests {
         });
 
         let total_delay = sound_duration + IDLE_OUTPUT_TIMEOUT;
-        cx.background_executor
-            .advance_clock(total_delay - Duration::from_millis(100));
+        cx.advance_clock(total_delay - Duration::from_millis(100));
         cx.run_until_parked();
         cx.update(|cx| assert!(cx.global::<Audio>().output_close_task.is_some()));
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         cx.update(|cx| {
             assert!(cx.global::<Audio>().output_close_task.is_none());
@@ -412,8 +410,7 @@ mod tests {
             });
         });
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.update(|cx| {
             cx.update_default_global(|audio: &mut Audio, cx| {
                 audio.schedule_output_close(short_sound, cx);
@@ -421,8 +418,7 @@ mod tests {
         });
 
         // Shorter overlapping sound must not shorten the earlier deadline.
-        cx.background_executor
-            .advance_clock(short_sound + IDLE_OUTPUT_TIMEOUT);
+        cx.advance_clock(short_sound + IDLE_OUTPUT_TIMEOUT);
         cx.run_until_parked();
         cx.update(|cx| assert!(cx.global::<Audio>().output_close_task.is_some()));
 
@@ -433,13 +429,11 @@ mod tests {
             });
         });
 
-        cx.background_executor
-            .advance_clock(long_sound + IDLE_OUTPUT_TIMEOUT - Duration::from_millis(100));
+        cx.advance_clock(long_sound + IDLE_OUTPUT_TIMEOUT - Duration::from_millis(100));
         cx.run_until_parked();
         cx.update(|cx| assert!(cx.global::<Audio>().output_close_task.is_some()));
 
-        cx.background_executor
-            .advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         cx.update(|cx| assert!(cx.global::<Audio>().output_close_task.is_none()));
     }
@@ -460,8 +454,7 @@ mod tests {
         });
 
         let callback = cx.update(install_output_error_handler);
-        cx.background_executor
-            .advance_clock(sound_duration + IDLE_OUTPUT_TIMEOUT);
+        cx.advance_clock(sound_duration + IDLE_OUTPUT_TIMEOUT);
         cx.run_until_parked();
         cx.update(|cx| assert!(cx.global::<Audio>().output_error_task.is_some()));
         drop(callback);

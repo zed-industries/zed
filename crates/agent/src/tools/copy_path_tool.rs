@@ -304,7 +304,7 @@ mod tests {
         fs.insert_tree(&skill_dir, json!({ "SKILL.md": "content" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
         let input_path = PathBuf::from("~")
@@ -374,7 +374,7 @@ mod tests {
         let skills_dir = agent_skills::global_skills_dir();
         fs.create_dir(&skills_dir).await.unwrap();
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
         let destination_path = PathBuf::from("~")
@@ -460,7 +460,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
 
@@ -521,7 +521,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
 
@@ -573,7 +573,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
 
@@ -656,7 +656,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CopyPathTool::new(project));
 

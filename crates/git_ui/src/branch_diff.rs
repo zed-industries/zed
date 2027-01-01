@@ -996,8 +996,9 @@ mod tests {
         );
 
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let _branch_diff = cx
             .update(|window, cx| {
@@ -1109,8 +1110,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let diff = cx
             .update(|window, cx| {
@@ -1203,8 +1205,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let target_branch_diff = cx.update(|window, cx| {
@@ -1230,13 +1233,13 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(DeployBranchDiff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let (active_base_ref, mut base_refs) = workspace.update(cx, |workspace, cx| {
             let active_item = workspace.active_item_as::<BranchDiff>(cx).unwrap();

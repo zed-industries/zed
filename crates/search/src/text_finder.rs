@@ -568,7 +568,7 @@ mod tests {
     async fn test_dismiss_from_within_workspace_update(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({"one.rs": "const ONE: usize = 1;"}))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
@@ -605,7 +605,7 @@ mod tests {
     async fn test_clearing_query_does_not_restore_previous_query(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({"one.rs": "const ONE: usize = 1;"}))
             .await;
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
@@ -675,7 +675,7 @@ mod tests {
     async fn test_selection_seed_escaped_and_highlighted_in_regex_mode(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/dir"), json!({"one.rs": "const ONE: usize = 1;"}))
             .await;
         let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;

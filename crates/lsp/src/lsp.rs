@@ -2102,7 +2102,7 @@ impl FakeLanguageServer {
                             responded_tx.unbounded_send(()).ok();
                         }
                     });
-                    executor.simulate_random_delay().await;
+                    gpui::TestBackgroundExecutorExt::simulate_random_delay(&executor).await;
                     result.await
                 }
             })
@@ -2353,7 +2353,7 @@ mod tests {
             };
             assert_eq!(output.lock().bytes, expected);
             assert_eq!((&mut shutdown).now_or_never(), None);
-            cx.executor().advance_clock(Duration::from_secs(4));
+            cx.advance_clock(Duration::from_secs(4));
             if remaining_flushes != Some(0) {
                 stdout
                     .write_all(&framed_test_message(
@@ -2367,11 +2367,11 @@ mod tests {
                 expected.extend(framed_test_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
             } else {
                 assert!(output.lock().blocked);
-                cx.executor().advance_clock(Duration::from_millis(999));
+                cx.advance_clock(Duration::from_millis(999));
                 cx.run_until_parked();
                 assert_eq!((&mut shutdown).now_or_never(), None);
                 assert!(io_handlers.upgrade().is_some());
-                cx.executor().advance_clock(Duration::from_millis(1));
+                cx.advance_clock(Duration::from_millis(1));
                 cx.run_until_parked();
             }
             assert_eq!(shutdown.now_or_never(), Some(Some(())));

@@ -2764,7 +2764,8 @@ pub mod tests {
     use Bias::*;
     use block_map::BlockPlacement;
     use gpui::{
-        App, AppContext as _, BorrowAppContext, Element, Hsla, Rgba, div, font, observe, px,
+        App, AppContext as _, Element, GlobalContext, Hsla, Rgba, TestBackgroundExecutorExt as _,
+        div, font, observe, px,
     };
     use language::{
         Buffer, Diagnostic, DiagnosticEntry, DiagnosticSet, Language, LanguageConfig,
@@ -2784,7 +2785,7 @@ pub mod tests {
 
     #[gpui::test(iterations = 100)]
     async fn test_random_display_map(cx: &mut gpui::TestAppContext, mut rng: StdRng) {
-        cx.background_executor.set_block_on_ticks(0..=50);
+        cx.background_executor().set_block_on_ticks(0..=50);
         let operations = env::var("OPERATIONS")
             .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
             .unwrap_or(10);
@@ -3056,7 +3057,7 @@ pub mod tests {
 
     #[gpui::test(retries = 5)]
     async fn test_soft_wraps(cx: &mut gpui::TestAppContext) {
-        cx.background_executor
+        cx.background_executor()
             .set_block_on_ticks(usize::MAX..=usize::MAX);
         cx.update(|cx| {
             init_test(cx, &|_| {});
@@ -3758,7 +3759,7 @@ pub mod tests {
 
     #[gpui::test]
     async fn test_chunks_with_syntax_highlighting_across_blocks(cx: &mut gpui::TestAppContext) {
-        cx.background_executor
+        cx.background_executor()
             .set_block_on_ticks(usize::MAX..=usize::MAX);
 
         let text = r#"
@@ -3869,7 +3870,7 @@ pub mod tests {
 
     #[gpui::test]
     async fn test_chunks_with_diagnostics_across_blocks(cx: &mut gpui::TestAppContext) {
-        cx.background_executor
+        cx.background_executor()
             .set_block_on_ticks(usize::MAX..=usize::MAX);
 
         let text = r#"
@@ -3997,7 +3998,7 @@ pub mod tests {
 
     #[gpui::test]
     async fn test_point_translation_with_replace_blocks(cx: &mut gpui::TestAppContext) {
-        cx.background_executor
+        cx.background_executor()
             .set_block_on_ticks(usize::MAX..=usize::MAX);
 
         cx.update(|cx| init_test(cx, &|_| {}));
@@ -4102,7 +4103,7 @@ pub mod tests {
 
     #[gpui::test]
     async fn test_chunks_with_soft_wrapping(cx: &mut gpui::TestAppContext) {
-        cx.background_executor
+        cx.background_executor()
             .set_block_on_ticks(usize::MAX..=usize::MAX);
 
         let text = r#"

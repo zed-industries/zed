@@ -9137,7 +9137,10 @@ mod tests {
     use futures::stream::StreamExt as _;
     use futures::{channel::mpsc, future::LocalBoxFuture, select};
     use gpui::UpdateGlobal as _;
-    use gpui::{App, AsyncApp, TaskExt as _, TestAppContext, VisualTestContext, WeakEntity};
+    use gpui::{
+        App, AsyncApp, TaskExt as _, TestAppContext, TestBackgroundExecutorExt as _,
+        VisualTestContext, WeakEntity,
+    };
     use indoc::indoc;
     use project::{AgentId, FakeFs};
     use rand::{distr, prelude::*};
@@ -9249,7 +9252,7 @@ mod tests {
             target.markdown
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         current_markdown.read_with(cx, |markdown, _| {
             assert_eq!(markdown.source(), "fresh streamed");
@@ -10406,7 +10409,7 @@ mod tests {
         init_test(cx);
         let first = new_test_thread(cx).await;
         let second = new_test_thread(cx).await;
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let set_message = |thread: &Entity<AcpThread>,
                            content: Option<Vec<acp_v2::ContentBlock>>,
                            cx: &mut VisualTestContext| {
@@ -10440,7 +10443,7 @@ mod tests {
     async fn test_claims_images_of_entries_pushed_in_one_update(cx: &mut TestAppContext) {
         init_test(cx);
         let thread = new_test_thread(cx).await;
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let image = thread.update(cx, |thread, cx| {
             thread.push_user_content_block(None, message_test_image(), cx);
             thread.push_assistant_content_block("reply".into(), false, cx);
@@ -10537,7 +10540,7 @@ mod tests {
         });
 
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
 
         thread.read_with(cx, |thread, cx| {
@@ -10663,7 +10666,7 @@ mod tests {
             (target, expected)
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         streamed.read_with(cx, |markdown, _| assert_eq!(markdown.source(), &expected));
     }
@@ -12483,7 +12486,7 @@ mod tests {
         // child never exited and wait_for_completed_task never completed.
         let exit_result = futures::select! {
             result = futures::FutureExt::fuse(wait_for_exit) => Some(result),
-            _ = futures::FutureExt::fuse(cx.background_executor.timer(Duration::from_secs(5))) => None,
+            _ = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(5))) => None,
         };
 
         assert!(
@@ -13016,7 +13019,7 @@ mod tests {
             thread.update_session_state(running(), cx).expect("running");
         });
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         thread.update(cx, |thread, cx| {
             thread.update_session_state(unknown(), cx).expect("unknown");
@@ -13025,7 +13028,7 @@ mod tests {
             assert!(!thread.is_waiting_for_confirmation());
         });
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         thread.update(cx, |thread, cx| {
             thread
@@ -14424,7 +14427,7 @@ mod tests {
                 .expect("autonomous running");
         });
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         thread.read_with(cx, |thread, _| {
             assert!(!thread.is_waiting_for_confirmation());
             assert_eq!(thread.activity_generation(), 1);
@@ -14481,7 +14484,7 @@ mod tests {
                 .expect("requires action");
         });
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         assert!(thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
         thread.update(cx, |thread, cx| {
             thread
@@ -14492,7 +14495,7 @@ mod tests {
                 .expect("resume running");
         });
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         assert_eq!(
             thread.read_with(cx, |thread, _| thread.activity_generation()),
             1
@@ -14528,7 +14531,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cancelled.get());
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.read_with(cx, |thread, _| {
             assert!(thread.has_unsettled_submissions());
             assert!(!thread.is_idle_for_retention());
@@ -15692,7 +15695,7 @@ mod tests {
             assert!(thread.streaming_text_buffer.is_none());
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(
             original_markdown.read_with(cx, |markdown, _| markdown.source().to_string()),
@@ -15801,7 +15804,7 @@ mod tests {
             current
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(
             original_markdown.read_with(cx, |markdown, _| markdown.source().to_string()),
@@ -16047,7 +16050,7 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(
             old_markdown.read_with(cx, |markdown, _| markdown.source().to_string()),
@@ -20602,7 +20605,7 @@ mod tests {
     #[gpui::test]
     async fn test_no_pending_edits_if_tool_calls_are_completed(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/test"), json!({})).await;
         let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
 
@@ -20711,7 +20714,7 @@ mod tests {
 
         // Send a user message - this will trigger tool call and then refusal
         let send_task = thread.update(cx, |thread, cx| thread.send(vec!["Hello".into()], cx));
-        cx.background_executor.spawn(send_task).detach();
+        cx.background_executor().spawn(send_task).detach();
         cx.run_until_parked();
 
         // Verify that:
@@ -20808,7 +20811,7 @@ mod tests {
     #[gpui::test]
     async fn test_refusal(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/"), json!({})).await;
         let project = Project::test(fs.clone(), [path!("/").as_ref()], cx).await;
 
@@ -22388,7 +22391,7 @@ mod tests {
         });
 
         select! {
-            _ = futures::FutureExt::fuse(cx.background_executor.timer(Duration::from_secs(10))) => {
+            _ = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(10))) => {
                 panic!("Timeout waiting for tool call")
             }
             ix = rx.next().fuse() => {
@@ -23007,7 +23010,7 @@ mod tests {
         let first_request = thread.update(cx, |thread, cx| thread.send_raw("first", cx));
         cx.run_until_parked();
         assert_eq!(thread.read_with(cx, |t, _| t.turn_id), 1);
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         let (permission_id, permission_task) = thread
             .update(cx, |thread, cx| {
                 thread.request_tool_call_authorization_with_id(
@@ -23018,7 +23021,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         // Send second message (turn_id=2) while first is still blocked
         // This calls cancel() which takes turn 1's running_turn and sets turn 2's
@@ -23042,7 +23045,7 @@ mod tests {
             RequestPermissionOutcome::InterruptedByFollowUp
         ));
         assert_eq!(thread.read_with(cx, |t, _| t.turn_id), 2);
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         let running_turn_after_second_send =
             thread.read_with(cx, |thread, _| thread.running_turn.as_ref().map(|t| t.id));
@@ -23066,7 +23069,7 @@ mod tests {
             Some(2),
             "first turn completing should not clear running_turn (belongs to turn 2)"
         );
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         // Second request completes - SHOULD clear running_turn
         second_complete_tx
@@ -23080,7 +23083,7 @@ mod tests {
             !running_turn_after_second,
             "second turn completing should clear running_turn"
         );
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -23092,12 +23095,15 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         for (enabled, expected_count) in [(true, 1), (true, 1), (false, 0), (false, 0), (true, 1)] {
             set_prevent_idle_sleep(enabled, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), expected_count);
+            assert_eq!(
+                cx.platform().active_idle_sleep_preventions(),
+                expected_count
+            );
             assert_eq!(
                 thread.read_with(cx, |thread, _| thread.status()),
                 ThreadStatus::Generating
@@ -23108,11 +23114,11 @@ mod tests {
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         for enabled in [false, true] {
             set_prevent_idle_sleep(enabled, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
@@ -24168,10 +24174,10 @@ mod tests {
         init_test(cx);
         let thread = new_test_thread(cx).await;
         assert!(cx.read(|cx| AgentSettings::get_global(cx).prevent_idle_sleep));
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         for (delay, expected_count) in [(Duration::ZERO, 1), (Duration::from_secs(2), 0)] {
-            cx.set_idle_sleep_prevention_delay(delay);
+            cx.platform().set_idle_sleep_prevention_delay(delay);
             for (backend_result, expected_result, expected_had_error) in [
                 (
                     Ok(acp_v1::StopReason::EndTurn),
@@ -24197,7 +24203,10 @@ mod tests {
             ] {
                 let (complete, request) = start_test_turn(&thread, cx);
                 cx.run_until_parked();
-                assert_eq!(cx.active_idle_sleep_preventions(), expected_count);
+                assert_eq!(
+                    cx.platform().active_idle_sleep_preventions(),
+                    expected_count
+                );
                 assert_eq!(
                     thread.read_with(cx, |thread, _| thread.status()),
                     ThreadStatus::Generating
@@ -24212,7 +24221,7 @@ mod tests {
                     .map(|response| response.map(|response| response.stop_reason))
                     .map_err(|error| error.to_string());
                 assert_eq!(result, expected_result.map(Some).map_err(String::from));
-                assert_eq!(cx.active_idle_sleep_preventions(), 0);
+                assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
                 thread.read_with(cx, |thread, _| {
                     assert_eq!(thread.status(), ThreadStatus::Idle);
                     assert_eq!(thread.had_error(), expected_had_error);
@@ -24221,9 +24230,9 @@ mod tests {
                         IdleSleepPrevention::Inactive
                     ));
                 });
-                cx.executor().advance_clock(Duration::from_secs(2));
+                cx.advance_clock(Duration::from_secs(2));
                 cx.run_until_parked();
-                assert_eq!(cx.active_idle_sleep_preventions(), 0);
+                assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             }
         }
     }
@@ -24326,10 +24335,10 @@ mod tests {
         let (independent_complete, independent_request) = start_test_turn(&independent, cx);
         let (subagent_complete, subagent_request) = start_test_turn(&subagent, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 3);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 3);
 
         let parent_cancel = parent.update(cx, |thread, cx| thread.cancel(cx));
-        assert_eq!(cx.active_idle_sleep_preventions(), 2);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 2);
         parent_complete
             .send(Ok(acp_v1::PromptResponse::new(
                 acp_v1::StopReason::Cancelled,
@@ -24337,7 +24346,7 @@ mod tests {
             .expect("parent backend should still be running");
         parent_cancel.await.expect("cancellation succeeds");
         parent_request.await.expect("parent turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 2);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 2);
 
         independent_complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
@@ -24345,7 +24354,7 @@ mod tests {
         independent_request
             .await
             .expect("independent turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         assert_eq!(
             subagent.read_with(cx, |thread, _| thread.status()),
             ThreadStatus::Generating
@@ -24357,7 +24366,7 @@ mod tests {
         subagent_request
             .await
             .expect("subagent turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24368,11 +24377,15 @@ mod tests {
             (Duration::from_secs(2), false, 0),
             (Duration::from_secs(2), true, 0),
         ] {
-            cx.set_idle_sleep_prevention_delay(delay);
-            cx.set_idle_sleep_prevention_fails(acquisition_fails);
+            cx.platform().set_idle_sleep_prevention_delay(delay);
+            cx.platform()
+                .set_idle_sleep_prevention_fails(acquisition_fails);
             let thread = new_test_thread(cx).await;
             let (complete, request) = start_test_turn(&thread, cx);
-            assert_eq!(cx.active_idle_sleep_preventions(), expected_count);
+            assert_eq!(
+                cx.platform().active_idle_sleep_preventions(),
+                expected_count
+            );
             thread.read_with(cx, |thread, _| {
                 assert!(matches!(
                     thread.idle_sleep_prevention,
@@ -24382,9 +24395,9 @@ mod tests {
 
             let cancel = thread.update(cx, |thread, cx| thread.cancel(cx));
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.advance_clock(Duration::from_secs(2));
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             thread.read_with(cx, |thread, _| {
                 assert_eq!(thread.status(), ThreadStatus::Idle);
                 assert!(matches!(
@@ -24398,23 +24411,24 @@ mod tests {
                 .expect("backend should still be running");
             cancel.await.expect("cancellation succeeds");
             request.await.expect("turn should complete");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
     #[gpui::test]
     async fn test_setting_disables_pending_idle_sleep_prevention(cx: &mut TestAppContext) {
         init_test(cx);
-        cx.set_idle_sleep_prevention_delay(Duration::from_secs(2));
+        cx.platform()
+            .set_idle_sleep_prevention_delay(Duration::from_secs(2));
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         set_prevent_idle_sleep(false, cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.status(), ThreadStatus::Generating);
             assert!(matches!(
@@ -24425,13 +24439,13 @@ mod tests {
 
         set_prevent_idle_sleep(true, cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         set_prevent_idle_sleep(true, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
-        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         thread.read_with(cx, |thread, _| {
             assert!(matches!(
                 thread.idle_sleep_prevention,
@@ -24443,20 +24457,21 @@ mod tests {
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
     async fn test_follow_up_keeps_pending_idle_sleep_prevention(cx: &mut TestAppContext) {
         init_test(cx);
-        cx.set_idle_sleep_prevention_delay(Duration::from_secs(2));
+        cx.platform()
+            .set_idle_sleep_prevention_delay(Duration::from_secs(2));
         let thread = new_test_thread(cx).await;
         let (first_complete, first_request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         let (second_complete, second_request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.running_turn.as_ref().map(|turn| turn.id), Some(2));
             assert!(matches!(
@@ -24464,9 +24479,9 @@ mod tests {
                 IdleSleepPrevention::Acquiring { .. }
             ));
         });
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         thread.read_with(cx, |thread, _| {
             assert!(matches!(
                 thread.idle_sleep_prevention,
@@ -24481,7 +24496,7 @@ mod tests {
             .expect("first backend should still be running");
         first_request.await.expect("first turn should complete");
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.running_turn.as_ref().map(|turn| turn.id), Some(2));
             assert!(matches!(
@@ -24494,26 +24509,29 @@ mod tests {
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("second backend should still be running");
         second_request.await.expect("second turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
     async fn test_dropping_thread_releases_idle_sleep_prevention(cx: &mut TestAppContext) {
         init_test(cx);
         for (delay, expected_count) in [(Duration::ZERO, 1), (Duration::from_secs(2), 0)] {
-            cx.set_idle_sleep_prevention_delay(delay);
+            cx.platform().set_idle_sleep_prevention_delay(delay);
             let thread = new_test_thread(cx).await;
             let weak_thread = thread.downgrade();
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), expected_count);
+            assert_eq!(
+                cx.platform().active_idle_sleep_preventions(),
+                expected_count
+            );
 
             cx.update(|_| drop(thread));
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(2));
+            cx.advance_clock(Duration::from_secs(2));
             cx.run_until_parked();
             assert!(weak_thread.upgrade().is_none());
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             assert!(request.await.is_err());
             drop(complete);
         }
@@ -24525,14 +24543,14 @@ mod tests {
     ) {
         init_test(cx);
         for delay in [Duration::ZERO, Duration::from_secs(2)] {
-            cx.set_idle_sleep_prevention_delay(delay);
-            cx.set_idle_sleep_prevention_fails(true);
+            cx.platform().set_idle_sleep_prevention_delay(delay);
+            cx.platform().set_idle_sleep_prevention_fails(true);
             let thread = new_test_thread(cx).await;
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
-            cx.executor().advance_clock(delay);
+            cx.advance_clock(delay);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             thread.read_with(cx, |thread, _| {
                 assert!(matches!(
                     thread.idle_sleep_prevention,
@@ -24542,12 +24560,12 @@ mod tests {
                 assert!(!thread.had_error());
             });
 
-            cx.set_idle_sleep_prevention_fails(false);
+            cx.platform().set_idle_sleep_prevention_fails(false);
             set_prevent_idle_sleep(true, cx);
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(4));
+            cx.advance_clock(Duration::from_secs(4));
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             assert!(thread.read_with(cx, |thread, _| matches!(
                 thread.idle_sleep_prevention,
                 IdleSleepPrevention::Failed
@@ -24559,12 +24577,12 @@ mod tests {
                 thread.idle_sleep_prevention,
                 IdleSleepPrevention::Failed
             )));
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             set_prevent_idle_sleep(true, cx);
             cx.run_until_parked();
-            cx.executor().advance_clock(delay);
+            cx.advance_clock(delay);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
             thread.read_with(cx, |thread, _| {
                 assert!(matches!(
                     thread.idle_sleep_prevention,
@@ -24576,7 +24594,7 @@ mod tests {
                 .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
                 .expect("turn should still be running");
             request.await.expect("turn should complete");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
@@ -24585,7 +24603,7 @@ mod tests {
         init_test(cx);
         let thread = new_test_thread(cx).await;
         for cancel_turn in [false, true] {
-            cx.set_idle_sleep_prevention_fails(true);
+            cx.platform().set_idle_sleep_prevention_fails(true);
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
             assert!(thread.read_with(cx, |thread, _| matches!(
@@ -24620,17 +24638,17 @@ mod tests {
                 ));
                 assert_eq!(thread.status(), ThreadStatus::Idle);
             });
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
-            cx.set_idle_sleep_prevention_fails(false);
+            cx.platform().set_idle_sleep_prevention_fails(false);
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
             complete
                 .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
                 .expect("next turn should still be running");
             request.await.expect("next turn should complete");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
@@ -24640,21 +24658,21 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         let first_id = acp_v2::ToolCallId::new("first-permission");
         let second_id = acp_v2::ToolCallId::new("second-permission");
         let first_permission = request_test_permission(&thread, first_id.clone(), cx);
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         let second_permission = request_test_permission(&thread, second_id.clone(), cx);
         let (elicitation_id, elicitation_response) = request_test_form_elicitation(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         for enabled in [false, true] {
             set_prevent_idle_sleep(enabled, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
         thread.update(cx, |thread, cx| {
             thread
@@ -24682,7 +24700,7 @@ mod tests {
                 if outcome.option_kind == acp_v2::PermissionOptionKind::RejectOnce
         ));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         thread.update(cx, |thread, cx| {
             thread.respond_to_elicitation(
@@ -24697,7 +24715,7 @@ mod tests {
         );
         cx.run_until_parked();
         assert!(thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         thread.update(cx, |thread, cx| {
             thread.authorize_tool_call(
@@ -24716,13 +24734,13 @@ mod tests {
         ));
         cx.run_until_parked();
         assert!(!thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24738,11 +24756,11 @@ mod tests {
             let thread = new_test_thread(cx).await;
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
             let tool_call_id = acp_v2::ToolCallId::new("permission");
             let permission = request_test_permission(&thread, tool_call_id.clone(), cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
             thread.update(cx, |thread, cx| {
                 if let Some(status) = status {
@@ -24765,30 +24783,35 @@ mod tests {
             ));
             cx.run_until_parked();
             assert!(!thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-            assert_eq!(cx.active_idle_sleep_preventions(), 1, "status: {status:?}");
+            assert_eq!(
+                cx.platform().active_idle_sleep_preventions(),
+                1,
+                "status: {status:?}"
+            );
 
             complete
                 .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
                 .expect("turn should still be running");
             request.await.expect("turn should complete");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
     #[gpui::test]
     async fn test_permission_suspends_pending_idle_sleep_prevention(cx: &mut TestAppContext) {
         init_test(cx);
-        cx.set_idle_sleep_prevention_delay(Duration::from_secs(2));
+        cx.platform()
+            .set_idle_sleep_prevention_delay(Duration::from_secs(2));
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         let tool_call_id = acp_v2::ToolCallId::new("permission");
         let permission = request_test_permission(&thread, tool_call_id.clone(), cx);
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.read_with(cx, |thread, _| {
             assert!(thread.is_waiting_for_confirmation());
             assert!(matches!(
@@ -24812,18 +24835,18 @@ mod tests {
             RequestPermissionOutcome::Selected(_)
         ));
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
-        cx.executor().advance_clock(Duration::from_secs(1));
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24834,11 +24857,11 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         let (elicitation_id, response) = request_test_form_elicitation(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         drop(response);
         cx.run_until_parked();
 
@@ -24853,7 +24876,7 @@ mod tests {
             assert_eq!(thread.status(), ThreadStatus::Generating);
         });
         assert_eq!(
-            cx.active_idle_sleep_preventions(),
+            cx.platform().active_idle_sleep_preventions(),
             1,
             "cancelling the request must refresh generation state even without a response waiter"
         );
@@ -24862,7 +24885,7 @@ mod tests {
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24871,7 +24894,7 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         for action in [
             acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new()),
@@ -24880,7 +24903,7 @@ mod tests {
         ] {
             let (elicitation_id, response) = request_test_form_elicitation(&thread, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             assert_eq!(
                 thread.read_with(cx, |thread, _| thread.status()),
                 ThreadStatus::Generating
@@ -24896,7 +24919,7 @@ mod tests {
             assert_eq!(response.await.action, action);
             cx.run_until_parked();
             assert!(!thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
             thread.update(cx, |thread, cx| {
                 thread.respond_to_elicitation(
@@ -24906,14 +24929,14 @@ mod tests {
                 );
             });
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         }
 
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24922,7 +24945,7 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
         for (url_id, accept) in [("accepted", true), ("canceled", false)] {
             let url_id = acp_v2::ElicitationId::new(url_id);
@@ -24942,12 +24965,12 @@ mod tests {
                     .expect("URL elicitation should succeed")
             });
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             thread.update(cx, |thread, cx| {
                 thread.complete_url_elicitation(&url_id, cx)
             });
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
             let expected_action = if accept {
                 acp_v2::ElicitationAction::Accept(acp_v2::ElicitationAcceptAction::new())
@@ -24968,20 +24991,20 @@ mod tests {
             assert_eq!(response.await.action, expected_action);
             cx.run_until_parked();
             assert!(!thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
             thread.update(cx, |thread, cx| {
                 thread.complete_url_elicitation(&url_id, cx)
             });
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         }
 
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -24992,13 +25015,13 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         let tool_call_id = acp_v2::ToolCallId::new("permission");
         let (permission_id, permission) =
             request_test_permission_with_id(&thread, tool_call_id.clone(), cx);
         let (elicitation_id, elicitation_response) = request_test_form_elicitation(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         let cancel = thread.update(cx, |thread, cx| thread.cancel(cx));
         thread.read_with(cx, |thread, _| {
@@ -25044,7 +25067,7 @@ mod tests {
             thread.read_with(cx, |thread, _| thread.status()),
             ThreadStatus::Idle
         );
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         complete
             .send(Ok(acp_v1::PromptResponse::new(
@@ -25053,7 +25076,7 @@ mod tests {
             .expect("backend should still be running");
         cancel.await.expect("cancellation succeeds");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -25171,7 +25194,7 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         markdown.read_with(cx, |markdown, _| {
             assert_eq!(markdown.source(), "before buffered after");
@@ -25277,12 +25300,12 @@ mod tests {
             let thread = new_test_thread(cx).await;
             let (complete, request) = start_test_turn(&thread, cx);
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
             let first_id = acp_v2::ToolCallId::new("first");
             let second_id = acp_v2::ToolCallId::new("second");
             let first_permission = request_test_permission(&thread, first_id.clone(), cx);
             let second_permission = request_test_permission(&thread, second_id.clone(), cx);
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
             let updated_entries = Rc::new(RefCell::new(Vec::new()));
             let _subscription = cx.update(|cx| {
                 cx.subscribe(&thread, {
@@ -25334,7 +25357,7 @@ mod tests {
             cx.run_until_parked();
             assert!(updated_entries.borrow().contains(&first_index));
             assert_eq!(
-                cx.active_idle_sleep_preventions(),
+                cx.platform().active_idle_sleep_preventions(),
                 0,
                 "another permission still needs input"
             );
@@ -25345,12 +25368,12 @@ mod tests {
                 second_permission.await,
                 RequestPermissionOutcome::Cancelled
             ));
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
             complete
                 .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
                 .expect("backend still running");
             request.await.expect("turn completes");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
@@ -25515,7 +25538,7 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, turn) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         let (events, _subscription) = track_permission_events(&thread, cx);
         let first_tool = acp_v2::ToolCallId::new("first");
         let second_tool = acp_v2::ToolCallId::new("second");
@@ -25527,7 +25550,7 @@ mod tests {
         drop(second_response);
         cx.run_until_parked();
         assert_eq!(*events.borrow(), [(true, first_id), (true, second_id)]);
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.read_with(cx, |thread, _| {
             assert_eq!(
                 thread.foreground_activity(),
@@ -25579,7 +25602,7 @@ mod tests {
             *events.borrow(),
             [(true, first_id), (true, second_id), (false, first_id)]
         );
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.update(cx, |thread, cx| {
             thread.cancel_permission_request(second_id, cx);
             thread.cancel_permission_request(second_id, cx);
@@ -25603,12 +25626,12 @@ mod tests {
             ]
         );
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("turn should still be running");
         turn.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 
     #[gpui::test]
@@ -26388,7 +26411,7 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, turn) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         let (events, _subscription) = track_permission_events(&thread, cx);
         let (first_id, first_response) = thread.update(cx, |thread, cx| {
             thread
@@ -26404,7 +26427,7 @@ mod tests {
         drop(second_response);
         cx.run_until_parked();
         assert_eq!(*events.borrow(), [(true, first_id), (true, second_id)]);
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         thread.update(cx, |thread, cx| {
             assert_eq!(
                 thread.foreground_activity(),
@@ -26434,12 +26457,12 @@ mod tests {
                 (false, second_id)
             ]
         );
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         complete
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("backend still running");
         turn.await.expect("turn completes");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         let released_thread = new_test_thread(cx).await;
         let (_, response) = released_thread.update(cx, |thread, cx| {
@@ -26929,7 +26952,7 @@ mod tests {
                 thread.push_assistant_content_block("first reply".into(), false, cx);
             });
             cx.run_until_parked();
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
             let first_request = if drop_waiter {
                 drop(first_request);
@@ -27011,13 +27034,13 @@ mod tests {
                 ));
             });
             assert_eq!(*events.borrow(), Vec::<&str>::new());
-            assert_eq!(cx.active_idle_sleep_preventions(), 1);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
 
             second_complete
                 .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
                 .expect("second backend should still be running");
             second_request.await.expect("second turn should complete");
-            assert_eq!(cx.active_idle_sleep_preventions(), 0);
+            assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
         }
     }
 
@@ -27029,13 +27052,13 @@ mod tests {
         let thread = new_test_thread(cx).await;
         let (complete, request) = start_test_turn(&thread, cx);
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         let tool_call_id = acp_v2::ToolCallId::new("permission");
         let (permission_id, permission) =
             request_test_permission_with_id(&thread, tool_call_id.clone(), cx);
         cx.run_until_parked();
         assert!(thread.read_with(cx, |thread, _| thread.is_waiting_for_confirmation()));
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
 
         thread.update(cx, |thread, cx| {
             let update = acp_v1::ToolCallUpdate::new(
@@ -27088,7 +27111,7 @@ mod tests {
             RequestPermissionOutcome::Cancelled
         ));
         cx.run_until_parked();
-        assert_eq!(cx.active_idle_sleep_preventions(), 1);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 1);
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.status(), ThreadStatus::Generating);
             assert_eq!(thread.running_turn.as_ref().map(|turn| turn.id), Some(1));
@@ -27103,6 +27126,6 @@ mod tests {
             .send(Ok(acp_v1::PromptResponse::new(acp_v1::StopReason::EndTurn)))
             .expect("backend should still be running");
         request.await.expect("turn should complete");
-        assert_eq!(cx.active_idle_sleep_preventions(), 0);
+        assert_eq!(cx.platform().active_idle_sleep_preventions(), 0);
     }
 }

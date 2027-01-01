@@ -14,6 +14,7 @@ use util::{path, rel_path::rel_path};
 mod integration {
     use super::*;
     use fs::Fs as _;
+    use gpui::TestBackgroundExecutorExt as _;
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -740,7 +741,7 @@ mod integration {
         fs.remove_file(path!("/project/file1.rs").as_ref(), Default::default())
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // file1.rs bookmarks should be gone, file2.rs bookmarks preserved
         let bookmarks = get_all_bookmarks(&project, cx);
@@ -779,7 +780,7 @@ mod integration {
         fs.remove_file(path!("/project/file2.rs").as_ref(), Default::default())
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(get_all_bookmarks(&project, cx).is_empty());
     }
@@ -811,7 +812,7 @@ mod integration {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let bookmarks = get_all_bookmarks(&project, cx);
         assert_eq!(bookmarks.len(), 1);
@@ -848,7 +849,7 @@ mod integration {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let bookmarks = get_all_bookmarks(&project, cx);
         assert_eq!(bookmarks.len(), 2);

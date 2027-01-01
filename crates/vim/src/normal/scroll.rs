@@ -325,10 +325,10 @@ mod test {
                 window.viewport_size().height - line_height * visible_line_count as f32
             })
             .unwrap();
-        cx.simulate_window_resize(
-            cx.window,
-            size(px(1000.), margin + 8. * line_height - px(1.0)),
-        );
+        cx.platform()
+            .window(cx.window)
+            .expect("window should be open")
+            .simulate_resize(size(px(1000.), margin + 8. * line_height - px(1.0)));
 
         cx.set_state(
             indoc!(

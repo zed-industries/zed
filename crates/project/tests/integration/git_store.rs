@@ -707,7 +707,7 @@ mod git_traversal {
     #[gpui::test]
     async fn test_git_traversal_with_one_repo(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -745,7 +745,7 @@ mod git_traversal {
         );
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (repo_snapshots, worktree_snapshot) = project.read_with(cx, |project, cx| {
             (
@@ -783,7 +783,7 @@ mod git_traversal {
     #[gpui::test]
     async fn test_git_traversal_with_nested_repos(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -822,7 +822,7 @@ mod git_traversal {
         );
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (repo_snapshots, worktree_snapshot) = project.read_with(cx, |project, cx| {
             (
@@ -911,7 +911,7 @@ mod git_traversal {
     #[gpui::test]
     async fn test_git_traversal_simple(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -948,7 +948,7 @@ mod git_traversal {
         );
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (repo_snapshots, worktree_snapshot) = project.read_with(cx, |project, cx| {
             (
@@ -1017,7 +1017,7 @@ mod git_traversal {
     #[gpui::test]
     async fn test_git_traversal_with_repos_under_project(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -1057,7 +1057,7 @@ mod git_traversal {
         );
 
         let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (repo_snapshots, worktree_snapshot) = project.read_with(cx, |project, cx| {
             (
@@ -1123,7 +1123,7 @@ mod git_traversal {
         init_test(cx);
 
         // Create a worktree with a git directory.
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -1142,7 +1142,7 @@ mod git_traversal {
         cx.run_until_parked();
 
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (old_entry_ids, old_mtimes) = project.read_with(cx, |project, cx| {
             let tree = project.worktrees(cx).next().unwrap().read(cx);
@@ -1156,7 +1156,7 @@ mod git_traversal {
         // working directory, bumping its mtime. That directory keeps its project
         // entry id after the directories are re-scanned.
         fs.touch_path(path!("/root")).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (new_entry_ids, new_mtimes) = project.read_with(cx, |project, cx| {
             let tree = project.worktrees(cx).next().unwrap().read(cx);
@@ -1175,8 +1175,8 @@ mod git_traversal {
             &[("a.txt", "".into()), ("b/c.txt", "something-else".into())],
             "deadbeef",
         );
-        cx.executor().run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
 
         let (repo_snapshots, worktree_snapshot) = project.read_with(cx, |project, cx| {
             (
@@ -1309,7 +1309,7 @@ mod git_worktrees {
     #[gpui::test]
     async fn test_new_worktree_paths_use_bare_repository_identity(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/zed"),
             json!({
@@ -1329,7 +1329,7 @@ mod git_worktrees {
         .await;
 
         let project = Project::test(fs, [path!("/zed/main").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -1358,7 +1358,7 @@ mod git_worktrees {
     #[gpui::test]
     async fn test_git_worktrees_list_and_create(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -1369,7 +1369,7 @@ mod git_worktrees {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -1400,7 +1400,7 @@ mod git_worktrees {
         .unwrap()
         .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let worktrees = cx
             .update(|cx| repository.update(cx, |repository, _| repository.worktrees()))
@@ -1432,7 +1432,7 @@ mod git_worktrees {
         .unwrap()
         .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // List worktrees — should now have main + two created
         let worktrees = cx
@@ -1459,7 +1459,7 @@ mod git_worktrees {
     #[gpui::test]
     async fn test_remove_worktree_removes_managed_parent_directories(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -1470,7 +1470,7 @@ mod git_worktrees {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -1510,7 +1510,7 @@ mod git_worktrees {
         .unwrap()
         .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(!Fs::is_dir(fs.as_ref(), &worktree_path).await);
         assert!(!Fs::is_dir(fs.as_ref(), &worktree_parent).await);
@@ -1523,7 +1523,7 @@ mod git_worktrees {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/zed"),
             json!({
@@ -1543,7 +1543,7 @@ mod git_worktrees {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/zed/main").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -1591,7 +1591,7 @@ mod git_worktrees {
         .unwrap()
         .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(!Fs::is_dir(fs.as_ref(), &worktree_path).await);
         assert!(!Fs::is_dir(fs.as_ref(), &worktree_parent).await);
@@ -1624,7 +1624,7 @@ mod trust_tests {
     #[gpui::test]
     async fn test_repository_defaults_to_untrusted_without_trust_system(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -1636,7 +1636,7 @@ mod trust_tests {
 
         // Create project without trust system — repos should default to untrusted.
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -1653,7 +1653,7 @@ mod trust_tests {
     #[gpui::test]
     async fn test_multiple_repos_trust_with_single_worktree(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -1673,7 +1673,7 @@ mod trust_tests {
 
         let project =
             Project::test_with_worktree_trust(fs.clone(), [path!("/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
         let worktree_id = worktree_store.read_with(cx, |store, cx| {
@@ -1706,7 +1706,7 @@ mod trust_tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         for repo in &repos {
             repo.read_with(cx, |repo, _| {
@@ -1721,7 +1721,7 @@ mod trust_tests {
     #[gpui::test]
     async fn test_repository_trust_restrict_trust_cycle(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -1737,7 +1737,7 @@ mod trust_tests {
 
         let project =
             Project::test_with_worktree_trust(fs.clone(), [path!("/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
         let worktree_id = worktree_store.read_with(cx, |store, cx| {
@@ -1762,7 +1762,7 @@ mod trust_tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         repository.read_with(cx, |repo, _| {
             assert!(
@@ -1778,7 +1778,7 @@ mod trust_tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         repository.read_with(cx, |repo, _| {
             assert!(
@@ -1794,7 +1794,7 @@ mod trust_tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         repository.read_with(cx, |repo, _| {
             assert!(
@@ -2133,7 +2133,7 @@ mod repository_activation_tests {
     };
 
     use fs::{FakeFs, Fs, RemoveOptions};
-    use gpui::{BorrowAppContext, Entity, TestAppContext};
+    use gpui::{Entity, GlobalContext, TestAppContext};
     use project::git_store::GitStoreEvent;
     use serde_json::json;
     use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
@@ -2246,7 +2246,7 @@ mod repository_activation_tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(
             &project,
@@ -2297,7 +2297,7 @@ mod repository_activation_tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/a/repo")], &[]);
     }
@@ -2341,7 +2341,7 @@ mod repository_activation_tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/a/b/repo")], &[]);
         project.read_with(cx, |project, cx| {
@@ -2395,7 +2395,7 @@ mod repository_activation_tests {
                     .unwrap();
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/a/repo")], &[]);
     }
@@ -2421,12 +2421,12 @@ mod repository_activation_tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         fs.create_dir(Path::new(path!("/root/nested/repo/.git")))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/nested/repo")], &[]);
     }
@@ -2458,7 +2458,7 @@ mod repository_activation_tests {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[], &[]);
     }
@@ -2494,7 +2494,7 @@ mod repository_activation_tests {
                 worktree.as_local().unwrap().scan_complete()
             })
             .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/nested/repo")], &[]);
 
@@ -2503,7 +2503,7 @@ mod repository_activation_tests {
                 git_store.activate_all_parked_repositories(cx);
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/nested/repo")], &[]);
 
@@ -2514,7 +2514,7 @@ mod repository_activation_tests {
             })
         });
         drop(worktree);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/nested/repo")], &[]);
     }
@@ -2522,7 +2522,7 @@ mod repository_activation_tests {
     #[gpui::test]
     async fn test_removing_worktree_emits_repository_removed(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -2540,7 +2540,7 @@ mod repository_activation_tests {
             cx,
         )
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_repositories(
             &project,
             cx,
@@ -2584,7 +2584,7 @@ mod repository_activation_tests {
         project.update(cx, |project, cx| {
             project.remove_worktree(second_worktree_id, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/first")], &[]);
         assert_eq!(*removed_repository_ids.borrow(), vec![second_repository_id]);
@@ -2637,7 +2637,7 @@ mod repository_activation_tests {
         assert_repositories(&project, cx, &[path!("/root/a/repo")], &[]);
 
         set_file_scan_depth(cx, 1);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(&project, cx, &[path!("/root/a/repo")], &[]);
         project.read_with(cx, |project, cx| {
@@ -2670,13 +2670,13 @@ mod repository_activation_tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let disk_state_before =
             buffer.read_with(cx, |buffer, _| buffer.file().unwrap().disk_state());
 
         set_file_scan_depth(cx, 1);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         buffer.read_with(cx, |buffer, _| {
             assert_eq!(buffer.file().unwrap().disk_state(), disk_state_before);
@@ -2711,7 +2711,7 @@ mod repository_activation_tests {
         assert_repositories(&project, cx, &[], &[path!("/root/nested/repo")]);
 
         fs.create_dir(Path::new(path!("/root/.git"))).await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_repositories(
             &project,
@@ -2732,10 +2732,10 @@ mod repository_activation_tests {
         cx: &mut TestAppContext,
         tree: serde_json::Value,
     ) -> (Arc<FakeFs>, Entity<Project>) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/root"), tree).await;
         let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         (fs, project)
     }
 

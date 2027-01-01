@@ -1914,8 +1914,9 @@ mod tests {
 
         let action_log = cx.read(|cx| thread.read(cx).action_log().clone());
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let agent_diff = cx.new_window_entity(|window, cx| {
             AgentDiffPane::new(thread.clone(), workspace.downgrade(), window, cx)
@@ -2073,8 +2074,9 @@ mod tests {
             })
             .unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         // Add the diff toolbar to the active pane
@@ -2131,7 +2133,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(editor1.clone()), None, true, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Toolbar knows about the current editor, but it's hidden since there are no changes yet
         assert!(diff_toolbar.read_with(cx, |toolbar, _cx| matches!(
@@ -2180,7 +2182,7 @@ mod tests {
             });
             action_log.update(cx, |log, cx| log.buffer_edited(buffer2.clone(), cx));
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // The already opened editor displays the diff and the cursor is at the first hunk
         assert_eq!(
@@ -2225,7 +2227,7 @@ mod tests {
         workspace.update(cx, |_, cx| {
             cx.dispatch_action(&Keep);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             editor1.read_with(cx, |editor, cx| editor.text(cx)),
             "abc\ndEf\nghi\njkl\njkL\nmno\npqr\nPqr\nstu\nvwx\nvWx\nyz"
@@ -2248,7 +2250,7 @@ mod tests {
         workspace.update(cx, |_, cx| {
             cx.dispatch_action(&Reject);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             editor1.read_with(cx, |editor, cx| editor.text(cx)),
             "abc\ndEf\nghi\njkl\njkL\nmno\npqr\nPqr\nstu\nvwx\nyz"
@@ -2276,7 +2278,7 @@ mod tests {
                 cx,
             )
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             editor1.read_with(cx, |editor, cx| editor.text(cx)),
             "abc\ndEf\nghi\njkl\njkL\nmno\nPqr\nstu\nvwx\nyz"
@@ -2301,7 +2303,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let editor2 = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<Editor>(cx).unwrap()
@@ -2351,6 +2353,6 @@ mod tests {
                 store.override_global(editor_settings);
             })
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 }

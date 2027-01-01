@@ -331,6 +331,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestBackgroundExecutorExt as _;
     use std::thread;
 
     use release_channel::ReleaseChannel;

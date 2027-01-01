@@ -236,7 +236,7 @@ mod tests {
         let agent_server = Rc::new(TestAgentServer::default());
         let session_modes = Rc::new(TestSessionModes::new());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let selector = cx.new_window_entity(|_window, _cx| {
             ModeSelector::new(session_modes.clone(), agent_server.clone(), fs)
         });

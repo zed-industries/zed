@@ -2161,7 +2161,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_set_layout_minimal_diff(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         fs.save(
             paths::settings_file().as_path(),
             &serde_json::json!({
@@ -2231,7 +2231,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_backfill_editor_layout(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         // User has only customized project_panel to "right".
         fs.save(
             paths::settings_file().as_path(),

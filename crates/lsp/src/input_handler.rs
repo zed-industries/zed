@@ -149,10 +149,10 @@ mod tests {
             reader,
             Arc::new(Mutex::new(Some(HashMap::default()))),
             Arc::new(Mutex::new(HashMap::default())),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         );
 
-        cx.background_executor
+        cx.background_executor()
             .spawn(async move {
                 let payload = r#"{"jsonrpc":"2.0","method":"test/notification","params":{}}"#;
                 let message = format!("Content-Length: {}\r\n\r\n{}", payload.len(), payload);

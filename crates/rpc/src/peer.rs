@@ -744,7 +744,7 @@ impl Serialize for Peer {
 mod tests {
     use super::*;
     use async_tungstenite::tungstenite::Message as WebSocketMessage;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 
     #[ctor::ctor(unsafe)]
     fn init_logger() {

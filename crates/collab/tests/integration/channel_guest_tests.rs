@@ -2,16 +2,12 @@ use crate::TestServer;
 use call::ActiveCall;
 use collab::db::ChannelId;
 use editor::Editor;
-use gpui::{BackgroundExecutor, TestAppContext};
+use gpui::TestAppContext;
 use rpc::proto;
 use util::rel_path::rel_path;
 #[gpui::test]
-async fn test_channel_guests(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_channel_guests(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let active_call_a = cx_a.read(ActiveCall::global);
@@ -30,7 +26,7 @@ async fn test_channel_guests(
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
-    cx_a.executor().run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B joins channel A as a guest
     cx_b.update(|cx| {
@@ -41,7 +37,7 @@ async fn test_channel_guests(
 
     // b should be following a in the shared project.
     // B is a guest,
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let active_call_b = cx_b.read(ActiveCall::global);
     let project_b =
@@ -67,7 +63,7 @@ async fn test_channel_guests(
 
 #[gpui::test]
 async fn test_channel_guest_promotion(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let active_call_a = cx_a.read(ActiveCall::global);
@@ -99,7 +95,8 @@ async fn test_channel_guest_promotion(cx_a: &mut TestAppContext, cx_b: &mut Test
     cx_a.run_until_parked();
 
     // client B opens 1.txt as a guest
-    let (workspace_b, cx_b) = client_b.active_workspace(cx_b);
+    let (workspace_b, mut cx_b) = client_b.active_workspace(cx_b);
+    let cx_b = &mut cx_b;
     let room_b = cx_b
         .read(ActiveCall::global)
         .update(cx_b, |call, _| call.room().unwrap().clone());
@@ -181,7 +178,7 @@ async fn test_channel_guest_promotion(cx_a: &mut TestAppContext, cx_b: &mut Test
 
 #[gpui::test]
 async fn test_channel_requires_zed_cla(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let active_call_a = cx_a.read(ActiveCall::global);

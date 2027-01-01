@@ -333,8 +333,9 @@ mod tests {
                     project.open_local_buffer(path!("/project/records.csv"), cx)
                 })
                 .await?;
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let cx = &mut cx;
             let editor = cx.update(|window, cx| {
                 cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx))
             });
@@ -430,8 +431,9 @@ mod tests {
                     project.open_local_buffer(path!("/project/records.jsonl"), cx)
                 })
                 .await?;
-            let (workspace, cx) =
+            let (workspace, mut cx) =
                 cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+            let cx = &mut cx;
             let editor = cx.update(|window, cx| {
                 cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx))
             });

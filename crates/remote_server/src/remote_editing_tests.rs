@@ -31,7 +31,7 @@ use git::{
 };
 use gpui::{
     AppContext as _, Entity, ImageSource, IntoElement as _, SharedString, TestAppContext,
-    UpdateGlobal, VisualContext, img, px, size,
+    TestBackgroundExecutorExt as _, UpdateGlobal, WindowContext, img, px, size,
 };
 use http_client::{BlockedHttpClient, FakeHttpClient};
 use language::{
@@ -143,7 +143,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         );
         assert_eq!(settings.interval_secs, 45);
     });
-    server_cx.executor().advance_clock(Duration::from_secs(45));
+    server_cx.advance_clock(Duration::from_secs(45));
     cx.run_until_parked();
     assert_eq!(
         fetches.lock().len(),
@@ -187,14 +187,14 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
             .iter()
             .any(|branch| branch.name() == "fetched-branch")
     }));
-    server_cx.executor().advance_clock(Duration::from_secs(15));
+    server_cx.advance_clock(Duration::from_secs(15));
     cx.run_until_parked();
     assert_eq!(
         fetches.lock().len(),
         0,
         "server interval overrides client interval"
     );
-    server_cx.executor().advance_clock(Duration::from_secs(30));
+    server_cx.advance_clock(Duration::from_secs(30));
     cx.run_until_parked();
     assert_eq!(fetches.lock().len(), 1);
     assert!(repository.read_with(cx, |repository, _| {
@@ -215,7 +215,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         });
     });
     cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(60));
+    server_cx.advance_clock(Duration::from_secs(60));
     cx.run_until_parked();
     assert_eq!(fetches.lock().len(), 1);
 
@@ -230,7 +230,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         });
     });
     cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(30));
+    server_cx.advance_clock(Duration::from_secs(30));
     cx.run_until_parked();
     assert_eq!(fetches.lock().len(), 2);
 
@@ -242,7 +242,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         });
     });
     cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(60));
+    server_cx.advance_clock(Duration::from_secs(60));
     cx.run_until_parked();
     assert_eq!(
         fetches.lock().len(),
@@ -260,7 +260,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         });
     });
     cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(15));
+    server_cx.advance_clock(Duration::from_secs(15));
     cx.run_until_parked();
     assert_eq!(fetches.lock().len(), 3);
 
@@ -272,7 +272,7 @@ async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestApp
         );
     });
     cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(45));
+    server_cx.advance_clock(Duration::from_secs(45));
     cx.run_until_parked();
     assert_eq!(
         fetches.lock().len(),
@@ -314,7 +314,7 @@ async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut Test
         .unwrap();
 
     // The client sees the worktree's contents.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
     worktree.update(cx, |worktree, _cx| {
         assert_eq!(
@@ -375,7 +375,7 @@ async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut Test
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     worktree.update(cx, |worktree, _cx| {
         assert_eq!(
             worktree.paths().collect::<Vec<_>>(),
@@ -396,7 +396,7 @@ async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut Test
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(&**buffer.file().unwrap().path(), rel_path("src/lib2.rs"));
     });
@@ -435,7 +435,7 @@ async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut Test
         Path::new(path!("/code/project1/.git")),
         &[("src/lib2.rs", "fn one() -> usize { 100 }".into())],
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     diff.update(cx, |diff, cx| {
         assert_eq!(
             diff.base_text_string(cx).unwrap(),
@@ -571,7 +571,7 @@ async fn test_remote_telemetry_event_forwarding(
             event_json,
         })
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let events = project.read_with(cx, |project, _| {
         project.client().telemetry().queued_events()
@@ -722,9 +722,10 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
             }
         });
 
-        let (view, cx) = cx.add_window_view(|_window, _cx| RemoteImageTestView {
+        let (view, mut cx) = cx.add_window_view(|_window, _cx| RemoteImageTestView {
             source: observed_source,
         });
+        let cx = &mut cx;
         cx.draw(Default::default(), size(px(10.), px(10.)), {
             let view = view.clone();
             move |_, _| view.into_any_element()
@@ -1581,7 +1582,7 @@ async fn test_remote_lsp_data_dropped_with_buffer(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
     let buffer = project
         .update(cx, |project, cx| {
@@ -1598,7 +1599,7 @@ async fn test_remote_lsp_data_dropped_with_buffer(
 
     drop(buffer);
     cx.update(|_| {});
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     lsp_store.update(cx, |lsp_store, _| {
         assert!(lsp_store.current_lsp_data(buffer_id).is_none());
     });
@@ -2506,7 +2507,7 @@ async fn test_remote_code_action_resolve(cx: &mut TestAppContext, server_cx: &mu
         .unwrap();
     cx.run_until_parked();
 
-    let cx = cx.add_empty_window();
+    let cx = &mut cx.add_empty_window();
     let workspace = cx.new_window_entity(|window, cx| {
         workspace::Workspace::test_new(project.clone(), window, cx)
     });
@@ -2523,8 +2524,7 @@ async fn test_remote_code_action_resolve(cx: &mut TestAppContext, server_cx: &mu
             s.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
         });
     });
-    cx.executor()
-        .advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
     cx.run_until_parked();
 
     editor.update_in(cx, |editor, window, cx| {
@@ -3257,7 +3257,7 @@ async fn test_remote_code_lens_resolve(cx: &mut TestAppContext, server_cx: &mut 
         .unwrap();
     cx.run_until_parked();
 
-    let cx = cx.add_empty_window();
+    let cx = &mut cx.add_empty_window();
     let workspace = cx.new_window_entity(|window, cx| {
         workspace::Workspace::test_new(project.clone(), window, cx)
     });
@@ -3273,8 +3273,7 @@ async fn test_remote_code_lens_resolve(cx: &mut TestAppContext, server_cx: &mut 
             s.select_ranges([Point::new(0, 0)..Point::new(0, 0)]);
         });
     });
-    cx.executor()
-        .advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
+    cx.advance_clock(editor::CODE_ACTIONS_DEBOUNCE_TIMEOUT * 2);
     cx.run_until_parked();
 
     editor.update_in(cx, |editor, window, cx| {
@@ -3421,13 +3420,13 @@ async fn test_remote_cancel_language_server_work(
             )
             .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         project.update(cx, |project, cx| {
             project.cancel_language_server_work_for_buffers([buffer.clone()], cx)
         });
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Verify the cancellation was received on the server side
         let cancel_notification = fake_lsp
@@ -3455,7 +3454,7 @@ async fn test_remote_cancel_language_server_work(
             )
             .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         project.update(cx, |project, cx| {
             project.cancel_language_server_work(
@@ -3465,7 +3464,7 @@ async fn test_remote_cancel_language_server_work(
             )
         });
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Verify the cancellation was received on the server side
         let cancel_notification = fake_lsp
@@ -4116,7 +4115,7 @@ async fn test_open_server_settings(cx: &mut TestAppContext, server_cx: &mut Test
 
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     let buffer = project.update(cx, |project, cx| project.open_server_settings(cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = buffer.await.unwrap();
 
@@ -4147,7 +4146,7 @@ async fn test_quit_disconnects_released_project(
     cx.update(|_| drop(project));
     // Quitting must wait whether or not the task holding the quit subscription has run yet.
     if cx.executor().rng().random_bool(0.5) {
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
     assert!(connection.upgrade().is_some());
     cx.quit();
@@ -4310,7 +4309,7 @@ async fn test_remote_private_file_redaction(
         .await
         .expect("open remote worktree");
     let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-    let cx = cx.add_empty_window();
+    let cx = &mut cx.add_empty_window();
 
     for (path, is_private) in [
         (".env", true),
@@ -4647,7 +4646,7 @@ async fn test_remote_root_repo_common_dir(cx: &mut TestAppContext, server_cx: &m
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (common_dir, is_linked_worktree) = worktree_main.read_with(cx, |worktree, _| {
         (
@@ -4668,7 +4667,7 @@ async fn test_remote_root_repo_common_dir(cx: &mut TestAppContext, server_cx: &m
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (common_dir, is_linked_worktree) = worktree_linked.read_with(cx, |worktree, _| {
         (
@@ -4705,7 +4704,7 @@ async fn test_remote_root_repo_common_dir(cx: &mut TestAppContext, server_cx: &m
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (common_dir, is_linked_worktree) = worktree_no_git.read_with(cx, |worktree, _| {
         (
@@ -5165,7 +5164,7 @@ async fn test_remote_git_diffs(cx: &mut TestAppContext, server_cx: &mut TestAppC
         .await
         .unwrap();
     let worktree_id = cx.update(|cx| worktree.read(cx).id());
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -5198,7 +5197,7 @@ async fn test_remote_git_diffs(cx: &mut TestAppContext, server_cx: &mut TestAppC
         &[("src/lib.rs", text_2.clone())],
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     diff.read_with(cx, |diff, cx| {
         assert_eq!(diff.base_text_string(cx).unwrap(), text_1);
         assert_eq!(
@@ -5218,7 +5217,7 @@ async fn test_remote_git_diffs(cx: &mut TestAppContext, server_cx: &mut TestAppC
         "deadbeef",
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     diff.read_with(cx, |diff, cx| {
         assert_eq!(diff.base_text_string(cx).unwrap(), text_2);
         assert_eq!(
@@ -5246,7 +5245,7 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
     });
 
     use editor::Editor;
-    use gpui::VisualContext;
+    use gpui::WindowContext;
     let text_2 = "
         fn one() -> usize {
             1
@@ -5290,7 +5289,7 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
         .unwrap();
     let buffer_id = cx.update(|cx| buffer.read(cx).remote_id());
 
-    let cx = cx.add_empty_window();
+    let cx = &mut cx.add_empty_window();
     let editor = cx.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer, Some(project.clone()), window, cx)
     });
@@ -5316,7 +5315,7 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
         "sha",
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let diff = editor
         .read_with(cx, |editor, cx| {
             editor
@@ -5343,7 +5342,7 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
         &[("src/lib.rs", text_2.clone())],
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     diff.read_with(cx, |diff, cx| {
         assert_eq!(diff.base_text_string(cx).unwrap(), text_1);
         assert_eq!(
@@ -5363,7 +5362,7 @@ async fn test_remote_git_diffs_when_recv_update_repository_delay(
         "sha",
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     diff.read_with(cx, |diff, cx| {
         assert_eq!(diff.base_text_string(cx).unwrap(), text_2);
         assert_eq!(
@@ -5754,7 +5753,7 @@ impl RemoteSkillsTest {
             })
             .await
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let thread_store = cx.new(|cx| ThreadStore::new(cx));
         let agent = cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), local_fs, cx));
         let connection = Rc::new(NativeAgentConnection(agent.clone()));
@@ -5766,7 +5765,7 @@ impl RemoteSkillsTest {
             })
             .await
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         Self {
             project,
             agent,
@@ -6632,7 +6631,7 @@ async fn test_remote_context_server_receives_env_over_stdin(
     }
     .fuse();
     let timeout = cx
-        .background_executor
+        .background_executor()
         .timer(std::time::Duration::from_secs(30))
         .fuse();
     futures::pin_mut!(statuses, timeout);
@@ -7052,7 +7051,7 @@ async fn test_remote_restore_unstaged_hunk_clears_diff(
     });
 
     use editor::Editor;
-    use gpui::VisualContext;
+    use gpui::WindowContext;
 
     let base_text = "
         fn one() -> usize {
@@ -7100,7 +7099,7 @@ async fn test_remote_restore_unstaged_hunk_clears_diff(
             .unwrap();
         cx.update(|cx| worktree.read(cx).id())
     };
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -7109,11 +7108,11 @@ async fn test_remote_restore_unstaged_hunk_clears_diff(
         .await
         .unwrap();
 
-    let cx = cx.add_empty_window();
+    let cx = &mut cx.add_empty_window();
     let editor = cx.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer, Some(project.clone()), window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     editor.update_in(cx, |editor, window, cx| {
         let snapshot = editor.snapshot(window, cx);
@@ -7130,7 +7129,7 @@ async fn test_remote_restore_unstaged_hunk_clears_diff(
         editor.select_all(&editor::actions::SelectAll, window, cx);
         editor.git_restore(&git::Restore, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     editor.update_in(cx, |editor, _window, cx| {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -7739,8 +7738,9 @@ async fn managed_resource_approvals_reach_the_client(
     let (project, headless) = init_test(&fs, cx, server_cx).await;
     let store = headless.read_with(server_cx, |project, _| project.managed_resources.clone());
     cx.update(|cx| theme_settings::init(theme::LoadThemes::JustBase, cx));
-    let (workspace, cx) = cx
+    let (workspace, mut cx) = cx
         .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     for (settings, answer, denied) in [
         (r#"{}"#, None, false),
         (
@@ -7769,7 +7769,7 @@ async fn managed_resource_approvals_reach_the_client(
                 .set_server_settings(settings, cx)
                 .expect("server settings");
         });
-        server_cx.run_until_parked();
+        server_cx.run_until_parked_with_frame();
         let mut task = store.update(server_cx, |store, cx| {
             store.execute_command::<ManagementProbe, _>(
                 "remote-runtime".into(),
@@ -7786,12 +7786,12 @@ async fn managed_resource_approvals_reach_the_client(
             )
         });
         if let Some(answer) = answer {
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(
                 (&mut task).now_or_never().is_none(),
                 "must wait for the client"
             );
-            assert!(!cx.has_pending_prompt());
+            assert!(!cx.platform().has_pending_prompt());
             workspace.read_with(cx, |workspace, _| {
                 assert_eq!(workspace.notification_views().len(), 1)
             });
@@ -7810,7 +7810,7 @@ async fn managed_resource_approvals_reach_the_client(
                 "approval must reach the deferred management attempt"
             );
         }
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
     }
 }
 
@@ -7912,8 +7912,9 @@ async fn ssh_always_approvals_use_desktop_user_settings(
         .atomic_write(paths::settings_file().clone(), initial_settings.into())
         .await
         .expect("initial user settings");
-    let (workspace, cx) = cx
+    let (workspace, mut cx) = cx
         .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
 
     for (index, (management, answer, allowed)) in [
         (false, "Allow", true),
@@ -7961,9 +7962,9 @@ async fn ssh_always_approvals_use_desktop_user_settings(
             })
             .boxed_local();
         assert!((&mut response).now_or_never().is_none());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!((&mut response).now_or_never().is_none());
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.notification_views().len(), 1)
         });
@@ -7975,7 +7976,7 @@ async fn ssh_always_approvals_use_desktop_user_settings(
         };
         cx.simulate_click(position, gpui::Modifiers::none());
         assert_eq!(response.await.expect("approval response").allowed, allowed);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(approvals.load(Ordering::SeqCst), index + 1);
         let saved = client_fs
             .load(paths::settings_file())
@@ -8041,7 +8042,7 @@ async fn ssh_always_approvals_use_desktop_user_settings(
                     cx,
                 )
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 approvals.load(Ordering::SeqCst),
                 requests_before,

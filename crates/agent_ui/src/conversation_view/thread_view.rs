@@ -620,7 +620,7 @@ mod numbered_code_block_tests {
         crate::test_support::init_test(cx);
 
         let languages = Arc::new(language::LanguageRegistry::test(
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         ));
         languages.add(language::rust_lang());
         let source = "```rust\n     1\tfn main() {}\n```\n";
@@ -636,7 +636,7 @@ mod numbered_code_block_tests {
                 cx,
             )
         });
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         markdown.read_with(cx, |markdown, _| {
             assert!(markdown.first_code_block_language().is_none());
             assert!(!markdown.has_pending_render());
@@ -15535,8 +15535,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -15631,8 +15632,9 @@ mod tests {
                 .map(|worktree| worktree.read(cx).id())
                 .collect::<Vec<_>>()
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -15734,7 +15736,7 @@ mod tests {
                 open_link(SharedString::from(url), &workspace_weak, window, cx);
             });
             cx.run_until_parked();
-            assert_eq!(cx.opened_url(), None, "{url}");
+            assert_eq!(cx.platform().opened_url(), None, "{url}");
             let editor = workspace.read_with(cx, |workspace, cx| {
                 let item = workspace.active_item(cx).expect("file should be open");
                 let project_path = item
@@ -15786,8 +15788,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
 
         for url in [
@@ -15802,7 +15805,7 @@ mod tests {
                 open_link(SharedString::from(url), &workspace.downgrade(), window, cx);
             });
             cx.run_until_parked();
-            assert_eq!(cx.opened_url().as_deref(), Some(url));
+            assert_eq!(cx.platform().opened_url().as_deref(), Some(url));
             workspace.read_with(cx, |workspace, cx| {
                 assert!(workspace.active_item(cx).is_none());
             });
@@ -15829,8 +15832,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -15945,8 +15949,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
         multi_workspace.update_in(cx, |_, window, cx| {
@@ -16020,7 +16025,7 @@ mod tests {
                     assert_eq!(active.read(cx).text(cx), "unsaved original\n");
                     assert_eq!(project.read(cx).worktrees(cx).count(), 1);
                 });
-                assert_eq!(cx.opened_url(), None);
+                assert_eq!(cx.platform().opened_url(), None);
             }
         }
     }
@@ -16044,9 +16049,10 @@ mod tests {
                 .await;
             let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
             let project_weak = project.downgrade();
-            let (multi_workspace, window_cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut window_cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let window_cx = &mut window_cx;
             let multi_workspace_weak = multi_workspace.downgrade();
             let workspace =
                 multi_workspace.read_with(window_cx, |workspace, _| workspace.workspace().clone());
@@ -16060,7 +16066,7 @@ mod tests {
                         cx,
                     );
                 });
-                assert_eq!(window_cx.opened_url(), None);
+                assert_eq!(window_cx.platform().opened_url(), None);
             }
             drop(project);
             drop(workspace);
@@ -16074,7 +16080,7 @@ mod tests {
             assert!(workspace_weak.upgrade().is_none(), "{url}");
             assert!(project_weak.upgrade().is_none(), "{url}");
             window_cx.run_until_parked();
-            assert_eq!(window_cx.opened_url(), None, "{url}");
+            assert_eq!(window_cx.platform().opened_url(), None, "{url}");
             previous_workspace = Some(workspace_weak);
         }
     }
@@ -16117,8 +16123,9 @@ mod tests {
                 .map(|worktree| worktree.read(cx).id())
                 .collect::<Vec<_>>()
         });
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -16203,8 +16210,8 @@ mod tests {
                 assert_eq!(workspace.notification_ids().len(), 0);
                 assert_eq!(project.read(cx).worktrees(cx).count(), 1);
             });
-            assert_eq!(cx.opened_url(), None);
-            assert!(cx.pending_prompt().is_none());
+            assert_eq!(cx.platform().opened_url(), None);
+            assert!(cx.platform().pending_prompt().is_none());
         }
 
         let file_uri = url::Url::from_file_path(path!("/outside/notes.md")).unwrap();
@@ -16323,8 +16330,8 @@ mod tests {
                     "{url}"
                 );
             });
-            assert_eq!(cx.opened_url(), None);
-            assert!(cx.pending_prompt().is_none());
+            assert_eq!(cx.platform().opened_url(), None);
+            assert!(cx.platform().pending_prompt().is_none());
         }
     }
 
@@ -16416,8 +16423,9 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             let panel = cx.new(|cx| crate::AgentPanel::new(workspace, window, cx));

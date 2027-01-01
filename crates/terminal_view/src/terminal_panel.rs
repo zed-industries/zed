@@ -2167,7 +2167,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
 
         terminal_panel.read_with(cx, |terminal_panel, cx| {
@@ -2224,7 +2224,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         let suppressed_state = cx
             .update(|cx| KeyValueStore::global(cx))
@@ -2247,7 +2247,7 @@ mod tests {
             "no default terminal should spawn when a terminal already exists"
         );
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
         let serialized_state = cx
             .update(|cx| KeyValueStore::global(cx))
@@ -3012,7 +3012,7 @@ mod tests {
             .expect("Failed to update workspace")
             .await
             .expect("Failed to create center terminal");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let center_items_before = window_handle
             .read_with(cx, |multi_workspace, cx| {
@@ -3041,7 +3041,7 @@ mod tests {
                 })
             })
             .expect("Failed to focus terminal view");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let panel_items_before =
             terminal_panel.read_with(cx, |panel, cx| panel.active_pane.read(cx).items_len());
@@ -3058,7 +3058,7 @@ mod tests {
                 })
             })
             .expect("Failed to dispatch new_terminal");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let center_items_after = window_handle
             .read_with(cx, |multi_workspace, cx| {
@@ -3181,7 +3181,7 @@ mod tests {
             .expect("Failed to update workspace")
             .await
             .expect("Failed to create center terminal");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window_handle
             .update(cx, |multi_workspace, window, cx| {
@@ -3198,7 +3198,7 @@ mod tests {
                 })
             })
             .expect("Failed to focus terminal view");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let center_items_before = window_handle
             .read_with(cx, |multi_workspace, cx| {
@@ -3225,7 +3225,7 @@ mod tests {
                 })
             })
             .expect("Failed to dispatch new_terminal with local=true");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let center_items_after = window_handle
             .read_with(cx, |multi_workspace, cx| {

@@ -693,7 +693,7 @@ mod tests {
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(outline_symbol_names(editor), vec!["fn main"]);
@@ -748,7 +748,7 @@ mod tests {
 
         cx.set_state("struct Foo {\n    baˇr: u32,\n    baz: String,\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(
@@ -788,7 +788,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Step 1: With tree-sitter (default), breadcrumbs use tree-sitter outline
         cx.update_editor(|editor, _window, _cx| {
@@ -804,7 +804,7 @@ mod tests {
             settings.defaults.document_symbols = Some(DocumentSymbols::On);
         });
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(
@@ -819,7 +819,7 @@ mod tests {
         update_test_language_settings(&mut cx.cx.cx, &|settings| {
             settings.defaults.document_symbols = Some(DocumentSymbols::Off);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(
@@ -868,7 +868,7 @@ mod tests {
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let first_count = request_count.load(atomic::Ordering::Acquire);
         assert_eq!(first_count, 1, "Should have made exactly one request");
@@ -877,9 +877,8 @@ mod tests {
         cx.update_editor(|editor, window, cx| {
             editor.move_down(&MoveDown, window, cx);
         });
-        cx.background_executor
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             first_count,
@@ -926,7 +925,7 @@ mod tests {
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(outline_symbol_names(editor), vec!["main"]);
@@ -972,7 +971,7 @@ mod tests {
 
         cx.set_state("mod MyModule {\n    fn my_fuˇnction() {\n        let x = 1;\n    }\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, _cx| {
             assert_eq!(
@@ -1025,7 +1024,7 @@ mod tests {
         // search_start = 12 - 7 = 5, which is byte 5 = second byte of 'α' (not a char boundary)
         cx.set_state("/// αyzabc\nfn teˇst() {}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             let (_, symbols) = editor
@@ -1120,7 +1119,7 @@ mod tests {
 
         cx.set_state("fn teˇst() {}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             let (_, symbols) = editor
@@ -1175,7 +1174,7 @@ mod tests {
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _window, _cx| {
             // With LSP enabled but empty response, outline_symbols_at_cursor should be None
             // (no symbols to show in breadcrumbs)
@@ -1391,7 +1390,7 @@ mod tests {
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             assert_eq!(
@@ -1429,7 +1428,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             assert_eq!(
@@ -1458,7 +1457,7 @@ mod tests {
             settings.defaults.document_symbols = Some(DocumentSymbols::On);
         });
         assert!(symbol_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             assert_eq!(
@@ -1476,7 +1475,7 @@ mod tests {
         update_test_language_settings(&mut cx.cx.cx, &|settings| {
             settings.defaults.document_symbols = Some(DocumentSymbols::Off);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _window, cx| {
             assert_eq!(

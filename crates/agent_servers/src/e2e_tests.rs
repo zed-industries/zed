@@ -7,7 +7,7 @@ use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result, anyhow};
 use client::RefreshLlmTokenListener;
 use futures::{FutureExt, StreamExt, channel::mpsc, channel::oneshot, select};
-use gpui::AppContext;
+use gpui::{AppContext, TestBackgroundExecutorExt as _};
 use gpui::{Entity, Task, TestAppContext};
 use indoc::indoc;
 use project::{FakeFs, Project};
@@ -320,7 +320,7 @@ where
     let weak_thread = thread.downgrade();
     drop(thread);
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(!weak_thread.is_upgradable());
 }
 
@@ -495,7 +495,7 @@ pub async fn run_until_first_tool_call(
     });
 
     select! {
-        _ = futures::FutureExt::fuse(cx.background_executor.timer(Duration::from_secs(20))) => {
+        _ = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(20))) => {
             panic!("Timeout waiting for tool call")
         }
         ix = rx.next().fuse() => {

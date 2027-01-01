@@ -183,14 +183,14 @@ async fn test_basic_fetch_initial_scope_and_variables(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
             cx.focus_self(window);
             item.running_state().clone()
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         let (stack_frame_list, stack_frame_id) =
@@ -427,14 +427,14 @@ async fn test_fetch_variables_for_multiple_scopes(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
             cx.focus_self(window);
             item.running_state().clone()
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         let (stack_frame_list, stack_frame_id) =
@@ -665,7 +665,7 @@ async fn test_expensive_scope_is_not_eagerly_fetched(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
@@ -682,7 +682,7 @@ async fn test_expensive_scope_is_not_eagerly_fetched(
             variable_list.update(cx, |_, cx| cx.focus_self(window));
             running
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state
@@ -702,13 +702,13 @@ async fn test_expensive_scope_is_not_eagerly_fetched(
     // Select and expand the Global scope: only now should its variables be resolved.
     cx.dispatch_action(SelectFirst);
     cx.dispatch_action(SelectFirst);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state
@@ -962,7 +962,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
             cx.focus_self(window);
@@ -980,7 +980,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
         });
     cx.dispatch_action(SelectFirst);
     cx.dispatch_action(SelectFirst);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state
@@ -996,7 +996,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state
@@ -1013,7 +1013,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // expand the nested variables of variable 1
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |running_state, cx| {
         running_state
             .variable_list()
@@ -1031,7 +1031,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select the first nested variable of variable 1
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1049,7 +1049,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select the second nested variable of variable 1
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1067,7 +1067,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select variable 2 of scope 1
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1085,7 +1085,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select scope 2
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1103,7 +1103,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // expand the nested variables of scope 2
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1122,7 +1122,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select variable 3 of scope 2
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1141,7 +1141,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select scope 2
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1160,7 +1160,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // collapse variables of scope 2
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1178,7 +1178,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select variable 2 of scope 1
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1196,7 +1196,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select nested2 of variable 1
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1214,7 +1214,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select nested1 of variable 1
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1232,7 +1232,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select variable 1 of scope 1
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1250,7 +1250,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // collapse variables of variable 1
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1266,7 +1266,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select scope 1
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |running_state, cx| {
         running_state
             .variable_list()
@@ -1282,7 +1282,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // collapse variables of scope 1
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1293,7 +1293,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select scope 2 backwards
     cx.dispatch_action(SelectPrevious);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1304,7 +1304,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
 
     // select scope 1 backwards
     cx.dispatch_action(SelectNext);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1316,7 +1316,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     // test stepping through nested with ExpandSelectedEntry/CollapseSelectedEntry actions
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1331,7 +1331,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1346,7 +1346,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1363,7 +1363,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1380,7 +1380,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1397,7 +1397,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(ExpandSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1414,7 +1414,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1431,7 +1431,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1448,7 +1448,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1465,7 +1465,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1480,7 +1480,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1495,7 +1495,7 @@ async fn test_keyboard_navigation(executor: BackgroundExecutor, cx: &mut TestApp
     });
 
     cx.dispatch_action(CollapseSelectedEntry);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     running_state.update(cx, |debug_panel_item, cx| {
         debug_panel_item
             .variable_list()
@@ -1695,7 +1695,7 @@ async fn test_variable_list_only_sends_requests_when_rendering(
         }
     });
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state = active_debug_session_panel(workspace, cx)
         .update_in(cx, |item, _, _| item.running_state().clone());
@@ -1712,7 +1712,7 @@ async fn test_variable_list_only_sends_requests_when_rendering(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         let (stack_frame_list, stack_frame_id) =
@@ -1991,7 +1991,7 @@ async fn test_it_fetches_scopes_variables_when_you_select_a_stack_frame(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
@@ -2055,7 +2055,7 @@ async fn test_it_fetches_scopes_variables_when_you_select_a_stack_frame(
         .await
         .unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         let (stack_frame_list, stack_frame_id) =
@@ -2252,7 +2252,7 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
@@ -2269,7 +2269,7 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
             variable_list.update(cx, |_, cx| cx.focus_self(window));
             running
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // select variable 1 from first scope
     running_state.update(cx, |running_state, cx| {
@@ -2278,14 +2278,14 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
             cx.dispatch_action(&SelectNext);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state.variable_list().update(cx, |_, cx| {
             cx.dispatch_action(&AddWatch);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert watcher for variable1 was added
     running_state.update(cx, |running_state, cx| {
@@ -2316,14 +2316,14 @@ async fn test_add_and_remove_watcher(executor: BackgroundExecutor, cx: &mut Test
             cx.dispatch_action(&SelectFirst);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state.variable_list().update(cx, |_, cx| {
             cx.dispatch_action(&RemoveWatch);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert watcher for variable1 was removed
     running_state.update(cx, |running_state, cx| {
@@ -2504,7 +2504,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let running_state =
         active_debug_session_panel(workspace, cx).update_in(cx, |item, window, cx| {
@@ -2521,7 +2521,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
             variable_list.update(cx, |_, cx| cx.focus_self(window));
             running
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // select variable 1 from first scope
     running_state.update(cx, |running_state, cx| {
@@ -2530,14 +2530,14 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
             cx.dispatch_action(&SelectNext);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     running_state.update(cx, |running_state, cx| {
         running_state.variable_list().update(cx, |_, cx| {
             cx.dispatch_action(&AddWatch);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     session.update(cx, |session, _| {
         let watcher = session
@@ -2579,7 +2579,7 @@ async fn test_refresh_watchers(executor: BackgroundExecutor, cx: &mut TestAppCon
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     session.update(cx, |session, _| {
         let watcher = session

@@ -1941,8 +1941,9 @@ mod test {
 
     use editor::{HighlightKey, MultiBufferOffset};
     use gpui::{
-        Bounds, DispatchEventResult, ElementInputHandler, KeyBinding, KeyDownEvent, Keystroke,
-        PlatformInput, PlatformInputHandler, UpdateGlobal, VisualTestContext,
+        Bounds, ClipboardKind, DispatchEventResult, ElementInputHandler, KeyBinding, KeyDownEvent,
+        Keystroke, Platform as _, PlatformInput, PlatformInputHandler, UpdateGlobal,
+        VisualTestContext,
     };
     use indoc::indoc;
     use language::{CursorShape, Point};
@@ -2851,7 +2852,10 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();
 
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("external".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("external".into()),
+        );
 
         // Test yanking a single character (no explicit selection) should use the system clipboard
         cx.set_state("hello ˇworld", Mode::HelixNormal);
@@ -2874,7 +2878,10 @@ mod test {
         cx.enable_helix();
         cx.set_use_system_clipboard(UseSystemClipboard::Never);
 
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("external".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("external".into()),
+        );
 
         // Test yanking a single character (no explicit selection) should not use the system clipboard
         cx.set_state("hello ˇworld", Mode::HelixNormal);
@@ -2897,7 +2904,10 @@ mod test {
         cx.enable_helix();
 
         // External clipboard content is irrelevant
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("external".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("external".into()),
+        );
 
         cx.set_state("«hello worldˇ»", Mode::HelixNormal);
         cx.simulate_keystrokes("y");
@@ -2936,7 +2946,10 @@ mod test {
     async fn test_helix_delete_registers(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("external".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("external".into()),
+        );
 
         cx.set_state("«yankedˇ»", Mode::HelixNormal);
         cx.simulate_keystrokes("y");
@@ -2974,7 +2987,10 @@ mod test {
     async fn test_helix_explicit_registers(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("external".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("external".into()),
+        );
 
         cx.set_state("«namedˇ»", Mode::HelixNormal);
         cx.simulate_keystrokes("\" a y");
@@ -2987,7 +3003,10 @@ mod test {
         cx.simulate_keystrokes("\" + y");
         cx.shared_clipboard().assert_eq("exported");
 
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("a\r\nb".into()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string("a\r\nb".into()),
+        );
         for (before, action) in [("ˇz", "\" + shift-p"), ("«xˇ»z", "\" + shift-r")] {
             cx.set_state(before, Mode::HelixNormal);
             cx.simulate_keystrokes(action);
@@ -3503,7 +3522,7 @@ mod test {
             });
         });
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         let editor = cx.update(|window, cx| {
             use gpui::AppContext as _;
@@ -4217,7 +4236,7 @@ mod test {
                 });
             });
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let configured_label_color =
@@ -4307,7 +4326,7 @@ mod test {
     async fn test_project_search_opens_in_normal_mode(cx: &mut gpui::TestAppContext) {
         VimTestContext::init(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/dir"),
             json!({

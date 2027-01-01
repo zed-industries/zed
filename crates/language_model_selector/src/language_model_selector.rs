@@ -747,7 +747,7 @@ mod tests {
         let matcher = ModelMatcher::new(
             models,
             cx.foreground_executor().clone(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         );
 
         // The order of models should be maintained, case doesn't matter
@@ -779,7 +779,7 @@ mod tests {
         let matcher = ModelMatcher::new(
             models,
             cx.foreground_executor().clone(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         );
 
         // Results should preserve models order whenever possible.

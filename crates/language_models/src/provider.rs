@@ -81,7 +81,7 @@ mod tests {
         let events = stream::iter([1, 2, 3])
             .flat_map(|event| stream::iter([event, event * 10]))
             .boxed();
-        let mapped_events = stream_in_background(events, cx.background_executor.clone())
+        let mapped_events = stream_in_background(events, cx.background_executor().clone())
             .collect::<Vec<_>>()
             .await;
 

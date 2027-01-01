@@ -165,7 +165,7 @@ mod tests {
                 });
                 let result = fetch(
                     client.as_ref(),
-                    &cx.background_executor,
+                    &cx.background_executor(),
                     "https://catalog.example.com",
                 )
                 .await;
@@ -176,14 +176,14 @@ mod tests {
 
     #[gpui::test]
     async fn disk_reads_report_the_size_limit(cx: &mut gpui::TestAppContext) {
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         let path = PathBuf::from("/cache/catalog.json");
         let limit = usize::try_from(RESPONSE_LIMIT_BYTES).expect("response limit fits usize");
         for size in [limit, limit + 1] {
             store_cached(fs.as_ref(), path.clone(), catalog_of_size(size))
                 .await
                 .expect("write cached catalog");
-            let result = load_cached(fs.clone(), &path, &cx.background_executor)
+            let result = load_cached(fs.clone(), &path, &cx.background_executor())
                 .await
                 .and_then(|catalog| catalog.context("missing cached catalog"))
                 .map(|(catalog, _)| catalog);

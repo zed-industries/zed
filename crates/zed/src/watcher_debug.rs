@@ -538,6 +538,7 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Timelike};
     use fs::fs_watcher::OsWatcherKind;
+    use gpui::{ClipboardKind, Platform as _};
 
     fn only_watcher_debug_window(cx: &gpui::TestAppContext) -> gpui::WindowHandle<WatcherDebug> {
         cx.run_until_parked();
@@ -629,7 +630,8 @@ mod tests {
             visual.dispatch_action(editor::actions::Copy);
             visual.run_until_parked();
             assert_eq!(
-                cx.read_from_clipboard()
+                cx.platform()
+                    .read_clipboard(ClipboardKind::Standard)
                     .and_then(|item| item.text())
                     .as_deref(),
                 Some("selected path")
@@ -650,7 +652,8 @@ mod tests {
             visual.dispatch_action(editor::actions::Copy);
             visual.run_until_parked();
             assert_eq!(
-                cx.read_from_clipboard()
+                cx.platform()
+                    .read_clipboard(ClipboardKind::Standard)
                     .and_then(|item| item.text())
                     .as_deref(),
                 Some("selected path")
@@ -714,11 +717,12 @@ mod tests {
             })
             .unwrap();
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
-        visual.run_until_parked();
+        visual.run_until_parked_with_frame();
         visual.dispatch_action(editor::actions::Copy);
-        visual.run_until_parked();
+        visual.run_until_parked_with_frame();
         assert_eq!(
-            cx.read_from_clipboard()
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
                 .and_then(|item| item.text())
                 .as_deref(),
             Some("/kept")
@@ -731,12 +735,13 @@ mod tests {
                 old_editor
             })
             .unwrap();
-        visual.run_until_parked();
+        visual.run_until_parked_with_frame();
         assert!(old_editor.upgrade().is_none());
         visual.dispatch_action(editor::actions::Copy);
-        visual.run_until_parked();
+        visual.run_until_parked_with_frame();
         assert_eq!(
-            cx.read_from_clipboard()
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
                 .and_then(|item| item.text())
                 .as_deref(),
             Some("/kept")
@@ -788,7 +793,7 @@ mod tests {
         });
         let window = only_watcher_debug_window(cx);
         fs.write(&root.join("event.txt"), b"first").await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
         window
             .update(cx, |view, _, cx| {
@@ -899,8 +904,8 @@ mod tests {
         let window = only_watcher_debug_window(cx);
 
         window.update(cx, |view, _, cx| view.save(cx)).unwrap();
-        assert!(cx.did_prompt_for_new_path());
-        cx.simulate_new_path_selection(|_| None);
+        assert!(cx.platform().did_prompt_for_new_path());
+        cx.platform().simulate_new_path_selection(|_| None);
         cx.run_until_parked();
         window
             .update(cx, |view, _, _| {
@@ -911,7 +916,8 @@ mod tests {
 
         let path = root.join("watcher.json");
         window.update(cx, |view, _, cx| view.save(cx)).unwrap();
-        cx.simulate_new_path_selection(|_| Some(path.clone()));
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(path.clone()));
         cx.run_until_parked();
         let json: serde_json::Value = serde_json::from_str(&fs.load(&path).await.unwrap()).unwrap();
         assert_eq!(json["zed_version"], "1.2.3+dev.test");
@@ -920,7 +926,7 @@ mod tests {
             cx.update(|cx| client::telemetry::os_name(cx))
         );
         let os_version = cx
-            .background_executor
+            .background_executor()
             .spawn(async { client::telemetry::os_version() })
             .await;
         assert_eq!(json["os_version"], os_version);
@@ -940,7 +946,8 @@ mod tests {
             .unwrap();
 
         window.update(cx, |view, _, cx| view.save(cx)).unwrap();
-        cx.simulate_new_path_selection(|_| Some(root.to_owned()));
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(root.to_owned()));
         cx.run_until_parked();
         window
             .update(cx, |view, window, _| {

@@ -378,7 +378,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_schedule_resolved_task_save_all(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::All).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::All).await;
+        let cx = &mut cx;
         fixture.workspace.update_in(cx, |workspace, window, cx| {
             workspace.schedule_resolved_task(
                 TaskSourceKind::UserInput,
@@ -388,7 +389,7 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(*fixture.dirty_before_spawn.lock(), Some(false));
         assert!(cx.read(|cx| !fixture.item.read(cx).is_dirty));
@@ -396,7 +397,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_schedule_resolved_task_save_current(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::Current).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::Current).await;
+        let cx = &mut cx;
         // Add a second inactive dirty item
         let inactive = add_test_item(&fixture.workspace, "file2.txt", false, cx);
         fixture.workspace.update_in(cx, |workspace, window, cx| {
@@ -408,7 +410,7 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // The active item (fixture.item) should be saved
         assert_eq!(*fixture.dirty_before_spawn.lock(), Some(false));
@@ -419,7 +421,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_schedule_resolved_task_save_none(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::None).await;
+        let cx = &mut cx;
         fixture.workspace.update_in(cx, |workspace, window, cx| {
             workspace.schedule_resolved_task(
                 TaskSourceKind::UserInput,
@@ -429,7 +432,7 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(*fixture.dirty_before_spawn.lock(), Some(true));
         assert!(cx.read(|cx| fixture.item.read(cx).is_dirty));
@@ -437,7 +440,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_schedule_resolved_task_with_completion_reports_success(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::None).await;
+        let cx = &mut cx;
         let task_result = Arc::new(Mutex::new(None));
         fixture.workspace.update_in(cx, |workspace, window, cx| {
             workspace.schedule_resolved_task_with_completion(
@@ -454,7 +458,7 @@ mod tests {
                 cx,
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(*task_result.lock(), Some(ScheduledTaskResult::Success));
     }
@@ -462,7 +466,7 @@ mod tests {
     async fn create_fixture(
         cx: &mut TestAppContext,
         save_strategy: SaveStrategy,
-    ) -> (Fixture, &mut gpui::VisualTestContext) {
+    ) -> (Fixture, gpui::VisualTestContext) {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -473,11 +477,11 @@ mod tests {
         fs.insert_tree("/root", json!({ "file.txt": "dirty" }))
             .await;
         let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
 
         // Add a dirty item to the workspace
-        let item = add_test_item(&workspace, "file.txt", true, cx);
+        let item = add_test_item(&workspace, "file.txt", true, &mut cx);
 
         let template = TaskTemplate {
             label: "test".to_string(),
@@ -493,7 +497,7 @@ mod tests {
             item: item.clone(),
             dirty_before_spawn: dirty_before_spawn.clone(),
         });
-        workspace.update(cx, |workspace, _| {
+        workspace.update(&mut cx, |workspace, _| {
             workspace.terminal_provider = Some(terminal_provider);
         });
         let fixture = Fixture {
@@ -525,7 +529,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_save_for_task_all(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::All).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::All).await;
+        let cx = &mut cx;
         let workspace = fixture.workspace.downgrade();
         cx.run_until_parked();
 
@@ -545,7 +550,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_save_for_task_none(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::None).await;
+        let cx = &mut cx;
         let workspace = fixture.workspace.downgrade();
         cx.run_until_parked();
 
@@ -565,7 +571,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_save_for_task_current(cx: &mut TestAppContext) {
-        let (fixture, cx) = create_fixture(cx, SaveStrategy::Current).await;
+        let (fixture, mut cx) = create_fixture(cx, SaveStrategy::Current).await;
+        let cx = &mut cx;
         let inactive = add_test_item(&fixture.workspace, "file2.txt", false, cx);
         let workspace = fixture.workspace.downgrade();
         cx.run_until_parked();

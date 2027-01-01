@@ -298,7 +298,7 @@ impl Vim {
 
 #[cfg(test)]
 mod test {
-    use gpui::ClipboardItem;
+    use gpui::{ClipboardItem, ClipboardKind, Platform as _};
     use indoc::indoc;
 
     use crate::{
@@ -544,7 +544,10 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
 
         cx.set_state(indoc! {"ˇ123"}, Mode::Replace);
-        cx.write_to_clipboard(ClipboardItem::new_string("456".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("456".to_string()),
+        );
         cx.dispatch_action(editor::actions::Paste);
         cx.assert_state(indoc! {"45ˇ6"}, Mode::Replace);
 
@@ -552,7 +555,10 @@ mod test {
         // length, nothing sould be replace and cursor should remain in the same
         // position.
         cx.set_state(indoc! {"ˇ123"}, Mode::Replace);
-        cx.write_to_clipboard(ClipboardItem::new_string("4567".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("4567".to_string()),
+        );
         cx.dispatch_action(editor::actions::Paste);
         cx.assert_state(indoc! {"ˇ123"}, Mode::Replace);
     }

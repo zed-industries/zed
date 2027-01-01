@@ -243,7 +243,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use settings::SettingsStore;
 
-    fn init_test(cx: &mut TestAppContext) -> &mut VisualTestContext {
+    fn init_test(cx: &mut TestAppContext) -> VisualTestContext {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -254,14 +254,14 @@ mod tests {
 
     #[gpui::test]
     fn test_max_width_for_columns_zero(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         let result = cx.update(|window, cx| max_width_for_columns(0, window, cx));
         assert!(result.is_none());
     }
 
     #[gpui::test]
     fn test_max_width_for_columns_matches_cell_width(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         let columns = 5;
         let (result, expected) = cx.update(|window, cx| {
             let text_style = text_style(window, cx);
@@ -286,7 +286,7 @@ mod tests {
 
     #[gpui::test]
     fn test_append_text_preserves_split_ansi_sequence(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         let text = cx.update(|window, cx| {
             let output = cx.new(|cx| TerminalOutput::new(window, cx));
             output.update(cx, |output, cx| {
@@ -301,7 +301,7 @@ mod tests {
 
     #[gpui::test]
     fn test_full_text_reads_terminal_output(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         cx.update(|window, cx| {
             let output = cx.new(|cx| TerminalOutput::new(window, cx));
             output.update(cx, |output, cx| {
@@ -313,7 +313,7 @@ mod tests {
 
     #[gpui::test]
     fn test_initial_text_uses_repl_terminal_size(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         let (text, expected) = cx.update(|window, cx| {
             let columns = ReplSettings::get_global(cx).max_columns;
             let input = format!("\x1b[{columns}Gx");
@@ -329,7 +329,7 @@ mod tests {
 
     #[gpui::test]
     fn test_repl_history_ignores_terminal_scrollback_setting(cx: &mut TestAppContext) {
-        let cx = init_test(cx);
+        let cx = &mut init_test(cx);
         let (text, expected) = cx.update(|window, cx| {
             cx.update_global::<SettingsStore, _>(|settings_store, cx| {
                 settings_store.update_user_settings(cx, |settings| {

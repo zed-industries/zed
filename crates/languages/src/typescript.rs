@@ -1681,7 +1681,7 @@ mod tests {
 
             let text_len = text.len();
             let buffer = cx.new(|cx| language::Buffer::local(text, cx).with_language(language, cx));
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
 
             let outline = buffer.update(cx, |buffer, _cx| buffer.snapshot().outline(None));
             let outline_names = outline

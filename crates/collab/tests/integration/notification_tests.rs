@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{BackgroundExecutor, TestAppContext};
+use gpui::TestAppContext;
 use notifications::NotificationEvent;
 use parking_lot::Mutex;
 use pretty_assertions::assert_eq;
@@ -9,17 +9,13 @@ use rpc::{Notification, proto};
 use crate::TestServer;
 
 #[gpui::test]
-async fn test_notifications(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_notifications(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
     // Wait for authentication/connection to Collab to be established.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let notification_events_a = Arc::new(Mutex::new(Vec::new()));
     let notification_events_b = Arc::new(Mutex::new(Vec::new()));
@@ -47,7 +43,7 @@ async fn test_notifications(
 
     // Client B receives a contact request notification and responds to the
     // request, accepting it.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     client_b.notification_store().read_with(cx_b, |store, _| {
         assert_eq!(store.notification_count(), 1);
 
@@ -81,7 +77,7 @@ async fn test_notifications(
         .unwrap();
 
     // Client B sees the notification is now read, and that they responded.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     client_b.notification_store().read_with(cx_b, |store, _| {
         assert_eq!(store.notification_count(), 1);
 
@@ -134,7 +130,7 @@ async fn test_notifications(
 
     // Client B receives a channel invitation notification and responds to the
     // invitation, accepting it.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     client_b.notification_store().read_with(cx_b, |store, _| {
         assert_eq!(store.notification_count(), 2);
 
@@ -158,7 +154,7 @@ async fn test_notifications(
         .unwrap();
 
     // Client B sees the notification is now read, and that they responded.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     client_b.notification_store().read_with(cx_b, |store, _| {
         assert_eq!(store.notification_count(), 2);
 

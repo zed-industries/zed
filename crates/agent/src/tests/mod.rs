@@ -21,8 +21,8 @@ use futures::{
     future::{Fuse, Shared},
 };
 use gpui::{
-    App, AppContext, AsyncApp, Entity, Task, TestAppContext, UpdateGlobal,
-    http_client::FakeHttpClient,
+    App, AppContext, AsyncApp, Entity, Task, TestAppContext, TestBackgroundExecutorExt as _,
+    UpdateGlobal, http_client::FakeHttpClient,
 };
 use indoc::indoc;
 use language_model::{
@@ -430,7 +430,9 @@ async fn test_terminal_tool_timeout_kills_handle(cx: &mut TestAppContext) {
         }
 
         cx.run_until_parked();
-        cx.background_executor.timer(Duration::from_millis(1)).await;
+        cx.background_executor()
+            .timer(Duration::from_millis(1))
+            .await;
     }
 }
 
@@ -475,7 +477,7 @@ async fn test_terminal_tool_without_timeout_does_not_kill_handle(cx: &mut TestAp
         "expected tool call update to include terminal content"
     );
 
-    cx.background_executor
+    cx.background_executor()
         .timer(Duration::from_millis(25))
         .await;
 
@@ -2842,7 +2844,7 @@ async fn test_cancellation_aware_tool_responds_to_cancellation(cx: &mut TestAppC
             break;
         }
 
-        cx.background_executor
+        cx.background_executor()
             .timer(Duration::from_millis(10))
             .await;
     }
@@ -2852,7 +2854,7 @@ async fn test_cancellation_aware_tool_responds_to_cancellation(cx: &mut TestAppC
     let cancel_task = thread.update(cx, |thread, cx| thread.cancel(cx));
 
     // The cancel task should complete promptly because the tool handles cancellation
-    let timeout = cx.background_executor.timer(Duration::from_secs(5));
+    let timeout = cx.background_executor().timer(Duration::from_secs(5));
     futures::select! {
         _ = cancel_task.fuse() => {}
         _ = timeout.fuse() => {
@@ -2937,7 +2939,7 @@ async fn wait_for_terminal_tool_started(
             }
         }
 
-        cx.background_executor
+        cx.background_executor()
             .timer(Duration::from_millis(10))
             .await;
     }
@@ -2953,7 +2955,7 @@ async fn collect_events_until_stop(
     let deadline = cx.executor().num_cpus() * 200;
 
     for _ in 0..deadline {
-        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.advance_clock(Duration::from_millis(10));
         cx.run_until_parked();
 
         while let Some(Some(event)) = events.next().now_or_never() {
@@ -3125,7 +3127,7 @@ async fn test_cancel_multiple_concurrent_terminal_tools(cx: &mut TestAppContext)
             break;
         }
 
-        cx.background_executor
+        cx.background_executor()
             .timer(Duration::from_millis(10))
             .await;
     }
@@ -3318,7 +3320,7 @@ async fn test_terminal_tool_timeout_expires(cx: &mut TestAppContext) {
     wait_for_terminal_tool_started(&mut events, cx).await;
 
     // Advance clock past the timeout
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
 
     // The thread continues after tool completion - simulate the model ending its turn
@@ -3469,7 +3471,7 @@ async fn test_retry_cancelled_promptly_on_new_send(cx: &mut TestAppContext) {
     assert_eq!(fake.pending_completions_for(&model_b).len(), 1);
 
     // Advance the clock well past the retry delay (BASE_RETRY_DELAY = 5s).
-    cx.executor().advance_clock(Duration::from_secs(10));
+    cx.advance_clock(Duration::from_secs(10));
     cx.run_until_parked();
 
     // model_a must NOT have received another completion request — the cancelled turn
@@ -4512,7 +4514,7 @@ async fn test_building_request_with_pending_tools(cx: &mut TestAppContext) {
 async fn test_agent_connection(cx: &mut TestAppContext) {
     cx.update(settings::init);
     let templates = Templates::new();
-    let fake_fs = fs::FakeFs::new(cx.background_executor.clone());
+    let fake_fs = fs::FakeFs::new(cx.background_executor().clone());
 
     // Initialize language model system with test provider
     cx.update(|cx| {
@@ -4787,10 +4789,9 @@ async fn test_send_retry_on_error(cx: &mut TestAppContext) {
     );
     fake.end_last(&model);
 
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
+    cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+        3,
+    )));
     cx.run_until_parked();
 
     fake.send_last_text(&model, "there!");
@@ -4875,10 +4876,9 @@ async fn test_send_retry_finishes_tool_calls_on_error(cx: &mut TestAppContext) {
     );
     fake.end_last(&model);
 
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
+    cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+        3,
+    )));
     let completion = fake.pending_completions().pop().unwrap();
     assert_eq!(
         completion.messages[1..],
@@ -4956,10 +4956,9 @@ async fn test_send_max_retries_exceeded(cx: &mut TestAppContext) {
             ),
         );
         fake.end_last(&model);
-        cx.executor()
-            .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-                3,
-            )));
+        cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+            3,
+        )));
         cx.run_until_parked();
     }
 
@@ -5057,10 +5056,9 @@ async fn test_streaming_tool_completes_when_llm_stream_ends_without_final_input(
     fake.end_last(&model);
 
     // Advance past the retry delay so run_turn_internal retries.
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            5,
-        )));
+    cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+        5,
+    )));
     cx.run_until_parked();
 
     // The retry request should contain the streaming tool's error result,
@@ -5168,7 +5166,7 @@ async fn test_streaming_tool_json_parse_error_is_forwarded_to_running_tool(
     fake.end_last(&model);
     cx.run_until_parked();
 
-    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.advance_clock(Duration::from_secs(5));
     cx.run_until_parked();
 
     let completion = fake.pending_completions().pop().expect("No running turn");
@@ -5262,7 +5260,7 @@ impl TestModel {
 async fn setup(cx: &mut TestAppContext, model: TestModel) -> ThreadTest {
     cx.executor().allow_parking();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.create_dir(paths::settings_file().parent().unwrap())
         .await
         .unwrap();
@@ -7289,10 +7287,9 @@ async fn test_subagent_auto_compaction(cx: &mut TestAppContext) {
     );
     test.assert_running(cx);
     assert_eq!(test.fake.pending_completions(), Vec::new());
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
+    cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+        3,
+    )));
     cx.run_until_parked();
     let retry_request = test.compaction_request();
     assert_eq!(retry_request.messages, request.messages);
@@ -7687,10 +7684,9 @@ async fn test_subagent_compaction_exhausts_transient_retries(cx: &mut TestAppCon
         assert_eq!(test.fake.pending_completions(), Vec::new());
         if request_index < 4 {
             test.assert_running(cx);
-            cx.executor()
-                .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-                    3,
-                )));
+            cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+                3,
+            )));
             cx.run_until_parked();
         }
     }
@@ -7704,10 +7700,9 @@ async fn test_subagent_compaction_exhausts_transient_retries(cx: &mut TestAppCon
     );
     test.assert_stopped(cx);
     test.assert_no_compaction(cx).await;
-    cx.executor()
-        .advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
-            3,
-        )));
+    cx.advance_clock(crate::maximum_retry_delay_with_jitter(Duration::from_secs(
+        3,
+    )));
     cx.run_until_parked();
     assert_eq!(test.fake.pending_completions(), Vec::new());
 }
@@ -7723,7 +7718,7 @@ async fn test_subagent_parent_cancellation_before_acceptance(cx: &mut TestAppCon
         .parent
         .read_with(cx, |thread, cx| thread.running_subagent_ids(cx).is_empty())
     {
-        assert!(cx.executor().tick(), "subagent registers with its parent");
+        assert!(cx.tick(), "subagent registers with its parent");
     }
     assert!(
         test.thread

@@ -1918,7 +1918,7 @@ mod tests {
         SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT, SearchSettings, SelectionEffects, SoftWrap,
         display_map::DisplayRow, test::editor_test_context::EditorTestContext,
     };
-    use futures::stream::StreamExt as _;
+    use futures::{FutureExt as _, StreamExt as _};
     use gpui::{FocusHandle, Hsla, NoAction, TestAppContext, UpdateGlobal, VisualTestContext};
     use language::{Buffer, Point};
     use project::{FakeFs, Project};
@@ -1945,11 +1945,7 @@ mod tests {
 
     fn init_multibuffer_test(
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<Editor>,
-        Entity<BufferSearchBar>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Entity<Editor>, Entity<BufferSearchBar>, VisualTestContext) {
         init_globals(cx);
 
         let buffer1 = cx.new(|cx| {
@@ -2015,18 +2011,14 @@ mod tests {
         });
         let search_bar = window.root(cx).unwrap();
 
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = VisualTestContext::from_window(*window, cx);
 
         (editor.unwrap(), search_bar, cx)
     }
 
     fn init_test(
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<Editor>,
-        Entity<BufferSearchBar>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Entity<Editor>, Entity<BufferSearchBar>, VisualTestContext) {
         init_globals(cx);
         let buffer = cx.new(|cx| {
             Buffer::local(
@@ -2056,7 +2048,7 @@ mod tests {
         });
         let search_bar = window.root(cx).unwrap();
 
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = VisualTestContext::from_window(*window, cx);
 
         (editor.unwrap(), search_bar, cx)
     }
@@ -2064,7 +2056,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_search_simple(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
         let display_points_of = |background_highlights: Vec<(Range<DisplayPoint>, Hsla)>| {
             background_highlights
                 .into_iter()
@@ -2365,7 +2358,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_search_option_handling(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         // show with options should make current search case sensitive
         search_bar
@@ -2659,7 +2653,7 @@ mod tests {
         "#
         .unindent();
         let buffer = cx.new(|cx| Buffer::local(buffer_text, cx));
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
@@ -2733,7 +2727,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_search_query_history(cx: &mut TestAppContext) {
-        let (_editor, search_bar, cx) = init_test(cx);
+        let (_editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         // Add 3 search items into the history.
         search_bar
@@ -2764,7 +2759,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "c");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2772,7 +2767,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "c");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2782,7 +2777,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "b");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2792,7 +2787,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "a");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2802,7 +2797,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "a");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2810,7 +2805,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "a");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2820,7 +2815,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "b");
             assert_eq!(search_bar.search_options, SearchOptions::CASE_SENSITIVE);
@@ -2841,7 +2836,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "c");
             assert_eq!(search_bar.search_options, SearchOptions::NONE);
@@ -2849,7 +2844,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "b");
             assert_eq!(search_bar.search_options, SearchOptions::NONE);
@@ -2857,7 +2852,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "c");
             assert_eq!(search_bar.search_options, SearchOptions::NONE);
@@ -2865,7 +2860,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "ba");
             assert_eq!(search_bar.search_options, SearchOptions::NONE);
@@ -2873,7 +2868,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.next_history_query(&NextHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), "ba");
             assert_eq!(search_bar.search_options, SearchOptions::NONE);
@@ -2883,7 +2878,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_search_query_history_autoscroll(cx: &mut TestAppContext) {
-        let (_editor, search_bar, cx) = init_test(cx);
+        let (_editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         // Add a long multi-line query that exceeds the editor's max
         // visible height (4 lines), then a short query.
@@ -2906,7 +2902,7 @@ mod tests {
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.previous_history_query(&PreviousHistoryQuery, window, cx);
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         search_bar.update(cx, |search_bar, cx| {
             assert_eq!(search_bar.query(cx), long_query);
         });
@@ -2943,7 +2939,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_replace_simple(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         search_bar
             .update_in(cx, |search_bar, window, cx| {
@@ -3061,8 +3058,9 @@ mod tests {
     async fn test_replace_with_editor_focused(cx: &mut TestAppContext) {
         init_globals(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
         let search_bar = workspace.update_in(cx, |workspace, window, cx| {
             let search_bar = cx.new(|cx| BufferSearchBar::new(None, window, cx));
@@ -3180,7 +3178,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_focus(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.set_text("What a bad day!", window, cx)
@@ -3278,7 +3277,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_replace_special_characters(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         run_replacement_test(ReplacementTestParams {
             editor: &editor,
@@ -3341,7 +3341,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_with_lookaround(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.set_text("316227766016837933199\n", window, cx)
@@ -3394,7 +3395,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_with_lookaround_in_multibuffer(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_multibuffer_test(cx);
+        let (editor, search_bar, mut cx) = init_multibuffer_test(cx);
+        let cx = &mut cx;
 
         run_replacement_test(ReplacementTestParams {
             editor: &editor,
@@ -3419,7 +3421,8 @@ mod tests {
     #[gpui::test]
     async fn test_deploy_replace_focuses_replacement_editor(cx: &mut TestAppContext) {
         init_globals(cx);
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
@@ -3460,7 +3463,8 @@ mod tests {
 
     #[gpui::test]
     fn test_focus_editor_keybinding(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
         cx.update(|_, cx| {
             cx.bind_keys([gpui::KeyBinding::new(
                 "alt-o",
@@ -3481,7 +3485,8 @@ mod tests {
     #[gpui::test]
     async fn test_toggle_soft_wrap_relays_to_searched_editor(cx: &mut TestAppContext) {
         init_globals(cx);
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.deploy(
@@ -3587,7 +3592,7 @@ mod tests {
             editor = Some(editor_handle);
             multi_workspace
         });
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
         let editor = editor.unwrap();
         let search_bar = search_bar.unwrap();
 
@@ -3607,7 +3612,8 @@ mod tests {
         });
         cx.read(|cx| {
             assert_eq!(
-                cx.read_from_find_pasteboard().and_then(|item| item.text()),
+                cx.read_clipboard(gpui::ClipboardKind::Find)
+                    .and_then(|item| item.text()),
                 Some("dog".to_string())
             );
         });
@@ -3636,7 +3642,8 @@ mod tests {
         });
         cx.read(|cx| {
             assert_eq!(
-                cx.read_from_find_pasteboard().and_then(|item| item.text()),
+                cx.read_clipboard(gpui::ClipboardKind::Find)
+                    .and_then(|item| item.text()),
                 Some("cat".to_string())
             );
         });
@@ -3670,7 +3677,7 @@ mod tests {
                 cx,
             )
         });
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
 
@@ -3721,7 +3728,7 @@ mod tests {
     async fn test_find_matches_in_line_mode_selections(cx: &mut TestAppContext) {
         init_globals(cx);
         let buffer = cx.new(|cx| Buffer::local("aaa bbb aaa\n".repeat(3), cx));
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
         let search_bar = cx.new_window_entity(|window, cx| {
@@ -3791,7 +3798,7 @@ mod tests {
             "#
         .unindent();
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let editor = cx.new_window_entity(|window, cx| {
             let multibuffer = MultiBuffer::build_multi(
                 [
@@ -3858,7 +3865,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_hides_and_uses_secondary_when_in_singleton_buffer(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         let initial_location = search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.set_active_pane_item(Some(&editor), window, cx)
@@ -3873,7 +3881,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Hidden))
         );
 
@@ -3882,7 +3890,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Secondary))
         );
     }
@@ -3890,7 +3898,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_uses_primary_left_when_in_multi_buffer(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_multibuffer_test(cx);
+        let (editor, search_bar, mut cx) = init_multibuffer_test(cx);
+        let cx = &mut cx;
 
         let initial_location = search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.set_active_pane_item(Some(&editor), window, cx)
@@ -3905,7 +3914,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::PrimaryLeft))
         );
 
@@ -3914,7 +3923,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::PrimaryLeft))
         );
     }
@@ -4047,7 +4056,7 @@ mod tests {
             search_bar
         });
         let search_bar = window.root(cx).unwrap();
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
 
         search_bar.read_with(cx, |search_bar, cx| {
             assert!(
@@ -4060,7 +4069,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_hides_and_uses_secondary_when_part_of_project_search(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_multibuffer_test(cx);
+        let (editor, search_bar, mut cx) = init_multibuffer_test(cx);
+        let cx = &mut cx;
 
         editor.update(cx, |editor, _| {
             editor.set_in_project_search(true);
@@ -4079,7 +4089,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Hidden))
         );
 
@@ -4088,7 +4098,7 @@ mod tests {
         });
 
         assert_eq!(
-            events.try_recv().unwrap(),
+            events.next().now_or_never().flatten().unwrap(),
             (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Secondary))
         );
     }
@@ -4096,7 +4106,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_sets_collapsed_when_editor_fold_events_emitted(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_multibuffer_test(cx);
+        let (editor, search_bar, mut cx) = init_multibuffer_test(cx);
+        let cx = &mut cx;
 
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.set_active_pane_item(Some(&editor), window, cx);
@@ -4122,7 +4133,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_collapse_state_syncs_after_manual_buffer_fold(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_multibuffer_test(cx);
+        let (editor, search_bar, mut cx) = init_multibuffer_test(cx);
+        let cx = &mut cx;
 
         search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.set_active_pane_item(Some(&editor), window, cx);
@@ -4201,7 +4213,8 @@ mod tests {
     #[perf]
     #[gpui::test]
     async fn test_search_options_changes(cx: &mut TestAppContext) {
-        let (_editor, search_bar, cx) = init_test(cx);
+        let (_editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
         update_search_settings(
             SearchSettings {
                 button: true,
@@ -4335,7 +4348,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_select_occurrence_case_sensitivity(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
         let mut editor_cx = EditorTestContext::for_editor_in(editor, cx).await;
 
         // Start with case sensitive search settings.
@@ -4399,7 +4413,7 @@ mod tests {
                 cx,
             )
         });
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
         let search_bar = cx.new_window_entity(|window, cx| {
@@ -4426,8 +4440,7 @@ mod tests {
 
         // Advance past the debounce so the selection occurrence highlight would
         // have fired if it were not suppressed by the active buffer search.
-        cx.executor()
-            .advance_clock(SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(1));
+        cx.advance_clock(SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(1));
         cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
@@ -4450,8 +4463,7 @@ mod tests {
             });
         });
 
-        cx.executor()
-            .advance_clock(SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(1));
+        cx.advance_clock(SELECTION_HIGHLIGHT_DEBOUNCE_TIMEOUT + Duration::from_millis(1));
         cx.run_until_parked();
 
         editor.update(cx, |editor, _cx| {
@@ -4464,7 +4476,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_with_non_ascii_characters(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.set_text("￥100 ￥200 ￥100", window, cx)
@@ -4492,7 +4505,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_capture_reference_followed_by_non_ascii_text(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.set_text("第1回 开端\n第12回 风起\n", window, cx)
@@ -4545,7 +4559,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_search_does_not_attach_the_replacement(cx: &mut TestAppContext) {
-        let (editor, search_bar, cx) = init_test(cx);
+        let (editor, search_bar, mut cx) = init_test(cx);
+        let cx = &mut cx;
 
         editor.update_in(cx, |editor, window, cx| {
             editor.set_text("2e étage\n", window, cx)
@@ -4577,7 +4592,7 @@ mod tests {
     async fn test_seeded_query_is_escaped_in_regex_mode(cx: &mut TestAppContext) {
         init_globals(cx);
         let buffer = cx.new(|cx| Buffer::local("z.d\nzed\n", cx));
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
         let search_bar = cx.new_window_entity(|window, cx| {
@@ -4624,7 +4639,7 @@ mod tests {
         // Set up 2 editors, with both buffers containing a lowercase and
         // uppercase version of the same word, so we can confirm whether case
         // sensitivity is affecting `editor: select next` .
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let buffer_a = cx.new(|cx| Buffer::local("zed\nZED\n", cx));
         let buffer_b = cx.new(|cx| Buffer::local("zed\nZED\n", cx));
         let editor_a = cx
@@ -4717,7 +4732,7 @@ mod tests {
     async fn test_search_option_change_during_selections(cx: &mut TestAppContext) {
         init_globals(cx);
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let buffer = cx.new(|cx| Buffer::local("abc\ndefabc\nghiabc\nabc", cx));
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
@@ -4779,7 +4794,7 @@ mod tests {
     async fn test_show_syncs_select_search_options(cx: &mut TestAppContext) {
         init_globals(cx);
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let buffer = cx.new(|cx| Buffer::local("zed\nzedfoo\nzed", cx));
         let editor =
             cx.new_window_entity(|window, cx| Editor::for_buffer(buffer.clone(), None, window, cx));
@@ -4862,7 +4877,7 @@ mod tests {
             search_bar
         });
         let search_bar = window.root(cx).unwrap();
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
 
         search_bar
             .update_in(cx, |search_bar, window, cx| {

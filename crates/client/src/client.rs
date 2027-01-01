@@ -1980,7 +1980,7 @@ mod tests {
     use crate::test::{FakeServer, parse_authorization_header};
 
     use clock::FakeSystemClock;
-    use gpui::{AppContext as _, BackgroundExecutor, TestAppContext};
+    use gpui::{AppContext as _, TestAppContext};
     use http_client::FakeHttpClient;
     use parking_lot::Mutex;
     use proto::TypedEnvelope;
@@ -2024,7 +2024,7 @@ mod tests {
         while !matches!(status.next().await, Some(Status::ReconnectionError { .. })) {}
 
         server.allow_connections();
-        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.advance_clock(Duration::from_secs(10));
         while !matches!(status.next().await, Some(Status::Connected { .. })) {}
         assert_eq!(server.auth_count(), 1); // Client reused the cached credentials when reconnecting
 
@@ -2035,8 +2035,8 @@ mod tests {
         // Clear cached credentials after authentication fails
         server.roll_access_token();
         server.allow_connections();
-        cx.executor().run_until_parked();
-        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(10));
         while !matches!(status.next().await, Some(Status::Connected { .. })) {}
         assert_eq!(server.auth_count(), 2); // Client re-authenticated due to an invalid token
     }
@@ -2076,13 +2076,13 @@ mod tests {
                     .body("".into())
                     .unwrap())
             });
-        cx.executor().advance_clock(Duration::from_secs(10));
+        cx.advance_clock(Duration::from_secs(10));
         while !matches!(status.next().await, Some(Status::Connected { .. })) {}
         assert_eq!(server.auth_count(), 1); // Client reused the cached credentials when reconnecting
     }
 
     #[gpui::test(iterations = 10)]
-    async fn test_connection_timeout(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    async fn test_connection_timeout(cx: &mut TestAppContext) {
         init_test(cx);
         let user_id = 5;
         let client = cx.update(|cx| {
@@ -2113,10 +2113,10 @@ mod tests {
             let client = client.clone();
             |cx| async move { client.connect(false, &cx).await }
         });
-        executor.run_until_parked();
+        cx.run_until_parked();
         assert!(matches!(status.next().await, Some(Status::Connecting)));
 
-        executor.advance_clock(CONNECTION_TIMEOUT);
+        cx.advance_clock(CONNECTION_TIMEOUT);
         assert!(matches!(status.next().await, Some(Status::ConnectionError)));
         auth_and_connect.await.into_response().unwrap_err();
 
@@ -2140,10 +2140,10 @@ mod tests {
                 unreachable!()
             })
         });
-        executor.advance_clock(2 * INITIAL_RECONNECTION_DELAY);
+        cx.advance_clock(2 * INITIAL_RECONNECTION_DELAY);
         assert!(matches!(status.next().await, Some(Status::Reconnecting)));
 
-        executor.advance_clock(CONNECTION_TIMEOUT);
+        cx.advance_clock(CONNECTION_TIMEOUT);
         assert!(matches!(
             status.next().await,
             Some(Status::ReconnectionError { .. })
@@ -2259,10 +2259,7 @@ mod tests {
     }
 
     #[gpui::test(iterations = 10)]
-    async fn test_authenticating_more_than_once(
-        cx: &mut TestAppContext,
-        executor: BackgroundExecutor,
-    ) {
+    async fn test_authenticating_more_than_once(cx: &mut TestAppContext) {
         init_test(cx);
         let auth_count = Arc::new(Mutex::new(0));
         let dropped_auth_count = Arc::new(Mutex::new(0));
@@ -2292,12 +2289,12 @@ mod tests {
             let client = client.clone();
             move |cx| async move { client.connect(false, &cx).await }
         });
-        executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(*auth_count.lock(), 1);
         assert_eq!(*dropped_auth_count.lock(), 0);
 
         let _authenticate = cx.spawn(|cx| async move { client.connect(false, &cx).await });
-        executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(*auth_count.lock(), 2);
         assert_eq!(*dropped_auth_count.lock(), 1);
     }

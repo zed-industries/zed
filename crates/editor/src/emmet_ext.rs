@@ -567,9 +567,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_wrap_selection_in_emmet_abbreviation(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -605,7 +606,7 @@ mod tests {
         });
         cx.simulate_keystrokes("enter");
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "<p><div class=\"wrap\">hello</div></p>");
@@ -615,9 +616,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_input_stays_open_on_empty_expansion(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -626,7 +628,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "@invalid@", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "<p>hello</p>");
@@ -649,9 +651,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_wrap_line_on_empty_selection(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("  hello world\n", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("  hello world\n", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 4)..Point::new(0, 4)], cx);
 
@@ -665,7 +668,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "strong", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "  <strong>hello world</strong>\n");
@@ -674,9 +677,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_wrap_enclosing_element_on_empty_selection(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<div>\n  <p>hello</p>\n</div>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<div>\n  <p>hello</p>\n</div>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(1, 3)..Point::new(1, 3)], cx);
         editor.update(cx, |editor, cx| {
@@ -702,7 +706,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div.x", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -714,10 +718,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_multiline_expansion_preserves_surrounding_indentation(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) =
+        let (editor, mut fake_servers, mut cx) =
             setup("<section>\n  <p>a</p>\n  <p>b</p>\n</section>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(1, 2)..Point::new(2, 10)], cx);
 
@@ -742,7 +747,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -756,9 +761,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_escape_dismisses_emmet_wrap_input(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
         editor.update_in(cx, |editor, window, cx| {
@@ -771,9 +777,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_multiple_cursors_on_blank_line_wrap_once(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("   \n", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("   \n", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(
             &editor,
@@ -794,7 +801,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "   <div></div>\n");
@@ -804,9 +811,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_stale_confirmation_is_ignored(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -832,7 +840,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div", cx);
         confirm_abbreviation(&editor, "span", cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -844,7 +852,7 @@ mod tests {
         });
 
         release_fresh.send(()).ok();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "<p><span>hello</span></p>");
@@ -854,9 +862,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_updates_as_you_type(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -872,9 +881,9 @@ mod tests {
             let input = pending_input(editor);
             input.update(cx, |input, cx| input.set_text("div.wrap", window, cx));
         });
-        cx.executor().advance_clock(PREVIEW_DEBOUNCE * 2);
+        cx.advance_clock(PREVIEW_DEBOUNCE * 2);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -898,7 +907,7 @@ mod tests {
             let input = pending_input(editor);
             input.update(cx, |input, cx| input.set_text("", window, cx));
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor.update(cx, |editor, _| {
             assert_eq!(
                 editor
@@ -913,10 +922,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_does_not_embed_base_indentation(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) =
+        let (editor, mut fake_servers, mut cx) =
             setup("<section>\n  <p>a</p>\n  <p>b</p>\n</section>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(1, 2)..Point::new(2, 10)], cx);
 
@@ -939,9 +949,9 @@ mod tests {
             let input = pending_input(editor);
             input.update(cx, |input, cx| input.set_text("div", window, cx));
         });
-        cx.executor().advance_clock(PREVIEW_DEBOUNCE * 2);
+        cx.advance_clock(PREVIEW_DEBOUNCE * 2);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, _| {
             assert_eq!(
@@ -960,9 +970,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_last_abbreviation_is_prefilled(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -973,7 +984,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div.wrap", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "<p><div class=\"wrap\">hello</div></p>");
@@ -1001,9 +1012,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_up_and_down_cycle_abbreviation_history(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.update(|_, cx| {
             cx.bind_keys([
                 gpui::KeyBinding::new("up", crate::MoveUp, Some("Editor")),
@@ -1023,7 +1035,7 @@ mod tests {
             select_and_wrap(&editor, [hello], cx);
             confirm_abbreviation(&editor, abbreviation, cx);
             requests.next().await.unwrap();
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
         }
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1063,7 +1075,7 @@ mod tests {
             let input = pending_input(editor);
             input.update(cx, |input, cx| input.set_text("div.wip", window, cx));
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.simulate_keystrokes("up");
         assert_eq!(
             input_text(&editor, cx),
@@ -1091,10 +1103,11 @@ mod tests {
 
     #[gpui::test]
     async fn test_wrap_individual_lines(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) =
+        let (editor, mut fake_servers, mut cx) =
             setup("<div>\n    About\n    News\n    Products\n</div>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(1, 4)..Point::new(3, 12)], cx);
 
@@ -1130,7 +1143,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "ul>li*", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1142,9 +1155,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_trim_filter_strips_list_markers(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("  * one\n  2. two\n", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("  * one\n  2. two\n", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 0)..Point::new(1, 8)], cx);
 
@@ -1168,7 +1182,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "ul>li*|t", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1180,9 +1194,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_partial_tag_selection_expands_to_element(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 1)..Point::new(0, 6)], cx);
 
@@ -1200,7 +1215,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(editor.text(cx), "<div><p>hello</p></div>");
@@ -1209,9 +1224,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_dollar_signs_in_wrapped_text_are_escaped(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>costs $100</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>costs $100</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 13)], cx);
 
@@ -1228,7 +1244,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1241,9 +1257,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_comment_and_bem_filters_are_forwarded(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -1272,7 +1289,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "div#page|c|bem", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1319,11 +1336,12 @@ mod tests {
             .await
             .unwrap();
         let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             build_editor_with_project(project, multi_buffer, window, cx)
         });
+        let cx = &mut cx;
         fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 0)..Point::new(0, 18)], cx);
 
@@ -1338,9 +1356,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_interleaved_overlapping_selections_are_merged(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<div><p>a</p><p>b</p>xy</div>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<div><p>a</p><p>b</p>xy</div>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(
             &editor,
@@ -1369,7 +1388,7 @@ mod tests {
 
         confirm_abbreviation(&editor, "section", cx);
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1382,9 +1401,10 @@ mod tests {
 
     #[gpui::test]
     async fn test_enter_confirms_when_parent_editor_is_focused(cx: &mut TestAppContext) {
-        let (editor, mut fake_servers, cx) = setup("<p>hello</p>", cx).await;
+        let (editor, mut fake_servers, mut cx) = setup("<p>hello</p>", cx).await;
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(&editor, [Point::new(0, 3)..Point::new(0, 8)], cx);
 
@@ -1415,7 +1435,7 @@ mod tests {
         });
         cx.simulate_keystrokes("enter");
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1474,11 +1494,12 @@ mod tests {
             );
             multi_buffer
         });
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             build_editor_with_project(project, multi_buffer, window, cx)
         });
+        let cx = &mut cx;
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         select_and_wrap(
             &editor,
@@ -1504,7 +1525,7 @@ mod tests {
         confirm_abbreviation(&editor, "div", cx);
         requests.next().await.unwrap();
         requests.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor.update(cx, |editor, cx| {
             assert_eq!(
@@ -1571,13 +1592,13 @@ mod tests {
             .clone()
     }
 
-    async fn setup<'a>(
+    async fn setup(
         text: &str,
-        cx: &'a mut TestAppContext,
+        cx: &mut TestAppContext,
     ) -> (
         Entity<Editor>,
         futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>,
-        &'a mut VisualTestContext,
+        VisualTestContext,
     ) {
         init_test(cx, |_| {});
 

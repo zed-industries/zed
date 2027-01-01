@@ -662,8 +662,8 @@ mod tests {
         cx.set_state("ˇfn main() {}");
         // Drain the refresh scheduled on open (while no capability exists yet), so a
         // later request can only come from the dynamic-registration refresh itself.
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             full_counter.load(atomic::Ordering::Acquire),
             0,
@@ -708,8 +708,8 @@ mod tests {
             .into_response()
             .expect("register capability request failed");
 
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked_with_frame();
         assert!(
             full_counter.load(atomic::Ordering::Acquire) >= 1,
             "dynamic registration should re-query semantic tokens for the open document"
@@ -1055,8 +1055,9 @@ mod tests {
             )
             .await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         project
             .update(cx, |project, cx| {
@@ -1098,7 +1099,7 @@ mod tests {
         editor.update_in(cx, |editor, _, cx| {
             editor.edit([(MultiBufferOffset(0)..MultiBufferOffset(1), "b")], cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         let task = editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
         cx.run_until_parked();
         task.await;
@@ -1298,8 +1299,9 @@ mod tests {
             )
             .await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         project
             .update(cx, |project, cx| {
@@ -1335,7 +1337,7 @@ mod tests {
             editor.update_in(cx, |editor, _, cx| {
                 editor.edit([(MultiBufferOffset(0)..MultiBufferOffset(1), "a")], cx);
             });
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.advance_clock(Duration::from_millis(200));
             let task = editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
             cx.run_until_parked();
             task
@@ -1555,8 +1557,9 @@ mod tests {
             )
             .await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         project
             .update(cx, |project, cx| {
@@ -1642,12 +1645,12 @@ mod tests {
         let _rust_server = rust_server.next().await.unwrap();
 
         // Initial request.
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         let task = editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         task.await;
         assert_eq!(full_counter_toml.load(atomic::Ordering::Acquire), 1);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Initially, excerpt only covers line 0, so only the 'a' token should be highlighted.
         // The excerpt content is "a = 1\n" (6 chars), so 'a' is at offset 0.
@@ -1674,9 +1677,9 @@ mod tests {
         });
 
         // Wait for semantic tokens to be re-fetched after expansion.
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         let task = editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         task.await;
 
         // After expansion, the excerpt covers lines 0-2, so 'a', 'b', 'c' should all be highlighted.
@@ -1792,8 +1795,9 @@ mod tests {
             )
             .await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         project
             .update(cx, |project, cx| {
@@ -1828,11 +1832,11 @@ mod tests {
 
         let _rust_server = rust_server.next().await.unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         let task = bar_editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         task.await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(
             !extract_semantic_highlights(&bar_editor, &cx).is_empty(),
@@ -1901,7 +1905,7 @@ mod tests {
             .await
             .ok();
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Position cursor in the foo.rs excerpt (near line 95+).
         mb_editor.update_in(cx, |editor, window, cx| {
@@ -1921,9 +1925,9 @@ mod tests {
             editor.open_excerpts(&crate::actions::OpenExcerpts, window, cx);
         });
 
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked_with_frame();
 
         let active_editor = workspace.read_with(cx, |workspace, cx| {
             workspace
@@ -1938,10 +1942,10 @@ mod tests {
         );
 
         // Wait for semantic tokens on the singleton.
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         let task = active_editor.update_in(cx, |e, _, _| e.semantic_token_state.take_update_task());
         task.await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let highlights = extract_semantic_highlights(&active_editor, &cx);
         assert!(
@@ -2180,7 +2184,7 @@ mod tests {
             });
         });
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let styles_after_override = extract_semantic_highlight_styles(&cx.editor, &cx);
@@ -2222,7 +2226,7 @@ mod tests {
             });
         });
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let styles_after_second_override = extract_semantic_highlight_styles(&cx.editor, &cx);
@@ -2242,7 +2246,7 @@ mod tests {
             });
         });
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let styles_after_clear = extract_semantic_highlight_styles(&cx.editor, &cx);
@@ -2350,7 +2354,7 @@ mod tests {
             });
         });
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         let styles_after_override = extract_semantic_highlight_styles(&cx.editor, &cx);
@@ -2420,7 +2424,7 @@ mod tests {
 
         cx.set_state("ˇfn main() {}");
         assert!(full_request.next().await.is_some());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             extract_semantic_highlights(&cx.editor, &cx),
@@ -2434,8 +2438,8 @@ mod tests {
                 project.stop_language_servers_for_buffers(buffers, HashSet::default(), cx);
             })
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             extract_semantic_highlights(&cx.editor, &cx),
@@ -2515,7 +2519,7 @@ mod tests {
                 },
             );
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
 
         assert_eq!(

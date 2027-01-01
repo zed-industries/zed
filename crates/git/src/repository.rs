@@ -159,6 +159,8 @@ impl CommitDataReader {
         executor: BackgroundExecutor,
         resolve: impl 'static + Send + Sync + Fn(Oid) -> Result<CommitData>,
     ) -> Self {
+        use gpui::TestBackgroundExecutorExt as _;
+
         let (request_tx, request_rx) = smol::channel::bounded::<CommitDataRequest>(64);
         let resolve = Arc::new(resolve);
         let delay_executor = executor.clone();
@@ -4450,7 +4452,7 @@ mod tests {
     };
 
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 
     #[test]
     fn test_create_ref_requires_ref_to_not_exist() {

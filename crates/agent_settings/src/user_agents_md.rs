@@ -163,7 +163,7 @@ async fn probe_read_error(fs: &dyn Fs, path: &std::path::Path) -> Option<SharedS
 mod tests {
     use super::*;
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use std::cell::RefCell;
     use std::rc::Rc;
 

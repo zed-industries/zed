@@ -4519,7 +4519,7 @@ mod internal_tests {
         use feature_flags::FeatureFlagAppExt as _;
 
         init_test(cx);
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         cx.update(|cx| {
             cx.update_flags(true, vec!["sandboxing".to_string()]);
             let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
@@ -4808,7 +4808,7 @@ mod internal_tests {
                     index
                 });
             assert_eq!(owner_index.is_some(), !rewind);
-            cx.executor().advance_clock(Duration::from_secs(10));
+            cx.advance_clock(Duration::from_secs(10));
             cx.run_until_parked();
             thread.read_with(cx, |thread, _| {
                 assert!(

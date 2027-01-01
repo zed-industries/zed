@@ -1823,9 +1823,10 @@ mod tests {
         init_test(cx);
 
         for secondary in [false, true] {
-            let (picker, cx) = cx.add_window_view(|window, cx| {
+            let (picker, mut cx) = cx.add_window_view(|window, cx| {
                 Picker::uniform_list(TestDelegate::new(vec![true, true, true]), window, cx)
             });
+            let cx = &mut cx;
             cx.run_until_parked();
 
             picker.update_in(cx, |picker, window, cx| {
@@ -1850,7 +1851,7 @@ mod tests {
             });
             cx.run_until_parked();
 
-            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.advance_clock(Duration::from_millis(50));
             cx.run_until_parked();
             picker.read_with(cx, |picker, _| {
                 assert_eq!(picker.delegate.confirmations, vec![(2, secondary)]);
@@ -1858,7 +1859,7 @@ mod tests {
                 assert!(picker.pending_update_matches.is_none());
             });
 
-            cx.executor().advance_clock(Duration::from_millis(100));
+            cx.advance_clock(Duration::from_millis(100));
             cx.run_until_parked();
             picker.read_with(cx, |picker, _| {
                 assert_eq!(picker.delegate.selected_index(), 2);
@@ -1872,11 +1873,12 @@ mod tests {
         init_test(cx);
 
         let confirmed_index = Rc::new(Cell::new(None));
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             let mut delegate = TestDelegate::new(vec![true, false, true]);
             delegate.confirmed_index = confirmed_index.clone();
             Picker::uniform_list(delegate, window, cx)
         });
+        let cx = &mut cx;
 
         picker.update(cx, |picker, _cx| {
             assert_eq!(picker.delegate.selected_index(), 0);
@@ -1904,9 +1906,10 @@ mod tests {
     async fn test_keyboard_navigation_skips_non_selectable_items(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             Picker::uniform_list(TestDelegate::new(vec![true, false, true]), window, cx)
         });
+        let cx = &mut cx;
 
         picker.update(cx, |picker, _cx| {
             assert_eq!(picker.delegate.selected_index(), 0);
@@ -1939,7 +1942,7 @@ mod tests {
     async fn test_hidden_preview_is_not_updated(cx: &mut TestAppContext) {
         init_test(cx);
         let updates = Arc::new(Mutex::new(Vec::new()));
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             Picker::uniform_list_with_preview(
                 TestDelegate::new(vec![true, true, true]),
                 Arc::new(TestPreview(updates.clone())),
@@ -1947,6 +1950,7 @@ mod tests {
                 cx,
             )
         });
+        let cx = &mut cx;
 
         picker.update_in(cx, |picker, window, cx| {
             picker.set_selected_index(1, None, false, window, cx);
@@ -1968,12 +1972,13 @@ mod tests {
 
         let confirmed_index = Rc::new(Cell::new(None));
         let multi_confirmed = Rc::new(Cell::new(None));
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             let mut delegate = TestDelegate::new(vec![true, true, true]).with_multi_select();
             delegate.confirmed_index = confirmed_index.clone();
             delegate.multi_confirmed = multi_confirmed.clone();
             Picker::uniform_list(delegate, window, cx)
         });
+        let cx = &mut cx;
 
         // A plain click confirms just like in any picker.
         picker.update_in(cx, |picker, window, cx| {
@@ -2032,13 +2037,14 @@ mod tests {
     async fn test_multi_select_next_starts_multi_select_mode(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             Picker::uniform_list(
                 TestDelegate::new(vec![true, true, true]).with_multi_select(),
                 window,
                 cx,
             )
         });
+        let cx = &mut cx;
 
         picker.update_in(cx, |picker, window, cx| {
             picker.multi_select_next(&MultiSelectNext, window, cx);
@@ -2057,9 +2063,10 @@ mod tests {
         });
 
         // In pickers without multi-select the action does nothing.
-        let (plain_picker, cx) = cx.add_window_view(|window, cx| {
+        let (plain_picker, mut cx) = cx.add_window_view(|window, cx| {
             Picker::uniform_list(TestDelegate::new(vec![true, true]), window, cx)
         });
+        let cx = &mut cx;
         plain_picker.update_in(cx, |picker, window, cx| {
             picker.multi_select_next(&MultiSelectNext, window, cx);
         });
@@ -2073,13 +2080,14 @@ mod tests {
     async fn test_exiting_multi_select_mode_clears_selection(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             Picker::uniform_list(
                 TestDelegate::new(vec![true, true]).with_multi_select(),
                 window,
                 cx,
             )
         });
+        let cx = &mut cx;
 
         picker.update_in(cx, |picker, window, cx| {
             picker.toggle_multi_select(&ToggleMultiSelect, window, cx);

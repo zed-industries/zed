@@ -450,11 +450,7 @@ mod tests {
 
     async fn init_preview(
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<EditorPreview>,
-        Entity<Buffer>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Entity<EditorPreview>, Entity<Buffer>, VisualTestContext) {
         let app_state = cx.update(|cx| {
             let app_state = AppState::test(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -463,7 +459,7 @@ mod tests {
         });
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| Buffer::local("header\n", cx));
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         let preview = cx.update(|window, cx| cx.new(|cx| EditorPreview::new(project, window, cx)));
         (preview, buffer, cx)
     }
@@ -517,7 +513,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_highlights_empty_eof_row(cx: &mut TestAppContext) {
-        let (preview, buffer, cx) = init_preview(cx).await;
+        let (preview, buffer, mut cx) = init_preview(cx).await;
+        let cx = &mut cx;
         show_match(&preview, &buffer, Point::new(1, 0)..Point::new(1, 0), cx);
 
         assert_eq!(
@@ -531,7 +528,8 @@ mod tests {
     async fn test_preview_empty_eof_highlight_stays_on_one_row_after_edits(
         cx: &mut TestAppContext,
     ) {
-        let (preview, buffer, cx) = init_preview(cx).await;
+        let (preview, buffer, mut cx) = init_preview(cx).await;
+        let cx = &mut cx;
         show_match(&preview, &buffer, Point::new(1, 0)..Point::new(1, 0), cx);
 
         append_text(&buffer, "one\ntwo\n", cx);
@@ -557,7 +555,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_ordinary_match_replaces_single_row_highlight(cx: &mut TestAppContext) {
-        let (preview, buffer, cx) = init_preview(cx).await;
+        let (preview, buffer, mut cx) = init_preview(cx).await;
+        let cx = &mut cx;
         show_match(&preview, &buffer, Point::new(1, 0)..Point::new(1, 0), cx);
         show_match(&preview, &buffer, Point::new(0, 0)..Point::new(0, 6), cx);
         assert_eq!(highlighted_rows(&preview, cx), vec![DisplayRow(0)]);
@@ -575,7 +574,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_preview_clear_stops_single_row_highlight_updates(cx: &mut TestAppContext) {
-        let (preview, buffer, cx) = init_preview(cx).await;
+        let (preview, buffer, mut cx) = init_preview(cx).await;
+        let cx = &mut cx;
         show_match(&preview, &buffer, Point::new(1, 0)..Point::new(1, 0), cx);
         let editor = preview.read_with(cx, |preview, _| preview.preview_editor.clone());
         let ranges_before_clear = editor.read_with(cx, |editor, cx| {

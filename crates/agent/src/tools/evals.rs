@@ -1,7 +1,7 @@
 #[cfg(all(test, feature = "unit-eval"))]
 use futures::future::LocalBoxFuture;
 #[cfg(all(test, feature = "unit-eval"))]
-use gpui::TestAppContext;
+use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 #[cfg(all(test, feature = "unit-eval"))]
 use std::{fmt::Display, time::Duration};
 
