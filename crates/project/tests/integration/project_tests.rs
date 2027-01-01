@@ -1430,6 +1430,43 @@ async fn test_fifo_settings_file_does_not_block_other_settings_files(
     );
 }
 
+// macOS treats NFC and NFD spellings of a name as the same file, and keeps the
+// spelling a file was created with. Paths from agents, language servers, or the
+// CLI may use the NFC spelling of a file whose directory entry is NFD.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn test_open_nfd_named_file_through_nfc_spelling(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    const NFD_NAME: &str = "gru\u{308}n.txt";
+    const NFC_NAME: &str = "gr\u{fc}n.txt";
+
+    let dir = TempTree::new(json!({
+        NFD_NAME: "v1\n",
+    }));
+    let project = Project::test(RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+
+    let nfd_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(dir.path().join(NFD_NAME), cx)
+        })
+        .await
+        .unwrap();
+    let nfc_buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(dir.path().join(NFC_NAME), cx)
+        })
+        .await
+        .unwrap();
+
+    nfc_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "v1\n");
+        assert_eq!(buffer.file().unwrap().path().as_ref(), rel_path(NFD_NAME));
+    });
+    assert_eq!(nfc_buffer.entity_id(), nfd_buffer.entity_id());
+}
+
 #[gpui::test]
 async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::TestAppContext) {
     use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
