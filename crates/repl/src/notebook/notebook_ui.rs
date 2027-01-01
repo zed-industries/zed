@@ -832,7 +832,7 @@ impl NotebookEditor {
         let cell_id = self.cell_order.remove(index);
         self.cell_map.remove(&cell_id);
         self.cell_list.splice(index..index + 1, 0);
-        self.scroll_handle.forget_heights();
+        self.scroll_handle.forget_height(&cell_id);
 
         if self.cell_order.is_empty() {
             self.selected_cell_index = 0;
