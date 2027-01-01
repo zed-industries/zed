@@ -5,25 +5,31 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context as _, Result};
 use client::proto::ViewId;
 use collections::HashMap;
-use editor::DisplayPoint;
+use editor::{EditorSettings, EditorSettingsScrollbarProxy};
 use feature_flags::{FeatureFlagAppExt as _, NotebookFeatureFlag};
 use futures::FutureExt;
 use futures::future::Shared;
 use gpui::{
     AnyElement, App, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListScrollEvent,
-    ListState, Point, Task, TaskExt, actions, list, prelude::*,
+    ListState, Point, Task, TaskExt, actions, canvas, list, prelude::*,
 };
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
 use project::{Project, ProjectEntryId, ProjectPath};
 use settings::Settings as _;
-use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
+use ui::{
+    CommonAnimationExt, EDITOR_SCROLLBAR_WIDTH, KeyBinding, ScrollAxes, ScrollbarStyle, Scrollbars,
+    Tooltip, WithScrollbar, prelude::*, scrollbars::ShowScrollbar,
+};
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
 
-use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
+use super::{
+    Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell,
+    notebook_scrollbar::NotebookScrollHandle,
+};
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -96,6 +102,7 @@ pub struct NotebookEditor {
     notebook_language: Shared<Task<Option<Arc<Language>>>>,
     remote_id: Option<ViewId>,
     cell_list: ListState,
+    scroll_handle: NotebookScrollHandle,
     notebook_mode: NotebookMode,
     selected_cell_index: usize,
     cell_order: Vec<CellId>,
@@ -215,6 +222,7 @@ impl NotebookEditor {
             notebook_item: notebook_item.clone(),
             notebook_language,
             remote_id: None,
+            scroll_handle: NotebookScrollHandle::new(cell_list.clone()),
             cell_list,
             notebook_mode: NotebookMode::Command,
             selected_cell_index: 0,
@@ -646,6 +654,7 @@ impl NotebookEditor {
                 });
             }
         }
+        self.scroll_handle.forget_heights();
         cx.notify();
     }
 
@@ -823,6 +832,7 @@ impl NotebookEditor {
         let cell_id = self.cell_order.remove(index);
         self.cell_map.remove(&cell_id);
         self.cell_list.splice(index..index + 1, 0);
+        self.scroll_handle.forget_height(&cell_id);
 
         if self.cell_order.is_empty() {
             self.selected_cell_index = 0;
@@ -1359,16 +1369,53 @@ impl NotebookEditor {
             )
     }
 
-    fn cell_list(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn cell_list(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
-        list(self.cell_list.clone(), move |index, window, cx| {
-            view.update(cx, |this, cx| {
-                let cell_id = &this.cell_order[index];
-                let cell = this.cell_map.get(cell_id).unwrap();
-                this.render_cell(index, cell, window, cx).into_any_element()
+        let notebook = view.clone();
+        let scroll_handle = self.scroll_handle.clone();
+        let scrollbar = EditorSettings::get_global(cx).scrollbar;
+        let show_scrollbar = scrollbar.show != ShowScrollbar::Never && scrollbar.axes.vertical;
+        let track_color = cx.theme().colors().editor_background;
+        div()
+            .relative()
+            .size_full()
+            .child(
+                list(self.cell_list.clone(), move |index, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let cell_id = &this.cell_order[index];
+                        let cell = this.cell_map.get(cell_id).unwrap();
+                        this.render_cell(index, cell, window, cx).into_any_element()
+                    })
+                })
+                .size_full()
+                .when(show_scrollbar, |list| list.pr(EDITOR_SCROLLBAR_WIDTH)),
+            )
+            .when(show_scrollbar, |this| {
+                // The scrollbar reserves space by padding its parent, so it gets its own
+                // overlay to keep the list's scroll hitbox under the track.
+                this.child(
+                    canvas(
+                        move |_, _, cx| scroll_handle.update(&notebook.read(cx).cell_order),
+                        |_, _, _, _| {},
+                    )
+                    .absolute(),
+                )
+                .child(
+                    div()
+                        .id("notebook-scrollbar")
+                        .absolute()
+                        .inset_0()
+                        .custom_scrollbars(
+                            Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
+                                .show_along(ScrollAxes::Vertical)
+                                .style(ScrollbarStyle::Editor)
+                                .with_stable_track_along(ScrollAxes::Vertical, track_color)
+                                .tracked_scroll_handle(&self.scroll_handle),
+                            window,
+                            cx,
+                        ),
+                )
             })
-        })
-        .size_full()
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1961,8 +2008,8 @@ impl Item for NotebookEditor {
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
-                this.cell_list =
-                    ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
+                this.cell_list.reset(this.cell_order.len());
+                this.scroll_handle.forget_heights();
                 cx.notify();
             })?;
 
@@ -2045,10 +2092,14 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{
+        Modifiers, MouseButton, ScrollDelta, ScrollEvent, Size, TestAppContext, UpdateGlobal as _,
+        VisualTestContext, point, size,
+    };
     use project::{FakeFs, Project, ProjectItem as _};
     use serde_json::json;
     use settings::SettingsStore;
+    use ui::ScrollableHandle as _;
     use util::path;
     use util::rel_path::rel_path;
 
@@ -2110,11 +2161,11 @@ mod tests {
         Ok(())
     }
 
-    /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
-    /// running a cell must not leave it stuck in the executing state. It should
-    /// instead surface the kernel launch error as an error output on the cell.
-    #[gpui::test]
-    async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
+    /// Opens a notebook whose kernel has failed to launch.
+    async fn open_notebook<'a>(
+        notebook: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<NotebookEditor>, &'a mut VisualTestContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -2123,11 +2174,8 @@ mod tests {
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(
-            path!("/notebooks"),
-            json!({ "test.ipynb": NOTEBOOK_WITH_ONE_CODE_CELL }),
-        )
-        .await;
+        fs.insert_tree(path!("/notebooks"), json!({ "test.ipynb": notebook }))
+            .await;
 
         let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
         cx.update(|cx| ReplStore::init(fs.clone(), cx));
@@ -2208,6 +2256,16 @@ mod tests {
                 editor.kernel.status().to_string()
             );
         });
+
+        (editor, cx)
+    }
+
+    /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
+    /// running a cell must not leave it stuck in the executing state. It should
+    /// instead surface the kernel launch error as an error output on the cell.
+    #[gpui::test]
+    async fn test_run_cell_with_missing_interpreter_shows_error(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(NOTEBOOK_WITH_ONE_CODE_CELL, cx).await;
 
         // Run the (only) cell via the production action handler.
         editor.update_in(cx, |editor, window, cx| {
@@ -2387,5 +2445,193 @@ mod tests {
             );
             assert!(!buffer.is_dirty(), "saving should leave the buffer clean");
         });
+    }
+
+    fn notebook_with_outputs(cell_count: usize, output_lines: fn(usize) -> usize) -> String {
+        let cells = (0..cell_count)
+            .map(|index| {
+                let outputs = match output_lines(index) {
+                    0 => json!([]),
+                    lines => json!([{
+                        "output_type": "stream",
+                        "name": "stdout",
+                        "text": "line\n".repeat(lines),
+                    }]),
+                };
+                json!({
+                    "cell_type": "code",
+                    "id": format!("cell-{index}"),
+                    "metadata": {},
+                    "execution_count": null,
+                    "outputs": outputs,
+                    "source": ["print('hello')"]
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "metadata": {}, "nbformat": 4, "nbformat_minor": 5, "cells": cells }).to_string()
+    }
+
+    const VIEWPORT: Size<Pixels> = size(px(800.), px(600.));
+
+    struct CellList(Entity<NotebookEditor>);
+
+    impl Render for CellList {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |editor, cx| {
+                editor.cell_list(window, cx).into_any_element()
+            })
+        }
+    }
+
+    fn draw_cell_list(view: &Entity<CellList>, cx: &mut VisualTestContext) {
+        cx.draw(Point::default(), VIEWPORT, |_, _| {
+            view.clone().into_any_element()
+        });
+    }
+
+    fn set_vertical_scrollbar(enabled: bool, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let scrollbar = settings.editor.scrollbar.get_or_insert_default();
+                    scrollbar.show = Some(settings::ShowScrollbar::Always);
+                    scrollbar.axes.get_or_insert_default().vertical = Some(enabled);
+                });
+            });
+        });
+    }
+
+    #[track_caller]
+    fn assert_at_end(cell_list: &ListState) {
+        let last_cell = cell_list
+            .bounds_for_item(cell_list.item_count() - 1)
+            .expect("the last cell should be laid out");
+        assert_eq!(last_cell.bottom(), VIEWPORT.height);
+    }
+
+    #[gpui::test]
+    async fn test_reaching_last_cell_past_tall_output(cx: &mut TestAppContext) {
+        let notebook = notebook_with_outputs(60, |index| if index == 58 { 30 } else { 0 });
+        let (editor, cx) = open_notebook(&notebook, cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+        let track_top = point(VIEWPORT.width - px(5.), px(2.));
+        let track_bottom = point(VIEWPORT.width - px(5.), VIEWPORT.height - px(1.));
+
+        for vertical_scrollbar in [false, true] {
+            set_vertical_scrollbar(vertical_scrollbar, cx);
+            cell_list.scroll_to(gpui::ListOffset::default());
+            draw_cell_list(&view, cx);
+            editor.update_in(cx, |editor, window, cx| {
+                editor.select_last(&menu::SelectLast, window, cx)
+            });
+            draw_cell_list(&view, cx);
+            assert_at_end(&cell_list);
+        }
+
+        cell_list.scroll_to(gpui::ListOffset::default());
+        draw_cell_list(&view, cx);
+        cx.simulate_click(track_bottom, Modifiers::none());
+        draw_cell_list(&view, cx);
+        assert_at_end(&cell_list);
+
+        cell_list.scroll_to(gpui::ListOffset::default());
+        draw_cell_list(&view, cx);
+        cx.simulate_mouse_down(track_top, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(track_bottom, MouseButton::Left, Modifiers::none());
+        draw_cell_list(&view, cx);
+        assert_at_end(&cell_list);
+        cx.simulate_mouse_up(track_bottom, MouseButton::Left, Modifiers::none());
+    }
+
+    #[gpui::test]
+    async fn test_resizing_does_not_measure_offscreen_cells(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(60, |_| 20), cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+
+        for width in [VIEWPORT.width, VIEWPORT.width + px(1.)] {
+            cx.draw(Point::default(), size(width, VIEWPORT.height), |_, _| {
+                view.clone().into_any_element()
+            });
+            assert!(cell_list.bounds_for_item(0).is_some());
+            assert!(cell_list.bounds_for_item(59).is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_receiving_outputs_offscreen(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(60, |_| 0), cx).await;
+        set_vertical_scrollbar(true, cx);
+        let view = cx.new(|_| CellList(editor.clone()));
+        let (cell_list, scroll_handle) = editor.read_with(cx, |editor, _| {
+            (editor.cell_list.clone(), editor.scroll_handle.clone())
+        });
+        let request: JupyterMessage = ExecuteRequest::default().into();
+        editor.update(cx, |editor, _| {
+            let last_cell = editor.cell_order[59].clone();
+            editor
+                .execution_requests
+                .insert(request.header.msg_id.clone(), last_cell);
+        });
+        cell_list.scroll_to(gpui::ListOffset {
+            item_ix: 20,
+            offset_in_item: px(0.),
+        });
+        draw_cell_list(&view, cx);
+        let position = (scroll_handle.offset(), scroll_handle.max_offset());
+
+        let mut messages = vec![JupyterMessage::new(
+            jupyter_protocol::Status::idle(),
+            Some(&request),
+        )];
+        messages.extend((0..5).map(|_| {
+            JupyterMessage::new(
+                jupyter_protocol::StreamContent::stdout(&"line\n".repeat(30)),
+                Some(&request),
+            )
+        }));
+        for message in messages {
+            editor.update_in(cx, |editor, window, cx| editor.route(&message, window, cx));
+            draw_cell_list(&view, cx);
+            assert_eq!(
+                (scroll_handle.offset(), scroll_handle.max_offset()),
+                position
+            );
+        }
+
+        scroll_handle.set_offset(-scroll_handle.max_offset());
+        draw_cell_list(&view, cx);
+        assert_at_end(&cell_list);
+    }
+
+    #[gpui::test]
+    async fn test_scrollbar_track_scrolls_and_honors_axes_setting(cx: &mut TestAppContext) {
+        let (editor, cx) = open_notebook(&notebook_with_outputs(10, |_| 20), cx).await;
+        let view = cx.new(|_| CellList(editor.clone()));
+        let cell_list = editor.read_with(cx, |editor, _| editor.cell_list.clone());
+        let over_track = point(VIEWPORT.width - px(5.), px(500.));
+
+        for vertical_scrollbar in [true, false] {
+            set_vertical_scrollbar(vertical_scrollbar, cx);
+            cell_list.scroll_to(gpui::ListOffset::default());
+            draw_cell_list(&view, cx);
+
+            cx.simulate_event(ScrollEvent {
+                position: over_track,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+                ..Default::default()
+            });
+            let after_wheel = gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(40.),
+            };
+            assert_eq!(cell_list.logical_scroll_top(), after_wheel);
+
+            draw_cell_list(&view, cx);
+            cx.simulate_click(over_track, Modifiers::none());
+            let scrolled_by_click = cell_list.logical_scroll_top() != after_wheel;
+            assert_eq!(scrolled_by_click, vertical_scrollbar);
+        }
     }
 }
