@@ -531,7 +531,10 @@ message Envelope {
     ResourceApprovalResponse resource_approval_response = 506;
     StageRemoteCommand stage_remote_command = 507;
     StageRemoteCommandResponse stage_remote_command_response = 508;
-    ReleaseStagedCommand release_staged_command = 509; // current max
+    ReleaseStagedCommand release_staged_command = 509;
+    GitMerge git_merge = 510;
+    GitMergeResponse git_merge_response = 511;
+    GitMergeAbort git_merge_abort = 512; // current max
   }
 
   reserved 87 to 88;

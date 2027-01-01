@@ -37,8 +37,8 @@ use git::commit::ParsedCommitMessage;
 use git::repository::{
     Branch, CommitData, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions,
     GitAccess, GitCommitTemplate, GitCommitter, InitialGraphCommitData, LogOrder, LogSource,
-    PushOptions, Remote, RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking,
-    UpstreamTrackingStatus, get_git_committer,
+    MergeOutcome, MergeOutput, PushOptions, Remote, RemoteCommandOutput, ResetMode, Upstream,
+    UpstreamTracking, UpstreamTrackingStatus, get_git_committer,
 };
 use git::stash::GitStash;
 use git::status::{DiffStat, StageStatus};
@@ -355,6 +355,7 @@ fn git_panel_context_menu(
     has_stash_items: bool,
     group_by: GitPanelGroupBy,
     include_copy_paths: bool,
+    merge_in_progress: bool,
     focus_handle: FocusHandle,
     window: &mut Window,
     cx: &mut App,
@@ -399,6 +400,11 @@ fn git_panel_context_menu(
                     .separator()
                     .action("Copy Path", CopyPath.boxed_clone())
                     .action("Copy Relative Path", CopyRelativePath.boxed_clone())
+            })
+            .separator()
+            .action("Merge…", git::Merge::default().boxed_clone())
+            .when(merge_in_progress, |this| {
+                this.action("Abort Merge", git::MergeAbort.boxed_clone())
             })
             .separator()
             .action_disabled_when(
@@ -5297,6 +5303,70 @@ impl GitPanel {
         .detach_and_log_err(cx);
     }
 
+    pub(crate) fn merge(
+        &mut self,
+        source: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_write_access(cx) {
+            return;
+        }
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+
+        telemetry::event!("Git Merged");
+        let askpass = self.askpass_delegate(format!("git merge {source}"), window, cx);
+
+        cx.spawn(async move |this, cx| {
+            let merge = repo.update(cx, |repo, _cx| repo.merge(source.clone(), askpass));
+            let result = merge.await?;
+
+            this.update(cx, |this, cx| match result {
+                Ok(output) => this.show_merge_outcome(&source, output, cx),
+                Err(error) => {
+                    log::error!("Error while merging {:?}", error);
+                    this.show_error_toast("merge", error, cx);
+                }
+            })
+            .log_err();
+
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn merge_abort(&mut self, cx: &mut Context<Self>) {
+        if !self.has_write_access(cx) {
+            return;
+        }
+        let Some(repo) = self.active_repository.clone() else {
+            return;
+        };
+        if !self.merge_in_progress(cx) {
+            return;
+        }
+
+        telemetry::event!("Git Merge Aborted");
+        cx.spawn(async move |this, cx| {
+            let abort = repo.update(cx, |repo, _cx| repo.merge_abort());
+            let result = abort.await?;
+
+            this.update(cx, |this, cx| match result {
+                Ok(()) => this.show_merge_aborted_toast(cx),
+                Err(error) => {
+                    log::error!("Error while aborting merge {:?}", error);
+                    this.show_error_toast("merge --abort", error, cx);
+                }
+            })
+            .log_err();
+
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     pub(crate) fn push(
         &mut self,
         force_push: bool,
@@ -6688,6 +6758,12 @@ impl GitPanel {
             .any(|entry| entry.status.is_conflicted() && entry.staging.has_unstaged())
     }
 
+    fn merge_in_progress(&self, cx: &App) -> bool {
+        self.active_repository
+            .as_ref()
+            .is_some_and(|repo| repo.read(cx).merge.is_merge_in_progress())
+    }
+
     fn show_error_toast(&self, action: impl Into<SharedString>, e: anyhow::Error, cx: &mut App) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
@@ -6866,6 +6942,108 @@ impl GitPanel {
                 }
                 .dismiss_button(true)
             });
+            workspace.toggle_status_toast(status_toast, cx)
+        });
+    }
+
+    fn show_merge_outcome(
+        &mut self,
+        source: &SharedString,
+        output: MergeOutput,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        let current_branch = self
+            .active_repository
+            .as_ref()
+            .and_then(|repo| repo.read(cx).branch.clone())
+            .map(|branch| branch.name().to_owned())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let source = source.clone();
+
+        workspace.update(cx, |workspace, cx| {
+            let workspace_weak = cx.weak_entity();
+            let output_for_log = output.clone();
+            let toast = match output.outcome {
+                MergeOutcome::Success => icon_status_toast(
+                    format!("Merged {source} into {current_branch}"),
+                    IconName::GitBranch,
+                    Color::Muted,
+                    cx,
+                ),
+                MergeOutcome::FastForward => icon_status_toast(
+                    format!("Fast-forwarded {current_branch} to {source}"),
+                    IconName::GitBranch,
+                    Color::Muted,
+                    cx,
+                ),
+                MergeOutcome::UpToDate => icon_status_toast(
+                    format!("Already up to date with {source}"),
+                    IconName::Check,
+                    Color::Muted,
+                    cx,
+                ),
+                MergeOutcome::Conflicts => StatusToast::new(
+                    "Merge has conflicts. Resolve them in the Project Diff.",
+                    cx,
+                    move |this, _cx| {
+                        let output = output_for_log.clone();
+                        this.icon(
+                            Icon::new(IconName::Warning)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .action("View Conflicts", move |window, cx| {
+                            window.dispatch_action(Diff.boxed_clone(), cx);
+                        })
+                        .action("View Log", move |window, cx| {
+                            let output =
+                                format!("stdout:\n{}\nstderr:\n{}", output.stdout, output.stderr);
+                            workspace_weak
+                                .update(cx, move |workspace, cx| {
+                                    open_output("merge", workspace, &output, window, cx)
+                                })
+                                .log_err();
+                        })
+                        .dismiss_button(true)
+                    },
+                ),
+                MergeOutcome::Failed => {
+                    StatusToast::new("git merge failed", cx, move |this, _cx| {
+                        let output = output_for_log.clone();
+                        this.icon(
+                            Icon::new(IconName::XCircle)
+                                .size(IconSize::Small)
+                                .color(Color::Error),
+                        )
+                        .action("View Log", move |window, cx| {
+                            let output =
+                                format!("stdout:\n{}\nstderr:\n{}", output.stdout, output.stderr);
+                            workspace_weak
+                                .update(cx, move |workspace, cx| {
+                                    open_output("merge", workspace, &output, window, cx)
+                                })
+                                .log_err();
+                        })
+                        .dismiss_button(true)
+                    })
+                }
+            };
+            workspace.toggle_status_toast(toast, cx)
+        });
+    }
+
+    fn show_merge_aborted_toast(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+
+        workspace.update(cx, |workspace, cx| {
+            let status_toast =
+                icon_status_toast("Merge aborted", IconName::GitBranch, Color::Muted, cx);
             workspace.toggle_status_toast(status_toast, cx)
         });
     }
@@ -7285,6 +7463,7 @@ impl GitPanel {
         let has_untracked_files = self.has_untracked_files();
         let has_stash_items = self.stash_entries.entries.len() > 0;
         let group_by = GitPanelSettings::get_global(cx).group_by;
+        let merge_in_progress = self.merge_in_progress(cx);
 
         let focus_handle = self.list_focus_handle.clone();
         let menu_open = self.changes_actions_menu_handle.is_deployed();
@@ -7306,6 +7485,7 @@ impl GitPanel {
                     has_stash_items,
                     group_by,
                     false,
+                    merge_in_progress,
                     focus_handle.clone(),
                     window,
                     cx,
@@ -7368,76 +7548,115 @@ impl GitPanel {
             && GitPanelSettings::get_global(cx).diff_stats
             && diff_stat_total != DiffStat::default();
         let focus_handle = self.list_focus_handle.clone();
+        let merge_in_progress = self.merge_in_progress(cx);
 
         Some(
-            h_flex()
-                .debug_selector(|| "git-panel-changes-header".into())
-                .min_h(Tab::container_height(cx))
+            v_flex()
                 .w_full()
-                .pl_1()
-                .pr_2()
-                .py(DynamicSpacing::Base04.rems(cx))
                 .flex_none()
-                .flex_wrap()
-                .gap_1()
-                .justify_between()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(self.render_changes_mode_menu(cx))
-                        .child(
-                            ButtonLike::new("diff-button")
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .child(
-                                            Icon::new(IconName::Diff)
-                                                .size(IconSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                        .child(
-                                            Label::new("View Diff")
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
-                                        )
-                                        .when(show_diff_stat, |this| {
-                                            this.child(ui::DiffStat::new(
-                                                "changes-diff-stat-total",
-                                                diff_stat_total.added as usize,
-                                                diff_stat_total.deleted as usize,
-                                            ))
-                                        }),
-                                )
-                                .tooltip(move |_window, cx| {
-                                    if is_branch_mode {
-                                        Tooltip::simple("View Branch Diff", cx)
-                                    } else {
-                                        Tooltip::for_action_in(
-                                            "View Diff",
-                                            &Diff,
-                                            &focus_handle,
-                                            cx,
-                                        )
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.is_branch_mode() {
-                                        this.open_branch_diff(None, window, cx);
-                                    } else {
+                .when(merge_in_progress, |this| {
+                    this.child(
+                        h_flex()
+                            .debug_selector(|| "git-merge-in-progress".into())
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .gap_2()
+                            .justify_between()
+                            .border_b_1()
+                            .border_color(cx.theme().status().warning_border)
+                            .bg(cx.theme().status().warning_background.opacity(0.5))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(IconName::Warning)
+                                            .size(IconSize::XSmall)
+                                            .color(Color::Warning),
+                                    )
+                                    .child(Label::new("Merge in progress").size(LabelSize::Small)),
+                            )
+                            .child(
+                                Button::new("abort_merge", "Abort Merge")
+                                    .label_size(LabelSize::Small)
+                                    .on_click(|_, _, cx| {
                                         cx.defer(|cx| {
-                                            cx.dispatch_action(&Diff);
+                                            cx.dispatch_action(&git::MergeAbort);
                                         })
-                                    }
-                                })),
-                        ),
-                )
+                                    }),
+                            ),
+                    )
+                })
                 .child(
                     h_flex()
+                        .debug_selector(|| "git-panel-changes-header".into())
+                        .min_h(Tab::container_height(cx))
+                        .w_full()
+                        .pl_1()
+                        .pr_2()
+                        .py(DynamicSpacing::Base04.rems(cx))
+                        .flex_none()
+                        .flex_wrap()
                         .gap_1()
-                        .child(self.render_view_options_menu("view_options_menu"))
-                        .when(!is_branch_mode, |this| {
-                            this.child(self.render_git_changes_actions_button(cx))
-                        }),
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(self.render_changes_mode_menu(cx))
+                                .child(
+                                    ButtonLike::new("diff-button")
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    Icon::new(IconName::Diff)
+                                                        .size(IconSize::Small)
+                                                        .color(Color::Muted),
+                                                )
+                                                .child(
+                                                    Label::new("View Diff")
+                                                        .size(LabelSize::Small)
+                                                        .color(Color::Muted),
+                                                )
+                                                .when(show_diff_stat, |this| {
+                                                    this.child(ui::DiffStat::new(
+                                                        "changes-diff-stat-total",
+                                                        diff_stat_total.added as usize,
+                                                        diff_stat_total.deleted as usize,
+                                                    ))
+                                                }),
+                                        )
+                                        .tooltip(move |_window, cx| {
+                                            if is_branch_mode {
+                                                Tooltip::simple("View Branch Diff", cx)
+                                            } else {
+                                                Tooltip::for_action_in(
+                                                    "View Diff",
+                                                    &Diff,
+                                                    &focus_handle,
+                                                    cx,
+                                                )
+                                            }
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if this.is_branch_mode() {
+                                                this.open_branch_diff(None, window, cx);
+                                            } else {
+                                                cx.defer(|cx| {
+                                                    cx.dispatch_action(&Diff);
+                                                })
+                                            }
+                                        })),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .child(self.render_view_options_menu("view_options_menu"))
+                                .when(!is_branch_mode, |this| {
+                                    this.child(self.render_git_changes_actions_button(cx))
+                                }),
+                        ),
                 ),
         )
     }
@@ -9311,6 +9530,7 @@ impl GitPanel {
                 || self.has_staged_tracked_changes(),
                 |entries| Self::contains_staged_tracked_entry(entries),
             );
+        let merge_in_progress = self.merge_in_progress(cx);
 
         let context_menu = git_panel_context_menu(
             has_tracked_changes,
@@ -9322,6 +9542,7 @@ impl GitPanel {
             has_stash_items,
             GitPanelSettings::get_global(cx).group_by,
             include_copy_paths,
+            merge_in_progress,
             self.list_focus_handle.clone(),
             window,
             cx,
@@ -10239,6 +10460,9 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stash_tracked))
                     .on_action(cx.listener(Self::stash_staged))
                     .on_action(cx.listener(Self::stash_pop))
+                    .on_action(cx.listener(|this, _: &git::MergeAbort, _window, cx| {
+                        this.merge_abort(cx);
+                    }))
             })
             .when(can_stage_rows, |this| {
                 this.on_action(cx.listener(Self::toggle_staged_for_selected))
@@ -10979,6 +11203,18 @@ impl Component for PanelRepoFooter {
     }
 }
 
+fn icon_status_toast(
+    message: impl Into<SharedString>,
+    icon: IconName,
+    color: Color,
+    cx: &mut App,
+) -> Entity<StatusToast> {
+    StatusToast::new(message.into(), cx, move |this, _cx| {
+        this.icon(Icon::new(icon).size(IconSize::Small).color(color))
+            .dismiss_button(true)
+    })
+}
+
 pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool {
     max_length > 0 && title.chars().count() > max_length
 }
@@ -10990,7 +11226,7 @@ mod tests {
         repository::repo_path,
         status::{StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode},
     };
-    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext, px};
+    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext, point, px, size};
     use indoc::indoc;
     use project::FakeFs;
     use search::{BufferSearchBar, buffer_search::Deploy};
@@ -11283,6 +11519,124 @@ mod tests {
         await_git_panel_entries(&panel, &mut cx).await;
 
         (fs, project, workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_merge_outcome_toast_actions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "file": "content\n",
+            }),
+            &[],
+        )
+        .await;
+        let source = SharedString::from("feature");
+
+        let action_labels = |workspace: &Entity<Workspace>, cx: &VisualTestContext| {
+            let toast = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.active_status_toast::<StatusToast>(cx)
+                })
+                .expect("merge outcome should show a status toast");
+            toast.read_with(cx, |toast, _| {
+                toast
+                    .action_labels()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.show_merge_outcome(
+                &source,
+                MergeOutput {
+                    outcome: MergeOutcome::Conflicts,
+                    stdout: "stdout".into(),
+                    stderr: "stderr".into(),
+                },
+                cx,
+            );
+        });
+        assert_eq!(
+            action_labels(&workspace, &cx),
+            ["View Conflicts", "View Log"]
+        );
+
+        panel.update_in(&mut cx, |panel, _window, cx| {
+            panel.show_merge_outcome(
+                &source,
+                MergeOutput {
+                    outcome: MergeOutcome::Failed,
+                    stdout: "stdout".into(),
+                    stderr: "stderr".into(),
+                },
+                cx,
+            );
+        });
+        assert_eq!(action_labels(&workspace, &cx), ["View Log"]);
+    }
+
+    #[gpui::test]
+    async fn test_merge_in_progress_banner(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "file": "content\n",
+            }),
+        )
+        .await;
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            state.refs.insert("MERGE_HEAD".into(), "def".into());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+        cx.run_until_parked();
+
+        let panel = workspace.update_in(&mut cx, GitPanel::new);
+        cx.draw(point(px(0.), px(0.)), size(px(400.), px(800.)), |_, _| {
+            panel.clone().into_any_element()
+        });
+
+        assert!(cx.debug_bounds("git-merge-in-progress").is_some());
+
+        project.update(&mut cx, |project, cx| {
+            project.mark_as_collab_for_testing();
+            project.set_role(client::proto::ChannelRole::Guest, cx);
+        });
+        assert!(project.read_with(&cx, |project, cx| project.is_read_only(cx)));
+
+        panel.update_in(&mut cx, |panel, _window, cx| panel.merge_abort(cx));
+        cx.run_until_parked();
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            assert!(state.refs.contains_key("MERGE_HEAD"));
+        })
+        .unwrap();
     }
 
     #[gpui::test]
