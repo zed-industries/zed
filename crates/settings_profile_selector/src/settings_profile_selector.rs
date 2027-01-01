@@ -725,25 +725,60 @@ mod tests {
     #[gpui::test]
     async fn test_preview_follows_system_appearance(cx: &mut TestAppContext) {
         let mut settings = themed_profiles(&["Work"]);
+        settings["theme"] = json!({"mode": "system", "light": "Base", "dark": "Work"});
         settings["profiles"]["Work"]["settings"]["theme"] =
             json!({"mode": "system", "light": "Home", "dark": "Talk"});
-        let (_, cx) = init_test(settings, cx).await;
-        let set_appearance = |appearance, cx: &mut VisualTestContext| {
+        let (_, cx) = init_test(settings.clone(), cx).await;
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+
+        for (appearance, theme, font_size) in [
+            (Appearance::Dark, "Talk", 30),
+            (Appearance::Light, "Home", 31),
+        ] {
             cx.update(|_, cx| {
                 *SystemAppearance::global_mut(cx) = SystemAppearance(appearance);
                 theme_settings::reload_theme(cx);
             });
-        };
-
-        set_appearance(Appearance::Dark, cx);
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        assert_profile(cx, None, "Talk");
-        set_appearance(Appearance::Light, cx);
-        assert_profile(cx, None, "Home");
+            assert_profile(cx, None, theme);
+            // The configured theme now has another name, but its setting did not change.
+            settings["buffer_font_size"] = font_size.into();
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(&settings.to_string(), cx).unwrap();
+            });
+            assert_profile(cx, None, theme);
+        }
         cx.dispatch_action(Cancel);
         assert_profile(cx, None, "Base");
+    }
+
+    #[gpui::test]
+    async fn test_theme_selector_replaces_preview_in_other_window(cx: &mut TestAppContext) {
+        let mut other_app = cx.clone();
+        let (_, first) = init_test(themed_profiles(&["Work"]), cx).await;
+        first.update(|_, cx| theme_selector::init(cx));
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(SelectNext);
+        first.dispatch_action(picker::TogglePreview);
+        assert_profile(first, None, "Work");
+
+        let (_, second) = add_test_window(&mut other_app).await;
+        second.update(|window, _| window.activate_window());
+        second.run_until_parked();
+        second.dispatch_action(zed_actions::theme_selector::Toggle::default());
+        second.simulate_input("Talk");
+        assert_profile(second, None, "Talk");
+        second.dispatch_action(Cancel);
+        assert_profile(second, None, "Base");
+
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.dispatch_action(menu::SelectFirst);
+        first.dispatch_action(SelectNext);
+        assert_profile(first, None, "Work");
+        first.dispatch_action(Cancel);
+        assert_profile(first, None, "Base");
     }
 
     #[gpui::test]
@@ -1229,7 +1264,7 @@ mod tests {
                     cx.update(|_, cx| {
                         cx.set_global(ActiveSettingsProfileName("Home".into()));
                     });
-                    assert_profile(cx, Some("Home"), "Work");
+                    assert_profile(cx, Some("Home"), "Home");
                     cx.dispatch_action(Cancel);
                 }
                 Dismissal::Confirm => cx.dispatch_action(Confirm),

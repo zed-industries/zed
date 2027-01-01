@@ -167,6 +167,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         settings.experimental_theme_overrides.clone(),
         settings.theme_overrides.clone(),
     );
+    let mut prev_theme_selections = (settings.theme.clone(), settings.icon_theme.clone());
 
     cx.observe_global::<SettingsStore>(move |cx| {
         let settings = ThemeSettings::get_global(cx);
@@ -183,6 +184,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             settings.experimental_theme_overrides.clone(),
             settings.theme_overrides.clone(),
         );
+        let theme_selections = (settings.theme.clone(), settings.icon_theme.clone());
 
         if buffer_font_size_settings != prev_buffer_font_size_settings {
             prev_buffer_font_size_settings = buffer_font_size_settings;
@@ -218,6 +220,13 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
         let previewing = cx
             .try_global::<ProfileThemePreviews>()
             .is_some_and(|previews| !previews.0.is_empty());
+
+        // The latest change wins, so that choosing a theme elsewhere is not hidden by a preview.
+        // Theme names are not compared here, as those also change with the system appearance.
+        if theme_selections != prev_theme_selections || theme_overrides != prev_theme_overrides {
+            prev_theme_selections = theme_selections;
+            cx.default_global::<ProfileThemePreviews>().0.clear();
+        }
 
         if previewing || theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
             prev_theme_name = theme_name;

@@ -30,4 +30,5 @@ project = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 settings = { workspace = true, features = ["test-support"] }
 theme = { workspace = true, features = ["test-support"] }
+theme_selector.workspace = true
 workspace = { workspace = true, features = ["test-support"] }

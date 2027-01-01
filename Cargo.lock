@@ -17171,6 +17171,7 @@ dependencies = [
  "serde_json",
  "settings",
  "theme",
+ "theme_selector",
  "theme_settings",
  "ui",
  "workspace",
