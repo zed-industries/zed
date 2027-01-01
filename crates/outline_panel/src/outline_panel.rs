@@ -3760,24 +3760,24 @@ impl OutlinePanel {
             })
             .map(|(_, (_, outline))| *outline)
             .or_else(|| {
-                let snapshot = buffer_snapshot?;
+                let containers = excerpt_outlines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (range, _))| {
+                        range.to_inclusive().contains(&selection_display_point)
+                    })
+                    .map(|(i, (_, outline))| (outline_key(outline), (outline.depth, i)))
+                    .collect::<HashMap<_, _>>();
                 self.cached_entries
                     .iter()
                     .filter_map(|cached_entry| match &cached_entry.entry {
-                        PanelEntry::Outline(OutlineEntry::Outline(outline))
-                            if outline.range.start.buffer_id == selection_anchor.buffer_id
-                                && outline.range.start.cmp(&selection_anchor, snapshot).is_le()
-                                && outline.range.end.cmp(&selection_anchor, snapshot).is_ge() =>
-                        {
-                            Some(outline)
+                        PanelEntry::Outline(OutlineEntry::Outline(outline)) => {
+                            containers.get(&outline_key(outline)).copied()
                         }
                         _ => None,
                     })
-                    .max_by(|left, right| {
-                        left.depth
-                            .cmp(&right.depth)
-                            .then_with(|| left.range.start.cmp(&right.range.start, snapshot))
-                    })
+                    .max()
+                    .and_then(|(_, i)| Some(excerpt_outlines.get(i)?.1))
             })
             .cloned();
 
@@ -13732,7 +13732,7 @@ test/
                     language::Point::new(rows.start, 0)..language::Point::new(rows.end, 0)
                 })
                 .collect();
-            add_multi_buffer_editor(&workspace, &project, &[(&buffer, excerpts)], cx);
+            let editor = add_multi_buffer_editor(&workspace, &project, &[(&buffer, excerpts)], cx);
             wait_for_outline_tasks(&outline_panel, cx).await;
 
             for (outlines, has_children) in [
@@ -13776,6 +13776,30 @@ test/
                             outline.text
                         );
                     }
+                });
+            }
+
+            if excerpt_rows.len() > 1 {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.change_selections(
+                        SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| {
+                            let point = language::Point::new(2, 0);
+                            selections.select_ranges([point..point]);
+                        },
+                    );
+                });
+                wait_for_outline_tasks(&outline_panel, cx).await;
+                outline_panel.read_with(cx, |panel, _| {
+                    assert!(
+                        matches!(
+                            panel.selected_entry(),
+                            Some(PanelEntry::Outline(OutlineEntry::Excerpt(_)))
+                        ),
+                        "a symbol that extends past the excerpt should not be selected"
+                    );
                 });
             }
         }
