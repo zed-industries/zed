@@ -165,7 +165,7 @@ fn resolve_watcher(
             .map(move |tree| {
                 let root = tree.abs_path();
                 let (directory, base) = if directory.is_absolute() {
-                    (root.clone(), base.clone())
+                    (root, base.clone())
                 } else {
                     (root.join(&directory).into(), Some(root))
                 };

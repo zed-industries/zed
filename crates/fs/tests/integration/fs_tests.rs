@@ -1769,7 +1769,7 @@ async fn test_watch_directory_resumes_a_missing_shallow_root_without_reporting_d
     assert_eq!(fs.watch_calls(), calls);
     fs.create_dir(&parent).await.expect("parent can be created");
     executor.run_until_parked();
-    assert_eq!(fs.registered_watch_paths(), [parent.clone()]);
+    assert_eq!(fs.registered_watch_paths(), std::slice::from_ref(&parent));
     fs.remove_dir(&parent, Default::default())
         .await
         .expect("parent is empty");
@@ -1804,7 +1804,7 @@ async fn test_watch_directory_resumes_a_missing_shallow_root_without_reporting_d
         fs.unpause_events_and_flush();
         let kind = if overflow { Rescan } else { Removed };
         assert_directory_events(&executor, &mut events, &[(root.to_owned(), kind)]);
-        assert_eq!(fs.registered_watch_paths(), [parent.clone()]);
+        assert_eq!(fs.registered_watch_paths(), std::slice::from_ref(&parent));
     }
     drop(events);
     executor.run_until_parked();
