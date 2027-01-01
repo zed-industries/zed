@@ -15,9 +15,9 @@ use extension_host::{ExtensionIndexEntry, ExtensionManifest, ExtensionStore};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
-    Action, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable,
-    InteractiveElement, KeyContext, ParentElement, Render, Styled, Task, TaskExt, TextStyle,
-    UniformListScrollHandle, WeakEntity, Window, actions, point, uniform_list,
+    Action, App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity, EventEmitter,
+    Focusable, InteractiveElement, KeyContext, ParentElement, Render, Styled, Task, TaskExt,
+    TextStyle, UniformListScrollHandle, WeakEntity, Window, actions, point, uniform_list,
 };
 
 use picker::{Picker, PickerDelegate};
@@ -176,6 +176,7 @@ pub fn init(cx: &mut App) {
                         directories: true,
                         multiple: false,
                         prompt: None,
+                        starting_directory: None,
                     },
                     DirectoryLister::Local(
                         workspace.project().clone(),
@@ -815,11 +816,17 @@ impl ExtensionsPage {
                 .entry("Copy Extension ID", None, {
                     let extension_id = extension_id.clone();
                     move |_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(extension_id.to_string()));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(extension_id.to_string()),
+                        );
                     }
                 })
                 .entry("Copy Author Info", None, move |_, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(authors.to_string()),
+                    );
                 })
         })
     }

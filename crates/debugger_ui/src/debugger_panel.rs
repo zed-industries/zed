@@ -18,8 +18,8 @@ use dap::{client::SessionId, debugger_settings::DebuggerSettings};
 use editor::Editor;
 use feature_flags::{FeatureFlag, FeatureFlagAppExt as _, PresenceFlag, register_feature_flag};
 use gpui::{
-    Action, Anchor, App, AsyncWindowContext, ClipboardItem, Context, DismissEvent, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Point,
+    Action, Anchor, App, AsyncWindowContext, ClipboardItem, ClipboardKind, Context, DismissEvent,
+    Entity, EntityId, EventEmitter, FocusHandle, Focusable, MouseButton, MouseDownEvent, Point,
     Subscription, Task, TaskExt, WeakEntity, anchored, deferred,
 };
 
@@ -610,7 +610,7 @@ impl DebugPanel {
             Some(content)
         });
         if let Some(content) = content {
-            cx.write_to_clipboard(ClipboardItem::new_string(content));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(content));
         }
     }
 

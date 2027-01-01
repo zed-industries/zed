@@ -9,8 +9,8 @@ use editor::{CurrentLineHighlight, Editor, EditorElement, EditorEvent, EditorSty
 use fs::Fs;
 use futures::AsyncReadExt;
 use gpui::{
-    App, AsyncApp, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription, Task,
-    TextStyle, WeakEntity, actions,
+    App, AsyncApp, ClipboardKind, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
+    Subscription, Task, TextStyle, WeakEntity, actions,
 };
 use http_client::{AsyncBody, HttpClient, HttpRequestExt, Request, StatusCode, Url};
 use language::{Buffer, language_settings::SoftWrap};
@@ -91,7 +91,7 @@ fn location_for_settings_file(
 }
 
 pub(crate) fn skill_url_from_clipboard(cx: &App) -> Option<String> {
-    cx.read_from_clipboard()
+    cx.read_clipboard(ClipboardKind::Standard)
         .and_then(|clipboard| clipboard.text())
         .map(|text| text.trim().to_string())
         .filter(|text| is_supported_skill_url(text))

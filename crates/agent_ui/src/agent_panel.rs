@@ -76,8 +76,8 @@ use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, App, AsyncWindowContext, ClipboardItem,
-    Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels, Subscription,
-    Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
+    ClipboardKind, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyContext, Pixels,
+    Subscription, Task, TaskExt, WeakEntity, prelude::*, pulsating_between,
 };
 use language::LanguageRegistry;
 use language_model::LanguageModelRegistry;
@@ -3878,7 +3878,7 @@ impl AgentPanel {
             let encoded = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, &thread_data);
 
             cx.update(|_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(encoded));
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(encoded));
                 if let Some(workspace) = workspace.upgrade() {
                     workspace.update(cx, |workspace, cx| {
                         struct ThreadCopiedToast;
@@ -3928,7 +3928,7 @@ impl AgentPanel {
             return;
         }
 
-        let Some(clipboard) = cx.read_from_clipboard() else {
+        let Some(clipboard) = cx.read_clipboard(ClipboardKind::Standard) else {
             Self::show_deferred_toast(&self.workspace, "No clipboard content available", cx);
             return;
         };

@@ -1,9 +1,9 @@
 use anyhow::anyhow;
 use dap::client::SessionId;
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Bounds, Context, Entity, Focusable as _, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Render,
-    Subscription, Task, WeakEntity, Window, canvas, div, px,
+    AnyElement, App, AsyncWindowContext, Bounds, ClipboardKind, Context, Entity, Focusable as _,
+    Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    Render, Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use itertools::Itertools;
 use project::{DebuggerHoverData, DebuggerHoverVariable, Project};
@@ -123,9 +123,10 @@ impl DebuggerHoverView {
                             .aria_label("Copy Value")
                             .tooltip(Tooltip::text("Copy Value"))
                             .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    value.clone(),
-                                ));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    gpui::ClipboardItem::new_string(value.clone()),
+                                );
                             }),
                     )
                     .when_some(variable.evaluate_name.clone(), |this, expression| {
@@ -293,12 +294,18 @@ impl DebuggerHoverView {
         let menu = ContextMenu::build(window, cx, |menu, _, _| {
             menu.key_context("menu DebuggerHoverMenu")
                 .entry("Copy Value", None, move |_, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(variable.value.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        gpui::ClipboardItem::new_string(variable.value.clone()),
+                    );
                 })
                 .when_some(variable.evaluate_name, |menu, expression| {
                     let watch_expression = expression.clone();
                     menu.entry("Copy as Expression", None, move |_, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(expression.clone()));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            gpui::ClipboardItem::new_string(expression.clone()),
+                        );
                     })
                     .entry("Add to Watch", None, move |_, cx| {
                         view.update(cx, |view, cx| view.add_watch(watch_expression.clone(), cx))

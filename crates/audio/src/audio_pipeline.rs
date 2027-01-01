@@ -5,7 +5,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait},
 };
 use futures::channel::oneshot;
-use gpui::{App, AsyncApp, BorrowAppContext, Global, Task};
+use gpui::{App, AsyncApp, Global, GlobalContext, Task};
 
 pub(super) use cpal::Sample;
 

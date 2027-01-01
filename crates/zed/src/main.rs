@@ -1558,8 +1558,9 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 })
                 .detach_and_log_err(cx);
             }
-            OpenRequestKind::DockMenuAction { index } => {
-                cx.perform_dock_menu_action(index);
+            OpenRequestKind::DockMenuAction { index: _index } => {
+                #[cfg(target_os = "windows")]
+                cx.perform_dock_menu_action(_index);
             }
             OpenRequestKind::BuiltinJsonSchema { schema_path } => {
                 workspace::with_active_or_new_workspace(cx, |_workspace, window, cx| {

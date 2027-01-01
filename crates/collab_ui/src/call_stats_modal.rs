@@ -5,8 +5,8 @@ use call::{
     room,
 };
 use gpui::{
-    ClipboardItem, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Render,
-    Subscription, Task, TaskExt as _, Window,
+    ClipboardItem, ClipboardKind, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, Render, Subscription, Task, TaskExt as _, Window,
 };
 use livekit_client::ConnectionQuality;
 use release_channel::{AppVersion, ReleaseChannel};
@@ -121,7 +121,7 @@ impl CallStatsModal {
         cx.spawn(async move |_, cx| {
             let report = report.await?;
             cx.update(|cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(report));
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(report));
             });
             anyhow::Ok(())
         })

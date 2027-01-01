@@ -62,6 +62,7 @@ impl MouseButtonCode {
         let is_positive = match e.delta {
             gpui::ScrollDelta::Pixels(pixels) => pixels.y > px(0.),
             gpui::ScrollDelta::Lines(lines) => lines.y > 0.,
+            gpui::ScrollDelta::Pages(pages) => pages.y > 0.,
         };
 
         if is_positive {

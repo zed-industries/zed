@@ -6,6 +6,7 @@ use ::git::{
     status::FileStatus,
 };
 use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
+use gpui::ClipboardKind;
 use project::git_store::Repository;
 
 #[derive(Clone)]
@@ -1528,7 +1529,10 @@ impl Editor {
         cx.spawn_in(window, async move |_, cx| match permalink_task.await {
             Ok(permalink) => {
                 cx.update(|_, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(permalink.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(permalink.to_string()),
+                    );
                 })
                 .ok();
             }

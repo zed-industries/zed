@@ -15,10 +15,10 @@ use editor::{
     SelectionEffects,
 };
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
-    Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
-    WeakEntity, Window, point, px,
+    Action, AnyElement, App, ClipboardItem, ClipboardKind, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels,
+    Render, Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription,
+    Task, WeakEntity, Window, point, px,
 };
 use language::{Buffer, LanguageRegistry};
 use markdown::{
@@ -2060,7 +2060,8 @@ impl Render for MarkdownPreviewView {
                                                     "Copy",
                                                     Some(Box::new(markdown::Copy)),
                                                     move |_, cx| {
-                                                        cx.write_to_clipboard(
+                                                        cx.write_clipboard(
+                                                            ClipboardKind::Standard,
                                                             ClipboardItem::new_string(
                                                                 text.to_string(),
                                                             ),
@@ -2073,7 +2074,8 @@ impl Render for MarkdownPreviewView {
                                                     "Copy as Markdown",
                                                     Some(Box::new(markdown::CopyAsMarkdown)),
                                                     move |_, cx| {
-                                                        cx.write_to_clipboard(
+                                                        cx.write_clipboard(
+                                                            ClipboardKind::Standard,
                                                             ClipboardItem::new_string(
                                                                 text.to_string(),
                                                             ),
@@ -2083,7 +2085,8 @@ impl Render for MarkdownPreviewView {
                                             })
                                             .when_some(context_menu_link, |menu, url| {
                                                 menu.entry("Copy Link", None, move |_, cx| {
-                                                    cx.write_to_clipboard(
+                                                    cx.write_clipboard(
+                                                        ClipboardKind::Standard,
                                                         ClipboardItem::new_string(url.to_string()),
                                                     );
                                                 })

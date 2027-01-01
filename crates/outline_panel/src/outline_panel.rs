@@ -15,13 +15,13 @@ use file_icons::FileIcons;
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::status::{FileStatus, GitSummary};
 use gpui::{
-    Action, AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, ClipboardItem, Context,
-    DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    InteractiveElement, IntoElement, KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, point, px, size,
-    uniform_list,
+    Action, AnyElement, App, AppContext as _, AsyncWindowContext, Bounds, ClipboardItem,
+    ClipboardKind, Context, DismissEvent, Div, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, InteractiveElement, IntoElement, KeyContext,
+    ListHorizontalSizingBehavior, ListSizingBehavior, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, ScrollStrategy, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
+    deferred, div, point, px, size, uniform_list,
 };
 use language::{Anchor, BufferId, BufferSnapshot, DiskState, OffsetRangeExt, OutlineItem};
 use language::{LanguageAwareStyling, language_settings::LanguageSettings};
@@ -2306,7 +2306,10 @@ impl OutlinePanel {
             .and_then(|entry| self.abs_path(entry, cx))
             .map(|p| p.to_string_lossy().into_owned())
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(clipboard_text),
+            );
         }
     }
 
@@ -2328,7 +2331,10 @@ impl OutlinePanel {
             })
             .map(|p| p.display(path_style).to_string())
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(clipboard_text),
+            );
         }
     }
 

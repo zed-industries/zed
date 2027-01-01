@@ -11,6 +11,17 @@ mod record;
 pub use record::CaptureInput;
 
 #[cfg(any(
+    test,
+    rust_analyzer,
+    not(any(
+        feature = "test-support",
+        all(target_os = "windows", target_env = "gnu"),
+        target_os = "freebsd"
+    ))
+))]
+mod device_stream;
+
+#[cfg(any(
     rust_analyzer,
     not(any(
         test,

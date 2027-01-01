@@ -34,7 +34,7 @@
 //! interpreting and displaying various types of Jupyter output.
 
 use editor::{Editor, MultiBuffer};
-use gpui::{AnyElement, ClipboardItem, Entity, EventEmitter, Render, WeakEntity};
+use gpui::{AnyElement, ClipboardItem, ClipboardKind, Entity, EventEmitter, Render, WeakEntity};
 use jupyter_protocol::{ExecutionState, JupyterMessage, JupyterMessageContent, Media, MediaType};
 use language::Buffer;
 use ui::{CommonAnimationExt, CopyButton, IconButton, Tooltip, prelude::*};
@@ -201,7 +201,7 @@ impl Output {
                             .tooltip_label("Copy Output")
                             .custom_on_click(move |window, cx| {
                                 if let Some(clipboard_item) = v.clipboard_content(window, cx) {
-                                    cx.write_to_clipboard(clipboard_item);
+                                    cx.write_clipboard(ClipboardKind::Standard, clipboard_item);
                                 }
                             }),
                     )

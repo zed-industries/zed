@@ -26,10 +26,11 @@ use editor::{
 use file_icons::FileIcons;
 use futures::FutureExt as _;
 use gpui::{
-    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
-    Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
+    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, ClipboardKind, CursorStyle,
+    ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState,
+    ObjectFit, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle,
+    WeakEntity, Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list,
+    pulsating_between,
 };
 use language::{Buffer, Language};
 use language_model::{
@@ -3421,7 +3422,10 @@ impl ConversationView {
                             &this.saved_submissions,
                         ) {
                             Ok(saved) => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(saved));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    ClipboardItem::new_string(saved),
+                                );
                             }
                             Err(error) => this.handle_load_error(
                                 LoadError::Other(

@@ -87,7 +87,7 @@ use image_store::{ImageItemEvent, ImageStoreEvent};
 
 use ::git::{blame::Blame, status::FileStatus};
 use gpui::{
-    App, AppContext, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Hsla, SharedString,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, GlobalContext, Hsla, SharedString,
     Task, TaskExt, WeakEntity, Window,
 };
 use language::{

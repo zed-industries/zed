@@ -159,12 +159,17 @@ impl ApplicationMenu {
                                 } => menu
                                     .action_checked_with_disabled(name, action, checked, disabled),
                                 MenuItem::Submenu(_) => menu,
+                                #[expect(
+                                    deprecated,
+                                    reason = "the variant still exists for one GPUI release"
+                                )]
                                 MenuItem::SystemMenu(_) => {
                                     // A system menu doesn't make sense in this context, so ignore it
                                     menu
                                 }
                             })
                     }
+                    #[expect(deprecated, reason = "the variant still exists for one GPUI release")]
                     MenuItem::SystemMenu(_) => {
                         // A system menu doesn't make sense in this context, so ignore it
                         menu

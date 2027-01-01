@@ -13,8 +13,8 @@ use collections::HashMap;
 use fs::{Fs, copy_recursive};
 use futures::{FutureExt, future::Shared};
 use gpui::{
-    App, AppContext as _, AsyncApp, BorrowAppContext, Context, Entity, EntityId, EventEmitter,
-    Global, Task, TaskExt, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, GlobalContext,
+    Task, TaskExt, WeakEntity,
 };
 use itertools::Either;
 use postage::{prelude::Stream as _, watch};

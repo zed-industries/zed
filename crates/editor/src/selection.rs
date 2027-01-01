@@ -1562,7 +1562,7 @@ impl Editor {
             }
 
             if selections.iter().any(|selection| !selection.is_empty()) {
-                cx.write_to_primary(ClipboardItem::new_string(text));
+                cx.write_clipboard(ClipboardKind::Primary, ClipboardItem::new_string(text));
             }
         }
 
@@ -1856,7 +1856,7 @@ impl Editor {
             .to_pixels(text_layout_details.rem_size);
         let em_layout_width = text_layout_details
             .text_system
-            .em_layout_width(font_id, font_size);
+            .layout_width(font_id, font_size, 'm');
         let x_for_unclipped_point = |point: DisplayPoint| {
             let line_len = display_map.line_len(point.row());
             if point.column() > line_len {

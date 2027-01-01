@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use fs::Fs;
 use futures::StreamExt as _;
-use gpui::{App, BorrowAppContext, Global, SharedString, Task};
+use gpui::{App, Global, GlobalContext, SharedString, Task};
 use settings::watch_config_file;
 
 /// In-memory state of the user-global `AGENTS.md` file.

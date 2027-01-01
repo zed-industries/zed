@@ -10,10 +10,10 @@ use editor::{
     ui_scrollbar_settings_from_raw,
 };
 use gpui::{
-    Action, AnyElement, App, ClipboardEntry, Corners, DismissEvent, Entity, EventEmitter,
-    ExternalPaths, FocusHandle, Focusable, Font, KeyContext, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollEvent, Styled, Subscription,
-    Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
+    Action, AnyElement, App, ClipboardEntry, ClipboardKind, Corners, DismissEvent, Entity,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, Font, KeyContext, KeyDownEvent, Keystroke,
+    MouseButton, MouseDownEvent, Pixels, Point as GpuiPoint, Rems, Render, ScrollEvent, Styled,
+    Subscription, Task, TaskExt, WeakEntity, actions, anchored, deferred, div,
 };
 use persistence::TerminalDb;
 use project::{Project, ProjectEntryId, search::SearchQuery};
@@ -658,7 +658,7 @@ impl TerminalView {
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
@@ -678,7 +678,8 @@ impl TerminalView {
                 )
             });
         } else {
-            window.show_character_palette();
+            #[cfg(target_os = "macos")]
+            _window.show_character_palette();
         }
     }
 
@@ -920,7 +921,7 @@ impl TerminalView {
         if self.read_only {
             return;
         }
-        let Some(clipboard) = cx.read_from_clipboard() else {
+        let Some(clipboard) = cx.read_clipboard(ClipboardKind::Standard) else {
             return;
         };
 
@@ -957,7 +958,7 @@ impl TerminalView {
         if self.read_only {
             return;
         }
-        let Some(clipboard) = cx.read_from_clipboard() else {
+        let Some(clipboard) = cx.read_clipboard(ClipboardKind::Standard) else {
             return;
         };
 

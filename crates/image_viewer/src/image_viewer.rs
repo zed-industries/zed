@@ -300,13 +300,14 @@ impl ImageView {
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.modifiers.control || event.modifiers.platform {
             let delta: f32 = match event.delta {
                 ScrollDelta::Pixels(pixels) => pixels.y.into(),
                 ScrollDelta::Lines(lines) => lines.y * SCROLL_LINE_MULTIPLIER,
+                ScrollDelta::Pages(pages) => pages.y * SCROLL_LINE_MULTIPLIER,
             };
             let zoom_factor = if delta > 0.0 {
                 1.0 + delta.abs() * 0.01
@@ -315,10 +316,12 @@ impl ImageView {
             };
             self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
         } else {
-            let delta = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels,
-                ScrollDelta::Lines(lines) => lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER)),
-            };
+            let viewport_size = self
+                .container_bounds
+                .map_or_else(|| window.viewport_size(), |bounds| bounds.size);
+            let delta = event
+                .delta
+                .pixel_delta(px(SCROLL_LINE_MULTIPLIER), viewport_size);
             self.pan_offset += delta;
             cx.notify();
         }

@@ -53,10 +53,10 @@ use git::{
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
-    ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal, ScrollStrategy,
-    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
-    deferred, uniform_list,
+    ClipboardItem, ClipboardKind, DismissEvent, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal,
+    ScrollStrategy, Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity,
+    actions, anchored, deferred, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -3170,16 +3170,19 @@ impl GitPanel {
             return;
         }
         let repo = repo.read(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            paths
-                .into_iter()
-                .map(|path| {
-                    repo.repo_path_to_abs_path(&path)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .join("\n"),
-        ));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        repo.repo_path_to_abs_path(&path)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .join("\n"),
+            ),
+        );
     }
 
     fn copy_relative_path(&mut self, _: &CopyRelativePath, _: &mut Window, cx: &mut Context<Self>) {
@@ -3189,12 +3192,15 @@ impl GitPanel {
             return;
         }
         let path_style = self.project.read(cx).path_style(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            paths
-                .into_iter()
-                .map(|path| path.display(path_style).into_owned())
-                .join("\n"),
-        ));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(
+                paths
+                    .into_iter()
+                    .map(|path| path.display(path_style).into_owned())
+                    .join("\n"),
+            ),
+        );
     }
 
     fn open_selected_entry_on_click(

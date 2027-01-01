@@ -40,11 +40,11 @@ use git_ui::staged_diff::StagedDiffToolbar;
 use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
-    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
-    PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, ClipboardKind, Context,
+    DismissEvent, Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding,
+    ParentElement, PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt,
+    TitlebarOptions, UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, actions, image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -1015,7 +1015,7 @@ fn register_actions(
              window: &mut Window,
              cx: &mut Context<Workspace>| {
                 let json = accessibility_tree_dump(window);
-                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(json));
             },
         )
         .register_action(|_, _: &Minimize, window, _| {
@@ -1024,17 +1024,17 @@ fn register_actions(
         .register_action(|_, _: &Zoom, window, _| {
             window.zoom_window();
         })
-        .register_action(|_, _: &ToggleFullScreen, window, cx| {
-            let use_simple_fullscreen = PlatformStyle::platform() == PlatformStyle::Mac
-                && (window.is_simple_fullscreen()
-                    || (!window.is_fullscreen()
-                        && WorkspaceSettings::get_global(cx).fullscreen_mode
-                            == settings::FullscreenMode::Simple));
-            if use_simple_fullscreen {
+        .register_action(|_, _: &ToggleFullScreen, window, _cx| {
+            #[cfg(target_os = "macos")]
+            if window.is_simple_fullscreen()
+                || (!window.is_fullscreen()
+                    && WorkspaceSettings::get_global(_cx).fullscreen_mode
+                        == settings::FullscreenMode::Simple)
+            {
                 window.toggle_simple_fullscreen();
-            } else {
-                window.toggle_fullscreen();
+                return;
             }
+            window.toggle_fullscreen();
         })
         .register_action(|_, _: &zed_actions::dev::ToggleFpsOverlay, window, _| {
             window.cycle_debug_frame_overlay_mode();
@@ -1083,6 +1083,7 @@ fn register_actions(
                     directories: true,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 if action.create_new_window.unwrap_or_else(|| {
                     WorkspaceSettings::get_global(cx).default_open_behavior
@@ -1106,6 +1107,7 @@ fn register_actions(
                     directories,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 if WorkspaceSettings::get_global(cx).default_open_behavior
                     == DefaultOpenBehavior::NewWindow
@@ -1140,6 +1142,7 @@ fn register_actions(
                     directories: true,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 DirectoryLister::Project(workspace.project().clone()),
                 if create_new_window {
@@ -1604,7 +1607,7 @@ fn open_about_window(cx: &mut App) {
                 }
                 None => format!("{}\nVersion: {}", self.message, self.full_version),
             };
-            cx.write_to_clipboard(ClipboardItem::new_string(content));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(content));
             window.remove_window();
         }
     }

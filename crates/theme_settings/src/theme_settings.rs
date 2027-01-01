@@ -441,6 +441,7 @@ pub fn adjust_buffer_font_size_for_scroll(delta: ScrollDelta, cx: &mut App) {
     let delta_y = match delta {
         ScrollDelta::Pixels(pixels) => f32::from(pixels.y),
         ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pages(pages) => pages.y,
     };
 
     if delta_y > 0.0 {

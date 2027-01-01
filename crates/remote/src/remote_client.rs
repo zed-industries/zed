@@ -26,8 +26,8 @@ use futures::{
     stream::BoxStream,
 };
 use gpui::{
-    App, AppContext as _, AsyncApp, BackgroundExecutor, BorrowAppContext, Context, Entity,
-    EventEmitter, FutureExt, Global, Task, WeakEntity,
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, FutureExt,
+    Global, GlobalContext, Task, WeakEntity,
 };
 use parking_lot::Mutex;
 

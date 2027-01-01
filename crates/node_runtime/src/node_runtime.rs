@@ -1510,6 +1510,7 @@ pub fn npm_command_env(node_binary: &Path) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+
     use std::{
         env, fs,
         path::{Path, PathBuf},

@@ -16,9 +16,9 @@ use editor::{CompletionProvider, Editor, EditorEvent, EditorMode, SizingBehavior
 use fs::Fs;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    Action, AppContext as _, AsyncApp, ClickEvent, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, IsZero,
-    KeyBindingContextPredicate::{And, Descendant, Equal, Identifier, Not, NotEqual, Or},
+    Action, AppContext as _, AsyncApp, ClickEvent, ClipboardKind, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, Global, IsZero,
+    KeyBindingContextPredicate::{And, Descendant, Equal, Identifier, Not, Or},
     KeyContext, KeybindingKeystroke, MouseButton, PlatformKeyboardMapper, Point, ScrollEvent,
     ScrollStrategy, Stateful, StyledText, Subscription, Task, TextStyleRefinement, WeakEntity,
     actions, anchored, deferred, div,
@@ -31,9 +31,9 @@ use settings::{
     BaseKeymap, KeybindSource, KeymapFile, Settings as _, SettingsAssets, infer_json_indent_size,
 };
 use ui::{
-    ActiveTheme as _, App, Banner, BorrowAppContext, ColumnWidthConfig, ContextMenu,
-    IconButtonShape, IconPosition, Indicator, Modal, ModalFooter, ModalHeader, ParentElement as _,
-    PopoverMenu, RedistributableColumnsState, Render, Section, SharedString, Styled as _, Table,
+    ActiveTheme as _, App, Banner, ColumnWidthConfig, ContextMenu, GlobalContext, IconButtonShape,
+    IconPosition, Indicator, Modal, ModalFooter, ModalHeader, ParentElement as _, PopoverMenu,
+    RedistributableColumnsState, Render, Section, SharedString, Styled as _, Table,
     TableInteractionState, TableResizeBehavior, Tooltip, Window, prelude::*,
 };
 use ui_input::InputField;
@@ -1490,7 +1490,10 @@ impl KeymapEditor {
         };
 
         telemetry::event!("Keybinding Context Copied", context = context);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(context));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string(context),
+        );
     }
 
     fn copy_action_to_clipboard(
@@ -1507,7 +1510,10 @@ impl KeymapEditor {
         };
 
         telemetry::event!("Keybinding Action Copied", action = action);
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(action));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            gpui::ClipboardItem::new_string(action),
+        );
     }
 
     fn toggle_conflict_filter(
@@ -2376,10 +2382,10 @@ impl Render for KeymapEditor {
                         }),
                     ),
             )
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                 // This ensures that the menu is not dismissed in cases where scroll events
                 // with a delta of zero are emitted
-                if !event.delta.pixel_delta(px(1.)).y.is_zero() {
+                if !event.delta.pixel_delta(px(1.), window.viewport_size()).y.is_zero() {
                     this.context_menu.take();
                     cx.notify();
                 }
@@ -3802,10 +3808,6 @@ fn collect_contexts_from_assets() -> Vec<SharedString> {
                         contexts.insert(ident_a);
                         contexts.insert(ident_b);
                     }
-                    NotEqual(ident_a, ident_b) => {
-                        contexts.insert(ident_a);
-                        contexts.insert(ident_b);
-                    }
                     Descendant(ctx_a, ctx_b) => {
                         queue.push(*ctx_a);
                         queue.push(*ctx_b);
@@ -3840,9 +3842,6 @@ fn normalized_ctx_eq(
     return match (a, b) {
         (Identifier(_), Identifier(_)) => a == b,
         (Equal(a_left, a_right), Equal(b_left, b_right)) => {
-            (a_left == b_left && a_right == b_right) || (a_left == b_right && a_right == b_left)
-        }
-        (NotEqual(a_left, a_right), NotEqual(b_left, b_right)) => {
             (a_left == b_left && a_right == b_right) || (a_left == b_right && a_right == b_left)
         }
         (Descendant(a_parent, a_child), Descendant(b_parent, b_child)) => {

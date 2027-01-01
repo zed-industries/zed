@@ -13,8 +13,8 @@ use git::{
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
-    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
+    App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
@@ -736,7 +736,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         repo.branch.as_ref().map(|branch| branch.name().to_string())
     });
     if let Some(name) = branch_name {
-        cx.write_to_clipboard(ClipboardItem::new_string(name));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(name));
     }
 }
 

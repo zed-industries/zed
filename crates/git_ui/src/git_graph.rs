@@ -20,11 +20,11 @@ use git::{
 };
 use gpui::{
     Action, Anchor, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
-    DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
-    TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
-    container_query, deferred, point, prelude::*, px, uniform_list,
+    ClipboardKind, DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId,
+    Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    Subscription, Task, TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions,
+    anchored, container_query, deferred, point, prelude::*, px, uniform_list,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -229,7 +229,10 @@ impl PickerDelegate for CommitTagPickerDelegate {
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         if let Some(tag_name) = self.tag_names.get(self.selected_index) {
-            cx.write_to_clipboard(ClipboardItem::new_string(tag_name.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(tag_name.to_string()),
+            );
         }
         self.dismissed(window, cx);
     }
@@ -1451,7 +1454,10 @@ impl RefMenuEntry {
     ) -> ContextMenu {
         if let Some(ref_name) = self.ref_name {
             menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(ref_name.to_string()),
+                );
             });
         }
 
@@ -2790,7 +2796,10 @@ impl GitGraph {
         let Some(commit) = self.graph_data.commits.get(entry_index) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(commit.data.sha.to_string()));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(commit.data.sha.to_string()),
+        );
     }
 
     fn copy_selected_commit_sha(
@@ -2819,7 +2828,10 @@ impl GitGraph {
 
         match tag_names.as_slice() {
             [] => {}
-            [tag_name] => cx.write_to_clipboard(ClipboardItem::new_string(tag_name.to_string())),
+            [tag_name] => cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(tag_name.to_string()),
+            ),
             _ => {
                 self.workspace
                     .update(cx, |workspace, cx| {
@@ -3495,9 +3507,12 @@ impl GitGraph {
                                                 copied_state.update(cx, |state, _cx| {
                                                     state.mark_copied();
                                                 });
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_email.to_string(),
-                                                ));
+                                                cx.write_clipboard(
+                                                    ClipboardKind::Standard,
+                                                    ClipboardItem::new_string(
+                                                        copy_email.to_string(),
+                                                    ),
+                                                );
                                                 let state_id = copied_state.entity_id();
                                                 cx.spawn(async move |cx| {
                                                     cx.background_executor()
@@ -3545,9 +3560,10 @@ impl GitGraph {
                                             copied_state.update(cx, |state, _cx| {
                                                 state.mark_copied();
                                             });
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_sha.to_string(),
-                                            ));
+                                            cx.write_clipboard(
+                                                ClipboardKind::Standard,
+                                                ClipboardItem::new_string(copy_sha.to_string()),
+                                            );
                                             let state_id = copied_state.entity_id();
                                             cx.spawn(async move |cx| {
                                                 cx.background_executor()
@@ -4344,12 +4360,13 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) {
         let line_height = window.line_height();
-        let delta = event.delta.pixel_delta(line_height);
 
         let table_state = self.table_interaction_state.read(cx);
         let current_offset = table_state.scroll_offset();
 
-        let viewport_height = table_state.scroll_handle.viewport().size.height;
+        let viewport_size = table_state.scroll_handle.viewport().size;
+        let viewport_height = viewport_size.height;
+        let delta = event.delta.pixel_delta(line_height, viewport_size);
 
         let commit_count = match self.graph_data.max_commit_count {
             AllCommitCount::Loading(count) => count,

@@ -5,9 +5,7 @@ mod path_range;
 mod selection;
 
 use base64::Engine as _;
-use gpui::EdgesRefinement;
-use gpui::HitboxBehavior;
-use gpui::UnderlineStyle;
+use gpui::{ClipboardKind, EdgesRefinement, HitboxBehavior, UnderlineStyle};
 use language::LanguageName;
 
 use log::Level;
@@ -1185,12 +1183,15 @@ impl Markdown {
             return;
         }
         let text = text.text_for_range(self.selection.start..self.selection.end);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn copy_as_markdown(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.context_menu_selected_markdown.take() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(text.to_string()),
+            );
             return;
         }
         if self.selection.end <= self.selection.start {
@@ -1199,7 +1200,7 @@ impl Markdown {
         let text = self
             .parsed_markdown
             .rebalanced_markdown_for_selection(self.selection.start..self.selection.end);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn capture_for_context_menu(
@@ -2691,7 +2692,7 @@ impl MarkdownElement {
                     {
                         let text = rendered_text
                             .text_for_range(markdown.selection.start..markdown.selection.end);
-                        cx.write_to_primary(ClipboardItem::new_string(text))
+                        cx.write_clipboard(ClipboardKind::Primary, ClipboardItem::new_string(text))
                     }
                     cx.notify();
                 }
@@ -2742,8 +2743,9 @@ impl MarkdownElement {
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
                 let text_system = window.text_system();
                 let em_width = text_system
-                    .em_width(font_id, font_size)
-                    .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+                    .typographic_bounds(font_id, font_size, 'm')
+                    .map(|bounds| bounds.size.width)
+                    .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
                 window.request_autoscroll(Bounds::from_corners(
                     point(position.x - 3. * em_width, position.y - 3. * line_height),
                     point(position.x + 3. * em_width, position.y + 3. * line_height),
@@ -3864,7 +3866,10 @@ fn render_copy_code_block_button(
                 markdown.update(cx, |this, cx| {
                     this.copied_code_blocks.insert(id.clone());
 
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(code.clone()),
+                    );
 
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;

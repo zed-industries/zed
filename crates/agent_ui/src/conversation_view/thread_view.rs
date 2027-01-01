@@ -33,9 +33,8 @@ use crate::ui::{
 use crate::unicode_confusables;
 
 use db::kvp::KeyValueStore;
-use gpui::List;
-use gpui::Stateful;
 use gpui::TaskExt;
+use gpui::{ClipboardKind, List, Stateful};
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
@@ -2131,7 +2130,7 @@ impl ThreadView {
                                                         "\n",
                                                     )
                                                     .collect::<String>();
-                                                    cx.write_to_clipboard(
+                                                    cx.write_clipboard(ClipboardKind::Standard,
                                                         ClipboardItem::new_string(text),
                                                     );
                                                 }
@@ -8532,7 +8531,10 @@ impl ThreadView {
                             if let Some(text) =
                                 Self::get_agent_message_content(entries, response_index, cx)
                             {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    ClipboardItem::new_string(text),
+                                );
                             }
                         })
                 },
@@ -9358,7 +9360,10 @@ impl ThreadView {
                                     if let Some(text) =
                                         Self::get_agent_message_content(entries, entry_ix, cx)
                                     {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        cx.write_clipboard(
+                                            ClipboardKind::Standard,
+                                            ClipboardItem::new_string(text),
+                                        );
                                     }
                                 });
                             }
@@ -9402,15 +9407,19 @@ impl ThreadView {
                     menu.when_some(focus, |menu, focus| menu.context(focus))
                         .when_some(context_menu_link, |menu, url| {
                             menu.entry("Copy Link", None, move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    ClipboardItem::new_string(url.to_string()),
+                                );
                             })
                             .separator()
                         })
                         .when_some(selected_text, |menu, selected_text| {
                             menu.entry("Copy", Some(Box::new(markdown::Copy)), move |_, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    selected_text.to_string(),
-                                ));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    ClipboardItem::new_string(selected_text.to_string()),
+                                );
                             })
                         })
                         .when_some(selected_markdown, |menu, selected_markdown| {
@@ -9418,9 +9427,10 @@ impl ThreadView {
                                 "Copy as Markdown",
                                 Some(Box::new(markdown::CopyAsMarkdown)),
                                 move |_, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        selected_markdown.to_string(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(selected_markdown.to_string()),
+                                    );
                                 },
                             )
                         })

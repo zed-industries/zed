@@ -1,8 +1,8 @@
 //! Table Cell Rendering
 
 use gpui::{
-    AnyElement, ClipboardItem, ElementId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    StatefulInteractiveElement,
+    AnyElement, ClipboardItem, ClipboardKind, ElementId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, StatefulInteractiveElement,
 };
 use ui::{Color, Divider, Label, LabelSize, SharedString, Tooltip, div, prelude::*};
 
@@ -24,7 +24,10 @@ pub(crate) fn with_copy_on_right_click<E: StatefulInteractiveElement>(
             let text_to_copy = text.clone();
             move |_event, _window, cx| {
                 cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(text_to_copy.to_string()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(text_to_copy.to_string()),
+                );
             }
         })
         .tooltip(Tooltip::element(move |_window, cx| {

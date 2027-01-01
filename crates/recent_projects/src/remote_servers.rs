@@ -16,8 +16,9 @@ use extension_host::ExtensionStore;
 use filter::{FilterData, FilteredServer};
 use futures::{FutureExt, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
+    Action, AnyElement, App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity,
+    Window,
 };
 use log::{debug, info};
 use open_path_prompt::OpenPathDelegate;
@@ -2843,7 +2844,10 @@ impl RemoteServerProjects {
                     connection_string: SharedString,
                     cx: &mut App,
                 ) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(connection_string.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(connection_string.to_string()),
+                    );
                     workspace
                         .update(cx, |this, cx| {
                             struct SshServerAddressCopiedToClipboard;

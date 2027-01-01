@@ -586,7 +586,7 @@ impl ToolbarItemView for BufferSearchBar {
                         }
 
                         cx.defer_in(window, |this, window, cx| {
-                            let Some(item) = cx.read_from_find_pasteboard() else {
+                            let Some(item) = cx.read_clipboard(gpui::ClipboardKind::Find) else {
                                 return;
                             };
                             let Some(text) = item.text() else {
@@ -1214,10 +1214,13 @@ impl BufferSearchBar {
 
     #[cfg(target_os = "macos")]
     pub fn update_find_pasteboard(&mut self, cx: &mut App) {
-        cx.write_to_find_pasteboard(gpui::ClipboardItem::new_string_with_metadata(
-            self.query(cx),
-            self.search_options.bits().to_string(),
-        ));
+        cx.write_clipboard(
+            gpui::ClipboardKind::Find,
+            gpui::ClipboardItem::new_string_with_metadata(
+                self.query(cx),
+                self.search_options.bits().to_string(),
+            ),
+        );
     }
 
     pub fn use_selection_for_find(

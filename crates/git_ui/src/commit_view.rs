@@ -16,8 +16,8 @@ use git::{
     parse_git_remote_url,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, ClipboardKind, Context,
+    Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
     PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task, WeakEntity,
     Window, actions,
 };
@@ -883,7 +883,7 @@ impl CommitView {
         let avatar_container_width = gutter_width.max(avatar_container_min);
 
         let clipboard_has_sha = cx
-            .read_from_clipboard()
+            .read_clipboard(ClipboardKind::Standard)
             .and_then(|entry| entry.text())
             .map_or(false, |clipboard_text| {
                 clipboard_text.trim() == commit_sha.as_ref()
@@ -992,9 +992,10 @@ impl CommitView {
                                 })
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        commit_sha.to_string(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(commit_sha.to_string()),
+                                    );
                                 }),
                         )
                     }),

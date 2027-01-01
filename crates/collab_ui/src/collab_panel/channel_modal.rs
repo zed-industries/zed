@@ -5,9 +5,9 @@ use client::{
 };
 use fuzzy::{StringMatchCandidate, match_strings_sync};
 use gpui::{
-    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, Focusable, ParentElement,
-    Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions, anchored, deferred,
-    div,
+    App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity, EventEmitter, Focusable,
+    ParentElement, Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions,
+    anchored, deferred, div,
 };
 use picker::{Picker, PickerDelegate};
 use std::sync::Arc;
@@ -182,7 +182,7 @@ impl Render for ChannelModal {
                                             {
                                                 let item =
                                                     ClipboardItem::new_string(channel.link(cx));
-                                                cx.write_to_clipboard(item);
+                                                cx.write_clipboard(ClipboardKind::Standard, item);
                                             }
                                         })),
                                 ),

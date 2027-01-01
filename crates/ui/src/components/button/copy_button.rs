@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, ElementId, Entity, IntoElement, ParentElement,
-    RenderOnce, Styled, Window,
+    AnyElement, App, ClipboardItem, ClipboardKind, Context, ElementId, Entity, IntoElement,
+    ParentElement, RenderOnce, Styled, Window,
 };
 use theme::Theme;
 
@@ -135,7 +135,10 @@ impl RenderOnce for CopyButton {
                     (custom_on_click)(window, cx);
                 } else {
                     cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(message.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(message.to_string()),
+                    );
                 }
 
                 let state_id = state.entity_id();

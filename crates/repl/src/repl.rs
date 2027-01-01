@@ -12,7 +12,7 @@ mod session;
 use std::{sync::Arc, time::Duration};
 
 use async_dispatcher::{Dispatcher, Runnable, set_dispatcher};
-use gpui::{App, PlatformDispatcher, Priority, RunnableMeta};
+use gpui::{App, BackgroundExecutor};
 pub use jupyter_protocol::ExecutionState;
 use project::Fs;
 
@@ -29,47 +29,31 @@ pub use crate::session::Session;
 pub const KERNEL_DOCS_URL: &str = "https://zed.dev/docs/repl#changing-kernels";
 
 pub fn init(fs: Arc<dyn Fs>, cx: &mut App) {
-    set_dispatcher(zed_dispatcher(cx));
+    set_dispatcher(zed_dispatcher(cx.background_executor().clone()));
     repl_sessions_ui::init(cx);
     ReplStore::init(fs, cx);
 }
 
-fn zed_dispatcher(cx: &mut App) -> impl Dispatcher {
-    struct ZedDispatcher {
-        dispatcher: Arc<dyn PlatformDispatcher>,
-    }
+fn zed_dispatcher(executor: BackgroundExecutor) -> impl Dispatcher {
+    struct ZedDispatcher(BackgroundExecutor);
 
-    // PlatformDispatcher is _super_ close to the same interface we put in
-    // async-dispatcher, except for the task label in dispatch. Later we should
-    // just make that consistent so we have this dispatcher ready to go for
-    // other crates in Zed.
     impl Dispatcher for ZedDispatcher {
         #[track_caller]
         fn dispatch(&self, runnable: Runnable) {
-            let (wrapper, task) = async_task::Builder::new()
-                .metadata(RunnableMeta::new_with_callers_location())
-                .spawn(|_| async move { runnable.run() }, {
-                    let dispatcher = self.dispatcher.clone();
-                    move |r| dispatcher.dispatch(r, Priority::default())
-                });
-            wrapper.schedule();
-            task.detach();
+            self.0.spawn(async move { runnable.run() }).detach();
         }
 
         #[track_caller]
         fn dispatch_after(&self, duration: Duration, runnable: Runnable) {
-            let (wrapper, task) = async_task::Builder::new()
-                .metadata(RunnableMeta::new_with_callers_location())
-                .spawn(|_| async move { runnable.run() }, {
-                    let dispatcher = self.dispatcher.clone();
-                    move |r| dispatcher.dispatch_after(duration, r)
-                });
-            wrapper.schedule();
-            task.detach();
+            let timer = self.0.timer(duration);
+            self.0
+                .spawn(async move {
+                    timer.await;
+                    runnable.run()
+                })
+                .detach();
         }
     }
 
-    ZedDispatcher {
-        dispatcher: cx.background_executor().dispatcher().clone(),
-    }
+    ZedDispatcher(executor)
 }

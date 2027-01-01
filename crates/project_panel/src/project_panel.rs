@@ -18,10 +18,10 @@ use git::status::GitSummary;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds,
-    ClipboardEntry as GpuiClipboardEntry, ClipboardItem, Context, CursorStyle, DismissEvent, Div,
-    DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths,
-    FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, KeyContext,
-    ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
+    ClipboardEntry as GpuiClipboardEntry, ClipboardItem, ClipboardKind, Context, CursorStyle,
+    DismissEvent, Div, DragMoveEvent, Entity, EventEmitter, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, ParentElement, PathPromptOptions, Pixels, Point,
     PromptLevel, Render, ScrollStrategy, Stateful, Styled, Subscription, Task,
     UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, div, hsla,
@@ -3938,6 +3938,7 @@ impl ProjectPanel {
             directories: true,
             multiple: false,
             prompt: Some("Download".into()),
+            starting_directory: None,
         });
 
         let fs = self.fs.clone();
@@ -4048,7 +4049,10 @@ impl ProjectPanel {
                 .collect::<Vec<_>>()
         };
         if !abs_file_paths.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(abs_file_paths.join("\n")));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(abs_file_paths.join("\n")),
+            );
         }
     }
 
@@ -4075,7 +4079,10 @@ impl ProjectPanel {
                 .collect::<Vec<_>>()
         };
         if !file_paths.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(file_paths.join("\n")));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(file_paths.join("\n")),
+            );
         }
     }
 
@@ -4536,12 +4543,15 @@ impl ProjectPanel {
             })
             .collect();
         if !paths.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(paths.join("\n")));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(paths.join("\n")),
+            );
         }
     }
 
     fn external_paths_from_system_clipboard(&self, cx: &App) -> Option<ExternalPaths> {
-        let clipboard_item = cx.read_from_clipboard()?;
+        let clipboard_item = cx.read_clipboard(ClipboardKind::Standard)?;
         for entry in clipboard_item.entries() {
             if let GpuiClipboardEntry::ExternalPaths(paths) = entry {
                 if !paths.paths().is_empty() {
@@ -8028,7 +8038,10 @@ impl Render for ProjectPanel {
                                         let base_handle = &state.base_handle;
                                         let current_offset = base_handle.offset();
                                         let max_offset = base_handle.max_offset();
-                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        let delta = event.delta.pixel_delta(
+                                            window.line_height(),
+                                            base_handle.bounds().size,
+                                        );
                                         let new_offset = (current_offset + delta)
                                             .clamp(&max_offset.neg(), &Point::default());
 

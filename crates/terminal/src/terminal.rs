@@ -54,9 +54,10 @@ use vte::ansi::{Attr, Handler, Processor, StdSyncHandler};
 pub use vte::ansi::{Color, NamedColor, Rgb};
 
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window, actions, black, px,
+    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, ClipboardKind, Context,
+    EventEmitter, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window,
+    actions, black, px,
 };
 
 #[cfg(not(windows))]
@@ -1668,11 +1669,14 @@ impl Terminal {
                 cx.emit(Event::BreadcrumbsChanged);
             }
             TerminalBackendEvent::ClipboardStore(data) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(data))
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(data))
             }
             TerminalBackendEvent::ClipboardLoad(format) => {
                 self.write_to_pty(
-                    match &cx.read_from_clipboard().and_then(|item| item.text()) {
+                    match &cx
+                        .read_clipboard(ClipboardKind::Standard)
+                        .and_then(|item| item.text())
+                    {
                         // The terminal only supports pasting strings, not images.
                         Some(text) => format(text),
                         _ => format(""),
@@ -1779,7 +1783,10 @@ impl Terminal {
                     if let Some(selection_head) = update_selection_to_vi_cursor(term) {
                         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                         if let Some(selection_text) = selection_text(term) {
-                            cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                            cx.write_clipboard(
+                                ClipboardKind::Primary,
+                                ClipboardItem::new_string(selection_text),
+                            );
                         }
 
                         self.selection_head = Some(selection_head);
@@ -1793,7 +1800,10 @@ impl Terminal {
 
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 if let Some(selection_text) = selection_text(term) {
-                    cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                    cx.write_clipboard(
+                        ClipboardKind::Primary,
+                        ClipboardItem::new_string(selection_text),
+                    );
                 }
 
                 if let Some(selection) = selection {
@@ -1812,7 +1822,10 @@ impl Terminal {
                 if update_term_selection(term, point, side) {
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     if let Some(selection_text) = selection_text(term) {
-                        cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                        cx.write_clipboard(
+                            ClipboardKind::Primary,
+                            ClipboardItem::new_string(selection_text),
+                        );
                     }
 
                     self.selection_head = Some(point);
@@ -1823,7 +1836,7 @@ impl Terminal {
             InternalEvent::Copy(keep_selection) => {
                 trace!("Copying selection: keep_selection={keep_selection:?}");
                 if let Some(txt) = selection_text(term) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
                     if !keep_selection.unwrap_or_else(|| {
                         let settings = TerminalSettings::get_global(cx);
                         settings.keep_selection_on_copy
@@ -2822,7 +2835,7 @@ impl Terminal {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 MouseButton::Middle => {
                     if mode == MouseInputMode::ReportToTerminal
-                        && let Some(item) = cx.read_from_primary()
+                        && let Some(item) = cx.read_clipboard(ClipboardKind::Primary)
                     {
                         let text = item.text().unwrap_or_default();
                         self.paste(&text);
@@ -2962,7 +2975,11 @@ impl Terminal {
             TouchPhase::Moved => {
                 let old_offset = (self.scroll_px / line_height) as i32;
 
-                self.scroll_px += e.delta.pixel_delta(line_height).y * scroll_multiplier;
+                self.scroll_px += e
+                    .delta
+                    .pixel_delta(line_height, self.last_content.terminal_bounds.bounds.size)
+                    .y
+                    * scroll_multiplier;
 
                 let new_offset = (self.scroll_px / line_height) as i32;
 

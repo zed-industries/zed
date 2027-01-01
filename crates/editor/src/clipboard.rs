@@ -1,4 +1,5 @@
 use super::*;
+use gpui::ClipboardKind;
 use util::rel_path::RelPath;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -250,7 +251,7 @@ impl Editor {
     }
 
     pub fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = cx.read_from_clipboard() {
+        if let Some(item) = cx.read_clipboard(ClipboardKind::Standard) {
             self.paste_item(&item, window, cx);
         }
     }
@@ -445,7 +446,7 @@ impl Editor {
             return;
         }
         let item = self.cut_common(true, window, cx);
-        cx.write_to_clipboard(item);
+        cx.write_clipboard(ClipboardKind::Standard, item);
     }
 
     pub(super) fn kill_ring_cut(
@@ -582,7 +583,7 @@ impl Editor {
             return;
         };
 
-        let clipboard_text = cx.read_from_clipboard().and_then(|item| {
+        let clipboard_text = cx.read_clipboard(ClipboardKind::Standard).and_then(|item| {
             item.entries().iter().find_map(|entry| match entry {
                 ClipboardEntry::String(text) => Some(text.text().to_string()),
                 _ => None,
@@ -698,10 +699,10 @@ impl Editor {
             ));
         }
 
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            text,
-            clipboard_selections,
-        ));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string_with_json_metadata(text, clipboard_selections),
+        );
     }
 }
 

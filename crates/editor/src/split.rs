@@ -1396,7 +1396,8 @@ impl SplittableEditor {
         let font_size = style.text.font_size.to_pixels(window.rem_size());
         let em_advance = window
             .text_system()
-            .em_advance(font_id, font_size)
+            .advance(font_id, font_size, 'm')
+            .map(|advance| advance.width)
             .unwrap_or(font_size);
         let min_width = em_advance * min_ems;
         let is_split = self.lhs.is_some();

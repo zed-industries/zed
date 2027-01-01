@@ -10,11 +10,13 @@ use agent_settings::{AgentSettings, WindowLayout};
 use arrayvec::ArrayVec;
 use git_ui_core::worktree_picker::WorktreePicker;
 use path::PathStyle;
+#[cfg(target_os = "macos")]
+pub use platform_title_bar::DraggedWindowTab;
+use platform_title_bar::TitleBarSettings;
 pub use platform_title_bar::{
-    self, DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar,
-    ShowNextWindowTab, ShowPreviousWindowTab,
+    self, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar, ShowNextWindowTab,
+    ShowPreviousWindowTab,
 };
-use platform_title_bar::{SystemWindowTabs, TitleBarSettings};
 use project::{
     WorktreePaths, delta_checkout_short_name, linked_worktree_short_name, repo_identity_path,
 };
@@ -97,8 +99,11 @@ pub fn init(cx: &mut App) {
         let Some(window) = window else {
             return;
         };
-        let window_tabs = cx.new(|_| SystemWindowTabs::new());
-        workspace.set_window_tabs_item(AnyView::from(window_tabs), cx);
+        #[cfg(target_os = "macos")]
+        {
+            let window_tabs = cx.new(|_| platform_title_bar::SystemWindowTabs::new());
+            workspace.set_window_tabs_item(AnyView::from(window_tabs), cx);
+        }
         apply_title_bar_visibility(workspace, window, cx);
 
         cx.observe_global_in::<SettingsStore>(window, apply_title_bar_visibility)

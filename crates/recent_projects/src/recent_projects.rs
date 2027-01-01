@@ -221,6 +221,7 @@ pub fn init(cx: &mut App) {
                     directories: true,
                     multiple: false,
                     prompt: None,
+                    starting_directory: None,
                 },
                 DirectoryLister::Local(
                     workspace.project().clone(),
@@ -2037,6 +2038,7 @@ fn open_local_project(
                 directories: true,
                 multiple: true,
                 prompt: None,
+                starting_directory: None,
             },
             if create_new_window {
                 OpenPathPromptMode::NewWindow

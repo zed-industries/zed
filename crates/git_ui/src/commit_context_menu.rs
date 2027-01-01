@@ -1,8 +1,8 @@
 use crate::{commit_view::CommitView, create_tag_at_commit};
 use git::Oid;
 use gpui::{
-    Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
-    actions,
+    Action, ClipboardItem, ClipboardKind, Entity, FocusHandle, KeyContext, SharedString,
+    WeakEntity, Window, actions,
 };
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
 
@@ -88,12 +88,18 @@ pub(crate) fn commit_context_menu(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
                 move |_window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(sha.to_string()),
+                    );
                 },
             )
             .when_some(ref_name.clone(), |menu, ref_name| {
                 menu.entry("Copy Ref Name", None, move |_window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(ref_name.to_string()),
+                    );
                 })
             })
             .when(ref_name.is_none(), |menu| {
@@ -114,9 +120,10 @@ pub(crate) fn commit_context_menu(
                                 label,
                                 Some(CopyCommitTag.boxed_clone()),
                                 move |_window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        tag_name.to_string(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(tag_name.to_string()),
+                                    );
                                 },
                             )
                         }
@@ -126,9 +133,10 @@ pub(crate) fn commit_context_menu(
                             for tag_name in tag_names.clone() {
                                 let tag_name_to_copy = tag_name.clone();
                                 menu = menu.entry(tag_name, None, move |_window, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        tag_name_to_copy.to_string(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(tag_name_to_copy.to_string()),
+                                    );
                                 });
                             }
                             menu

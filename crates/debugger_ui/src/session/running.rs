@@ -55,7 +55,7 @@ use task::{
 use terminal_view::TerminalView;
 use ui::{
     FluentBuilder, IntoElement, Render, StatefulInteractiveElement, Tab, Tooltip, VisibleOnHover,
-    VisualContext, prelude::*,
+    WindowContext, prelude::*,
 };
 use util::ResultExt;
 use variable_list::VariableList;

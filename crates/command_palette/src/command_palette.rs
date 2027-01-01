@@ -817,7 +817,7 @@ impl PickerDelegate for CommandPaletteDelegate {
             KeyBinding::for_action_in(&*selected_command.action, &self.previous_focus_handle, cx);
 
         let focus_handle = &self.previous_focus_handle;
-        let keybinding_buttons = if keybind.has_binding(window) {
+        let keybinding_buttons = if keybind.has_binding(window, cx) {
             Button::new("change", "Change Keybinding…")
                 .key_binding(
                     KeyBinding::for_action_in(&menu::SecondaryConfirm, focus_handle, cx)

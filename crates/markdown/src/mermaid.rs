@@ -1,8 +1,8 @@
 use collections::HashMap;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
-    ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, Task, Window, img, pulsating_between, size,
+    Animation, AnimationExt, AnyElement, App, ClipboardItem, ClipboardKind, Context, Entity,
+    ImageSource, ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent,
+    ScrollHandle, Size, Stateful, Task, Window, img, pulsating_between, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -467,6 +467,7 @@ fn mermaid_display_size(base_size: Size<Pixels>, display_scale: f32) -> Size<Pix
 fn mermaid_zoom_ticks(delta: ScrollDelta) -> f32 {
     match delta {
         ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pages(pages) => pages.y,
         ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS_PER_ZOOM_TICK,
     }
     .clamp(-1.0, 1.0)
@@ -865,7 +866,10 @@ fn render_mermaid_copy_button(
                 let id = id.clone();
                 markdown.update(cx, |this, cx| {
                     this.copied_code_blocks.insert(id.clone());
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(code.clone()),
+                    );
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         cx.update(|cx| {

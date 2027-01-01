@@ -23,9 +23,9 @@ use editor::{
 };
 use futures::{FutureExt as _, future::join_all};
 use gpui::{
-    AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
-    TextStyle, WeakEntity,
+    AppContext, ClipboardEntry, ClipboardItem, ClipboardKind, Context, Entity, EventEmitter,
+    FocusHandle, Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task,
+    TaskExt, TextStyle, WeakEntity,
 };
 use language::{Buffer, CodeLabel, language_settings::InlayHintKind};
 use parking_lot::RwLock;
@@ -1148,7 +1148,7 @@ impl MessageEditor {
     }
 
     pub fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(clipboard) = cx.read_from_clipboard() else {
+        let Some(clipboard) = cx.read_clipboard(ClipboardKind::Standard) else {
             return;
         };
 
@@ -1432,7 +1432,7 @@ impl MessageEditor {
         };
 
         cx.stop_propagation();
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -1450,7 +1450,7 @@ impl MessageEditor {
                 editor.insert("", window, cx);
             });
         });
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn paste_raw(&mut self, _: &PasteRaw, window: &mut Window, cx: &mut Context<Self>) {
@@ -1758,6 +1758,7 @@ impl MessageEditor {
             directories: false,
             multiple: true,
             prompt: Some("Select Images".into()),
+            starting_directory: None,
         });
 
         window
