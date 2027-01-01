@@ -71,8 +71,8 @@ use crate::alacritty::{
     scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
     set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, update_wrapped_rows, used_lines,
+    vi_goto_point, vi_motion, wrapped_cells,
 };
 use crate::mappings::colors::to_vte_rgb;
 use crate::mappings::keys::to_esc_str;
@@ -434,6 +434,62 @@ impl From<SettingsCursorShape> for CursorShape {
             SettingsCursorShape::Underline => Self::Underline,
             SettingsCursorShape::Bar => Self::Bar,
             SettingsCursorShape::Hollow => Self::HollowBlock,
+        }
+    }
+}
+
+/// Where each row of a terminal's output starts when it's wrapped to another width. This draws the
+/// output at any width without keeping a second copy of it.
+pub struct WrappedRows {
+    columns: usize,
+    /// Where each row starts, from the oldest one in the history to the last one with content.
+    starts: VecDeque<WrappedPoint>,
+    /// Where the last row ends.
+    end: WrappedPoint,
+    /// The terminal's history size after the last update.
+    history: usize,
+}
+
+impl WrappedRows {
+    pub fn new(columns: usize) -> Self {
+        Self {
+            columns,
+            starts: VecDeque::new(),
+            end: WrappedPoint::default(),
+            history: 0,
+        }
+    }
+
+    /// The number of columns the output is wrapped to.
+    pub fn columns(&self) -> usize {
+        self.columns
+    }
+
+    /// The number of lines the wrapped output takes.
+    pub fn line_count(&self) -> usize {
+        self.end.line - self.first_line() + 1
+    }
+
+    fn first_line(&self) -> usize {
+        self.starts
+            .front()
+            .map_or(self.end.line, |start| start.line)
+    }
+}
+
+/// A point in wrapped output. Lines keep counting from when the output was last wrapped from its
+/// start, so they don't change when the oldest rows are dropped.
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+struct WrappedPoint {
+    line: usize,
+    column: usize,
+}
+
+impl WrappedPoint {
+    fn next_line(self) -> Self {
+        Self {
+            line: self.line + 1,
+            column: 0,
         }
     }
 }
@@ -2522,6 +2578,30 @@ impl Terminal {
     pub fn with_renderable_cells<R>(&self, f: impl for<'a> FnOnce(RenderableCells<'a>) -> R) -> R {
         let term = self.term.lock_unfair();
         f(renderable_cells(&term))
+    }
+
+    /// Updates `rows` for the output written since the last update, wrapped to `columns`.
+    ///
+    /// After the first update this only wraps again what writing could have changed, so keep
+    /// updating the same `rows` from this terminal. To tell what that is, this lets the history grow
+    /// a tenth past its limit until the next update and leaves the viewport scrolled up a line.
+    pub fn update_wrapped_rows(&mut self, rows: &mut WrappedRows, columns: usize) {
+        update_wrapped_rows(
+            rows,
+            &mut self.term.lock_unfair(),
+            self.term_config.scrolling_history,
+            columns,
+        );
+    }
+
+    /// The cells of `line_count` lines of the output wrapped by `rows`, starting at `first_line`.
+    pub fn wrapped_cells(
+        &self,
+        rows: &WrappedRows,
+        first_line: usize,
+        line_count: usize,
+    ) -> Vec<IndexedCell> {
+        wrapped_cells(&self.term.lock_unfair(), rows, first_line, line_count)
     }
 
     pub fn get_content(&self) -> String {
@@ -5134,6 +5214,229 @@ mod tests {
             );
         });
         assert_eq!(terminal.entity_id(), entity_id);
+    }
+
+    fn new_output_terminal(
+        columns: usize,
+        history: Option<usize>,
+        cx: &mut TestAppContext,
+    ) -> Entity<Terminal> {
+        cx.new(|cx| {
+            TerminalBuilder::new_display_only_with_bounds(
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                history,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+                TerminalBounds::new(
+                    px(20.),
+                    px(10.),
+                    bounds(
+                        point(px(0.), px(0.)),
+                        size(px(10.) * columns as f32, px(120.)),
+                    ),
+                ),
+            )
+            .subscribe(cx)
+        })
+    }
+
+    fn wrapped_lines(
+        terminal: &Entity<Terminal>,
+        rows: &WrappedRows,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        terminal.read_with(cx, |terminal, _| {
+            terminal
+                .wrapped_cells(rows, 0, rows.line_count())
+                .chunks(rows.columns())
+                .map(|line| {
+                    let line = line.iter().map(|cell| cell.character()).collect::<String>();
+                    line.trim_end().to_string()
+                })
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_wrapped_rows_wrap_output(cx: &mut TestAppContext) {
+        let terminal = new_output_terminal(10, None, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"0123456789AB\nshort", cx)
+        });
+        for (columns, expected) in [
+            (4, vec!["0123", "4567", "89AB", "shor", "t"]),
+            (10, vec!["0123456789", "AB", "short"]),
+        ] {
+            let mut rows = WrappedRows::new(columns);
+            terminal.update(cx, |terminal, _| {
+                terminal.update_wrapped_rows(&mut rows, columns)
+            });
+            assert_eq!(wrapped_lines(&terminal, &rows, cx), expected);
+        }
+
+        // A wide character the terminal moved to its next line rejoins its line where it fits.
+        let terminal = new_output_terminal(10, None, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output("012345678界".as_bytes(), cx)
+        });
+        let mut rows = WrappedRows::new(4);
+        terminal.update(cx, |terminal, _| terminal.update_wrapped_rows(&mut rows, 4));
+        assert_eq!(wrapped_lines(&terminal, &rows, cx), ["0123", "4567", "8界"]);
+    }
+
+    #[gpui::test]
+    async fn test_wrapped_rows_update_like_new_ones(cx: &mut TestAppContext) {
+        // Small enough for the history to fill up.
+        let history = Some(20);
+        for outputs in [
+            vec![
+                "0123456789AB\n",
+                "progress 1",
+                "\rprogress 22",
+                "\rprogress 333\n",
+                "a\nb\nc\nd\ne\nf\n",
+                "界界界界界界\n",
+                "\x1b[2Aup\x1b[2B",
+                "\x1b[1A\x1b[2Kerased\n",
+                // Scrolls that don't reach the history.
+                "\x1b[3H\x1b[M\x1b[6H\n",
+                "\x1b[2;6r\n\n\n\n\n\n\n\x1b[r\x1b[6H\n",
+                // More rows than fit in the history at once, then a few at a time.
+                "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n20\n",
+                "\x1b[3H\x1b[M\x1b[6H\n",
+                "\rA",
+                "\rB\n",
+                "\x1b[3Jcleared\n",
+                "\x1b[?1049halternate",
+                "\x1b[?1049lprimary\n",
+            ],
+            // Writing over a wide character at the start of the screen changes the row before it.
+            vec!["123456789界B\nc\nd\ne\nf\ng", "\x1b[HZ"],
+            vec!["A\n0123456789\n0123456789\nc\nd\ne\nf", "\x1b[H\x1b[JZ"],
+            // Clearing the history, then adding more rows than it had.
+            vec![
+                "0123456789\n0123456789\n0123456789\nd\ne\nf\ng\nh\n",
+                "\x1b[3J1\n2\n3\n4\n5\n6\n7\n8\n9\n",
+            ],
+            // Empty rows scrolling into the history until there's content after them again.
+            vec![
+                "A\nB\n\n\n\n\n\n\n\n\n\n",
+                "\n",
+                "\n\n",
+                "0123456789\nC",
+                "\r\x1b[K",
+                "\x1b[1A\x1b[K",
+                "\n\n\n\n\n\n\n\n\n\n",
+                "\n\n\n\n\n\n\n\n\n\n",
+                "\n",
+                "D",
+            ],
+            // Rows filled with the background color.
+            vec!["\x1b[41mA\n\n\n\n\n\n\n\n", "B\n", "\n\n", "C\n"],
+        ] {
+            let terminal = new_output_terminal(10, history, cx);
+            let mut rows = WrappedRows::new(4);
+            let mut written = String::new();
+            for output in outputs {
+                written.push_str(output);
+                terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(output.as_bytes(), cx);
+                    terminal.update_wrapped_rows(&mut rows, 4);
+                });
+
+                let new_terminal = new_output_terminal(10, history, cx);
+                let mut new_rows = WrappedRows::new(4);
+                new_terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(written.as_bytes(), cx);
+                    terminal.update_wrapped_rows(&mut new_rows, 4);
+                });
+                assert_eq!(
+                    wrapped_lines(&terminal, &rows, cx),
+                    wrapped_lines(&new_terminal, &new_rows, cx),
+                    "after {output:?}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_wrapped_rows_stay_in_place_when_history_drops_rows(cx: &mut TestAppContext) {
+        for output in [
+            // One line that fills the history.
+            "0123456789".repeat(45),
+            "0123456789012345678界ABCDEF\n".repeat(15),
+        ] {
+            let terminal = new_output_terminal(10, Some(40), cx);
+            let full_terminal = new_output_terminal(10, None, cx);
+            let mut rows = WrappedRows::new(4);
+            let mut full_rows = WrappedRows::new(4);
+            for output in [&output, "0123456789", "0123456789", "a\n", "b\n", "\rc\n"] {
+                for (terminal, rows) in [(&terminal, &mut rows), (&full_terminal, &mut full_rows)] {
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.write_output(output.as_bytes(), cx);
+                        terminal.update_wrapped_rows(rows, 4);
+                    });
+                }
+
+                let lines = wrapped_lines(&terminal, &rows, cx);
+                let mut expected = wrapped_lines(&full_terminal, &full_rows, cx);
+                expected.drain(..expected.len() - lines.len());
+                assert_eq!(lines[1..], expected[1..], "after {output:?}");
+                // What was dropped from the first line leaves a gap.
+                assert_eq!(lines[0].len(), expected[0].len(), "after {output:?}");
+                assert!(
+                    expected[0].ends_with(lines[0].trim_start()),
+                    "after {output:?}"
+                );
+            }
+
+            // Wrapping to another width closes it.
+            terminal.update(cx, |terminal, _| terminal.update_wrapped_rows(&mut rows, 3));
+            assert!(!wrapped_lines(&terminal, &rows, cx)[0].starts_with(' '));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_wrapped_rows_leave_out_trailing_empty_rows(cx: &mut TestAppContext) {
+        // The empty rows are on the screen, in the history or dropped from it.
+        for newlines in [5, 15, 100] {
+            for color in ["", "\x1b[41m"] {
+                let terminal = new_output_terminal(10, Some(20), cx);
+                let mut rows = WrappedRows::new(4);
+                terminal.update(cx, |terminal, cx| {
+                    let output = format!("{color}A{}", "\n".repeat(newlines));
+                    terminal.write_output(output.as_bytes(), cx);
+                    terminal.update_wrapped_rows(&mut rows, 4);
+                });
+                assert_eq!(rows.line_count(), 1, "{newlines} newlines after {color:?}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_wrapped_rows_do_not_wrap_background_fill(cx: &mut TestAppContext) {
+        let terminal = new_output_terminal(10, None, cx);
+        let mut rows = WrappedRows::new(4);
+        terminal.update(cx, |terminal, cx| {
+            // The terminal fills each row it scrolls in, but the last line only has six cells.
+            let output = format!("\x1b[41m{}\x1b[0m\x1b[K\x1b[41m      ", "A\n".repeat(10));
+            terminal.write_output(output.as_bytes(), cx);
+            terminal.update_wrapped_rows(&mut rows, 4);
+        });
+        let red_cells = terminal.read_with(cx, |terminal, _| {
+            terminal
+                .wrapped_cells(&rows, 0, rows.line_count())
+                .chunks(4)
+                .map(|line| {
+                    let red = Color::Named(NamedColor::Red);
+                    line.iter().filter(|cell| cell.background() == red).count()
+                })
+                .collect::<Vec<_>>()
+        });
+        // The first six rows were on the screen before it scrolled.
+        assert_eq!(red_cells, [1, 1, 1, 1, 1, 1, 4, 4, 4, 4, 4, 2]);
     }
 
     #[gpui::test]

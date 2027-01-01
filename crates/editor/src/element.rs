@@ -3597,8 +3597,14 @@ impl EditorElement {
                 resized_blocks.insert(custom_block_id, element_height_in_lines);
             }
         }
-        for i in 0..element_height_in_lines {
-            row_block_types.insert(row + i, is_block);
+        // Blocks can be much taller than the viewport, so only keep the rows that get looked up:
+        // the visible ones and the last one, for another block placed near the same line.
+        let end_row = row + element_height_in_lines;
+        for row in (row.max(rows.start)..end_row.min(rows.end)).iter_rows() {
+            row_block_types.insert(row, is_block);
+        }
+        if element_height_in_lines > 0 {
+            row_block_types.insert(end_row - 1, is_block);
         }
 
         Some((element, final_size, row, x_offset))
@@ -13793,6 +13799,40 @@ mod tests {
                     .as_ref()),
             Some("1")
         );
+    }
+
+    #[gpui::test]
+    fn test_block_near_line_stays_below_one_growing_past_viewport(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("a\nb\n", cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let editor = window.root(cx).unwrap();
+        let style = editor.update(cx, |editor, cx| editor.style(cx).clone());
+        let second_block = editor.update(cx, |editor, cx| {
+            let block = |lines: f32| BlockProperties {
+                style: BlockStyle::Flex,
+                placement: BlockPlacement::Near(Anchor::Min),
+                height: Some(1),
+                render: Arc::new(move |cx| div().h(lines * cx.window.line_height()).into_any()),
+                priority: 0,
+            };
+            editor.insert_blocks([block(100.), block(1.)], None, cx)[1]
+        });
+
+        cx.draw(point(px(0.), px(0.)), size(px(500.), px(500.)), |_, _| {
+            EditorElement::new(&editor, style)
+        });
+        let height = editor.update_in(cx, |editor, window, cx| {
+            editor
+                .snapshot(window, cx)
+                .block_for_id(BlockId::Custom(second_block))
+                .map(|block| block.height())
+        });
+        assert_eq!(height, Some(1));
     }
 
     #[gpui::test]
