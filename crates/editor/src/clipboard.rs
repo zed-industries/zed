@@ -476,7 +476,7 @@ impl Editor {
         self.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
             s.move_with(&mut |snapshot, sel| {
                 if sel.is_empty() {
-                    sel.end = DisplayPoint::new(sel.end.row(), snapshot.line_len(sel.end.row()));
+                    sel.end = movement::line_end(snapshot, sel.end, false);
                 }
                 if sel.is_empty() {
                     sel.end = DisplayPoint::new(sel.end.row() + 1_u32, 0);
