@@ -29,7 +29,7 @@ use settings::{
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
 use util::{ResultExt, rel_path::RelPath, serde::default_true};
-use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId};
+use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId, WorktreeSettings};
 
 use crate::{
     task_store::{TaskSettingsLocation, TaskStore},
@@ -999,7 +999,7 @@ impl SettingsObserver {
         let _editorconfig_watcher = cx.subscribe(
             &editorconfig_store,
             |this, _, event: &EditorconfigEvent, cx| {
-                let EditorconfigEvent::ExternalConfigChanged {
+                let EditorconfigEvent::ConfigChanged {
                     path,
                     content,
                     affected_worktree_ids,
@@ -1024,6 +1024,14 @@ impl SettingsObserver {
                 }
             },
         );
+
+        cx.observe_global::<SettingsStore>(|this, cx| {
+            let trees = this.worktree_store.read(cx).worktrees().collect::<Vec<_>>();
+            for tree in trees {
+                Self::update_editorconfigs(&tree, Vec::new(), cx);
+            }
+        })
+        .detach();
 
         Self {
             worktree_store,
@@ -1230,13 +1238,31 @@ impl SettingsObserver {
         cx: &mut Context<Self>,
     ) {
         match event {
-            WorktreeStoreEvent::WorktreeAdded(worktree) => cx
-                .subscribe(worktree, |this, worktree, event, cx| {
-                    if let worktree::Event::UpdatedEntries(changes) = event {
+            WorktreeStoreEvent::WorktreeAdded(worktree) => {
+                if !matches!(self.mode, SettingsObserverMode::Local(_))
+                    || !worktree.read(cx).is_local()
+                {
+                    return;
+                }
+                let id = worktree.read(cx).id();
+                cx.subscribe(worktree, |this, worktree, event, cx| match event {
+                    worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_settings(&worktree, changes, cx)
                     }
+                    worktree::Event::UpdatedRootAbsPath { .. } => {
+                        this.refresh_editorconfigs(&worktree, Vec::new(), cx);
+                    }
+                    _ => {}
                 })
-                .detach(),
+                .detach();
+                let store = cx.global::<SettingsStore>().editorconfig_store.clone();
+                // A project can release its worktrees without removing them first.
+                store.update(cx, |_, cx| {
+                    cx.observe_release(worktree, move |store, _, _| store.remove_for_worktree(id))
+                        .detach();
+                });
+                Self::update_editorconfigs(worktree, Vec::new(), cx);
+            }
             WorktreeStoreEvent::WorktreeRemoved(_, worktree_id) => {
                 if cx
                     .global::<SettingsStore>()
@@ -1245,10 +1271,58 @@ impl SettingsObserver {
                     cx.update_global::<SettingsStore, _>(|store, cx| {
                         store.clear_local_settings(*worktree_id, cx).log_err();
                     });
+                } else {
+                    // An absent root config has a watcher but no settings to clear.
+                    let store = cx.global::<SettingsStore>().editorconfig_store.clone();
+                    store.update(cx, |store, _| store.remove_for_worktree(*worktree_id));
                 }
             }
             _ => {}
         }
+    }
+
+    fn refresh_editorconfigs(
+        &self,
+        tree: &Entity<Worktree>,
+        changes: Vec<Arc<RelPath>>,
+        cx: &mut Context<Self>,
+    ) {
+        // Open buffers can keep a removed worktree scanning.
+        let trees = self.worktree_store.read(cx);
+        if trees.worktree_for_id(tree.read(cx).id(), cx).is_some() {
+            Self::update_editorconfigs(tree, changes, cx);
+        }
+    }
+
+    fn update_editorconfigs(
+        tree: &Entity<Worktree>,
+        changes: Vec<Arc<RelPath>>,
+        cx: &mut Context<Self>,
+    ) {
+        let tree = tree.read(cx);
+        let Some(local) = tree.as_local() else { return };
+        let Some(root) = tree.root_dir() else { return };
+        let worktree_id = tree.id();
+        let Some(name) = RelPath::from_unix_str(EDITORCONFIG_NAME).log_err() else {
+            return;
+        };
+        let location = SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        };
+        let settings = WorktreeSettings::get(Some(location), cx).clone();
+        let snapshot = tree.snapshot();
+        let fs = local.fs().clone();
+        let store = cx.global::<SettingsStore>().editorconfig_store.clone();
+        let allowed = |directory: &RelPath| {
+            let entry = snapshot.entry_for_path(directory)?;
+            entry
+                .is_dir()
+                .then(|| !settings.is_path_excluded(&directory.join(name)))
+        };
+        store.update(cx, |store, cx| {
+            store.update_local_config_watchers(worktree_id, root, fs, changes, allowed, cx);
+        });
     }
 
     fn update_local_worktree_settings(
@@ -1261,8 +1335,11 @@ impl SettingsObserver {
             return;
         };
 
+        let mut editorconfigs = Vec::new();
+        let mut removed_entries = false;
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
+            removed_entries |= *change == PathChange::Removed;
             let (settings_dir, kind) = if path.ends_with(local_settings_file_relative_path()) {
                 let settings_dir = path
                     .ancestors()
@@ -1322,24 +1399,8 @@ impl SettingsObserver {
                 let Some(settings_dir) = path.parent().map(Arc::from) else {
                     continue;
                 };
-                if matches!(change, PathChange::Loaded) || matches!(change, PathChange::Added) {
-                    let worktree_id = worktree.read(cx).id();
-                    let worktree_path = worktree.read(cx).abs_path();
-                    let fs = fs.clone();
-                    cx.update_global::<SettingsStore, _>(|store, cx| {
-                        store
-                            .editorconfig_store
-                            .update(cx, |editorconfig_store, cx| {
-                                editorconfig_store.discover_local_external_configs_chain(
-                                    worktree_id,
-                                    worktree_path,
-                                    fs,
-                                    cx,
-                                );
-                            });
-                    });
-                }
-                (settings_dir, LocalSettingsKind::Editorconfig)
+                editorconfigs.push(settings_dir);
+                continue;
             } else {
                 continue;
             };
@@ -1406,6 +1467,9 @@ impl SettingsObserver {
             });
         }
 
+        if !editorconfigs.is_empty() || removed_entries {
+            self.refresh_editorconfigs(worktree, editorconfigs, cx);
+        }
         if settings_contents.is_empty() {
             return;
         }

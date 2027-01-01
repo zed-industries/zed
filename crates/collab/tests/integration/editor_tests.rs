@@ -5805,6 +5805,8 @@ async fn test_collaborating_with_external_editorconfig(
         .await
         .unwrap();
 
+    cx_a.executor()
+        .advance_clock(fs::fs_watcher::poll_interval());
     cx_a.run_until_parked();
     cx_b.run_until_parked();
 
