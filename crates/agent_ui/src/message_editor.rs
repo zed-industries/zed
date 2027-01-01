@@ -3714,71 +3714,13 @@ mod tests {
             assert_eq!(fold_ranges(editor, cx).len(), 2);
         });
 
-        let plain_text_language = Arc::new(language::Language::new(
-            language::LanguageConfig {
-                name: "Plain Text".into(),
-                matcher: (language::LanguageMatcher {
-                    path_suffixes: vec!["txt".into()],
-                    ..Default::default()
-                })
-                .into(),
-                ..Default::default()
-            },
-            None,
-        ));
-
-        // Register the language and fake LSP
-        let language_registry = project.read_with(&cx, |project, _| project.languages().clone());
-        language_registry.add(plain_text_language);
-
-        let mut fake_language_servers = language_registry.register_fake_lsp(
-            "Plain Text",
-            language::FakeLspAdapter {
-                capabilities: lsp::ServerCapabilities {
-                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        );
-
-        // Open the buffer to trigger LSP initialization
-        let buffer = project
-            .update(&mut cx, |project, cx| {
-                project.open_local_buffer(path!("/dir/a/one.txt"), cx)
-            })
-            .await
-            .unwrap();
-
-        // Register the buffer with language servers
-        let _handle = project.update(&mut cx, |project, cx| {
-            project.register_buffer_with_language_servers(&buffer, cx)
-        });
-
-        cx.run_until_parked();
-
-        let fake_language_server = fake_language_servers.next().await.unwrap();
-        fake_language_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
-            move |_, _| async move {
-                Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
-                    #[allow(deprecated)]
-                    lsp::SymbolInformation {
-                        name: "MySymbol".into(),
-                        location: lsp::Location {
-                            uri: lsp::Uri::from_file_path(path!("/dir/a/one.txt")).unwrap(),
-                            range: lsp::Range::new(
-                                lsp::Position::new(0, 0),
-                                lsp::Position::new(0, 1),
-                            ),
-                        },
-                        kind: lsp::SymbolKind::CONSTANT,
-                        tags: None,
-                        container_name: None,
-                        deprecated: None,
-                    },
-                ])))
-            },
-        );
+        serve_workspace_symbols(
+            &project,
+            path!("/dir/a/one.txt"),
+            vec![("MySymbol", path!("/dir/a/one.txt"), 0)],
+            &mut cx,
+        )
+        .await;
 
         cx.simulate_input("@symbol ");
 
@@ -3911,6 +3853,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(contents.len(), 3);
+    }
+
+    /// Opens `buffer_path` with a fake language server that answers every workspace symbol
+    /// request with `symbols`, given as `(name, absolute path, row)`.
+    async fn serve_workspace_symbols(
+        project: &Entity<Project>,
+        buffer_path: &str,
+        symbols: Vec<(&'static str, &'static str, u32)>,
+        cx: &mut VisualTestContext,
+    ) {
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(Arc::new(language::Language::new(
+            language::LanguageConfig {
+                name: "Plain Text".into(),
+                matcher: (language::LanguageMatcher {
+                    path_suffixes: vec!["txt".into()],
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut fake_language_servers = language_registry.register_fake_lsp(
+            "Plain Text",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let _handle = project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(&buffer, cx)
+        });
+        cx.run_until_parked();
+
+        let symbols = symbols
+            .into_iter()
+            .map(|(name, path, row)| {
+                #[allow(deprecated)]
+                lsp::SymbolInformation {
+                    name: name.into(),
+                    location: lsp::Location {
+                        uri: lsp::Uri::from_file_path(path).unwrap(),
+                        range: lsp::Range::new(
+                            lsp::Position::new(row, 0),
+                            lsp::Position::new(row, 1),
+                        ),
+                    },
+                    kind: lsp::SymbolKind::CONSTANT,
+                    tags: None,
+                    container_name: None,
+                    deprecated: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let fake_language_server = fake_language_servers.next().await.unwrap();
+        fake_language_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+            move |_, _| {
+                let symbols = symbols.clone();
+                async move { Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols))) }
+            },
+        );
+    }
+
+    /// Returns the sorted labels shown for `@symbol` in a project with the given worktree roots.
+    /// The first symbol's file must be in the project, since opening it starts the language server.
+    async fn symbol_completion_labels(
+        worktrees: Vec<(&str, Value)>,
+        symbols: Vec<(&'static str, &'static str, u32)>,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        init_test(cx);
+
+        let app_state = cx.update(AppState::test);
+        cx.update(|cx| {
+            editor::init(cx);
+            workspace::init(app_state.clone(), cx);
+        });
+        let fs = app_state.fs.as_fake();
+        for (root, tree) in &worktrees {
+            fs.insert_tree(root, tree.clone()).await;
+        }
+
+        let roots = worktrees.iter().map(|(root, _)| Path::new(*root));
+        let project = Project::test(app_state.fs.clone(), roots, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
+            let workspace_handle = cx.weak_entity();
+            let message_editor = cx.new(|cx| {
+                MessageEditor::new(
+                    workspace_handle,
+                    project.downgrade(),
+                    None,
+                    Default::default(),
+                    "Test Agent".into(),
+                    "Test",
+                    EditorMode::AutoHeight {
+                        min_lines: 1,
+                        max_lines: None,
+                    },
+                    window,
+                    cx,
+                )
+            });
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.add_item(
+                    Box::new(cx.new(|_| MessageEditorItem(message_editor.clone()))),
+                    true,
+                    true,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+            message_editor.read(cx).focus_handle(cx).focus(window, cx);
+            message_editor.read(cx).editor().clone()
+        });
+
+        let (_, buffer_path, _) = symbols[0];
+        serve_workspace_symbols(&project, buffer_path, symbols, cx).await;
+
+        cx.simulate_input("@symbol ");
+
+        editor.update(cx, |editor, _| {
+            let mut labels = current_completion_labels(editor);
+            labels.sort();
+            labels
+        })
+    }
+
+    #[gpui::test]
+    async fn test_symbol_completions_distinguish_same_named_files(cx: &mut TestAppContext) {
+        let labels = symbol_completion_labels(
+            vec![(
+                path!("/dir"),
+                json!({
+                    "code": { "agents.txt": "1\n2\n3" },
+                    "src": { "agents.txt": "1\n2\n3", "other.txt": "1" },
+                }),
+            )],
+            vec![
+                ("prompts", path!("/dir/code/agents.txt"), 0),
+                ("prompts", path!("/dir/src/agents.txt"), 0),
+                ("prompts", path!("/dir/src/agents.txt"), 2),
+                ("prompts", path!("/dir/src/other.txt"), 0),
+            ],
+            cx,
+        )
+        .await;
+
+        let slash = PathStyle::local().primary_separator();
+        assert_eq!(
+            labels,
+            &[
+                format!("prompts code{slash}agents.txt L1"),
+                "prompts other.txt L1".into(),
+                format!("prompts src{slash}agents.txt L1"),
+                format!("prompts src{slash}agents.txt L3"),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_symbol_completions_distinguish_files_outside_project(cx: &mut TestAppContext) {
+        let labels = symbol_completion_labels(
+            vec![(path!("/dir"), json!({ "src": { "agents.txt": "1" } }))],
+            vec![
+                ("prompts", path!("/dir/src/agents.txt"), 0),
+                ("prompts", path!("/library/agents.txt"), 0),
+            ],
+            cx,
+        )
+        .await;
+
+        let slash = PathStyle::local().primary_separator();
+        assert_eq!(
+            labels,
+            &[
+                format!("prompts library{slash}agents.txt L1"),
+                format!("prompts src{slash}agents.txt L1"),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_symbol_completions_distinguish_files_across_worktrees(cx: &mut TestAppContext) {
+        let labels = symbol_completion_labels(
+            vec![
+                (path!("/client"), json!({ "src": { "agents.txt": "1" } })),
+                (path!("/server"), json!({ "src": { "agents.txt": "1" } })),
+            ],
+            vec![
+                ("prompts", path!("/client/src/agents.txt"), 0),
+                ("prompts", path!("/server/src/agents.txt"), 0),
+            ],
+            cx,
+        )
+        .await;
+
+        let slash = PathStyle::local().primary_separator();
+        assert_eq!(
+            labels,
+            &[
+                format!("prompts client{slash}src{slash}agents.txt L1"),
+                format!("prompts server{slash}src{slash}agents.txt L1"),
+            ]
+        );
     }
 
     fn fold_ranges(editor: &Editor, cx: &mut App) -> Vec<Range<Point>> {
