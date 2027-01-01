@@ -1310,11 +1310,19 @@ impl AgentPanel {
                         return None;
                     }
                     let conversation_view = self.active_conversation_view()?;
-                    let session_id = conversation_view.read(cx).root_session_id.clone()?;
-                    let metadata = ThreadMetadataStore::try_global(cx)
-                        .and_then(|store| store.read(cx).entry_by_session(&session_id).cloned());
+                    let conversation_view = conversation_view.read(cx);
+                    let session_id = conversation_view.root_session_id.as_ref();
+                    let metadata = ThreadMetadataStore::try_global(cx).and_then(|store| {
+                        let store = store.read(cx);
+                        match session_id {
+                            Some(session_id) => store.entry_by_session(session_id),
+                            // An unsent draft has no session to restore, only its thread.
+                            None => store.entry(conversation_view.thread_id),
+                        }
+                        .cloned()
+                    });
                     Some(SerializedActiveThread {
-                        session_id: Some(session_id.0.to_string()),
+                        session_id: session_id.map(|session_id| session_id.0.to_string()),
                         thread_id: active_thread_id,
                         agent_type: active_thread_agent.clone(),
                         title: metadata
@@ -1903,6 +1911,14 @@ impl AgentPanel {
 
         if let Some(draft) = self.draft_thread.clone() {
             self.reset_empty_thread_only_draft(&draft, cx);
+
+            // The draft is about to be shown again, so it must not stay stuck on its error.
+            if draft.read(cx).has_load_error()
+                && *draft.read(cx).agent_key() == self.selected_agent
+                && !self.draft_has_content(&draft, cx)
+            {
+                draft.update(cx, |draft, cx| draft.retry_load(window, cx));
+            }
         }
 
         // If the user is viewing a *parked* draft and the ephemeral
@@ -13580,6 +13596,87 @@ mod tests {
             assert!(
                 panel.retained_threads.contains_key(&parked_thread_id),
                 "parked draft should still be in retained_threads"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_reconnects_draft_that_failed_to_load(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let cx = &mut cx;
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+
+        for prompt in ["", "unsent prompt"] {
+            if !prompt.is_empty() {
+                crate::test_support::type_draft_prompt(&panel, prompt, cx);
+            }
+            let failed_thread = panel
+                .read_with(cx, |panel, cx| panel.active_agent_thread(cx))
+                .expect("active thread");
+            failed_thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, cx| {
+                let conversation_view = panel.active_conversation_view().expect("active view");
+                assert!(conversation_view.read(cx).has_load_error());
+            });
+
+            panel.update_in(cx, |panel, window, cx| {
+                panel.new_thread(&NewThread, window, cx);
+            });
+            cx.run_until_parked();
+
+            let new_thread = panel
+                .read_with(cx, |panel, cx| panel.active_agent_thread(cx))
+                .expect("New Thread should replace the failed session");
+            new_thread.read_with(cx, |thread, cx| {
+                let failed_thread = failed_thread.read(cx);
+                assert_ne!(thread.session_id(), failed_thread.session_id());
+                assert!(!Rc::ptr_eq(thread.connection(), failed_thread.connection()));
+            });
+            let thread_id = active_thread_id(&panel, cx);
+            assert_eq!(
+                panel
+                    .read_with(cx, |panel, cx| panel.editor_text(thread_id, cx))
+                    .unwrap_or_default(),
+                prompt
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_draft_that_lost_connection_is_restored_on_reload(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let cx = &mut cx;
+        workspace.update(cx, |workspace, _cx| workspace.set_random_database_id());
+        panel.update(cx, |panel, cx| {
+            panel.workspace_id = workspace.read(cx).database_id();
+        });
+        crate::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+        crate::test_support::type_draft_prompt(&panel, "unsent prompt", cx);
+        let draft_thread_id = active_thread_id(&panel, cx);
+
+        let thread = panel
+            .read_with(cx, |panel, cx| panel.active_agent_thread(cx))
+            .expect("active thread");
+        thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.run_until_parked();
+
+        let async_cx = cx.update(|window, cx| window.to_async(cx));
+        let reloaded_panel = AgentPanel::load(workspace.downgrade(), async_cx)
+            .await
+            .expect("panel load should succeed");
+        cx.run_until_parked();
+        reloaded_panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(draft_thread_id));
+            assert_eq!(
+                panel.editor_text(draft_thread_id, cx).as_deref(),
+                Some("unsent prompt")
             );
         });
     }
