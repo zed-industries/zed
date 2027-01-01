@@ -4108,6 +4108,120 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_soft_wrap_spacer_after_editing_last_line_of_hunk(cx: &mut gpui::TestAppContext) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
+
+        // Neither text ends in a newline, so the hunk ends inside its last row.
+        let base_text = "
+            # Parser
+            Reads one file
+            Stops at first error
+            Keeps no cache
+            Prints plain text
+            Needs a restart"
+            .unindent();
+        let current_text = "
+            # Parser
+            Reads many files
+            Reports every error with its file and line"
+            .unindent();
+
+        let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
+
+        editor.update(cx, |editor, cx| {
+            let path = PathKey::sorted(0);
+            editor.update_excerpts_for_path(
+                path,
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+
+        let expected_lhs = "
+            § <no file>
+            § -----
+            # Parser
+            Reads one file
+            Stops at first error
+            Keeps no cache
+            Prints plain text
+            Needs a restart"
+            .unindent();
+
+        assert_split_content_with_widths(
+            &editor,
+            px(400.0),
+            px(400.0),
+            "
+            § <no file>
+            § -----
+            # Parser
+            Reads many files
+            Reports every error with its file\x20
+            and line
+            § spacer
+            § spacer"
+                .unindent(),
+            expected_lhs.clone(),
+            &mut cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(2, 0)..Point::new(2, 7), "Lists")], None, cx);
+        });
+        cx.run_until_parked();
+
+        assert_split_content_with_widths(
+            &editor,
+            px(400.0),
+            px(400.0),
+            "
+            § <no file>
+            § -----
+            # Parser
+            Reads many files
+            Lists every error with its file\x20
+            and line
+            § spacer
+            § spacer"
+                .unindent(),
+            expected_lhs.clone(),
+            &mut cx,
+        );
+
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(1, 6)..Point::new(1, 10), "all")], None, cx);
+        });
+        cx.run_until_parked();
+
+        assert_split_content_with_widths(
+            &editor,
+            px(400.0),
+            px(400.0),
+            "
+            § <no file>
+            § -----
+            # Parser
+            Reads all files
+            Lists every error with its file\x20
+            and line
+            § spacer
+            § spacer"
+                .unindent(),
+            expected_lhs,
+            &mut cx,
+        );
+    }
+
+    #[gpui::test]
     async fn test_soft_wrap_spacer_before_added_line(cx: &mut gpui::TestAppContext) {
         use rope::Point;
         use unindent::Unindent as _;

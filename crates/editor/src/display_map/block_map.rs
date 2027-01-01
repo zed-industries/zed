@@ -1445,6 +1445,11 @@ impl BlockMap {
                         source_points.next();
                     }
 
+                    if current_boundary.column > 0 {
+                        debug_assert_eq!(current_boundary, excerpt.source_excerpt_range.end);
+                        break;
+                    }
+
                     let (new_delta, spacer) = determine_spacer(
                         &mut our_wrapper,
                         &mut companion_wrapper,
