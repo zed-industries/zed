@@ -161,6 +161,10 @@ actions!(
         ExpandSelectedEntry,
         /// Collapses the selected entry to hide its children.
         CollapseSelectedEntry,
+        /// Expands all directory entries in tree view.
+        ExpandAllEntries,
+        /// Collapses all directory entries in tree view.
+        CollapseAllEntries,
         /// View unstaged changes
         ViewUnstagedChanges,
         /// View staged changes
@@ -582,6 +586,20 @@ pub fn register(workspace: &mut Workspace) {
         if let Some(panel) = workspace.panel::<GitPanel>(cx) {
             panel.update(cx, |panel, cx| {
                 panel.toggle_commit_editor(&Default::default(), window, cx)
+            });
+        }
+    });
+    workspace.register_action(|workspace, action: &CollapseAllEntries, window, cx| {
+        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+            panel.update(cx, |panel, cx| {
+                panel.collapse_all_entries(action, window, cx)
+            });
+        }
+    });
+    workspace.register_action(|workspace, action: &ExpandAllEntries, window, cx| {
+        if let Some(panel) = workspace.panel::<GitPanel>(cx) {
+            panel.update(cx, |panel, cx| {
+                panel.expand_all_entries(action, window, cx)
             });
         }
     });
@@ -2597,6 +2615,96 @@ impl GitPanel {
             self.selected_entry = Some(index);
             self.scroll_to_selected_entry(cx);
         }
+    }
+
+    pub(super) fn has_tree_directories(&self) -> bool {
+        self.view_mode
+            .tree_state()
+            .is_some_and(|state| !state.expanded_dirs.is_empty())
+    }
+
+    fn collapse_all_entries(
+        &mut self,
+        _: &CollapseAllEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.view_mode.tree_state_mut() else {
+            return;
+        };
+        if state.expanded_dirs.is_empty() {
+            return;
+        }
+
+        let selected_before = self.selected_entry.and_then(|index| match self.entries.get(index)? {
+            GitListEntry::Directory(directory) => {
+                Some((directory.key.section, directory.key.path.clone()))
+            }
+            GitListEntry::TreeStatus(status) => self
+                .projected_entries_by_path
+                .get(&status.entry.repo_path)
+                .and_then(|entries| entries.iter().find(|entry| entry.index == index))
+                .map(|entry| (entry.section, status.entry.repo_path.clone())),
+            _ => None,
+        });
+
+        for expanded in state.expanded_dirs.values_mut() {
+            *expanded = false;
+        }
+        self.tree_expanded_dirs = state.expanded_dirs.clone();
+        self.update_visible_entries(window, cx);
+
+        let selection_is_visible = self.selected_entry.is_some_and(|index| {
+            self.view_mode
+                .tree_state()
+                .is_some_and(|state| state.logical_indices.contains(&index))
+        });
+
+        if !selection_is_visible {
+            let visible_ancestor = selected_before.and_then(|(section, mut path)| {
+                let state = self.view_mode.tree_state()?;
+                loop {
+                    let key = TreeKey {
+                        section,
+                        path: path.clone(),
+                    };
+                    if let Some(index) = self.directory_entry_index(&key)
+                        && state.logical_indices.contains(&index)
+                    {
+                        return Some(index);
+                    }
+                    path = path.parent().map(RepoPath::from_rel_path)?;
+                }
+            });
+
+            if let Some(index) = visible_ancestor {
+                self.selected_entry = Some(index);
+                self.scroll_to_selected_entry(cx);
+            } else {
+                self.select_first(&menu::SelectFirst, window, cx);
+            }
+        }
+    }
+
+    fn expand_all_entries(
+        &mut self,
+        _: &ExpandAllEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.view_mode.tree_state_mut() else {
+            return;
+        };
+        if state.expanded_dirs.is_empty() {
+            return;
+        }
+
+        for expanded in state.expanded_dirs.values_mut() {
+            *expanded = true;
+        }
+        self.tree_expanded_dirs = state.expanded_dirs.clone();
+        self.update_visible_entries(window, cx);
+        self.scroll_to_selected_entry(cx);
     }
 
     fn select_first(
@@ -9181,6 +9289,7 @@ impl GitPanel {
         let has_tracked = !all_created;
         let plural = file_count > 1;
         let titles = EntryMenuTitles::new(file_count);
+        let has_tree_directories = self.has_tree_directories();
         ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
                 .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
@@ -9223,6 +9332,12 @@ impl GitPanel {
                     context_menu
                         .separator()
                         .action(titles.view_file_history, Box::new(git::FileHistory))
+                })
+                .when(has_tree_directories, |context_menu| {
+                    context_menu
+                        .separator()
+                        .action("Expand All", ExpandAllEntries.boxed_clone())
+                        .action("Collapse All", CollapseAllEntries.boxed_clone())
                 })
         })
     }
@@ -10254,6 +10369,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::collapse_selected_entry))
             .on_action(cx.listener(Self::expand_selected_entry))
+            .on_action(cx.listener(Self::collapse_all_entries))
+            .on_action(cx.listener(Self::expand_all_entries))
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -17821,6 +17938,154 @@ mod tests {
                     .map(|directory| &directory.key),
                 Some(&files_key)
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_collapse_and_expand_all_entries(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "files": {
+                    "docs": {
+                        "README.md": "Don't look here!"
+                    },
+                    "notes.txt": "Remember this."
+                },
+                "other": {
+                    "nested.txt": "Another folder."
+                },
+                "README.md": "Project's README."
+            }),
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("files/docs/README.md", StatusCode::Modified.worktree()),
+                ("files/notes.txt", StatusCode::Modified.worktree()),
+                ("other/nested.txt", StatusCode::Modified.worktree()),
+                ("README.md", StatusCode::Modified.worktree()),
+            ],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        cx.read(|cx| {
+            project
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .as_local()
+                .unwrap()
+                .scan_complete()
+        })
+        .await;
+
+        cx.executor().run_until_parked();
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().tree_view = Some(true);
+                })
+            });
+        });
+
+        let worktree_id =
+            cx.read(|cx| project.read(cx).worktrees(cx).next().unwrap().read(cx).id());
+        let panel = workspace.update_in(cx, GitPanel::new);
+        await_git_panel_entries(&panel, cx).await;
+
+        let files_key = TreeKey {
+            section: Section::Tracked,
+            path: repo_path("files/"),
+        };
+        let docs_key = TreeKey {
+            section: Section::Tracked,
+            path: repo_path("files/docs/"),
+        };
+        let other_key = TreeKey {
+            section: Section::Tracked,
+            path: repo_path("other/"),
+        };
+
+        // Select a deeply nested file, then collapse all directories.
+        // All directories should collapse and selection should move to the visible
+        // top-level ancestor directory (`files/`).
+        panel.update_in(cx, |panel, window, cx| {
+            panel.select_entry_by_path(
+                ProjectPath {
+                    worktree_id,
+                    path: RelPath::from_unix_str("files/docs/README.md")
+                        .unwrap()
+                        .into_arc(),
+                },
+                window,
+                cx,
+            );
+            panel.collapse_all_entries(&CollapseAllEntries, window, cx);
+
+            let state = panel
+                .view_mode
+                .tree_state()
+                .expect("tree view should be enabled");
+
+            assert_eq!(state.expanded_dirs.get(&files_key), Some(&false));
+            assert_eq!(state.expanded_dirs.get(&docs_key), Some(&false));
+            assert_eq!(state.expanded_dirs.get(&other_key), Some(&false));
+            let selected_ix = panel.selected_entry.expect("an entry should be selected");
+            assert!(state.logical_indices.contains(&selected_ix));
+            assert_eq!(
+                panel
+                    .get_selected_entry()
+                    .and_then(GitListEntry::directory_entry)
+                    .map(|directory| &directory.key),
+                Some(&files_key)
+            );
+        });
+
+        // Expanding all should expand every directory again.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.expand_all_entries(&ExpandAllEntries, window, cx);
+
+            let state = panel
+                .view_mode
+                .tree_state()
+                .expect("tree view should be enabled");
+
+            assert_eq!(state.expanded_dirs.get(&files_key), Some(&true));
+            assert_eq!(state.expanded_dirs.get(&docs_key), Some(&true));
+            assert_eq!(state.expanded_dirs.get(&other_key), Some(&true));
+            assert_eq!(state.logical_indices.len(), panel.entries.len());
+        });
+
+        // Switching to flat view should make both actions safe no-ops.
+        cx.update(|_window, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().tree_view = Some(false);
+                })
+            });
+        });
+        cx.executor().run_until_parked();
+
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(panel.view_mode.tree_state().is_none());
+            panel.collapse_all_entries(&CollapseAllEntries, window, cx);
+            panel.expand_all_entries(&ExpandAllEntries, window, cx);
         });
     }
 

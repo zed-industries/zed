@@ -864,6 +864,7 @@ impl GitPanel {
     ) -> Entity<ContextMenu> {
         let is_file_or_bulk = !matches!(target_kind, SelectionTargetKind::Directory);
         let titles = EntryMenuTitles::new(file_count);
+        let has_tree_directories = self.has_tree_directories();
         ContextMenu::build(window, cx, |context_menu, _, cx| {
             context_menu
                 .parent_key_context(Self::list_key_context(GitPanelTab::Changes, cx))
@@ -880,6 +881,12 @@ impl GitPanel {
                     context_menu
                         .separator()
                         .action(titles.view_file_history, Box::new(git::FileHistory))
+                })
+                .when(has_tree_directories, |context_menu| {
+                    context_menu
+                        .separator()
+                        .action("Expand All", ExpandAllEntries.boxed_clone())
+                        .action("Collapse All", CollapseAllEntries.boxed_clone())
                 })
         })
     }
