@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export CORGI_STORE="${CORGI_STORE:-$RUNNER_TEMP/corgi}"
-export CORGI_STORE_MIN_FREE_SPACE=30G
+# Fleet supplies its own store. Namespace restores a 50 GB snapshot shared by both targets.
+if [[ -z ${CORGI_STORE:-} ]] && mountpoint -q /cache; then
+    export CORGI_STORE=/cache/corgi
+    export CORGI_STORE_SNAPSHOT_BUDGET=50G
+    export CORGI_STORE_MIN_FREE_SPACE=10G
+else
+    export CORGI_STORE="${CORGI_STORE:-$RUNNER_TEMP/corgi}"
+    export CORGI_STORE_MIN_FREE_SPACE=30G
+fi
 export RUSTUP_TOOLCHAIN
 RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 export PATH="$RUNNER_TEMP/bin:$PATH"
