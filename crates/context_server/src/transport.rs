@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use std::pin::Pin;
 
+use crate::client::RequestId;
 use crate::oauth::WwwAuthenticate;
 
 pub use http::*;
@@ -33,4 +34,18 @@ pub trait Transport: Send + Sync {
     fn auth_challenge(&self) -> Option<WwwAuthenticate> {
         None
     }
+
+    /// Cancels an in-flight request at the transport level.
+    ///
+    /// Returns `true` if the transport itself signalled the cancellation to
+    /// the server (MCP 2026-07-28 over HTTP: closing the request's response
+    /// stream). Otherwise the caller sends `notifications/cancelled`.
+    fn cancel_request(&self, _id: &RequestId) -> bool {
+        false
+    }
+
+    /// Abandons everything a previous client left behind on this transport:
+    /// in-flight requests, open streams, undelivered messages, and negotiated
+    /// protocol state.
+    fn reset(&self) {}
 }

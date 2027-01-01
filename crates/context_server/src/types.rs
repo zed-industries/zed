@@ -8,13 +8,60 @@ use crate::client::RequestId;
 pub const VERSION_2024_11_05: &str = "2024-11-05";
 pub const VERSION_2025_03_26: &str = "2025-03-26";
 pub const VERSION_2025_06_18: &str = "2025-06-18";
-pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const VERSION_2025_11_25: &str = "2025-11-25";
+pub const VERSION_2026_07_28: &str = "2026-07-28";
+
+/// The newest protocol version Zed speaks, a modern one: requests to servers
+/// implementing it carry the version in their `_meta`.
+pub const LATEST_PROTOCOL_VERSION: &str = VERSION_2026_07_28;
+
+/// The newest protocol version that still uses the `initialize` handshake.
+pub const LATEST_LEGACY_PROTOCOL_VERSION: &str = VERSION_2025_11_25;
+
+/// Modern protocol versions, which carry the protocol version, client
+/// identity, and client capabilities in every request's `_meta`, most
+/// preferred first.
+pub const MODERN_PROTOCOL_VERSIONS: &[&str] = &[VERSION_2026_07_28];
+
+/// Legacy protocol versions, which require the `initialize` handshake, most
+/// preferred first.
+pub const LEGACY_PROTOCOL_VERSIONS: &[&str] = &[
+    VERSION_2025_11_25,
+    VERSION_2025_06_18,
+    VERSION_2025_03_26,
+    VERSION_2024_11_05,
+];
+
+pub fn is_modern_protocol_version(version: &str) -> bool {
+    MODERN_PROTOCOL_VERSIONS.contains(&version)
+}
 
 /// Protocol versions that include the streamable HTTP transport's
-/// `MCP-Protocol-Version` header requirement on post-initialize requests.
+/// `MCP-Protocol-Version` header requirement.
 pub fn requires_protocol_version_header(version: &str) -> bool {
-    matches!(version, VERSION_2025_06_18 | LATEST_PROTOCOL_VERSION)
+    matches!(version, VERSION_2025_06_18 | VERSION_2025_11_25)
+        || is_modern_protocol_version(version)
 }
+
+/// Error codes the specification reserves for protocol-defined errors.
+pub mod error_codes {
+    pub const HEADER_MISMATCH: i32 = -32020;
+    pub const MISSING_REQUIRED_CLIENT_CAPABILITY: i32 = -32021;
+    pub const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+}
+
+/// Reserved `_meta` keys used by modern protocol versions.
+pub mod meta_keys {
+    pub const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+    pub const CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+    pub const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+    pub const SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+    pub const SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
+}
+
+/// Methods on which a server may answer with an interim
+/// [`InputRequiredResult`] instead of a final result.
+pub const INPUT_REQUIRED_METHODS: &[&str] = &["tools/call", "resources/read", "prompts/get"];
 
 pub mod requests {
     use super::*;
@@ -85,6 +132,13 @@ pub mod requests {
         ListResourceTemplatesResponse
     );
     request!("roots/list", ListRoots, (), ListRootsResponse);
+    request!("server/discover", ServerDiscover, (), DiscoverResponse);
+    request!(
+        "subscriptions/listen",
+        SubscriptionsListen,
+        SubscriptionsListenParams,
+        SubscriptionsListenResponse
+    );
 }
 
 pub trait Request {
@@ -124,6 +178,11 @@ pub mod notifications {
     notification!("notifications/tools/list_changed", ToolsListChanged, ());
     notification!("notifications/prompts/list_changed", PromptsListChanged, ());
     notification!("notifications/roots/list_changed", RootsListChanged, ());
+    notification!(
+        "notifications/subscriptions/acknowledged",
+        SubscriptionsAcknowledged,
+        SubscriptionsAcknowledgedParams
+    );
 }
 
 pub trait Notification {
@@ -145,9 +204,91 @@ pub struct ResourcesUpdatedParams {
     pub uri: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProtocolVersion(pub String);
+
+/// The `resultType` of a result. Results from legacy servers omit it, which
+/// means [`ResultType::Complete`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultType {
+    Complete,
+    InputRequired,
+}
+
+/// An interim result asking the client to supply more input and retry the
+/// original request.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputRequiredResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_requests: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_state: Option<String>,
+}
+
+/// The `data` of an `UnsupportedProtocolVersion` error.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnsupportedProtocolVersionData {
+    pub supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverResponse {
+    pub supported_versions: Vec<String>,
+    pub capabilities: ServerCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<HashMap<String, serde_json::Value>>,
+}
+
+impl DiscoverResponse {
+    pub fn server_info(&self) -> Option<Implementation> {
+        let value = self.meta.as_ref()?.get(meta_keys::SERVER_INFO)?;
+        serde_json::from_value(value.clone()).ok()
+    }
+}
+
+/// The notification types to receive on a `subscriptions/listen` stream.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources_list_changed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_subscriptions: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsListenParams {
+    pub notifications: SubscriptionFilter,
+}
+
+/// Sent by the server when it ends a subscription gracefully.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SubscriptionsListenResponse {
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionsAcknowledgedParams {
+    pub notifications: SubscriptionFilter,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<HashMap<String, serde_json::Value>>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -462,7 +603,7 @@ pub struct PromptArgument {
     pub required: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -471,6 +612,8 @@ pub struct ClientCapabilities {
     pub sampling: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub roots: Option<RootsCapabilities>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
@@ -478,6 +621,8 @@ pub struct ClientCapabilities {
 pub struct ServerCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental: Option<HashMap<String, serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<HashMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logging: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,7 +701,7 @@ pub struct ToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Implementation {
     pub name: String,

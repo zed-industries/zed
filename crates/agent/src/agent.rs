@@ -5205,7 +5205,7 @@ mod internal_tests {
         let transport = context_server::test::create_fake_transport(server_name, cx.executor())
             .on_request::<requests::Initialize, _>(move |_params| async move {
                 serde_json::from_value(json!({
-                    "protocolVersion": context_server::types::LATEST_PROTOCOL_VERSION,
+                    "protocolVersion": context_server::types::LATEST_LEGACY_PROTOCOL_VERSION,
                     "serverInfo": {"name": server_name, "version": "1.0.0"},
                     "capabilities": {"prompts": {}}
                 }))
