@@ -4310,6 +4310,24 @@ async fn test_added_and_removed_lines_stay_whole_in_every_mode(cx: &mut gpui::Te
             "p\n    x\n    y\nq\n".to_string(),
             vec![(3..4, 3..3)],
         ),
+        (
+            "line that opens like the next one up to that one's line break",
+            format!("  \"rules\": [],\n{rules}{brace}"),
+            format!("{rules}{brace}"),
+            vec![(0..1, 0..0)],
+        ),
+        (
+            "line that ends in the bracket the line above it holds",
+            format!("{{\n  \"scripts\": {{\n{rules}"),
+            format!("{{\n{rules}"),
+            vec![(1..2, 1..1)],
+        ),
+        (
+            "line above spaces that end the file",
+            "x\n    y x\n    ".to_string(),
+            "x\n    ".to_string(),
+            vec![(1..2, 1..1)],
+        ),
     ] {
         assert_whole_lines_change(name, &longer, &shorter, &expected, GUARDRAIL_MODES, cx);
     }
@@ -4338,6 +4356,20 @@ async fn test_added_and_removed_lines_take_the_place_a_line_diff_takes(
             "#[test]\nfn one() {}\n\n#[test]\nfn three() {}\n",
             3..6,
             3..5,
+        ),
+        (
+            "block above one with the same first line",
+            "[\n    Item {\n        id: 1,\n    },\n    Item {\n        id: 2,\n    },\n]\n",
+            "[\n    Item {\n        id: 2,\n    },\n]\n",
+            1..4,
+            1..4,
+        ),
+        (
+            "block and empty line above one with the same first line",
+            "{\n  one\n}\n\n{\n  two\n}\n",
+            "{\n  two\n}\n",
+            0..4,
+            0..3,
         ),
         (
             "lines beside an unchanged line that is indented differently",
@@ -4383,6 +4415,10 @@ async fn test_changes_that_cross_lines_highlight_whole_lines_where_they_can(
             strings(&["\"ignore\":", "\"docs\",", "["]),
             strings(&["{"])
         )]
+    );
+    assert_eq!(
+        shown_hunks("foo(1);\nfoo(a, b);\n", "foo(\n    a,\n    c);\n", cx),
+        vec![(0..2, 0..3, strings(&["foo(1);", "b"]), strings(&["c"]))]
     );
     assert_eq!(
         shown_hunks(
