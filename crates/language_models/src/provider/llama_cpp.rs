@@ -2037,46 +2037,30 @@ mod tests {
         assert_eq!(request_count.load(Ordering::SeqCst), 0);
 
         cx.update_global::<SettingsStore, _>(|store, cx| {
-            store
-                .set_user_settings(r#"{"profiles":{"Work":{"settings":{}}}}"#, cx)
-                .unwrap();
+            store.update_user_settings(cx, |settings| {
+                settings.project.disable_ai = Some(false.into());
+            });
         });
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
 
-        let selector = cx.new(|_| ());
-        let set_project_ai = |content: Option<&str>, cx: &mut TestAppContext| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store
-                    .set_local_settings(
-                        settings::WorktreeId::from_usize(1),
-                        settings::LocalSettingsPath::InWorktree(
-                            util::rel_path::RelPath::empty_arc(),
-                        ),
-                        settings::LocalSettingsKind::Settings,
-                        content,
-                        cx,
-                    )
-                    .unwrap();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.disable_ai = Some(true.into());
             });
-        };
-        cx.update(|cx| {
-            let profile = Some(settings::ActiveSettingsProfileName("Work".into()));
-            SettingsStore::preview_profile(selector.entity_id(), profile, cx);
         });
-        cx.run_until_parked();
-        set_project_ai(Some(r#"{"disable_ai":true}"#), cx);
         cx.run_until_parked();
         release_first_fetch.send(()).ok();
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
 
-        cx.update(|cx| SettingsStore::dismiss_profile_preview(selector.entity_id(), cx));
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
-        set_project_ai(None, cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.disable_ai = Some(false.into());
+            });
+        });
         cx.run_until_parked();
         assert_eq!(request_count.load(Ordering::SeqCst), 3);
         assert_eq!(

@@ -8,11 +8,11 @@
 mod schema;
 mod settings;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, sync::Arc};
 
 use ::settings::{IntoGpui, Settings, SettingsStore};
 use anyhow::{Context as _, Result};
-use gpui::{App, Font, HighlightStyle, Pixels, Refineable, ScrollDelta, px};
+use gpui::{App, EntityId, Font, Global, HighlightStyle, Pixels, Refineable, ScrollDelta, px};
 use gpui_util::ResultExt;
 use theme::{
     AccentColors, Appearance, AppearanceContent, DEFAULT_DARK_THEME, DEFAULT_ICON_THEME_NAME,
@@ -26,6 +26,7 @@ pub use crate::schema::{
     ThemeColorsContent, ThemeContent, ThemeFamilyContent, ThemeStyleContent,
     WindowBackgroundContent, status_colors_refinement, syntax_overrides, theme_colors_refinement,
 };
+use crate::settings::adjust_buffer_font_size;
 pub use crate::settings::{
     AgentBufferFontSize, AgentUiFontSize, BufferLineHeight, FontFamilyName,
     GitCommitBufferFontSize, IconThemeName, IconThemeSelection, MarkdownPreviewFontSize,
@@ -37,7 +38,6 @@ pub use crate::settings::{
     reset_buffer_font_size, reset_git_commit_buffer_font_size, reset_markdown_preview_font_size,
     reset_ui_font_size, set_icon_theme, set_mode, set_theme, setup_ui_font,
 };
-use crate::settings::{BufferFontSize, UiFontSize, adjust_buffer_font_size};
 pub use theme::UiDensity;
 
 struct ThemeSettingsProviderImpl;
@@ -64,29 +64,70 @@ impl ThemeSettingsProvider for ThemeSettingsProviderImpl {
     }
 }
 
-// Overlapping previews can each hide a different temporary zoom.
-fn font_size_observer<Adjustment: gpui::Global, Size: Copy + Ord>(
-    mut previous: Size,
-) -> impl FnMut(Size, bool, &mut App) {
-    let mut saved = BTreeMap::new();
-    move |size, previewing, cx| {
-        if size != previous {
-            if cx.has_global::<Adjustment>() {
-                let adjustment = cx.remove_global::<Adjustment>();
-                if previewing {
-                    saved.insert(previous, adjustment);
-                }
-                cx.refresh_windows();
-            }
-            if let Some(adjustment) = saved.remove(&size) {
-                cx.set_global(adjustment);
-                cx.refresh_windows();
-            }
-            previous = size;
-        }
-        if !previewing {
-            saved.clear();
-        }
+/// Settings profiles whose themes are displayed without being applied, most recent last.
+///
+/// Kept outside [`SettingsStore`] so that previewing never notifies its observers.
+#[derive(Default)]
+struct ProfileThemePreviews(Vec<(EntityId, Option<String>)>);
+
+impl Global for ProfileThemePreviews {}
+
+/// Displays the theme of a settings profile, or of no profile when `profile` is `None`,
+/// until `owner` dismisses it or a profile is confirmed.
+pub fn preview_profile_theme(owner: EntityId, profile: Option<String>, cx: &mut App) {
+    let previews = &mut cx.default_global::<ProfileThemePreviews>().0;
+    let preview = (owner, profile);
+    if previews.last() == Some(&preview) {
+        return;
+    }
+    previews.retain(|(id, _)| *id != owner);
+    previews.push(preview);
+    reload_theme(cx);
+    reload_icon_theme(cx);
+}
+
+/// Stops displaying the theme previewed by `owner`.
+pub fn dismiss_profile_theme_preview(owner: EntityId, cx: &mut App) {
+    let previews = &mut cx.default_global::<ProfileThemePreviews>().0;
+    let previous_count = previews.len();
+    previews.retain(|(id, _)| *id != owner);
+    if previews.len() != previous_count {
+        reload_theme(cx);
+        reload_icon_theme(cx);
+    }
+}
+
+/// Drops the previews of every owner. Call this after changing the active settings profile.
+pub fn clear_profile_theme_previews(cx: &mut App) {
+    let previews = &mut cx.default_global::<ProfileThemePreviews>().0;
+    if previews.is_empty() {
+        return;
+    }
+    previews.clear();
+    // Wait for the active profile to be applied, so its predecessor's theme is not shown.
+    cx.defer(|cx| {
+        reload_theme(cx);
+        reload_icon_theme(cx);
+    });
+}
+
+fn displayed_theme_settings(cx: &App) -> Cow<'_, ThemeSettings> {
+    let store = cx.global::<SettingsStore>();
+    let profiles = store.raw_user_settings().map(|settings| &settings.profiles);
+    // Skip previewed profiles that have since been removed from the user settings.
+    let previewed = cx
+        .try_global::<ProfileThemePreviews>()
+        .and_then(|previews| {
+            previews.0.iter().rev().find_map(|(_, name)| match name {
+                Some(name) => profiles?.get(name).map(Some),
+                None => Some(None),
+            })
+        });
+    match previewed {
+        Some(profile) => Cow::Owned(ThemeSettings::from_settings(
+            &store.settings_for_profile(profile),
+        )),
+        None => Cow::Borrowed(ThemeSettings::get_global(cx)),
     }
 }
 
@@ -112,17 +153,12 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
     let settings = ThemeSettings::get_global(cx);
 
-    let mut update_buffer_font_size =
-        font_size_observer::<BufferFontSize, _>(settings.buffer_font_size_settings());
-    let mut update_ui_font_size =
-        font_size_observer::<UiFontSize, _>(settings.ui_font_size_settings());
-    let mut update_agent_ui_font_size =
-        font_size_observer::<AgentUiFontSize, _>(settings.agent_ui_font_size_settings());
-    let mut update_agent_buffer_font_size =
-        font_size_observer::<AgentBufferFontSize, _>(settings.agent_buffer_font_size_settings());
-    let mut update_git_commit_buffer_font_size = font_size_observer::<GitCommitBufferFontSize, _>(
-        settings.git_commit_buffer_font_size_settings(),
-    );
+    let mut prev_buffer_font_size_settings = settings.buffer_font_size_settings();
+    let mut prev_ui_font_size_settings = settings.ui_font_size_settings();
+    let mut prev_agent_ui_font_size_settings = settings.agent_ui_font_size_settings();
+    let mut prev_agent_buffer_font_size_settings = settings.agent_buffer_font_size_settings();
+    let mut prev_git_commit_buffer_font_size_settings =
+        settings.git_commit_buffer_font_size_settings();
     let mut prev_markdown_preview_font_size_settings =
         settings.markdown_preview_font_size_settings();
     let mut prev_theme_name = settings.theme.name(SystemAppearance::global(cx).0);
@@ -148,25 +184,48 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
             settings.theme_overrides.clone(),
         );
 
-        let previewing = cx.global::<SettingsStore>().is_previewing_profile();
-        update_buffer_font_size(buffer_font_size_settings, previewing, cx);
-        update_ui_font_size(ui_font_size_settings, previewing, cx);
-        update_agent_ui_font_size(agent_ui_font_size_settings, previewing, cx);
-        update_agent_buffer_font_size(agent_buffer_font_size_settings, previewing, cx);
-        update_git_commit_buffer_font_size(git_commit_buffer_font_size_settings, previewing, cx);
+        if buffer_font_size_settings != prev_buffer_font_size_settings {
+            prev_buffer_font_size_settings = buffer_font_size_settings;
+            reset_buffer_font_size(cx);
+        }
+
+        if ui_font_size_settings != prev_ui_font_size_settings {
+            prev_ui_font_size_settings = ui_font_size_settings;
+            reset_ui_font_size(cx);
+        }
+
+        if agent_ui_font_size_settings != prev_agent_ui_font_size_settings {
+            prev_agent_ui_font_size_settings = agent_ui_font_size_settings;
+            reset_agent_ui_font_size(cx);
+        }
+
+        if agent_buffer_font_size_settings != prev_agent_buffer_font_size_settings {
+            prev_agent_buffer_font_size_settings = agent_buffer_font_size_settings;
+            reset_agent_buffer_font_size(cx);
+        }
+
+        if git_commit_buffer_font_size_settings != prev_git_commit_buffer_font_size_settings {
+            prev_git_commit_buffer_font_size_settings = git_commit_buffer_font_size_settings;
+            reset_git_commit_buffer_font_size(cx);
+        }
 
         if markdown_preview_font_size_settings != prev_markdown_preview_font_size_settings {
             prev_markdown_preview_font_size_settings = markdown_preview_font_size_settings;
             reset_markdown_preview_font_size(cx);
         }
 
-        if theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
+        // A settings change can also affect or remove the previewed profile.
+        let previewing = cx
+            .try_global::<ProfileThemePreviews>()
+            .is_some_and(|previews| !previews.0.is_empty());
+
+        if previewing || theme_name != prev_theme_name || theme_overrides != prev_theme_overrides {
             prev_theme_name = theme_name;
             prev_theme_overrides = theme_overrides;
             reload_theme(cx);
         }
 
-        if icon_theme_name != prev_icon_theme_name {
+        if previewing || icon_theme_name != prev_icon_theme_name {
             prev_icon_theme_name = icon_theme_name;
             reload_icon_theme(cx);
         }
@@ -176,7 +235,7 @@ pub fn init(themes_to_load: LoadThemes, cx: &mut App) {
 
 fn configured_theme(cx: &mut App) -> Arc<Theme> {
     let themes = ThemeRegistry::default_global(cx);
-    let theme_settings = ThemeSettings::get_global(cx);
+    let theme_settings = displayed_theme_settings(cx);
     let system_appearance = SystemAppearance::global(cx);
 
     let theme_name = theme_settings.theme.name(*system_appearance);
@@ -197,7 +256,7 @@ fn configured_theme(cx: &mut App) -> Arc<Theme> {
 
 fn configured_icon_theme(cx: &mut App) -> Arc<theme::IconTheme> {
     let themes = ThemeRegistry::default_global(cx);
-    let theme_settings = ThemeSettings::get_global(cx);
+    let theme_settings = displayed_theme_settings(cx);
     let system_appearance = SystemAppearance::global(cx);
 
     let icon_theme_name = theme_settings.icon_theme.name(*system_appearance);

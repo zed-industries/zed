@@ -5,6 +5,7 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate, TogglePreview};
 use settings::{ActiveSettingsProfileName, SettingsStore};
+use std::time::Duration;
 use ui::{Button, Color, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
 use workspace::{DismissDecision, ModalView, MultiWorkspace, MultiWorkspaceEvent, Workspace};
 
@@ -32,16 +33,13 @@ fn toggle_settings_profile_selector(
             };
             selector._subscriptions.push(cx.subscribe(
                 &multi_workspace,
-                move |this, multi_workspace, event, cx| match event {
-                    MultiWorkspaceEvent::WorkspaceRemoved(id) if *id == workspace_id => {
-                        this.disable_preview(cx);
-                    }
-                    MultiWorkspaceEvent::ActiveWorkspaceChanged { .. }
-                        if multi_workspace.read(cx).workspace().entity_id() != workspace_id =>
+                move |_, multi_workspace, event, cx| {
+                    // This also covers removal, which first activates another workspace.
+                    if matches!(event, MultiWorkspaceEvent::ActiveWorkspaceChanged { .. })
+                        && multi_workspace.read(cx).workspace().entity_id() != workspace_id
                     {
                         cx.emit(DismissEvent);
                     }
-                    _ => {}
                 },
             ));
         });
@@ -108,7 +106,6 @@ impl SettingsProfileSelector {
 
     fn disable_preview(&mut self, cx: &mut App) {
         self.picker.update(cx, |picker, cx| {
-            picker.cancel_pending_confirmation();
             picker.delegate.dismiss_pending = false;
             picker.delegate.disable_preview(cx);
         });
@@ -189,11 +186,12 @@ impl SettingsProfileSelectorDelegate {
         let selector = self.selector.entity_id();
         let profile = self
             .selected_profile_name()
-            .filter(|profile| self.preview_enabled && profile.is_configured(cx));
+            .filter(|_| self.preview_enabled);
         if let Some(profile) = profile {
-            SettingsStore::preview_profile(selector, profile.clone().into_active_name(), cx);
+            let name = profile.name().map(str::to_owned);
+            theme_settings::preview_profile_theme(selector, name, cx);
         } else {
-            SettingsStore::dismiss_profile_preview(selector, cx);
+            theme_settings::dismiss_profile_theme_preview(selector, cx);
         }
     }
 
@@ -227,10 +225,6 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
 
     fn match_count(&self) -> usize {
         self.matches.len()
-    }
-
-    fn match_id(&self, ix: usize) -> Option<usize> {
-        self.matches.get(ix).map(|mat| mat.candidate_id)
     }
 
     fn selected_index(&self) -> usize {
@@ -275,6 +269,17 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         Task::ready(())
     }
 
+    // Matching is synchronous, so confirming never has to wait for a later query's matches.
+    fn finalize_update_matches(
+        &mut self,
+        _: String,
+        _: Duration,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) -> bool {
+        true
+    }
+
     fn confirm(
         &mut self,
         _: bool,
@@ -289,7 +294,12 @@ impl PickerDelegate for SettingsProfileSelectorDelegate {
         };
         if profile_name.is_configured(cx) {
             self.preview_enabled = false;
-            SettingsStore::confirm_profile(profile_name.into_active_name(), cx);
+            if let SettingsProfile::Named(name) = profile_name {
+                cx.set_global(ActiveSettingsProfileName(name));
+            } else if cx.has_global::<ActiveSettingsProfileName>() {
+                cx.remove_global::<ActiveSettingsProfileName>();
+            }
+            theme_settings::clear_profile_theme_previews(cx);
         }
         self.dismissed(window, cx);
     }
@@ -365,13 +375,6 @@ impl SettingsProfile {
         })
     }
 
-    fn into_active_name(self) -> Option<ActiveSettingsProfileName> {
-        match self {
-            Self::Disabled => None,
-            Self::Named(name) => Some(ActiveSettingsProfileName(name)),
-        }
-    }
-
     fn name(&self) -> Option<&str> {
         match self {
             Self::Disabled => None,
@@ -387,11 +390,13 @@ fn display_name(profile: &SettingsProfile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use editor::EditorSettings;
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
     use menu::{Cancel, Confirm, SelectNext};
     use project::{FakeFs, Fs, Project};
     use serde_json::json;
     use settings::Settings;
+    use theme::{Appearance, GlobalTheme, IconTheme, SystemAppearance, Theme, ThemeRegistry};
     use theme_settings::ThemeSettings;
     use zed_actions::settings_profile_selector;
 
@@ -409,6 +414,13 @@ mod tests {
             <dyn Fs>::set_global(FakeFs::new(cx.background_executor().clone()), cx);
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            // Unregistered themes would all fall back to the same default theme.
+            let themes = ThemeRegistry::global(cx);
+            let base = themes.get(theme::DEFAULT_DARK_THEME).unwrap();
+            themes.insert_themes(["Base", "Home", "Work", "Talk"].map(|name| Theme {
+                name: name.into(),
+                ..base.as_ref().clone()
+            }));
             super::init(cx);
             editor::init(cx);
         });
@@ -437,6 +449,22 @@ mod tests {
             .unwrap();
 
         (workspace, cx)
+    }
+
+    /// Each profile selects a theme named after itself, on top of the "Base" theme.
+    fn themed_profiles(names: &[&str]) -> serde_json::Value {
+        let profiles = names
+            .iter()
+            .map(|name| (name.to_string(), json!({"settings": {"theme": name}})))
+            .collect::<serde_json::Map<_, _>>();
+        json!({"theme": "Base", "profiles": profiles})
+    }
+
+    #[track_caller]
+    fn assert_profile(cx: &mut VisualTestContext, committed: Option<&str>, displayed_theme: &str) {
+        let (profile, theme) = cx.read(|cx| (active_profile(cx), cx.theme().name.clone()));
+        assert_eq!(profile.name(), committed);
+        assert_eq!(theme, displayed_theme);
     }
 
     #[track_caller]
@@ -558,307 +586,59 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_preview_keeps_runnables_on_committed_profile(cx: &mut TestAppContext) {
-        use editor::EditorSettings;
-        use project::project_settings::ProjectSettings;
-
-        let (_, cx) = init_test(
-            json!({
-                "gutter": {"runnables": false, "line_numbers": true},
-                "lsp": {"rust-analyzer": {"enable_lsp_tasks": true}},
-                "profiles": {"Work": {"settings": {
-                    "gutter": {"runnables": true, "line_numbers": false},
-                    "lsp": {"rust-analyzer": {"enable_lsp_tasks": false}}
-                }}}
-            }),
-            cx,
-        )
-        .await;
-        let lsp_tasks_enabled = |cx: &App| {
-            ProjectSettings::get_global(cx)
-                .lsp
-                .get(&"rust-analyzer".into())
-                .is_none_or(|settings| settings.enable_lsp_tasks)
-        };
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.read(|cx| {
-            let gutter = &EditorSettings::get_global(cx).gutter;
-            assert!(!gutter.line_numbers);
-            assert!(lsp_tasks_enabled(cx));
-            assert!(!gutter.runnables);
-        });
-        cx.dispatch_action(Confirm);
-        cx.read(|cx| {
-            assert!(EditorSettings::get_global(cx).gutter.runnables);
-            assert!(!lsp_tasks_enabled(cx));
-        });
-    }
-
-    #[gpui::test]
-    async fn test_preview_preserves_editor_toggles(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(
-            json!({
-                "toolbar": {"breadcrumbs": true},
-                "minimap": {"show": "never"},
-                "profiles": {
-                    "W": {"settings": {"toolbar": {"breadcrumbs": false}, "minimap": {"show": "always"}}},
-                    "Work": {"settings": {}}
-                }
-            }),
-            cx,
-        )
-        .await;
-        let editor = workspace
-            .update_in(cx, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        cx.dispatch_action(editor::actions::ToggleBreadcrumb);
-        cx.dispatch_action(editor::actions::ToggleMinimap);
-        let assert_toggles = |cx: &mut VisualTestContext| {
-            editor.read_with(cx, |editor, _| {
-                assert!(!editor.breadcrumbs_visible());
-                assert!(editor.minimap().is_some());
-            });
-        };
-        assert_toggles(cx);
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
-        cx.read(|cx| assert_eq!(active_profile(cx).name(), Some("Work")));
-        cx.dispatch_action(Cancel);
-        assert_toggles(cx);
-
-        let other = workspace
-            .update_in(cx, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(workspace::SendKeystrokes("w".into()));
-        cx.read(|cx| assert_eq!(active_profile(cx).name(), Some("W")));
-        other.read_with(cx, |editor, _| {
-            assert!(!editor.breadcrumbs_visible());
-            assert!(editor.minimap().is_some());
-        });
-        cx.dispatch_action(Cancel);
-        assert_toggles(cx);
-        other.read_with(cx, |editor, _| {
-            assert!(editor.breadcrumbs_visible());
-            assert!(editor.minimap().is_none());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_editor_toggles_during_preview(cx: &mut TestAppContext) {
-        let mut other_app = cx.clone();
-        let (_, cx) = init_test(
-            json!({
-                "toolbar": {"breadcrumbs": true},
-                "minimap": {"show": "never"},
-                "profiles": {"W": {"settings": {
-                    "toolbar": {"breadcrumbs": false},
-                    "minimap": {"show": "always"}
-                }}}
-            }),
-            cx,
-        )
-        .await;
-        let (workspace, second) = add_test_window(&mut other_app).await;
-        let editor = workspace
-            .update_in(second, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        let toggle = |second: &mut VisualTestContext| {
-            second.dispatch_action(editor::actions::ToggleBreadcrumb);
-            second.dispatch_action(editor::actions::ToggleMinimap);
-        };
-        let visibility = |second: &mut VisualTestContext| {
-            editor.read_with(second, |editor, _| {
-                (editor.breadcrumbs_visible(), editor.minimap().is_some())
-            })
-        };
-        toggle(second);
-        assert_eq!(visibility(second), (false, true));
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        for confirm in [false, true] {
-            cx.dispatch_action(settings_profile_selector::Toggle);
-            cx.dispatch_action(SelectNext);
-            cx.dispatch_action(picker::TogglePreview);
-            assert_profile(cx, Some("W"), true);
-            toggle(second);
-            assert_eq!(visibility(second), (true, false));
-            if confirm {
-                cx.dispatch_action(Confirm);
-                assert_profile(cx, Some("W"), false);
-                assert_eq!(visibility(second), (true, false));
-            } else {
-                toggle(second);
-                cx.dispatch_action(Cancel);
-                assert_eq!(visibility(second), (false, true));
-            }
-        }
-
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(menu::SelectFirst);
-        cx.dispatch_action(picker::TogglePreview);
-        assert_profile(cx, None, true);
-        let log_editor = workspace
-            .update_in(second, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        log_editor.update_in(second, |editor, window, cx| {
-            editor.hide_minimap_by_default(window, cx);
-        });
-        cx.dispatch_action(Cancel);
-        assert_profile(cx, Some("W"), false);
-        log_editor.read_with(second, |editor, _| assert!(editor.minimap().is_none()));
-    }
-
-    #[gpui::test]
-    async fn test_editor_toggles_follow_confirmed_settings(cx: &mut TestAppContext) {
-        let mut other_app = cx.clone();
-        let (workspace, cx) = init_test(
-            json!({
-                "gutter": {"line_numbers": true},
-                "git": {"inline_blame": {"enabled": false}},
-                "diagnostics": {"inline": {"enabled": false}},
-                "code_lens": "off",
-                "profiles": {"W": {"settings": {
-                    "buffer_font_size": 21,
-                    "gutter": {"line_numbers": false},
-                    "git": {"inline_blame": {"enabled": true}},
-                    "diagnostics": {"inline": {"enabled": true}},
-                    "code_lens": "menu"
-                }}}
-            }),
-            cx,
-        )
-        .await;
-        let editor = workspace
-            .update_in(cx, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        let visibility = |cx: &mut VisualTestContext| {
-            editor.read_with(cx, |editor, cx| {
-                (
-                    editor.line_numbers_enabled(cx),
-                    editor.show_inline_diagnostics(),
-                    editor.git_blame_inline_enabled(),
-                    editor.code_lens_enabled(),
-                )
-            })
-        };
-        cx.dispatch_action(editor::actions::ToggleLineNumbers);
-        cx.dispatch_action(editor::actions::ToggleInlineDiagnostics);
-        cx.dispatch_action(editor::actions::ToggleGitBlameInline);
-        cx.dispatch_action(editor::actions::ToggleCodeLens);
-        let toggled = visibility(cx);
-        assert_eq!(toggled, (false, true, true, true));
-
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(workspace::SendKeystrokes("w x".into()));
-        assert!(cx.read(|cx| !cx.has_global::<ActiveSettingsProfileName>()));
-        cx.dispatch_action(Cancel);
-        assert_eq!(visibility(cx), toggled);
-
-        let (second_workspace, second) = add_test_window(&mut other_app).await;
-        let other = second_workspace
-            .update_in(second, editor::Editor::new_in_workspace)
-            .await
-            .unwrap();
-        other.read_with(second, |editor, cx| {
-            assert!(!editor.line_numbers_enabled(cx));
-            assert!(!editor.show_inline_diagnostics());
-        });
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        for before_preview in [false, true] {
-            assert_eq!(visibility(cx).0, before_preview);
-            cx.dispatch_action(settings_profile_selector::Toggle);
-            cx.dispatch_action(SelectNext);
-            cx.dispatch_action(picker::TogglePreview);
-            assert_profile(cx, Some("W"), true);
-            assert_eq!(visibility(cx), toggled);
-            second.dispatch_action(editor::actions::ToggleLineNumbers);
-            assert!(visibility(cx).0);
-            second.dispatch_action(editor::actions::ToggleLineNumbers);
-            assert!(!visibility(cx).0);
-            assert_profile(cx, Some("W"), true);
-            cx.dispatch_action(Cancel);
-            assert_profile(cx, None, false);
-            assert_eq!(visibility(cx).0, before_preview);
-            second.dispatch_action(editor::actions::ToggleLineNumbers);
-        }
-
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(Confirm);
-        assert_profile(cx, Some("W"), false);
-        assert_eq!(visibility(cx), (false, true, true, false));
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(menu::SelectFirst);
-        cx.dispatch_action(Confirm);
-        assert_eq!(visibility(cx), (true, false, false, false));
-    }
-
-    #[gpui::test]
     async fn test_settings_profile_selector_preview(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(
-            json!({
-                "profiles": {
-                    "Preview": {
-                        "settings": {
-                            "tabs": {"file_icons": true},
-                            "disable_ai": true,
-                            "edit_predictions": {"ollama": {"api_url": "http://preview.invalid"}}
-                        }
-                    }
-                }
-            }),
-            cx,
-        )
-        .await;
-        let prediction_url = |cx: &App| {
-            cx.global::<SettingsStore>()
-                .merged_settings()
-                .project
-                .all_languages
-                .edit_predictions
-                .as_ref()?
-                .ollama
-                .as_ref()?
-                .api_url
-                .clone()
-        };
-        let initial_url = cx.read(prediction_url);
-        let assert_active = |cx: &mut VisualTestContext, expected| {
-            cx.update(|_, cx| {
-                assert_eq!(active_profile(cx).name(), expected);
+        let mut settings = themed_profiles(&["Work"]);
+        settings["profiles"]["Work"]["settings"]["icon_theme"] = "Work Icons".into();
+        settings["profiles"]["Work"]["settings"]["buffer_font_size"] = 30.into();
+        let (workspace, cx) = init_test(settings, cx).await;
+        let (base_icon_theme, base_font_size) = cx.update(|_, cx| {
+            let base = GlobalTheme::icon_theme(cx).clone();
+            ThemeRegistry::global(cx).register_test_icon_themes([IconTheme {
+                id: "work-icons".into(),
+                name: "Work Icons".into(),
+                appearance: base.appearance,
+                directory_icons: base.directory_icons.clone(),
+                named_directory_icons: Default::default(),
+                chevron_icons: theme::ChevronIcons {
+                    collapsed: None,
+                    expanded: None,
+                },
+                file_stems: Default::default(),
+                file_suffixes: Default::default(),
+                file_icons: Default::default(),
+            }]);
+            let font_size = ThemeSettings::get_global(cx).buffer_font_size(cx);
+            (base.name.clone(), font_size)
+        });
+        let assert_displayed = |cx: &mut VisualTestContext, theme: &str, icon_theme: &str| {
+            assert_profile(cx, None, theme);
+            cx.read(|cx| {
+                assert_eq!(GlobalTheme::icon_theme(cx).name, icon_theme);
+                let font_size = ThemeSettings::get_global(cx).buffer_font_size(cx);
+                assert_eq!(font_size, base_font_size);
             });
         };
 
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
-        assert_active(cx, None);
+        assert_displayed(cx, "Base", &base_icon_theme);
         cx.dispatch_action(picker::TogglePreview);
-        assert_active(cx, Some("Preview"));
-        cx.read(|cx| {
-            assert!(workspace::item::ItemSettings::get_global(cx).file_icons);
-            assert!(!project::DisableAiSettings::get_global(cx).disable_ai);
-            assert_eq!(prediction_url(cx), initial_url);
+        assert_displayed(cx, "Work", "Work Icons");
+
+        // The system appearance and theme extensions can reload the theme at any time.
+        cx.update(|_, cx| {
+            theme_settings::reload_theme(cx);
+            theme_settings::reload_icon_theme(cx);
         });
+        assert_displayed(cx, "Work", "Work Icons");
+
         cx.dispatch_action(picker::TogglePreview);
-        assert_active(cx, None);
-        cx.read(|cx| assert!(!workspace::item::ItemSettings::get_global(cx).file_icons));
+        assert_displayed(cx, "Base", &base_icon_theme);
         cx.dispatch_action(picker::TogglePreview);
-        assert_active(cx, Some("Preview"));
+        assert_displayed(cx, "Work", "Work Icons");
         cx.run_until_parked();
         cx.simulate_click(gpui::point(px(5.), px(200.)), gpui::Modifiers::none());
-        assert_active(cx, None);
+        assert_displayed(cx, "Base", &base_icon_theme);
         workspace.read_with(cx, |workspace, cx| {
             assert!(
                 workspace
@@ -870,13 +650,9 @@ mod tests {
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
         cx.dispatch_action(Confirm);
-        assert_active(cx, Some("Preview"));
+        assert_profile(cx, Some("Work"), "Work");
         cx.read(|cx| {
-            assert!(project::DisableAiSettings::get_global(cx).disable_ai);
-            assert_eq!(
-                prediction_url(cx).as_deref(),
-                Some("http://preview.invalid")
-            );
+            assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(30.));
         });
 
         cx.dispatch_action(settings_profile_selector::Toggle);
@@ -886,49 +662,149 @@ mod tests {
             picker.set_query("Disabled", window, cx);
         });
         cx.run_until_parked();
-        assert_active(cx, None);
+        assert_profile(cx, Some("Work"), "Base");
         picker.update_in(cx, |picker, window, cx| {
             picker.set_query("no matching profile", window, cx);
         });
         cx.run_until_parked();
-        assert_active(cx, Some("Preview"));
+        assert_profile(cx, Some("Work"), "Work");
         cx.dispatch_action(Cancel);
-        assert_active(cx, Some("Preview"));
+        assert_profile(cx, Some("Work"), "Work");
     }
 
-    #[track_caller]
-    fn assert_profile(cx: &mut VisualTestContext, name: Option<&str>, previewing: bool) {
-        cx.read(|cx| {
-            assert_eq!(active_profile(cx).name(), name);
-            assert_eq!(
-                cx.global::<SettingsStore>().is_previewing_profile(),
-                previewing
-            );
-        });
+    #[gpui::test]
+    async fn test_preview_matches_confirmed_theme(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(
+            json!({
+                "theme": "Base",
+                "experimental.theme_overrides": {"border": "#0000ff"},
+                "profiles": {
+                    "Overrides": {"settings": {
+                        "theme": "Work",
+                        "experimental.theme_overrides": {"text": "#00ff00"},
+                        "theme_overrides": {"Work": {"background": "#ff0000"}}
+                    }},
+                    "Defaults": {"base": "default", "settings": {}},
+                    "System": {"settings": {
+                        "theme": {"mode": "system", "light": "Home", "dark": "Talk"}
+                    }}
+                }
+            }),
+            cx,
+        )
+        .await;
+        let displayed = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                let colors = cx.theme().colors();
+                let name = cx.theme().name.clone();
+                (name, colors.background, colors.border, colors.text)
+            })
+        };
+        let initial = displayed(cx);
+
+        for profile in ["Overrides", "Defaults", "System"] {
+            cx.dispatch_action(settings_profile_selector::Toggle);
+            cx.dispatch_action(picker::TogglePreview);
+            active_settings_profile_picker(&workspace, cx).update_in(cx, |picker, window, cx| {
+                picker.set_query(profile, window, cx);
+            });
+            cx.run_until_parked();
+            let previewed = displayed(cx);
+            assert_ne!(previewed, initial, "{profile}");
+            cx.read(|cx| assert_eq!(active_profile(cx), SettingsProfile::Disabled));
+
+            cx.dispatch_action(Confirm);
+            cx.read(|cx| assert_eq!(active_profile(cx).name(), Some(profile)));
+            assert_eq!(displayed(cx), previewed, "{profile}");
+
+            cx.update(|_, cx| cx.remove_global::<ActiveSettingsProfileName>());
+            assert_eq!(displayed(cx), initial, "{profile}");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_preview_follows_system_appearance(cx: &mut TestAppContext) {
+        let mut settings = themed_profiles(&["Work"]);
+        settings["profiles"]["Work"]["settings"]["theme"] =
+            json!({"mode": "system", "light": "Home", "dark": "Talk"});
+        let (_, cx) = init_test(settings, cx).await;
+        let set_appearance = |appearance, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                *SystemAppearance::global_mut(cx) = SystemAppearance(appearance);
+                theme_settings::reload_theme(cx);
+            });
+        };
+
+        set_appearance(Appearance::Dark, cx);
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(SelectNext);
+        cx.dispatch_action(picker::TogglePreview);
+        assert_profile(cx, None, "Talk");
+        set_appearance(Appearance::Light, cx);
+        assert_profile(cx, None, "Home");
+        cx.dispatch_action(Cancel);
+        assert_profile(cx, None, "Base");
+    }
+
+    #[gpui::test]
+    async fn test_preview_preserves_temporary_settings(cx: &mut TestAppContext) {
+        let mut settings = themed_profiles(&["Home", "Work"]);
+        for profile in ["Home", "Work"] {
+            let settings = &mut settings["profiles"][profile]["settings"];
+            settings["buffer_font_size"] = 30.into();
+            settings["gutter"] = json!({"line_numbers": true});
+        }
+        let (workspace, cx) = init_test(settings, cx).await;
+        workspace
+            .update_in(cx, editor::Editor::new_in_workspace)
+            .await
+            .unwrap();
+        let temporary_settings = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                (
+                    EditorSettings::get_global(cx).gutter.line_numbers,
+                    ThemeSettings::get_global(cx).buffer_font_size(cx),
+                )
+            })
+        };
+        let (_, configured_font_size) = temporary_settings(cx);
+        cx.dispatch_action(editor::actions::ToggleLineNumbers);
+        cx.update(|_, cx| theme_settings::increase_buffer_font_size(cx));
+        let expected = (false, configured_font_size + px(1.));
+        assert_eq!(temporary_settings(cx), expected);
+
+        cx.dispatch_action(settings_profile_selector::Toggle);
+        cx.dispatch_action(picker::TogglePreview);
+        for (action, theme) in [
+            (SelectNext.boxed_clone(), "Home"),
+            (SelectNext.boxed_clone(), "Work"),
+            (Cancel.boxed_clone(), "Base"),
+        ] {
+            cx.update(|window, cx| window.dispatch_action(action, cx));
+            cx.run_until_parked();
+            assert_profile(cx, None, theme);
+            assert_eq!(temporary_settings(cx), expected);
+        }
     }
 
     #[gpui::test]
     async fn test_preview_across_windows(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let (_, first) = init_test(
-            json!({"profiles": {
-                "Personal": {"settings": {}}, "Work": {"settings": {}}
-            }}),
-            cx,
-        )
-        .await;
+        let (_, first) = init_test(themed_profiles(&["Home", "Work"]), cx).await;
         let (_, second) = add_test_window(&mut other_app).await;
 
         enum Dismissal {
             CancelFirst,
             CancelSecond,
             ConfirmSecond,
+            ConfirmSecondWithoutPreview,
             SharePreview,
         }
         for dismissal in [
             Dismissal::CancelFirst,
             Dismissal::CancelSecond,
             Dismissal::ConfirmSecond,
+            Dismissal::ConfirmSecondWithoutPreview,
             Dismissal::SharePreview,
         ] {
             first.update(|window, _| window.activate_window());
@@ -936,57 +812,63 @@ mod tests {
             first.dispatch_action(settings_profile_selector::Toggle);
             first.dispatch_action(menu::SelectLast);
             first.dispatch_action(picker::TogglePreview);
-            assert_profile(first, Some("Work"), true);
+            assert_profile(first, None, "Work");
 
             second.update(|window, _| window.activate_window());
             second.run_until_parked();
             second.dispatch_action(settings_profile_selector::Toggle);
             second.dispatch_action(menu::SelectFirst);
             second.dispatch_action(picker::TogglePreview);
-            assert_profile(second, None, true);
+            assert_profile(second, None, "Base");
 
             match dismissal {
                 Dismissal::CancelFirst => {
                     first.dispatch_action(Cancel);
-                    assert_profile(second, None, true);
+                    assert_profile(second, None, "Base");
+                    second.dispatch_action(SelectNext);
+                    assert_profile(second, None, "Home");
                     second.dispatch_action(Cancel);
                 }
                 Dismissal::CancelSecond => {
                     second.dispatch_action(Cancel);
-                    assert_profile(first, Some("Work"), true);
+                    assert_profile(first, None, "Work");
                     first.dispatch_action(Cancel);
                 }
                 Dismissal::ConfirmSecond => {
+                    second.dispatch_action(SelectNext);
                     second.dispatch_action(Confirm);
-                    assert_profile(first, None, false);
+                    assert_profile(first, Some("Home"), "Home");
+                    first.dispatch_action(Cancel);
+                    assert_profile(first, Some("Home"), "Home");
+                    second.update(|_, cx| cx.remove_global::<ActiveSettingsProfileName>());
+                }
+                Dismissal::ConfirmSecondWithoutPreview => {
+                    second.dispatch_action(picker::TogglePreview);
+                    assert_profile(second, None, "Work");
+                    // The committed theme stays the same, but the first preview must go.
+                    second.dispatch_action(Confirm);
+                    assert_profile(first, None, "Base");
                     first.dispatch_action(Cancel);
                 }
                 Dismissal::SharePreview => {
                     second.dispatch_action(SelectNext);
-                    assert_profile(second, Some("Personal"), true);
+                    assert_profile(second, None, "Home");
                     first.update(|window, _| window.activate_window());
                     first.run_until_parked();
                     first.dispatch_action(menu::SelectPrevious);
                     second.dispatch_action(Cancel);
-                    assert_profile(first, Some("Personal"), true);
+                    assert_profile(first, None, "Home");
                     first.dispatch_action(Cancel);
                 }
             }
-            assert_profile(first, None, false);
+            assert_profile(first, None, "Base");
         }
     }
 
     #[gpui::test]
     async fn test_preview_profile_removed_from_settings(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let mut settings = json!({
-            "buffer_font_size": 10,
-            "profiles": {
-                "Home": {"settings": {"buffer_font_size": 15}},
-                "Work": {"settings": {"buffer_font_size": 20}},
-                "Talk": {"settings": {"buffer_font_size": 30}}
-            }
-        });
+        let mut settings = themed_profiles(&["Home", "Work", "Talk"]);
         let (_, first) = init_test(settings.clone(), cx).await;
         first.dispatch_action(settings_profile_selector::Toggle);
         first.dispatch_action(SelectNext);
@@ -994,261 +876,57 @@ mod tests {
         first.dispatch_action(settings_profile_selector::Toggle);
         first.dispatch_action(SelectNext);
         first.dispatch_action(picker::TogglePreview);
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, Some("Home"), "Work");
 
         let (_, second) = add_test_window(&mut other_app).await;
         second.run_until_parked();
         second.dispatch_action(settings_profile_selector::Toggle);
-        second.dispatch_action(SelectNext);
+        second.dispatch_action(menu::SelectLast);
         second.dispatch_action(picker::TogglePreview);
-        assert_profile(second, Some("Talk"), true);
+        assert_profile(second, Some("Home"), "Talk");
 
-        settings["profiles"].as_object_mut().unwrap().remove("Work");
-        second.update_global::<SettingsStore, _>(|store, cx| {
-            store.set_user_settings(&settings.to_string(), cx).unwrap();
-        });
-        assert_profile(second, Some("Talk"), true);
+        let mut remove_profile = |name: &str, cx: &mut VisualTestContext| {
+            settings["profiles"].as_object_mut().unwrap().remove(name);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(&settings.to_string(), cx).unwrap();
+            });
+        };
+        remove_profile("Work", second);
+        assert_profile(second, Some("Home"), "Talk");
         second.dispatch_action(Cancel);
-        assert_profile(second, Some("Home"), false);
-        second.read(|cx| assert_eq!(ThemeSettings::get_global(cx).buffer_font_size(cx), px(15.0)));
+        assert_profile(second, Some("Home"), "Home");
 
         first.update(|window, _| window.activate_window());
         first.run_until_parked();
         first.dispatch_action(menu::SelectLast);
-        assert_profile(first, Some("Talk"), true);
-        settings["profiles"].as_object_mut().unwrap().remove("Talk");
-        first.update_global::<SettingsStore, _>(|store, cx| {
-            store.set_user_settings(&settings.to_string(), cx).unwrap();
-        });
-        assert_profile(first, Some("Home"), false);
-        first.dispatch_action(Cancel);
-        assert_profile(first, Some("Home"), false);
+        assert_profile(first, Some("Home"), "Talk");
+        remove_profile("Talk", first);
+        assert_profile(first, Some("Home"), "Home");
+        first.dispatch_action(Confirm);
+        assert_profile(first, Some("Home"), "Home");
     }
 
     #[gpui::test]
-    async fn test_confirmed_profile_removed_during_preview(cx: &mut TestAppContext) {
-        let settings = json!({
-            "buffer_font_size": 10,
-            "profiles": {
-                "Home": {"settings": {"buffer_font_size": 15}},
-                "Work": {"settings": {"buffer_font_size": 20}}
-            }
-        });
-        let (_, cx) = init_test(settings.clone(), cx).await;
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(Confirm);
-        assert_profile(cx, Some("Home"), false);
+    async fn test_dismissing_picker_ignores_query_changes(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(themed_profiles(&["Work"]), cx).await;
         cx.dispatch_action(settings_profile_selector::Toggle);
         cx.dispatch_action(SelectNext);
         cx.dispatch_action(picker::TogglePreview);
-
-        let mut without_home = settings.clone();
-        without_home["profiles"]
-            .as_object_mut()
-            .unwrap()
-            .remove("Home");
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store
-                .set_user_settings(&without_home.to_string(), cx)
-                .unwrap();
-        });
-        assert_profile(cx, Some("Work"), true);
-        cx.dispatch_action(Cancel);
-        assert_profile(cx, None, false);
-        assert_eq!(
-            cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
-            px(10.0)
-        );
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.set_user_settings(&settings.to_string(), cx).unwrap();
-        });
-        assert_profile(cx, None, false);
-    }
-
-    #[gpui::test]
-    async fn test_preview_restores_temporary_zoom_across_windows(cx: &mut TestAppContext) {
-        let mut other_app = cx.clone();
-        let (_, first) = init_test(
-            json!({
-                "buffer_font_size": 10,
-                "profiles": {
-                    "Work": {"settings": {"buffer_font_size": 20}},
-                    "Talk": {"settings": {"buffer_font_size": 30}}
-                }
-            }),
-            cx,
-        )
-        .await;
-        let font_size = |cx: &App| ThemeSettings::get_global(cx).buffer_font_size(cx);
-        first.update(|_, cx| theme_settings::increase_buffer_font_size(cx));
-        first.dispatch_action(settings_profile_selector::Toggle);
-        first.dispatch_action(SelectNext);
-        first.dispatch_action(picker::TogglePreview);
-        first.update(|_, cx| theme_settings::increase_buffer_font_size(cx));
-        assert_eq!(first.read(font_size), px(21.0));
-
-        let (_, second) = add_test_window(&mut other_app).await;
-        second.run_until_parked();
-        second.dispatch_action(settings_profile_selector::Toggle);
-        second.dispatch_action(SelectNext);
-        second.dispatch_action(picker::TogglePreview);
-        assert_eq!(second.read(font_size), px(30.0));
-        second.dispatch_action(Cancel);
-        assert_profile(first, Some("Work"), true);
-        assert_eq!(first.read(font_size), px(21.0));
-        first.dispatch_action(Cancel);
-        assert_eq!(first.read(font_size), px(11.0));
-
-        second.dispatch_action(settings_profile_selector::Toggle);
-        second.dispatch_action(SelectNext);
-        second.dispatch_action(picker::TogglePreview);
-        assert_eq!(second.read(font_size), px(20.0));
-        second.dispatch_action(Cancel);
-    }
-
-    #[gpui::test]
-    async fn test_preview_preserves_temporary_font_size(cx: &mut TestAppContext) {
-        let (_, cx) = init_test(
-            json!({
-                "buffer_font_size": 10,
-                "ui_font_size": 12,
-                "profiles": {
-                    "W": {"settings": {"buffer_font_size": 20, "ui_font_size": 22}},
-                    "Work": {"settings": {}}
-                }
-            }),
-            cx,
-        )
-        .await;
-        let font_sizes = |cx: &App| {
-            let settings = ThemeSettings::get_global(cx);
-            (settings.buffer_font_size(cx), settings.ui_font_size(cx))
-        };
-        cx.update(|_, cx| {
-            theme_settings::increase_buffer_font_size(cx);
-            theme_settings::adjust_ui_font_size(cx, |size| size + px(2.0));
-        });
-        assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
-        assert_profile(cx, Some("Work"), true);
-        cx.dispatch_action(Cancel);
-        assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
-
-        for confirm in [false, true] {
-            cx.dispatch_action(settings_profile_selector::Toggle);
-            cx.dispatch_action(SelectNext);
-            cx.dispatch_action(picker::TogglePreview);
-            assert_eq!(cx.read(font_sizes), (px(20.0), px(22.0)));
-            if confirm {
-                cx.dispatch_action(Confirm);
-                assert_eq!(cx.read(font_sizes), (px(20.0), px(22.0)));
-            } else {
-                cx.dispatch_action(Cancel);
-                assert_eq!(cx.read(font_sizes), (px(11.0), px(14.0)));
-            }
-        }
-    }
-
-    #[gpui::test]
-    async fn test_profile_pending_match(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(json!({"profiles":{"Work":{"settings":{}}}}), cx).await;
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        assert_profile(cx, Some("Work"), true);
+        assert_profile(cx, None, "Work");
         let picker = active_settings_profile_picker(&workspace, cx);
-        picker.update_in(cx, |picker, window, cx| {
-            picker.update_matches("Work".into(), window, cx);
-            SettingsStore::confirm_profile(None, cx);
-        });
-        cx.run_until_parked();
-        assert_profile(cx, None, false);
-        picker.update_in(cx, |picker, window, cx| {
-            picker.update_matches("Wo".into(), window, cx);
-        });
-        cx.run_until_parked();
-        assert_profile(cx, Some("Work"), true);
         picker.update_in(cx, |picker, window, cx| {
             picker.cancel(&Cancel, window, cx);
             picker.update_matches("Disabled".into(), window, cx);
-            assert_eq!(active_profile(cx), SettingsProfile::Named("Work".into()));
+            assert_eq!(cx.theme().name, "Work");
         });
         cx.run_until_parked();
-        assert_profile(cx, None, false);
-    }
-
-    #[cfg(debug_assertions)] // GPUI records row bounds only in debug builds.
-    #[gpui::test]
-    async fn test_profile_stale_mouse_up(cx: &mut TestAppContext) {
-        use gpui::{Modifiers, MouseButton, MouseUpEvent, PlatformInput};
-
-        let mut other_app = cx.clone();
-        let (_, first) = init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
-        let (workspace, second) = add_test_window(&mut other_app).await;
-        for button in [MouseButton::Left, MouseButton::Right] {
-            first.update(|window, _| window.activate_window());
-            first.run_until_parked();
-            first.dispatch_action(settings_profile_selector::Toggle);
-            first.dispatch_action(SelectNext);
-            first.dispatch_action(picker::TogglePreview);
-            assert_profile(first, Some("Work"), true);
-
-            second.update(|window, _| window.activate_window());
-            second.run_until_parked();
-            second.dispatch_action(settings_profile_selector::Toggle);
-            let picker = active_settings_profile_picker(&workspace, second);
-            let position = second
-                .debug_bounds("picker-item-1")
-                .expect("Work row")
-                .center();
-            second.simulate_mouse_down(position, button, Modifiers::none());
-            second.dispatch_action(menu::SelectFirst);
-            second.update(|window, cx| {
-                // Release before the next frame clears the hidden picker's handlers.
-                assert!(workspace.update(cx, |workspace, cx| workspace.hide_modal(window, cx)));
-                window.dispatch_event(
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        position,
-                        button,
-                        modifiers: Modifiers::none(),
-                        click_count: 1,
-                    }),
-                    cx,
-                );
-            });
-            second.run_until_parked();
-            picker.read_with(second, |picker, _| {
-                assert_eq!(picker.delegate.selected_index(), 0)
-            });
-            assert_profile(first, Some("Work"), true);
-            first.dispatch_action(Cancel);
-            assert_profile(first, None, false);
-        }
-
-        second.dispatch_action(workspace::ReopenLastPicker);
-        let picker = active_settings_profile_picker(&workspace, second);
-        let position = second
-            .debug_bounds("picker-item-0")
-            .expect("Disabled row")
-            .center();
-        second.simulate_mouse_down(position, MouseButton::Left, Modifiers::none());
-        picker.update_in(second, |picker, window, cx| {
-            picker.update_matches("Work".into(), window, cx);
-        });
-        second.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
-        assert_profile(second, None, false);
-        second.simulate_click(position, Modifiers::none());
-        assert_profile(second, Some("Work"), false);
+        assert_profile(cx, None, "Base");
     }
 
     #[gpui::test]
     async fn test_profile_early_workspace_removal(cx: &mut TestAppContext) {
         let mut other = cx.clone();
-        let (_, spare) = init_test(json!({"profiles":{"Work":{"settings":{}}}}), cx).await;
+        let (_, spare) = init_test(themed_profiles(&["Work"]), cx).await;
         let project = Project::test(
             FakeFs::new(other.executor()),
             ["/test".as_ref()],
@@ -1269,7 +947,7 @@ mod tests {
         first.run_until_parked();
         first.dispatch_action(SelectNext);
         first.dispatch_action(picker::TogglePreview);
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
         let removal = first.update(|window, cx| {
             let key = workspace.read(cx).project_group_key(cx);
             mw.update(cx, |mw, cx| mw.remove_project_group(&key, window, cx))
@@ -1278,17 +956,17 @@ mod tests {
         assert!(removal.await.unwrap());
         spare.run_until_parked();
         spare.read(|cx| assert_eq!(cx.windows().len(), 2));
-        assert_profile(spare, None, false);
+        assert_profile(spare, None, "Base");
     }
 
     #[gpui::test]
     async fn test_dismissed_picker_ignores_pending_actions(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let (_, first) = init_test(json!({"profiles":{"Work":{"settings": {}}}}), cx).await;
+        let (_, first) = init_test(themed_profiles(&["Work"]), cx).await;
         first.dispatch_action(settings_profile_selector::Toggle);
         first.dispatch_action(SelectNext);
         first.dispatch_action(picker::TogglePreview);
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
 
         let (workspace, second) = add_test_window(&mut other_app).await;
         second.update(|window, _| window.activate_window());
@@ -1301,23 +979,15 @@ mod tests {
         });
         second.dispatch_action(settings_profile_selector::Toggle);
         second.dispatch_action(workspace::SendKeystrokes("w x enter backspace".into()));
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
 
-        let picker = active_settings_profile_picker(&workspace, second);
-        picker.update_in(second, |picker, window, cx| {
-            picker.update_matches("Work".into(), window, cx);
-            window.dispatch_action(Confirm.boxed_clone(), cx);
-            window.dispatch_action(Cancel.boxed_clone(), cx);
-        });
-        second.run_until_parked();
-        assert_profile(first, Some("Work"), true);
-
+        second.dispatch_action(Cancel);
         second.dispatch_action(workspace::ReopenLastPicker);
         second.dispatch_action(settings::ActionSequence(vec![
             Cancel.boxed_clone(),
             Confirm.boxed_clone(),
         ]));
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
 
         second.dispatch_action(workspace::ReopenLastPicker);
         second.update(|window, cx| {
@@ -1326,204 +996,59 @@ mod tests {
         });
         second.run_until_parked();
         first.dispatch_action(Cancel);
-        assert_profile(first, None, false);
+        assert_profile(first, None, "Base");
     }
 
     #[gpui::test]
-    async fn test_preview_settings_notifications(cx: &mut TestAppContext) {
+    async fn test_preview_does_not_notify_settings_observers(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let (workspace, cx) = init_test(
-            json!({
-                "buffer_font_size": 10.0,
-                "profiles": {"Work": {"settings": {"buffer_font_size": 20.0}}}
-            }),
-            cx,
-        )
-        .await;
-        let changes = cx.new(|_| Vec::new());
-        let _subscription = cx.update(|_, cx| {
-            let changes = changes.clone();
+        let (workspace, first) = init_test(themed_profiles(&["Home", "Work"]), cx).await;
+        let (_, second) = add_test_window(&mut other_app).await;
+        let notifications = first.new(|_| 0);
+        let _subscription = first.update(|_, cx| {
+            let notifications = notifications.clone();
             cx.observe_global::<SettingsStore>(move |cx| {
-                changes.update(cx, |changes, cx| {
-                    changes.push((
-                        active_profile(cx),
-                        cx.global::<SettingsStore>().is_previewing_profile(),
-                        ThemeSettings::get_global(cx).buffer_font_size(cx),
-                    ));
-                });
+                notifications.update(cx, |count, _| *count += 1);
             })
         });
 
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        let picker = active_settings_profile_picker(&workspace, cx);
-        for end in 1..="disabled".len() {
-            picker.update_in(cx, |picker, window, cx| {
-                picker.set_query(&"disabled"[..end], window, cx);
+        first.update(|window, _| window.activate_window());
+        first.run_until_parked();
+        first.dispatch_action(settings_profile_selector::Toggle);
+        first.dispatch_action(picker::TogglePreview);
+        let picker = active_settings_profile_picker(&workspace, first);
+        for (query, theme) in [("w", "Work"), ("wx", "Base"), ("h", "Home"), ("wo", "Work")] {
+            picker.update_in(first, |picker, window, cx| {
+                picker.set_query(query, window, cx);
             });
-            cx.run_until_parked();
+            first.run_until_parked();
+            assert_profile(first, None, theme);
         }
-        cx.dispatch_action(Cancel);
-        changes.read_with(cx, |changes, _| assert_eq!(changes.len(), 0));
 
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        let (_, second) = add_test_window(&mut other_app).await;
-        second.update(|window, _| window.activate_window());
-        second.run_until_parked();
-        second.dispatch_action(settings_profile_selector::Toggle);
-        second.dispatch_action(picker::TogglePreview);
-        second.dispatch_action(Cancel);
-        changes.read_with(cx, |changes, _| assert_eq!(changes.len(), 1));
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
-        cx.dispatch_action(Cancel);
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(SelectNext);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(Confirm);
-        changes.read_with(cx, |changes, _| {
-            assert_eq!(
-                changes.as_slice(),
-                &[
-                    (SettingsProfile::Named("Work".into()), true, px(20.0)),
-                    (SettingsProfile::Disabled, false, px(10.0)),
-                    (SettingsProfile::Named("Work".into()), true, px(20.0)),
-                    (SettingsProfile::Named("Work".into()), false, px(20.0)),
-                ]
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_preview_preserves_workspaces_until_confirmed(cx: &mut TestAppContext) {
-        let mut other_app = cx.clone();
-        let (workspace, cx) = init_test(
-            json!({"profiles": {
-                "W": {"settings": {"disable_ai": true}},
-                "Work": {"settings": {}}
-            }}),
-            cx,
-        )
-        .await;
-        let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.as_fake());
-        fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
-        let multi_workspace =
-            cx.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
-        let open_project = |path: &str, cx: &mut VisualTestContext| {
-            multi_workspace.update_in(cx, |mw, window, cx| {
-                mw.open_project(vec![path.into()], workspace::OpenMode::Activate, window, cx)
-            })
-        };
-        let second_workspace = open_project("/other", cx).await.unwrap();
-        cx.run_until_parked();
-        cx.dispatch_action(settings_profile_selector::Toggle);
-        cx.dispatch_action(picker::TogglePreview);
-        cx.dispatch_action(workspace::SendKeystrokes("w o".into()));
-        assert_profile(cx, Some("Work"), true);
-        cx.dispatch_action(Cancel);
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
-
-        let (_, other) = add_test_window(&mut other_app).await;
-        other.update(|window, _| window.activate_window());
-        other.run_until_parked();
-        other.dispatch_action(settings_profile_selector::Toggle);
-        other.dispatch_action(picker::TogglePreview);
-        other.dispatch_action(workspace::SendKeystrokes("w".into()));
-        assert_profile(other, Some("W"), true);
-        let reopened = open_project("/test", cx).await.unwrap();
-        other.dispatch_action(Cancel);
-        assert_eq!(reopened, workspace);
-        multi_workspace.read_with(cx, |mw, cx| {
-            assert_eq!(mw.workspaces().count(), 2);
-            assert!(second_workspace.read(cx).session_id().is_some());
-        });
-
-        other.dispatch_action(settings_profile_selector::Toggle);
-        other.dispatch_action(picker::TogglePreview);
-        other.dispatch_action(workspace::SendKeystrokes("w".into()));
-        assert_profile(other, Some("W"), true);
-        multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspaces().count(), 2));
-        other.dispatch_action(Confirm);
-        assert_profile(other, Some("W"), false);
-        multi_workspace.read_with(cx, |mw, _| {
-            assert_eq!(mw.workspaces().count(), 1);
-            assert!(!mw.sidebar_open());
-            assert!(mw.project_group_keys().is_empty());
-        });
-    }
-
-    #[gpui::test]
-    async fn test_preview_preserves_save_prompt_in_other_window(cx: &mut TestAppContext) {
-        let mut other_app = cx.clone();
-        let (workspace, first) = init_test(
-            json!({
-                "agent": {"enabled": false},
-                "session": {"restore_unsaved_buffers": false},
-                "profiles": {"On": {"settings": {"agent": {"enabled": true}}}}
-            }),
-            cx,
-        )
-        .await;
-        let fs = workspace.read_with(first, |workspace, _| workspace.app_state().fs.as_fake());
-        fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
-        let multi_workspace =
-            first.update(|window, _| window.root::<MultiWorkspace>().flatten().unwrap());
-        let buffer = workspace
-            .update_in(first, editor::Editor::new_in_workspace)
-            .await
-            .unwrap()
-            .update_in(first, |editor, window, cx| {
-                editor.set_text("unsaved", window, cx);
-                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
-                assert!(buffer.read(cx).is_dirty());
-                buffer.downgrade()
-            });
-        // Keeping a strong handle would mask losing the draft on dismissal.
-        drop(workspace);
-
-        let (_, second) = add_test_window(&mut other_app).await;
         second.update(|window, _| window.activate_window());
         second.run_until_parked();
         second.dispatch_action(settings_profile_selector::Toggle);
         second.dispatch_action(SelectNext);
         second.dispatch_action(picker::TogglePreview);
-        assert_profile(second, Some("On"), true);
-        second.dispatch_action(menu::SelectFirst);
-        assert_profile(second, None, true);
-
-        let opening = multi_workspace.update_in(first, |mw, window, cx| {
-            assert!(!mw.multi_workspace_enabled(cx));
-            mw.open_project(
-                vec!["/other".into()],
-                workspace::OpenMode::Activate,
-                window,
-                cx,
-            )
-        });
-        first.run_until_parked();
-        assert!(first.has_pending_prompt());
-        first.simulate_prompt_answer("Cancel");
-        opening.await.unwrap();
-        multi_workspace.read_with(first, |mw, _| assert_eq!(mw.workspaces().count(), 1));
-
+        assert_profile(second, None, "Home");
         second.dispatch_action(Cancel);
-        assert_profile(second, None, false);
-        assert!(buffer.upgrade().is_some());
+        assert_profile(second, None, "Work");
+        first.dispatch_action(Cancel);
+        assert_profile(first, None, "Base");
+        notifications.read_with(first, |count, _| assert_eq!(*count, 0));
+
+        second.dispatch_action(settings_profile_selector::Toggle);
+        second.dispatch_action(SelectNext);
+        second.dispatch_action(picker::TogglePreview);
+        second.dispatch_action(Confirm);
+        assert_profile(second, Some("Home"), "Home");
+        notifications.read_with(second, |count, _| assert_eq!(*count, 1));
     }
 
     #[gpui::test]
     async fn test_preview_dismissed_on_open_paths_workspace_switch(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let (workspace, cx) = init_test(
-            json!({
-                "buffer_font_size": 10.0,
-                "profiles": {"Work": {"settings": {"buffer_font_size": 20.0}}}
-            }),
-            cx,
-        )
-        .await;
+        let (workspace, cx) = init_test(themed_profiles(&["Work"]), cx).await;
         let app_state = workspace.read_with(cx, |workspace, _| workspace.app_state().clone());
         let fs = app_state.fs.as_fake();
         fs.insert_tree("/", json!({"test": {}, "other": {}})).await;
@@ -1548,11 +1073,7 @@ mod tests {
             cx.dispatch_action(settings_profile_selector::Toggle);
             cx.dispatch_action(SelectNext);
             cx.dispatch_action(picker::TogglePreview);
-            assert_profile(cx, Some("Work"), true);
-            assert_eq!(
-                cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
-                px(20.0)
-            );
+            assert_profile(cx, None, "Work");
 
             if inactive {
                 let project = Project::test(
@@ -1563,7 +1084,7 @@ mod tests {
                 .await;
                 other_app.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
                 cx.run_until_parked();
-                assert_profile(cx, Some("Work"), true);
+                assert_profile(cx, None, "Work");
             }
             let opened = cx
                 .update(|_, cx| {
@@ -1586,23 +1107,18 @@ mod tests {
                         .is_none()
                 );
             });
-            assert_profile(cx, None, false);
-            assert_eq!(
-                cx.read(|cx| ThemeSettings::get_global(cx).buffer_font_size(cx)),
-                px(10.0)
-            );
+            assert_profile(cx, None, "Base");
         }
     }
 
     #[gpui::test]
     async fn test_preview_workspace_removal(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
-        let (workspace, first) =
-            init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
+        let (workspace, first) = init_test(themed_profiles(&["Work"]), cx).await;
         first.dispatch_action(settings_profile_selector::Toggle);
         first.dispatch_action(SelectNext);
         first.dispatch_action(picker::TogglePreview);
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
 
         let (_, second) = add_test_window(&mut other_app).await;
         second.update(|window, _| window.activate_window());
@@ -1610,7 +1126,7 @@ mod tests {
         second.dispatch_action(settings_profile_selector::Toggle);
         second.dispatch_action(menu::SelectFirst);
         second.dispatch_action(picker::TogglePreview);
-        assert_profile(second, None, true);
+        assert_profile(second, None, "Base");
 
         first.update(|window, _| window.activate_window());
         first.run_until_parked();
@@ -1626,21 +1142,20 @@ mod tests {
         assert!(removal.await.expect("removing the project group"));
         second.run_until_parked();
         second.read(|cx| assert_eq!(cx.windows().len(), 2));
-        assert_profile(second, None, true);
+        assert_profile(second, None, "Base");
         second.dispatch_action(Cancel);
-        assert_profile(second, None, false);
+        assert_profile(second, None, "Base");
     }
 
     #[gpui::test]
     async fn test_preview_window_close(cx: &mut TestAppContext) {
         let mut other_app = cx.clone();
         // The workspace may outlive its window while another operation holds a handle.
-        let (_workspace, first) =
-            init_test(json!({"profiles": {"Work": {"settings": {}}}}), cx).await;
+        let (_workspace, first) = init_test(themed_profiles(&["Work"]), cx).await;
         first.dispatch_action(settings_profile_selector::Toggle);
         first.dispatch_action(SelectNext);
         first.dispatch_action(picker::TogglePreview);
-        assert_profile(first, Some("Work"), true);
+        assert_profile(first, None, "Work");
 
         let (_, second) = add_test_window(&mut other_app).await;
         second.update(|window, _| window.activate_window());
@@ -1656,22 +1171,12 @@ mod tests {
         });
         second.run_until_parked();
         second.read(|cx| assert_eq!(cx.windows().len(), 1));
-        assert_profile(second, None, false);
+        assert_profile(second, None, "Base");
     }
 
     #[gpui::test]
     async fn test_preview_keybindings(cx: &mut TestAppContext) {
-        let (_, cx) = init_test(
-            json!({
-                "profiles": {
-                    "Preview": {
-                        "settings": {}
-                    }
-                }
-            }),
-            cx,
-        )
-        .await;
+        let (_, cx) = init_test(themed_profiles(&["Work"]), cx).await;
 
         for (keymap, keystroke) in [
             ("keymaps/specific-overrides-macos.json", "cmd-alt-p"),
@@ -1686,33 +1191,16 @@ mod tests {
             cx.dispatch_action(settings_profile_selector::Toggle);
             cx.dispatch_action(SelectNext);
             cx.simulate_keystrokes(keystroke);
-            cx.update(|_, cx| {
-                assert_eq!(active_profile(cx).name(), Some("Preview"));
-            });
+            assert_profile(cx, None, "Work");
             cx.simulate_keystrokes(keystroke);
-            cx.update(|_, cx| {
-                assert_eq!(active_profile(cx), SettingsProfile::Disabled);
-            });
+            assert_profile(cx, None, "Base");
             cx.dispatch_action(Cancel);
         }
     }
 
     #[gpui::test]
     async fn test_preview_rollback_on_dismiss(cx: &mut TestAppContext) {
-        let (workspace, cx) = init_test(
-            json!({
-                "profiles": {
-                    "Preview": {
-                        "settings": {}
-                    },
-                    "External": {
-                        "settings": {}
-                    }
-                }
-            }),
-            cx,
-        )
-        .await;
+        let (workspace, cx) = init_test(themed_profiles(&["Work", "Home"]), cx).await;
 
         enum Dismissal {
             Toggle,
@@ -1722,23 +1210,26 @@ mod tests {
 
         for (dismissal, expected) in [
             (Dismissal::Toggle, None),
-            (Dismissal::CancelAfterExternalChange, Some("External")),
-            (Dismissal::Confirm, Some("Preview")),
+            (Dismissal::CancelAfterExternalChange, Some("Home")),
+            (Dismissal::Confirm, Some("Work")),
         ] {
-            cx.update(|_, cx| SettingsStore::confirm_profile(None, cx));
+            cx.update(|_, cx| {
+                if cx.has_global::<ActiveSettingsProfileName>() {
+                    cx.remove_global::<ActiveSettingsProfileName>();
+                }
+            });
             cx.dispatch_action(settings_profile_selector::Toggle);
             cx.dispatch_action(picker::TogglePreview);
             cx.dispatch_action(SelectNext);
-            cx.update(|_, cx| {
-                assert_eq!(active_profile(cx).name(), Some("Preview"));
-            });
+            assert_profile(cx, None, "Work");
 
             match dismissal {
                 Dismissal::Toggle => cx.dispatch_action(settings_profile_selector::Toggle),
                 Dismissal::CancelAfterExternalChange => {
                     cx.update(|_, cx| {
-                        cx.set_global(ActiveSettingsProfileName("External".into()));
+                        cx.set_global(ActiveSettingsProfileName("Home".into()));
                     });
+                    assert_profile(cx, Some("Home"), "Work");
                     cx.dispatch_action(Cancel);
                 }
                 Dismissal::Confirm => cx.dispatch_action(Confirm),
@@ -1750,9 +1241,8 @@ mod tests {
                         .active_modal::<SettingsProfileSelector>(cx)
                         .is_none()
                 );
-                assert_eq!(active_profile(cx).name(), expected);
-                assert!(!cx.global::<SettingsStore>().is_previewing_profile());
             });
+            assert_profile(cx, expected, expected.unwrap_or("Base"));
         }
     }
 

@@ -168,10 +168,6 @@ pub trait PickerDelegate: Sized + 'static {
     /// typename of the delegate but then a rename would break persistence.
     fn name() -> &'static str;
     fn match_count(&self) -> usize;
-    /// A stable identity for pickers where filtering can replace a row before confirmation.
-    fn match_id(&self, _ix: usize) -> Option<usize> {
-        None
-    }
     fn selected_index(&self) -> usize;
     fn separators_after_indices(&self) -> Vec<usize> {
         Vec::new()
@@ -809,19 +805,6 @@ impl<D: PickerDelegate> Picker<D> {
         self.focus_handle(cx).focus(window, cx);
     }
 
-    fn update_selection<T>(&mut self, update: impl FnOnce(&mut D) -> T) -> T {
-        if self.confirm_on_update.is_none() {
-            return update(&mut self.delegate);
-        }
-
-        let previous = self.delegate.match_id(self.delegate.selected_index());
-        let result = update(&mut self.delegate);
-        if previous != self.delegate.match_id(self.delegate.selected_index()) {
-            self.cancel_pending_confirmation();
-        }
-        result
-    }
-
     pub fn set_hovered_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let match_count = self.delegate.match_count();
         if match_count == 0 {
@@ -833,7 +816,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
 
         let previous_index = self.delegate.selected_index();
-        self.update_selection(|delegate| delegate.set_hovered_index(ix, window, cx));
+        self.delegate.set_hovered_index(ix, window, cx);
         let current_index = self.delegate.selected_index();
 
         if previous_index != current_index {
@@ -898,7 +881,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
 
         let previous_index = self.delegate.selected_index();
-        self.update_selection(|delegate| delegate.set_selected_index(ix, window, cx));
+        self.delegate.set_selected_index(ix, window, cx);
         let current_index = self.delegate.selected_index();
 
         if previous_index != current_index {
@@ -993,11 +976,6 @@ impl<D: PickerDelegate> Picker<D> {
         let new_index = if index + 1 == count { 0 } else { index + 1 };
         self.set_selected_index(new_index, Some(Direction::Down), true, window, cx);
         cx.notify();
-    }
-
-    /// Discard a confirmation queued while matches are loading, without cancelling the search.
-    pub fn cancel_pending_confirmation(&mut self) {
-        self.confirm_on_update = None;
     }
 
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
@@ -1252,8 +1230,7 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delegate_pending_update_matches =
-            self.update_selection(|delegate| delegate.update_matches(query, window, cx));
+        let delegate_pending_update_matches = self.delegate.update_matches(query, window, cx);
 
         self.matches_updated(scroll_behavior, window, cx);
         // This struct ensures that we can synchronously drop the task returned by the
@@ -1377,8 +1354,6 @@ impl<D: PickerDelegate> Picker<D> {
         ix: usize,
     ) -> impl IntoElement + use<D> {
         let item_bounds = self.item_bounds.clone();
-        let match_id = self.delegate.match_id(ix);
-        let is_current = move |picker: &Self| picker.delegate.match_id(ix) == match_id;
         let selectable =
             ix < self.delegate.match_count() && self.delegate.can_select(ix, window, cx);
 
@@ -1406,8 +1381,7 @@ impl<D: PickerDelegate> Picker<D> {
         let focus_handle = self.focus_handle(cx);
 
         div()
-            .id(("item", match_id.unwrap_or(ix)))
-            .debug_selector(move || format!("picker-item-{ix}"))
+            .id(("item", ix))
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
@@ -1454,35 +1428,23 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if is_current(this) {
-                    this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
-                }
+                this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
             }))
             // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
             // and produces right mouse button events. This matches platforms norms
             // but means that UIs which depend on holding ctrl down (such as the tab
             // switcher) can't be clicked on. Hence, this handler.
-            .map(|row| {
-                if match_id.is_some() {
-                    row.on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if event.is_right_click() && is_current(this) {
-                            this.handle_click(ix, event.modifiers().platform, window, cx)
-                        }
-                    }))
-                } else {
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                     // We specifically want to use the platform key here, as
                     // ctrl will already be held down for the tab switcher.
-                    row.on_mouse_up(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                            this.handle_click(ix, event.modifiers.platform, window, cx)
-                        }),
-                    )
-                }
-            })
+                    this.handle_click(ix, event.modifiers.platform, window, cx)
+                }),
+            )
             .when(self.delegate.select_on_hover(), |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    if *hovered && is_current(this) {
+                    if *hovered {
                         this.set_hovered_index(ix, window, cx);
                         cx.notify();
                     }

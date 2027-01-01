@@ -70,22 +70,16 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let configured = EditorSettings::get_global(cx).gutter.line_numbers;
-        let mut visibility = cx
-            .try_global::<LineNumberOverride>()
-            .map_or_else(|| Visibility::new(configured), |value| value.0);
-        visibility.toggle(cx);
-        cx.set_global(LineNumberOverride(visibility));
-        cx.refresh_windows();
+        let mut editor_settings = EditorSettings::get_global(cx).clone();
+        editor_settings.gutter.line_numbers = !editor_settings.gutter.line_numbers;
+        EditorSettings::override_global(editor_settings, cx);
     }
 
     pub fn line_numbers_enabled(&self, cx: &App) -> bool {
-        self.show_line_numbers
-            .or_else(|| {
-                cx.try_global::<LineNumberOverride>()
-                    .map(|visibility| visibility.0.visible())
-            })
-            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers)
+        if let Some(show_line_numbers) = self.show_line_numbers {
+            return show_line_numbers;
+        }
+        EditorSettings::get_global(cx).gutter.line_numbers
     }
 
     pub fn relative_line_numbers(&self, cx: &App) -> RelativeLineNumbers {
@@ -121,33 +115,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let visibility = match minimap_visibility {
-            MinimapVisibility::Disabled => None,
-            MinimapVisibility::Enabled {
-                setting_configuration,
-                toggle_override,
-            } => {
-                let mut visibility = Visibility::new(setting_configuration);
-                visibility.manual = toggle_override.then_some(!setting_configuration);
-                Some(visibility)
-            }
-        };
-        self.update_minimap_visibility(visibility, window, cx);
-    }
-
-    pub(super) fn update_minimap_visibility(
-        &mut self,
-        visibility: Option<Visibility>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.minimap_visibility != visibility {
-            if visibility.is_some_and(Visibility::visible) && self.minimap.is_none() {
+        if self.minimap_visibility != minimap_visibility {
+            if minimap_visibility.visible() && self.minimap.is_none() {
                 let minimap_settings = EditorSettings::get_global(cx).minimap;
                 self.minimap =
                     self.create_minimap(minimap_settings.with_show_override(), window, cx);
             }
-            self.minimap_visibility = visibility;
+            self.minimap_visibility = minimap_visibility;
             cx.notify();
         }
     }
@@ -156,15 +130,25 @@ impl Editor {
         self.breadcrumbs_visibility.visible()
     }
 
+    fn set_breadcrumbs_visibility(
+        &mut self,
+        breadcrumbs_visibility: BreadcrumbsVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        if self.breadcrumbs_visibility != breadcrumbs_visibility {
+            self.breadcrumbs_visibility = breadcrumbs_visibility;
+            cx.emit(EditorEvent::BreadcrumbsChanged);
+            cx.notify();
+        }
+    }
+
     pub fn toggle_breadcrumb(
         &mut self,
         _: &ToggleBreadcrumb,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.breadcrumbs_visibility.toggle(cx);
-        cx.emit(EditorEvent::BreadcrumbsChanged);
-        cx.notify();
+        self.set_breadcrumbs_visibility(self.breadcrumbs_visibility.toggle_visibility(), cx);
     }
 
     pub fn disable_scrollbars_and_minimap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,13 +157,7 @@ impl Editor {
     }
 
     pub fn hide_minimap_by_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(mut visibility) = self.minimap_visibility {
-            visibility.preview = None;
-            visibility.manual = (visibility.configured
-                || cx.global::<SettingsStore>().is_previewing_profile())
-            .then_some(false);
-            self.update_minimap_visibility(Some(visibility), window, cx);
-        }
+        self.set_minimap_visibility(self.minimap_visibility.hidden(), window, cx);
     }
 
     /// Normally the text in full mode and auto height editors is padded on the

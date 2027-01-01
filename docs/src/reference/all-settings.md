@@ -7602,9 +7602,8 @@ Example:
 
 To preview and enable a settings profile, open the command palette via {#kb command_palette::Toggle} and search for {#action settings_profile_selector::Toggle}.
 
-Preview shows appearance changes such as fonts, themes, tab icons, and the editor gutter.
-Other settings, including AI providers and workspace behavior, take effect when you confirm the profile.
-Changes to project settings still apply during a preview.
+Preview shows only the theme and icon theme of the selected profile.
+Its other settings take effect when you confirm the profile.
 
 ## Platform and Release-Channel Overrides {#platform-and-release-channel-overrides}
 

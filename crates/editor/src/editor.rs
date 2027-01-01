@@ -361,17 +361,6 @@ pub fn init(cx: &mut App) {
     cx.set_global(GlobalBlameRenderer(Arc::new(())));
     cx.set_global(breadcrumbs::RenderBreadcrumbText(render_breadcrumb_text));
 
-    cx.observe_global::<SettingsStore>(|cx| {
-        if cx.has_global::<LineNumberOverride>() {
-            let configured = EditorSettings::get_global(cx).gutter.line_numbers;
-            let previewing = cx.global::<SettingsStore>().is_previewing_profile();
-            cx.global_mut::<LineNumberOverride>()
-                .0
-                .update(configured, previewing);
-        }
-    })
-    .detach();
-
     workspace::register_project_item::<Editor>(cx);
     workspace::FollowableViewRegistry::register::<Editor>(cx);
     workspace::register_serializable_item::<Editor>(cx);
@@ -653,54 +642,6 @@ impl ScrollbarMarkerState {
     }
 }
 
-// ToggleLineNumbers applies to every editor, including those opened during a preview.
-struct LineNumberOverride(Visibility);
-
-impl gpui::Global for LineNumberOverride {}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Visibility {
-    configured: bool,
-    manual: Option<bool>,
-    preview: Option<bool>,
-}
-
-impl Visibility {
-    fn new(configured: bool) -> Self {
-        Self {
-            configured,
-            manual: None,
-            preview: None,
-        }
-    }
-
-    fn visible(self) -> bool {
-        self.preview.or(self.manual).unwrap_or(self.configured)
-    }
-
-    fn toggle(&mut self, cx: &App) {
-        let visible = self.visible();
-        if cx.global::<SettingsStore>().is_previewing_profile() {
-            // Toggling twice must restore the previous override, including its absence.
-            let base = self.manual.unwrap_or(self.configured);
-            self.preview = (visible == base).then_some(!visible);
-        } else {
-            self.manual = (visible == self.configured).then_some(!visible);
-        }
-    }
-
-    fn update(&mut self, configured: bool, previewing: bool) {
-        self.configured = configured;
-        if !previewing {
-            self.manual = self
-                .preview
-                .take()
-                .or(self.manual)
-                .filter(|value| *value != configured);
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MinimapVisibility {
     Disabled,
@@ -710,6 +651,103 @@ pub enum MinimapVisibility {
         /// Whether to override the currently set visibility from the users setting.
         toggle_override: bool,
     },
+}
+
+impl MinimapVisibility {
+    fn for_mode(mode: &EditorMode, cx: &App) -> Self {
+        if mode.is_full() {
+            Self::Enabled {
+                setting_configuration: EditorSettings::get_global(cx).minimap.minimap_enabled(),
+                toggle_override: false,
+            }
+        } else {
+            Self::Disabled
+        }
+    }
+
+    fn hidden(&self) -> Self {
+        match *self {
+            Self::Enabled {
+                setting_configuration,
+                ..
+            } => Self::Enabled {
+                setting_configuration,
+                toggle_override: setting_configuration,
+            },
+            Self::Disabled => Self::Disabled,
+        }
+    }
+
+    fn disabled(&self) -> bool {
+        matches!(*self, Self::Disabled)
+    }
+
+    fn settings_visibility(&self) -> bool {
+        match *self {
+            Self::Enabled {
+                setting_configuration,
+                ..
+            } => setting_configuration,
+            _ => false,
+        }
+    }
+
+    fn visible(&self) -> bool {
+        match *self {
+            Self::Enabled {
+                setting_configuration,
+                toggle_override,
+            } => setting_configuration ^ toggle_override,
+            _ => false,
+        }
+    }
+
+    fn toggle_visibility(&self) -> Self {
+        match *self {
+            Self::Enabled {
+                toggle_override,
+                setting_configuration,
+            } => Self::Enabled {
+                setting_configuration,
+                toggle_override: !toggle_override,
+            },
+            Self::Disabled => Self::Disabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BreadcrumbsVisibility {
+    setting_configuration: bool,
+    toggle_override: bool,
+}
+
+impl BreadcrumbsVisibility {
+    fn from_settings(cx: &App) -> Self {
+        Self::new(EditorSettings::get_global(cx).toolbar.breadcrumbs)
+    }
+
+    fn new(setting_configuration: bool) -> Self {
+        Self {
+            setting_configuration,
+            toggle_override: false,
+        }
+    }
+
+    fn settings_visibility(&self) -> bool {
+        self.setting_configuration
+    }
+
+    fn visible(&self) -> bool {
+        self.setting_configuration ^ self.toggle_override
+    }
+
+    fn toggle_visibility(&self) -> Self {
+        Self {
+            setting_configuration: self.setting_configuration,
+            toggle_override: !self.toggle_override,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -951,7 +989,6 @@ pub struct Editor {
     pub diagnostics_max_severity: DiagnosticSeverity,
     active_diagnostics: ActiveDiagnostic,
     show_inline_diagnostics: bool,
-    inline_diagnostics_in_settings: bool,
     inline_diagnostics_update: Task<()>,
     inline_diagnostics_enabled: bool,
     diagnostics_enabled: bool,
@@ -969,10 +1006,10 @@ pub struct Editor {
     hovered_cursors: HashMap<HoveredCursor, Task<()>>,
     pub show_local_selections: bool,
     mode: EditorMode,
-    breadcrumbs_visibility: Visibility,
+    breadcrumbs_visibility: BreadcrumbsVisibility,
     show_gutter: bool,
     show_scrollbars: ScrollbarAxes,
-    minimap_visibility: Option<Visibility>,
+    minimap_visibility: MinimapVisibility,
     offset_content: bool,
     disable_expand_excerpt_buttons: bool,
     delegate_expand_excerpts: bool,
@@ -981,7 +1018,6 @@ pub struct Editor {
     needs_initial_data_update: bool,
     enable_runnables: bool,
     enable_code_lens: bool,
-    code_lens_in_settings: settings::CodeLens,
     enable_mouse_wheel_zoom: bool,
     search_results_hold: Option<SearchResultsHold>,
     show_line_numbers: Option<bool>,
@@ -1079,7 +1115,6 @@ pub struct Editor {
     show_git_blame_inline: bool,
     show_git_blame_inline_delay_task: Option<Task<()>>,
     git_blame_inline_enabled: bool,
-    inline_blame_in_settings: bool,
     buffer_serialization: Option<BufferSerialization>,
     show_selection_menu: Option<bool>,
     blame: Option<Entity<GitBlame>>,
@@ -1214,7 +1249,7 @@ pub struct EditorSnapshot {
     show_gutter: bool,
     offset_content: bool,
     sticky_line_number_digits: usize,
-    show_line_numbers: bool,
+    show_line_numbers: Option<bool>,
     number_deleted_lines: bool,
     show_git_diff_gutter: Option<bool>,
     show_code_actions: Option<bool>,
@@ -2319,8 +2354,6 @@ impl Editor {
             code_action_providers.push(Rc::new(project) as Rc<_>);
         }
 
-        let inline_diagnostics = ProjectSettings::get_global(cx).diagnostics.inline.enabled;
-        let inline_blame = ProjectSettings::get_global(cx).git.inline_blame.enabled;
         let mut editor = Self {
             focus_handle,
             show_cursor_when_unfocused: false,
@@ -2342,8 +2375,7 @@ impl Editor {
             select_syntax_node_history: SelectSyntaxNodeHistory::default(),
             ime_transaction: None,
             active_diagnostics: ActiveDiagnostic::None,
-            show_inline_diagnostics: inline_diagnostics,
-            inline_diagnostics_in_settings: inline_diagnostics,
+            show_inline_diagnostics: ProjectSettings::get_global(cx).diagnostics.inline.enabled,
             inline_diagnostics_update: Task::ready(()),
             inline_diagnostics: Vec::new(),
             soft_wrap_mode_override,
@@ -2362,12 +2394,9 @@ impl Editor {
                 horizontal: full_mode,
                 vertical: full_mode,
             },
-            minimap_visibility: full_mode
-                .then(|| Visibility::new(EditorSettings::get_global(cx).minimap.minimap_enabled())),
+            minimap_visibility: MinimapVisibility::for_mode(&mode, cx),
             offset_content: !matches!(mode, EditorMode::SingleLine),
-            breadcrumbs_visibility: Visibility::new(
-                EditorSettings::get_global(cx).toolbar.breadcrumbs,
-            ),
+            breadcrumbs_visibility: BreadcrumbsVisibility::from_settings(cx),
             show_gutter: full_mode,
             search_results_hold: None,
             show_line_numbers: (!full_mode).then_some(false),
@@ -2379,7 +2408,6 @@ impl Editor {
             needs_initial_data_update: full_mode,
             enable_runnables: full_mode,
             enable_code_lens: full_mode,
-            code_lens_in_settings: EditorSettings::get_global(cx).code_lens,
             enable_mouse_wheel_zoom: full_mode,
             show_git_diff_gutter: None,
             show_code_actions: None,
@@ -2478,8 +2506,8 @@ impl Editor {
             show_git_blame_inline: false,
             show_selection_menu: None,
             show_git_blame_inline_delay_task: None,
-            git_blame_inline_enabled: full_mode && inline_blame,
-            inline_blame_in_settings: inline_blame,
+            git_blame_inline_enabled: full_mode
+                && ProjectSettings::get_global(cx).git.inline_blame.enabled,
             buffer_serialization: is_minimap.not().then(|| {
                 BufferSerialization::new(
                     ProjectSettings::get_global(cx)
@@ -2699,7 +2727,7 @@ impl Editor {
             editor.colors = Some(LspColorData::new(cx));
             editor.use_document_folding_ranges = true;
             editor.inlay_hints = Some(LspInlayHintData::new(inlay_hint_settings));
-            if editor.enable_code_lens && editor.code_lens_in_settings.inline() {
+            if editor.enable_code_lens && EditorSettings::get_global(cx).code_lens.inline() {
                 editor.code_lens = Some(CodeLensState::default());
             }
 
@@ -3117,7 +3145,7 @@ impl Editor {
             sticky_line_number_digits: self
                 .search_results_hold
                 .map_or(0, |hold| hold.min_line_number_digits),
-            show_line_numbers: self.line_numbers_enabled(cx),
+            show_line_numbers: self.show_line_numbers,
             number_deleted_lines: self.number_deleted_lines,
             show_git_diff_gutter: self.show_git_diff_gutter,
             semantic_tokens_enabled: self.semantic_token_state.enabled(),
@@ -8743,7 +8771,7 @@ impl Editor {
     }
 
     pub fn supports_minimap(&self, cx: &App) -> bool {
-        self.minimap_visibility.is_some() && self.buffer_kind(cx) == ItemBufferKind::Singleton
+        !self.minimap_visibility.disabled() && self.buffer_kind(cx) == ItemBufferKind::Singleton
     }
 
     pub fn toggle_minimap(
@@ -8752,11 +8780,8 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
-        if let Some(mut visibility) = self.minimap_visibility
-            && self.supports_minimap(cx)
-        {
-            visibility.toggle(cx);
-            self.update_minimap_visibility(Some(visibility), window, cx);
+        if self.supports_minimap(cx) {
+            self.set_minimap_visibility(self.minimap_visibility.toggle_visibility(), window, cx);
         }
     }
 
@@ -9037,7 +9062,7 @@ impl Editor {
     pub fn minimap(&self) -> Option<&Entity<Self>> {
         self.minimap
             .as_ref()
-            .filter(|_| self.minimap_visibility.is_some_and(Visibility::visible))
+            .filter(|_| self.minimap_visibility.visible())
     }
 
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
@@ -10362,13 +10387,16 @@ impl Editor {
 
         let old_cursor_shape = self.cursor_shape;
         let old_breadcrumbs_visible = self.breadcrumbs_visible();
-        let previewing = cx.global::<SettingsStore>().is_previewing_profile();
 
         {
             let editor_settings = EditorSettings::get_global(cx);
             self.scroll_manager.vertical_scroll_margin = editor_settings.vertical_scroll_margin;
-            self.breadcrumbs_visibility
-                .update(editor_settings.toolbar.breadcrumbs, previewing);
+            if self.breadcrumbs_visibility.settings_visibility()
+                != editor_settings.toolbar.breadcrumbs
+            {
+                self.breadcrumbs_visibility =
+                    BreadcrumbsVisibility::new(editor_settings.toolbar.breadcrumbs);
+            }
             self.cursor_shape = editor_settings.cursor_shape.unwrap_or_default();
         }
 
@@ -10393,26 +10421,26 @@ impl Editor {
             .then(|| BufferSerialization::new(restore_unsaved_buffers));
 
         if self.mode.is_full() {
-            // Unrelated changes, including the notification on cancellation, must not
-            // reset an editor's manual toggles.
-            if self.inline_diagnostics_in_settings != show_inline_diagnostics {
-                self.inline_diagnostics_in_settings = show_inline_diagnostics;
+            if self.show_inline_diagnostics != show_inline_diagnostics {
                 self.show_inline_diagnostics = show_inline_diagnostics;
                 self.refresh_inline_diagnostics(false, window, cx);
             }
 
-            if self.inline_blame_in_settings != inline_blame_enabled {
-                self.inline_blame_in_settings = inline_blame_enabled;
-                if self.git_blame_inline_enabled != inline_blame_enabled {
-                    self.toggle_git_blame_inline_internal(false, window, cx);
-                }
+            if self.git_blame_inline_enabled != inline_blame_enabled {
+                self.toggle_git_blame_inline_internal(false, window, cx);
             }
 
             let minimap_settings = EditorSettings::get_global(cx).minimap;
-            if let Some(mut visibility) = self.minimap_visibility {
-                visibility.update(minimap_settings.minimap_enabled(), previewing);
-                self.update_minimap_visibility(Some(visibility), window, cx);
-                if let Some(minimap_entity) = self.minimap.as_ref() {
+            if self.minimap_visibility != MinimapVisibility::Disabled {
+                if self.minimap_visibility.settings_visibility()
+                    != minimap_settings.minimap_enabled()
+                {
+                    self.set_minimap_visibility(
+                        MinimapVisibility::for_mode(self.mode(), cx),
+                        window,
+                        cx,
+                    );
+                } else if let Some(minimap_entity) = self.minimap.as_ref() {
                     minimap_entity.update(cx, |minimap_editor, cx| {
                         minimap_editor.update_minimap_configuration(minimap_settings, cx)
                     })
@@ -10438,13 +10466,11 @@ impl Editor {
                 self.refresh_document_colors(None, window, cx);
             }
 
-            let code_lens = EditorSettings::get_global(cx).code_lens;
-            if self.code_lens_in_settings != code_lens {
-                self.code_lens_in_settings = code_lens;
-                let inline = self.enable_code_lens && code_lens.inline();
-                if self.code_lens.is_some() != inline {
-                    self.toggle_code_lens(inline, window, cx);
-                }
+            let code_lens_inline =
+                self.enable_code_lens && EditorSettings::get_global(cx).code_lens.inline();
+            let was_inline = self.code_lens.is_some();
+            if code_lens_inline != was_inline {
+                self.toggle_code_lens(code_lens_inline, window, cx);
             }
 
             let lsp_document_links_enabled = EditorSettings::get_global(cx).lsp_document_links;
@@ -12493,7 +12519,9 @@ impl EditorSnapshot {
                 )
             });
             let gutter_settings = EditorSettings::get_global(cx).gutter;
-            let show_line_numbers = self.show_line_numbers;
+            let show_line_numbers = self
+                .show_line_numbers
+                .unwrap_or(gutter_settings.line_numbers);
             let line_gutter_width = if show_line_numbers {
                 // Avoid flicker-like gutter resizes when the line number gains another digit by
                 // only resizing the gutter on files with > 10**min_line_number_digits lines.

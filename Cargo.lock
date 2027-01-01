@@ -14077,6 +14077,7 @@ dependencies = [
  "picker",
  "project",
  "rope",
+ "settings",
  "theme",
  "theme_settings",
  "ui",
