@@ -5,6 +5,15 @@ use project::project_settings::GoToDiagnosticSeverityFilter;
 use schemars::JsonSchema;
 use util::serde::default_true;
 
+/// Automatically adjusts indentation based on context.
+#[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
+#[action(namespace = editor)]
+#[serde(deny_unknown_fields)]
+pub struct AutoIndent {
+    #[serde(default)]
+    pub move_to_beginning_of_line: bool,
+}
+
 /// Selects the next occurrence of the current selection.
 #[derive(PartialEq, Clone, Deserialize, Default, JsonSchema, Action)]
 #[action(namespace = editor)]
@@ -751,8 +760,6 @@ actions!(
         OrganizeImports,
         /// Decreases indentation of selected lines.
         Outdent,
-        /// Automatically adjusts indentation based on context.
-        AutoIndent,
         /// Scrolls down by one page.
         PageDown,
         /// Scrolls up by one page.

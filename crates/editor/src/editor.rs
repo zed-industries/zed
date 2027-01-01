@@ -5696,7 +5696,7 @@ impl Editor {
         });
     }
 
-    pub fn autoindent(&mut self, _: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn autoindent(&mut self, action: &AutoIndent, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
         }
@@ -5705,21 +5705,197 @@ impl Editor {
             return;
         }
 
-        let selections = self
-            .selections
-            .all::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .into_iter()
-            .map(|s| s.range());
+        let next_selection_id = self.selections.next_selection_id();
+
+        let selection_offsets = get_selection_offsets(self, action, cx);
+
+        let mut receivers = Vec::new();
 
         self.transact(window, cx, |this, window, cx| {
-            this.buffer.update(cx, |buffer, cx| {
-                buffer.autoindent_ranges(selections, cx);
-            });
-            let selections = this
+            let ranges = this
                 .selections
-                .all::<MultiBufferOffset>(&this.display_snapshot(cx));
-            this.change_selections(Default::default(), window, cx, |s| s.select(selections));
+                .all::<MultiBufferOffset>(&this.display_snapshot(cx))
+                .into_iter()
+                .map(|s| s.range());
+
+            this.buffer.update(cx, |multi_buffer, cx| {
+                multi_buffer.autoindent_ranges(ranges, cx);
+
+                for buffer in multi_buffer.all_buffers_iter() {
+                    if let Some(receiver) =
+                        buffer.update(cx, |buffer, _| buffer.wait_for_autoindent_applied())
+                    {
+                        receivers.push((buffer, receiver));
+                    };
+                }
+            });
+
+            if receivers.is_empty() {
+                // synchronously autoindented. do it now.
+                select_after_autoindent(
+                    this,
+                    window,
+                    cx,
+                    next_selection_id,
+                    selection_offsets.clone(),
+                );
+                return;
+            }
         });
+
+        if receivers.is_empty() {
+            // synchronously handled
+            return;
+        }
+
+        let selections_disjoint_anchors = self.selections.disjoint_anchors_arc();
+        let add_selection_state = self.add_selections_state.clone();
+
+        cx.spawn_in(window, async move |editor, cx| {
+            let mut edited = Vec::new();
+            for (buffer, receiver) in receivers {
+                if let Ok(Some(edit_id)) = receiver.await {
+                    edited.push((buffer, edit_id));
+                };
+            }
+
+            if edited.is_empty() {
+                // not edited, but cursor should be moved.
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        select_after_autoindent(
+                            editor,
+                            window,
+                            cx,
+                            next_selection_id,
+                            selection_offsets,
+                        );
+                    })
+                    .ok();
+                return;
+            }
+
+            editor
+                .update_in(cx, |this, window, cx| {
+                    let transaction_id = this.buffer.update(cx, |multi_buffer, cx| {
+                        if multi_buffer.is_singleton() {
+                            return multi_buffer.last_transaction_id(cx);
+                        }
+
+                        let mut transactions = Vec::new();
+                        for (buffer, edit_id) in &edited {
+                            if let Some(transaction) =
+                                buffer.read(cx).transaction_for_edit_id(*edit_id)
+                            {
+                                transactions.push((buffer, transaction));
+                            }
+                        }
+
+                        multi_buffer.push_transaction(transactions, cx);
+                        cx.notify();
+                        multi_buffer.last_transaction_id(cx)
+                    });
+
+                    if let Some(transaction_id) = transaction_id
+                        && this.selection_history.transaction(transaction_id).is_none()
+                    {
+                        this.selection_history.insert_transaction(
+                            transaction_id,
+                            selections_disjoint_anchors,
+                            add_selection_state,
+                        );
+                    }
+
+                    select_after_autoindent(this, window, cx, next_selection_id, selection_offsets);
+                })
+                .ok();
+        })
+        .detach();
+
+        #[derive(Debug, Clone, Ord, PartialOrd, Eq, PartialEq)]
+        struct OffsetFromLineBeginning {
+            row: DisplayRow,
+            offset_from_line_beginning: u32,
+            negative: bool,
+        }
+
+        fn get_selection_offsets(
+            editor: &Editor,
+            action: &AutoIndent,
+            cx: &mut Context<Editor>,
+        ) -> Option<Vec<OffsetFromLineBeginning>> {
+            if !action.move_to_beginning_of_line {
+                return None;
+            }
+
+            let snapshot = editor.display_snapshot(cx);
+            let display_selections = editor.selections.all_display(&snapshot);
+
+            let mut offsets = Vec::new();
+            for selection in &display_selections {
+                let head = selection.head();
+                let beginning = movement::last_indented_line_beginning(&snapshot, head);
+                let (offset, negative) = if head >= beginning {
+                    (head.column() - beginning.column(), false)
+                } else if !selection.is_empty() {
+                    (beginning.column() - head.column(), true)
+                } else {
+                    // move cursor to beginning of line
+                    (0, false)
+                };
+
+                offsets.push(OffsetFromLineBeginning {
+                    row: head.row(),
+                    offset_from_line_beginning: offset,
+                    negative,
+                });
+            }
+
+            Some(offsets)
+        }
+
+        fn select_after_autoindent(
+            editor: &mut Editor,
+            window: &mut Window,
+            cx: &mut Context<Editor>,
+            next_selection_id: usize,
+            selection_offsets: Option<Vec<OffsetFromLineBeginning>>,
+        ) {
+            if editor.selections.next_selection_id() != next_selection_id {
+                // changed selection during async autoindent. don't touch.
+                return;
+            }
+
+            let snapshot = editor.display_snapshot(cx);
+
+            let Some(selection_offsets) = selection_offsets else {
+                let selections = editor.selections.all::<MultiBufferOffset>(&snapshot);
+                editor.change_selections(Default::default(), window, cx, |s| {
+                    s.select(selections);
+                });
+                return;
+            };
+
+            let mut ranges = Vec::new();
+            for offset in selection_offsets {
+                let indent = movement::last_indented_line_beginning(
+                    &snapshot,
+                    DisplayPoint::new(offset.row, 0),
+                )
+                .column();
+                let column = if !offset.negative {
+                    indent + offset.offset_from_line_beginning
+                } else {
+                    indent.saturating_sub(offset.offset_from_line_beginning)
+                };
+                let display_point = DisplayPoint::new(offset.row, column);
+                ranges.push(display_point..display_point);
+            }
+
+            editor.change_selections(Default::default(), window, cx, |s| {
+                s.select_display_ranges(ranges);
+            });
+        }
     }
 
     pub fn delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
