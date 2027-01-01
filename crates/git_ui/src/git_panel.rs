@@ -1705,6 +1705,12 @@ impl GitPanel {
                         true,
                     ) => {
                         this.default_branch_may_have_changed(window, cx);
+                        // Clearing the graph cache cancels the load without emitting a graph event.
+                        if this.active_tab == GitPanelTab::History
+                            && this.commit_history == CommitHistory::Loading
+                        {
+                            this.fetch_commit_history_entries(cx);
+                        }
                     }
                     GitStoreEvent::RepositoryUpdated(_, _, _) => {}
                     GitStoreEvent::JobsUpdated
@@ -12003,6 +12009,38 @@ mod tests {
             });
             self.cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    async fn test_history_tab_restarts_load_after_branch_list_change(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (mut test, _) = history_panel_with_commits(cx).await;
+        let (repository, history) = test.panel.read_with(&test.cx, |panel, _| {
+            let repository = panel
+                .active_repository
+                .clone()
+                .expect("expected a repository");
+            (repository, panel.commit_history.clone())
+        });
+
+        // The repository ignores graph invalidations during its initial scan.
+        test.cx
+            .update(|_, cx| GitStore::rescan_after_global_config_write(cx));
+        test.cx.run_until_parked();
+
+        repository.update(&mut test.cx, |_, cx| cx.emit(RepositoryEvent::HeadChanged));
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert_eq!(panel.commit_history, CommitHistory::Loading);
+        });
+        repository.update(&mut test.cx, |_, cx| {
+            cx.emit(RepositoryEvent::BranchListChanged)
+        });
+        test.cx.run_until_parked();
+
+        test.panel.read_with(&test.cx, |panel, _| {
+            assert_eq!(panel.commit_history, history);
+        });
     }
 
     #[gpui::test]
