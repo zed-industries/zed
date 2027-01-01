@@ -2602,146 +2602,494 @@ async fn test_code_lens_concurrent_fetches_are_deduplicated(cx: &mut gpui::TestA
     );
 }
 
-#[gpui::test]
-async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::TestAppContext) {
+async fn setup_watched_files_test(
+    cx: &mut gpui::TestAppContext,
+) -> (Entity<Project>, Arc<FakeFs>, lsp::FakeLanguageServer) {
     init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    (project, fs, server)
+}
 
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/root"),
-        json!({
-            "src": {
-                "a.rs": "",
-                "b.rs": "",
-            },
-            "docs": {
-                "readme.md": "",
-            },
-        }),
-    )
-    .await;
+fn watched_files_registration(id: &str, patterns: &[&str]) -> lsp::Registration {
+    let watchers: Vec<_> = patterns
+        .iter()
+        .map(|pattern| json!({ "globPattern": pattern }))
+        .collect();
+    lsp::Registration {
+        id: id.into(),
+        method: "workspace/didChangeWatchedFiles".into(),
+        register_options: Some(json!({ "watchers": watchers })),
+    }
+}
 
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-    language_registry.add(rust_lang());
-    let mut fake_servers = language_registry.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            name: "the-language-server",
-            ..FakeLspAdapter::default()
-        },
-    );
+async fn register_watched_files(server: &lsp::FakeLanguageServer, id: &str, pattern: &str) {
+    register_capabilities(server, vec![watched_files_registration(id, &[pattern])])
+        .await
+        .expect("watch registration should succeed");
+}
 
+fn assert_watched_file_events(
+    cx: &mut gpui::TestAppContext,
+    server: &mut lsp::FakeLanguageServer,
+    expected: &[(&Path, lsp::FileChangeType)],
+) {
     cx.executor().run_until_parked();
+    let mut actual = Vec::new();
+    while let Some(notification) = server
+        .receive_notification::<lsp::notification::DidChangeWatchedFiles>()
+        .now_or_never()
+    {
+        actual.extend(notification.changes);
+    }
+    actual.sort_by(|left, right| left.uri.cmp(&right.uri));
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|&(path, typ)| lsp::FileEvent {
+            uri: lsp::Uri::from_file_path(path).unwrap(),
+            typ,
+        })
+        .collect();
+    assert_eq!(actual, expected);
+}
 
-    project
+fn pause_directory_watch(fs: &FakeFs, path: &Path) -> oneshot::Sender<anyhow::Result<()>> {
+    let (sender, receiver) = oneshot::channel();
+    fs.before_watch_directory(path, async move { receiver.await? }.boxed());
+    sender
+}
+
+fn change_watch_exclusions(cx: &mut gpui::TestAppContext, excluded: &str) {
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(SplicingVec::from(vec![excluded.to_owned()]));
+            });
+        });
+    });
+    cx.executor().run_until_parked();
+}
+
+#[gpui::test]
+async fn test_watched_files_registration_waits_for_the_directory_watch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    let resume = pause_directory_watch(&fs, Path::new(path!("/the-root")));
+
+    {
+        let mut request = Box::pin(register_capabilities(
+            &server,
+            vec![watched_files_registration("json", &["*.json"])],
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        cx.executor().run_until_parked();
+        assert!(futures::poll!(&mut request).is_pending());
+        resume.send(Ok(())).unwrap();
+        request.await.unwrap();
+    }
+
+    let file = Path::new(path!("/the-root/new.json"));
+    fs.create_file(file, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(file, lsp::FileChangeType::CREATED)]);
+}
+
+#[gpui::test]
+async fn test_watched_files_registration_waits_for_the_replacement_watch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (project, fs, mut server) = setup_watched_files_test(cx).await;
+    let (_buffer, _handle) = project
         .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/root/src/a.rs"), cx)
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("keep the language server running across settings changes");
+    cx.executor().run_until_parked();
+    let root = Path::new(path!("/the-root"));
+    for (excluded, outcome) in [
+        (
+            "**/build",
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+        ),
+        ("**/dist", Ok(())),
+    ] {
+        let initial = pause_directory_watch(&fs, root);
+        let mut request = Box::pin(register_capabilities(
+            &server,
+            vec![watched_files_registration("json", &["*.json"])],
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        cx.executor().run_until_parked();
+        let replacement = pause_directory_watch(&fs, root);
+        assert!(!initial.is_canceled());
+
+        change_watch_exclusions(cx, excluded);
+        assert!(initial.is_canceled());
+        assert!(futures::poll!(&mut request).is_pending());
+        let should_succeed = outcome.is_ok();
+        replacement.send(outcome).unwrap();
+        assert_eq!(request.await.is_ok(), should_succeed);
+    }
+    let file = root.join("new.json");
+    fs.create_file(&file, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(&file, lsp::FileChangeType::CREATED)]);
+}
+
+#[gpui::test]
+async fn test_watched_files_registration_waits_for_all_current_roots(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (project, fs, server) = setup_watched_files_test(cx).await;
+    let _open = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
         })
         .await
         .unwrap();
-
-    let fake_server = fake_servers.next().await.unwrap();
+    let sources = Path::new(path!("/the-root/src"));
+    let docs = Path::new(path!("/the-root/docs"));
+    fs.create_dir(sources).await.unwrap();
+    fs.create_dir(docs).await.unwrap();
+    register_watched_files(&server, "sources", "src/*.rs").await;
+    let first_docs = pause_directory_watch(&fs, docs);
+    let mut request = Box::pin(register_capabilities(
+        &server,
+        vec![watched_files_registration(
+            "both",
+            &["src/*.rs", "docs/*.md"],
+        )],
+    ));
+    assert!(futures::poll!(&mut request).is_pending());
     cx.executor().run_until_parked();
 
-    let file_changes = Arc::new(Mutex::new(Vec::new()));
-
-    // Register two separate watched file registrations.
-    register_capability(
-        &fake_server,
-        "workspace/didChangeWatchedFiles",
-        "reg-1",
-        serde_json::to_value(lsp::DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![lsp::FileSystemWatcher {
-                glob_pattern: lsp::GlobPattern::String(path!("/root/src/*.rs").to_string()),
-                kind: None,
-            }],
-        })
-        .ok(),
-    )
-    .await;
-
-    register_capability(
-        &fake_server,
-        "workspace/didChangeWatchedFiles",
-        "reg-2",
-        serde_json::to_value(lsp::DidChangeWatchedFilesRegistrationOptions {
-            watchers: vec![lsp::FileSystemWatcher {
-                glob_pattern: lsp::GlobPattern::String(path!("/root/docs/*.md").to_string()),
-                kind: None,
-            }],
-        })
-        .ok(),
-    )
-    .await;
-
-    fake_server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
-        let file_changes = file_changes.clone();
-        move |params, _| {
-            let mut file_changes = file_changes.lock();
-            file_changes.extend(params.changes);
-            file_changes.sort_by(|a, b| a.uri.cmp(&b.uri));
-        }
-    });
-
+    let new_sources = pause_directory_watch(&fs, sources);
+    let new_docs = pause_directory_watch(&fs, docs);
+    change_watch_exclusions(cx, "**/dist");
+    assert!(first_docs.is_canceled());
+    new_docs.send(Ok(())).unwrap();
     cx.executor().run_until_parked();
+    assert!(futures::poll!(&mut request).is_pending());
+    new_sources.send(Ok(())).unwrap();
+    request.await.unwrap();
+}
 
-    // Both registrations should match their respective patterns.
-    fs.create_file(
-        path!("/root/src/c.rs").as_ref(),
-        fs::CreateOptions::default(),
+#[gpui::test]
+async fn test_invalid_watched_files_glob_preserves_the_previous_registration(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    register_watched_files(&server, "files", "*.rs").await;
+    register_capabilities(
+        &server,
+        vec![watched_files_registration("files", &["*.json", "["])],
     )
     .await
-    .unwrap();
-    fs.create_file(
-        path!("/root/docs/guide.md").as_ref(),
-        fs::CreateOptions::default(),
-    )
-    .await
-    .unwrap();
-    cx.executor().run_until_parked();
+    .expect_err("a malformed glob must reject the replacement");
+    let source = Path::new(path!("/the-root/new.rs"));
+    fs.create_file(source, Default::default()).await.unwrap();
+    fs.create_file(path!("/the-root/new.json").as_ref(), Default::default())
+        .await
+        .unwrap();
+    assert_watched_file_events(cx, &mut server, &[(source, lsp::FileChangeType::CREATED)]);
+}
 
-    assert_eq!(
-        &*file_changes.lock(),
+#[gpui::test]
+async fn test_failed_watched_files_registration_preserves_siblings_and_reused_ids(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    fs.create_dir(path!("/configs").as_ref()).await.unwrap();
+    let fail = pause_directory_watch(&fs, Path::new(path!("/configs")));
+    let blocked = path!("/configs/*.json");
+    {
+        let mut original = Box::pin(register_capabilities(
+            &server,
+            vec![watched_files_registration("reused", &[blocked])],
+        ));
+        assert!(futures::poll!(&mut original).is_pending());
+        cx.executor().run_until_parked();
+        let mut request = Box::pin(register_capabilities(
+            &server,
+            vec![
+                watched_files_registration("json", &["*.json", blocked]),
+                watched_files_registration("rust", &["*.rs"]),
+            ],
+        ));
+        assert!(futures::poll!(&mut request).is_pending());
+        cx.executor().run_until_parked();
+        register_capabilities(
+            &server,
+            vec![watched_files_registration("reused", &["*.toml"])],
+        )
+        .await
+        .unwrap();
+        fail.send(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )
+        .into()))
+            .unwrap();
+        assert!(request.await.is_err());
+        assert!(original.await.is_err());
+    }
+
+    let rust = Path::new(path!("/the-root/live.rs"));
+    let replacement = Path::new(path!("/the-root/live.toml"));
+    for file in [rust, replacement, Path::new(path!("/the-root/stale.json"))] {
+        fs.create_file(file, Default::default()).await.unwrap();
+    }
+    assert_watched_file_events(
+        cx,
+        &mut server,
         &[
-            lsp::FileEvent {
-                uri: lsp::Uri::from_file_path(path!("/root/docs/guide.md")).unwrap(),
-                typ: lsp::FileChangeType::CREATED,
-            },
-            lsp::FileEvent {
-                uri: lsp::Uri::from_file_path(path!("/root/src/c.rs")).unwrap(),
-                typ: lsp::FileChangeType::CREATED,
-            },
-        ]
+            (rust, lsp::FileChangeType::CREATED),
+            (replacement, lsp::FileChangeType::CREATED),
+        ],
     );
-    file_changes.lock().clear();
 
-    // Unregister the first registration.
-    unregister_capabilities(&fake_server, "workspace/didChangeWatchedFiles", &["reg-1"]).await;
+    register_watched_files(&server, "json", blocked).await;
+    let retry = Path::new(path!("/configs/retry.json"));
+    fs.create_file(retry, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(retry, lsp::FileChangeType::CREATED)]);
+}
+
+#[gpui::test]
+async fn test_watched_files_follow_only_explicit_symlink_roots(cx: &mut gpui::TestAppContext) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    fs.create_dir(path!("/configs").as_ref()).await.unwrap();
+    fs.create_dir(path!("/outside/schema").as_ref())
+        .await
+        .unwrap();
+    fs.insert_symlink(path!("/configs/link"), path!("/outside").into())
+        .await;
+    let physical = Path::new(path!("/outside/schema/a.json"));
+    let logical = Path::new(path!("/configs/link/schema/a.json"));
+
+    register_watched_files(&server, "parent", path!("/configs/**/*.json")).await;
+    cx.executor().run_until_parked();
+    fs.create_file(physical, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[]);
+
+    register_watched_files(&server, "link", path!("/configs/link/**/*.json")).await;
+    cx.executor().run_until_parked();
+    fs.write(physical, b"updated").await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(logical, lsp::FileChangeType::CHANGED)]);
+    fs.remove_file(physical, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(logical, lsp::FileChangeType::DELETED)]);
+
+    unregister_capabilities(&server, "workspace/didChangeWatchedFiles", &["link"]).await;
+    cx.executor().run_until_parked();
+    fs.create_file(physical, Default::default()).await.unwrap();
+    let sibling = Path::new(path!("/configs/sibling.json"));
+    fs.create_file(sibling, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(sibling, lsp::FileChangeType::CREATED)]);
+}
+
+#[gpui::test]
+async fn test_watched_files_limit_depth_without_truncating_an_overlapping_recursive_watch(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    let packages = PathBuf::from(path!("/packages"));
+    let package = packages.join("a");
+    let nested = package.join("nested");
+    fs.create_dir(&nested).await.unwrap();
+
+    register_watched_files(&server, "packages", path!("/packages/*/package.json")).await;
+    cx.executor().run_until_parked();
+    let mut watched = fs.registered_watch_paths();
+    watched.retain(|path| path.starts_with(&packages));
+    watched.sort();
+    assert_eq!(watched, [packages, package]);
+
+    let manifest = Path::new(path!("/packages/a/package.json"));
+    fs.create_file(manifest, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(manifest, lsp::FileChangeType::CREATED)]);
+
+    register_watched_files(&server, "recursive", path!("/packages/**/package.json")).await;
+    cx.executor().run_until_parked();
+    assert!(fs.registered_watch_paths().contains(&nested));
+
+    let nested_manifest = nested.join("package.json");
+    fs.write(manifest, b"updated").await.unwrap();
+    fs.create_file(&nested_manifest, Default::default())
+        .await
+        .unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[
+            (&nested_manifest, lsp::FileChangeType::CREATED),
+            (manifest, lsp::FileChangeType::CHANGED),
+        ],
+    );
+
+    unregister_capabilities(&server, "workspace/didChangeWatchedFiles", &["packages"]).await;
+    fs.write(&nested_manifest, b"updated").await.unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[(&nested_manifest, lsp::FileChangeType::CHANGED)],
+    );
+}
+
+#[gpui::test]
+async fn test_overlapping_watched_files_respect_base_kind_and_replacement(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    fs.create_dir(path!("/the-root/src/nested").as_ref())
+        .await
+        .unwrap();
+    let method = "workspace/didChangeWatchedFiles";
+    let file = Path::new(path!("/the-root/src/a.json"));
+    let nested = Path::new(path!("/the-root/src/nested/b.json"));
+    register_capability(
+        &server,
+        method,
+        "parent",
+        Some(json!({
+            "watchers": [{ "globPattern": "src/**/*.json", "kind": lsp::WatchKind::Create }]
+        })),
+    )
+    .await;
+    register_capability(
+        &server,
+        method,
+        "child",
+        Some(json!({
+            "watchers": [{ "globPattern": {
+                "baseUri": lsp::Uri::from_file_path(path!("/the-root/src")).unwrap(),
+                "pattern": "[ab].json"
+            }}]
+        })),
+    )
+    .await;
+    cx.executor().run_until_parked();
+    fs.create_file(file, Default::default()).await.unwrap();
+    fs.create_file(nested, Default::default()).await.unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[
+            (file, lsp::FileChangeType::CREATED),
+            (nested, lsp::FileChangeType::CREATED),
+        ],
+    );
+
+    fs.write(file, b"first").await.unwrap();
+    fs.write(nested, b"ignored").await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(file, lsp::FileChangeType::CHANGED)]);
+
+    register_watched_files(&server, "child", path!("/the-root/src/b.json")).await;
+    cx.executor().run_until_parked();
+    fs.write(file, b"second").await.unwrap();
+    let replacement = Path::new(path!("/the-root/src/b.json"));
+    fs.create_file(replacement, Default::default())
+        .await
+        .unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[(replacement, lsp::FileChangeType::CREATED)],
+    );
+    fs.remove_file(replacement, Default::default())
+        .await
+        .unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[(replacement, lsp::FileChangeType::DELETED)],
+    );
+}
+
+#[gpui::test]
+async fn test_overlapping_watched_files_report_deletion_with_the_parent_directory(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    let sub = Path::new(path!("/the-root/sub"));
+    let file = sub.join("a.json");
+    fs.insert_tree(sub, json!({"a.json": ""})).await;
+    register_watched_files(&server, "parent", "**/*.json").await;
+    register_watched_files(&server, "child", "sub/*.json").await;
+    fs.pause_events();
+    fs.remove_file(&file, Default::default()).await.unwrap();
+    fs.remove_dir(sub, Default::default()).await.unwrap();
+    fs.unpause_events_and_flush();
+    assert_watched_file_events(cx, &mut server, &[(&file, lsp::FileChangeType::DELETED)]);
+}
+
+#[gpui::test]
+async fn test_relative_watched_files_follow_a_moved_worktree(cx: &mut gpui::TestAppContext) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    fs.create_dir(path!("/the-root/src").as_ref())
+        .await
+        .unwrap();
+    register_watched_files(&server, "sources", "src/*.rs").await;
+    register_capability(
+        &server,
+        "workspace/didChangeWatchedFiles",
+        "external",
+        Some(json!({
+            "watchers": [{ "globPattern": {
+                "baseUri": lsp::Uri::from_file_path(path!("/")).unwrap(),
+                "pattern": "the-root/src/*.json"
+            }}]
+        })),
+    )
+    .await;
     cx.executor().run_until_parked();
 
-    // Only the second registration should still match.
-    fs.create_file(
-        path!("/root/src/d.rs").as_ref(),
-        fs::CreateOptions::default(),
+    fs.rename(
+        path!("/the-root").as_ref(),
+        path!("/moved").as_ref(),
+        Default::default(),
     )
     .await
     .unwrap();
-    fs.create_file(
-        path!("/root/docs/notes.md").as_ref(),
-        fs::CreateOptions::default(),
-    )
-    .await
-    .unwrap();
+    cx.executor()
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
     cx.executor().run_until_parked();
+    let file = Path::new(path!("/moved/src/new.rs"));
+    fs.create_file(file, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(file, lsp::FileChangeType::CREATED)]);
+    let fixed = Path::new(path!("/the-root/src/pinned.json"));
+    fs.insert_tree(path!("/the-root/src"), json!({"pinned.json": ""}))
+        .await;
+    assert_watched_file_events(cx, &mut server, &[(fixed, lsp::FileChangeType::CREATED)]);
+}
 
-    assert_eq!(
-        &*file_changes.lock(),
-        &[lsp::FileEvent {
-            uri: lsp::Uri::from_file_path(path!("/root/docs/notes.md")).unwrap(),
-            typ: lsp::FileChangeType::CREATED,
-        }]
+#[gpui::test]
+async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::TestAppContext) {
+    let (_project, fs, mut server) = setup_watched_files_test(cx).await;
+    fs.insert_tree(path!("/the-root/src"), json!({"a.rs": ""}))
+        .await;
+    fs.insert_tree(path!("/the-root/docs"), json!({"readme.md": ""}))
+        .await;
+
+    register_watched_files(&server, "src", path!("/the-root/src/*.rs")).await;
+    register_watched_files(&server, "docs", path!("/the-root/docs/*.md")).await;
+    let source = Path::new(path!("/the-root/src/c.rs"));
+    let guide = Path::new(path!("/the-root/docs/guide.md"));
+    fs.create_file(source, Default::default()).await.unwrap();
+    fs.create_file(guide, Default::default()).await.unwrap();
+    assert_watched_file_events(
+        cx,
+        &mut server,
+        &[
+            (guide, lsp::FileChangeType::CREATED),
+            (source, lsp::FileChangeType::CREATED),
+        ],
     );
+
+    unregister_capabilities(&server, "workspace/didChangeWatchedFiles", &["src"]).await;
+    let other = Path::new(path!("/the-root/src/d.rs"));
+    let notes = Path::new(path!("/the-root/docs/notes.md"));
+    fs.create_file(other, Default::default()).await.unwrap();
+    fs.create_file(notes, Default::default()).await.unwrap();
+    assert_watched_file_events(cx, &mut server, &[(notes, lsp::FileChangeType::CREATED)]);
 }
 
 #[gpui::test]

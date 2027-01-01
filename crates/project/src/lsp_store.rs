@@ -24,6 +24,7 @@ pub mod lsp_ext_command;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
 pub mod vue_language_server_ext;
+mod watched_files;
 
 use self::code_lens::CodeLensData;
 use self::document_colors::DocumentColorData;
@@ -68,7 +69,7 @@ use futures::{
     select, select_biased,
     stream::FuturesUnordered,
 };
-use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobMatcher};
 use gpui::{
     App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, PromptLevel,
     SharedString, Subscription, Task, TaskExt, WeakEntity,
@@ -98,11 +99,10 @@ use lsp::{
     AdapterServerCapabilities, CodeActionKind, CompletionContext, CompletionTriggerKind,
     DEFAULT_LSP_REQUEST_TIMEOUT, DiagnosticServerCapabilities, DiagnosticSeverity, DiagnosticTag,
     DidChangeWatchedFilesRegistrationOptions, Edit, FileOperationFilter, FileOperationPatternKind,
-    FileOperationRegistrationOptions, FileRename, FileSystemWatcher, LanguageServer,
-    LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerId, LanguageServerName,
-    LanguageServerSelector, LspRequestFuture, MessageActionItem, MessageType, OneOf,
-    RenameFilesParams, TextEdit, Uri, WillRenameFiles, WorkDoneProgressCancelParams,
-    notification::DidRenameFiles,
+    FileOperationRegistrationOptions, FileRename, LanguageServer, LanguageServerBinary,
+    LanguageServerBinaryOptions, LanguageServerId, LanguageServerName, LanguageServerSelector,
+    LspRequestFuture, MessageActionItem, MessageType, OneOf, RenameFilesParams, TextEdit, Uri,
+    WillRenameFiles, WorkDoneProgressCancelParams, notification::DidRenameFiles,
 };
 use node_runtime::read_package_installed_version;
 use parking_lot::Mutex;
@@ -358,7 +358,7 @@ pub struct LocalLspStore {
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
-    language_server_watched_paths: HashMap<LanguageServerId, LanguageServerWatchedPaths>,
+    watched_files: watched_files::WatchedFiles,
     watched_manifest_filenames: HashSet<ManifestName>,
     language_server_paths_watched_for_rename:
         HashMap<LanguageServerId, RenamePathsWatchedForServer>,
@@ -1108,15 +1108,16 @@ impl LocalLspStore {
                     let lsp_store = lsp_store.clone();
                     let mut cx = cx.clone();
                     async move {
-                        lsp_store.update(&mut cx, |lsp_store, cx| {
-                            if lsp_store.as_local().is_some() {
-                                lsp_store
-                                    .register_server_capabilities(server_id, params, cx)
-                                    .inspect_err(|error| log::error!("{error:#}"))
-                            } else {
-                                Ok(())
-                            }
-                        })?
+                        lsp_store
+                            .update(&mut cx, |lsp_store, cx| {
+                                if lsp_store.as_local().is_some() {
+                                    lsp_store.register_server_capabilities(server_id, params, cx)
+                                } else {
+                                    Task::ready(Ok(()))
+                                }
+                            })?
+                            .await
+                            .inspect_err(|error| log::error!("{error:#}"))
                     }
                 }
             })
@@ -4474,9 +4475,9 @@ impl LocalLspStore {
             seed.worktree_id != id_to_remove && !servers_to_remove.contains(&state.id)
         });
         self.lsp_tree.instances.remove(&id_to_remove);
+        self.watched_files.remove_worktree(id_to_remove);
         for server_id_to_remove in &servers_to_remove {
-            self.language_server_watched_paths
-                .remove(server_id_to_remove);
+            self.watched_files.remove_server(*server_id_to_remove);
             self.language_server_paths_watched_for_rename
                 .remove(server_id_to_remove);
             self.last_workspace_edits_by_language_server
@@ -4497,200 +4498,66 @@ impl LocalLspStore {
         servers_to_remove.into_iter().collect()
     }
 
-    fn register_watcher(
-        &mut self,
-        worktrees: &[Entity<Worktree>],
-        watcher: &FileSystemWatcher,
-        registration_id: &str,
-        language_server_id: LanguageServerId,
-        cx: &mut Context<LspStore>,
-    ) {
-        let watched = self
-            .language_server_watched_paths
-            .entry(language_server_id)
-            .or_default();
-
-        if let Some((worktree, literal_prefix, pattern)) =
-            Self::worktree_and_path_for_file_watcher(worktrees, watcher, cx)
-        {
-            if worktree.read(cx).as_local().is_some() {
-                if let Some(glob) = Glob::new(&pattern).log_err() {
-                    let worktree_id = worktree.read(cx).id();
-                    watched
-                        .worktree_paths
-                        .entry(worktree_id)
-                        .or_default()
-                        .add(registration_id, glob);
-                    worktree.update(cx, |worktree, _| {
-                        if let Some(tree) = worktree.as_local_mut() {
-                            tree.add_path_prefix_to_scan(literal_prefix);
-                        }
-                    });
-                }
-            }
-
-            return;
-        }
-
-        let (path, pattern) = match &watcher.glob_pattern {
-            lsp::GlobPattern::String(s) => {
-                let watcher_path = SanitizedPath::new(s);
-                let path = glob_literal_prefix(watcher_path.as_path());
-                let pattern = watcher_path
-                    .as_path()
-                    .strip_prefix(&path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|e| {
-                        debug_panic!(
-                            "Failed to strip prefix for string pattern: {}, with prefix: {}, with error: {}",
-                            s,
-                            path.display(),
-                            e
-                        );
-                        watcher_path.as_path().to_string_lossy().into_owned()
-                    });
-                (path, pattern)
-            }
-            lsp::GlobPattern::Relative(rp) => {
-                let Ok(mut base_uri) = match &rp.base_uri {
-                    lsp::OneOf::Left(workspace_folder) => &workspace_folder.uri,
-                    lsp::OneOf::Right(base_uri) => base_uri,
-                }
-                .to_file_path() else {
-                    return;
-                };
-
-                let path = glob_literal_prefix(Path::new(&rp.pattern));
-                let pattern = Path::new(&rp.pattern)
-                    .strip_prefix(&path)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|e| {
-                        debug_panic!(
-                            "Failed to strip prefix for relative pattern: {}, with prefix: {}, with error: {}",
-                            rp.pattern,
-                            path.display(),
-                            e
-                        );
-                        rp.pattern.clone()
-                    });
-                base_uri.push(path);
-                (base_uri, pattern)
-            }
-        };
-
-        if let Some(glob) = Glob::new(&pattern).log_err() {
-            if !path
-                .components()
-                .any(|c| matches!(c, path::Component::Normal(_)))
-            {
-                // For an unrooted glob like `**/Cargo.toml`, watch it within each worktree,
-                // rather than adding a new watcher for `/`.
-                for worktree in worktrees {
-                    watched
-                        .worktree_paths
-                        .entry(worktree.read(cx).id())
-                        .or_default()
-                        .add(registration_id, glob.clone());
-                }
-            } else {
-                let abs_path: Arc<Path> = path.into();
-                let fs = self.fs.clone();
-                let entry = watched
-                    .abs_paths
-                    .entry(abs_path.clone())
-                    .or_insert_with(|| {
-                        let task = LanguageServerWatchedPaths::spawn_abs_path_watcher(
-                            abs_path,
-                            fs,
-                            language_server_id,
-                            cx,
-                        );
-                        (LazyGlobSet::default(), task)
-                    });
-                entry.0.add(registration_id, glob);
-            }
-        }
-    }
-
-    fn worktree_and_path_for_file_watcher(
-        worktrees: &[Entity<Worktree>],
-        watcher: &FileSystemWatcher,
-        cx: &App,
-    ) -> Option<(Entity<Worktree>, Arc<RelPath>, String)> {
-        worktrees.iter().find_map(|worktree| {
-            let tree = worktree.read(cx);
-            let worktree_root_path = tree.abs_path();
-            let path_style = tree.path_style();
-            match &watcher.glob_pattern {
-                lsp::GlobPattern::String(s) => {
-                    let watcher_path = SanitizedPath::new(s);
-                    let relative = watcher_path
-                        .as_path()
-                        .strip_prefix(&worktree_root_path)
-                        .ok()?;
-                    let literal_prefix = glob_literal_prefix(relative);
-                    Some((
-                        worktree.clone(),
-                        RelPath::new(&literal_prefix, path_style).ok()?.into_arc(),
-                        relative.to_string_lossy().into_owned(),
-                    ))
-                }
-                lsp::GlobPattern::Relative(rp) => {
-                    let base_uri = match &rp.base_uri {
-                        lsp::OneOf::Left(workspace_folder) => &workspace_folder.uri,
-                        lsp::OneOf::Right(base_uri) => base_uri,
-                    }
-                    .to_file_path()
-                    .ok()?;
-                    let relative = base_uri.strip_prefix(&worktree_root_path).ok()?;
-                    let mut literal_prefix = relative.to_owned();
-                    literal_prefix.push(glob_literal_prefix(Path::new(&rp.pattern)));
-                    Some((
-                        worktree.clone(),
-                        RelPath::new(&literal_prefix, path_style).ok()?.into_arc(),
-                        rp.pattern.clone(),
-                    ))
-                }
-            }
-        })
-    }
-
     fn on_lsp_did_change_watched_files(
         &mut self,
         language_server_id: LanguageServerId,
         registration_id: &str,
         params: DidChangeWatchedFilesRegistrationOptions,
         cx: &mut Context<LspStore>,
-    ) {
+    ) -> Result<oneshot::Receiver<Result<()>>> {
         log::trace!(
             "Processing new watcher paths for language server with id {}",
             language_server_id
         );
 
-        let worktrees: Vec<Entity<Worktree>> = self
+        let worktrees = self
             .worktree_store
             .read(cx)
             .worktrees()
-            .filter_map(|worktree| {
+            .filter(|worktree| {
                 self.language_servers_for_worktree(worktree.read(cx).id())
-                    .find(|server| server.server_id() == language_server_id)
-                    .map(|_| worktree)
+                    .any(|server| server.server_id() == language_server_id)
             })
-            .collect();
-
-        for watcher in &params.watchers {
-            self.register_watcher(&worktrees, watcher, registration_id, language_server_id, cx);
-        }
+            .collect::<Vec<_>>();
+        let startup = self.watched_files.register(
+            language_server_id,
+            registration_id,
+            &params.watchers,
+            &worktrees,
+            &self.fs,
+            cx,
+        )?;
+        let (mut response, receiver) = oneshot::channel();
+        let task = cx.spawn({
+            let registration_id = registration_id.to_string();
+            async move |store, cx| {
+                let result = select_biased! {
+                    () = response.cancellation().fuse() => Err(anyhow!("watch registration canceled")),
+                    result = startup.fuse() => result,
+                };
+                if result.is_err() {
+                    store.update(cx, |store, cx| {
+                        if let Some(local) = store.as_local_mut() {
+                            local.on_lsp_unregister_did_change_watched_files(language_server_id, &registration_id, cx);
+                        }
+                    }).ok();
+                }
+                response.send(result).ok();
+            }
+        });
 
         let registrations = self
             .language_server_dynamic_registrations
             .entry(language_server_id)
             .or_default();
+        // Removing or replacing the ID cancels pending registration. Failed registrations
+        // remove themselves, so a finished task in the map means initial setup succeeded.
         registrations
             .did_change_watched_files
-            .insert(registration_id.to_string());
+            .insert(registration_id.to_string(), task);
 
         cx.notify();
+        Ok(receiver)
     }
 
     fn on_lsp_unregister_did_change_watched_files(
@@ -4709,6 +4576,7 @@ impl LocalLspStore {
         if registrations
             .did_change_watched_files
             .remove(registration_id)
+            .is_some()
         {
             log::info!(
                 "language server {}: unregistered workspace/DidChangeWatchedFiles capability with id {}",
@@ -4724,19 +4592,8 @@ impl LocalLspStore {
             return;
         }
 
-        if let Some(watched) = self
-            .language_server_watched_paths
-            .get_mut(&language_server_id)
-        {
-            watched.worktree_paths.retain(|_, glob_set| {
-                glob_set.remove(registration_id);
-                !glob_set.is_empty()
-            });
-            watched.abs_paths.retain(|_, (glob_set, _)| {
-                glob_set.remove(registration_id);
-                !glob_set.is_empty()
-            });
-        }
+        self.watched_files
+            .unregister(language_server_id, registration_id);
 
         cx.notify();
     }
@@ -5336,7 +5193,7 @@ impl LspStore {
                 language_server_ids: Default::default(),
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
-                language_server_watched_paths: Default::default(),
+                watched_files: Default::default(),
                 language_server_paths_watched_for_rename: Default::default(),
                 language_server_dynamic_registrations: Default::default(),
                 initial_server_capabilities: HashMap::default(),
@@ -5522,6 +5379,14 @@ impl LspStore {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
                     }
                     worktree::Event::UpdatedRootAbsPath { old } => {
+                        if let Some(local) = this.as_local_mut() {
+                            local.watched_files.move_worktree(
+                                worktree.read(cx).id(),
+                                worktree.read(cx).abs_path(),
+                                &local.fs,
+                                cx,
+                            );
+                        }
                         this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
@@ -6812,6 +6677,9 @@ impl LspStore {
 
     fn on_settings_changed(&mut self, cx: &mut Context<Self>) {
         self.request_workspace_config_refresh();
+        if let Some(local) = self.as_local_mut() {
+            local.watched_files.refresh_settings(&local.fs, cx);
+        }
 
         let new_semantic_token_rules = crate::project_settings::ProjectSettings::get_global(cx)
             .global_lsp_settings
@@ -12468,40 +12336,6 @@ impl LspStore {
         })
     }
 
-    fn lsp_notify_abs_paths_changed(
-        &mut self,
-        server_id: LanguageServerId,
-        changes: Vec<PathEvent>,
-    ) {
-        maybe!({
-            let server = self.language_server_for_id(server_id)?;
-            let changes = changes
-                .into_iter()
-                .filter_map(|event| {
-                    let typ = match event.kind? {
-                        PathEventKind::Created => lsp::FileChangeType::CREATED,
-                        PathEventKind::Removed => lsp::FileChangeType::DELETED,
-                        PathEventKind::Changed | PathEventKind::Rescan => {
-                            lsp::FileChangeType::CHANGED
-                        }
-                    };
-                    Some(lsp::FileEvent {
-                        uri: file_path_to_lsp_url(&event.path).log_err()?,
-                        typ,
-                    })
-                })
-                .collect::<Vec<_>>();
-            if !changes.is_empty() {
-                server
-                    .notify::<lsp::notification::DidChangeWatchedFiles>(
-                        lsp::DidChangeWatchedFilesParams { changes },
-                    )
-                    .ok();
-            }
-            Some(())
-        });
-    }
-
     pub fn language_server_for_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
         self.as_local()?.language_server_for_id(id)
     }
@@ -13483,7 +13317,7 @@ impl LspStore {
                 }
             });
         }
-        local.language_server_watched_paths.remove(&server_id);
+        local.watched_files.remove_server(server_id);
         local
             .language_server_paths_watched_for_rename
             .remove(&server_id);
@@ -14406,6 +14240,7 @@ impl LspStore {
     ) {
         if let Some(local) = self.as_local_mut() {
             local.supplementary_language_servers.remove(&id);
+            local.watched_files.remove_server(id);
             local.initial_server_capabilities.remove(&id);
             cx.emit(LspStoreEvent::SupplementaryLanguageServerRemoved(id));
         }
@@ -14455,53 +14290,6 @@ impl LspStore {
             prettier_store.update_prettier_settings(worktree_handle, changes, cx)
         });
 
-        let worktree_id = worktree_handle.read(cx).id();
-        let mut language_server_ids = local
-            .language_server_ids
-            .iter()
-            .filter_map(|(seed, v)| seed.worktree_id.eq(&worktree_id).then(|| v.id))
-            .collect::<Vec<_>>();
-        language_server_ids.sort_unstable();
-        language_server_ids.dedup();
-
-        // let abs_path = worktree_handle.read(cx).abs_path();
-        for server_id in &language_server_ids {
-            if let Some(LanguageServerState::Running { server, .. }) =
-                local.language_servers.get(server_id)
-                && let Some(watched_paths) = local
-                    .language_server_watched_paths
-                    .get_mut(server_id)
-                    .and_then(|paths| paths.worktree_paths.get_mut(&worktree_id))
-            {
-                let params = lsp::DidChangeWatchedFilesParams {
-                    changes: changes
-                        .iter()
-                        .filter_map(|(path, _, change)| {
-                            let typ = match change {
-                                PathChange::Loaded => return None,
-                                PathChange::Added => lsp::FileChangeType::CREATED,
-                                PathChange::Removed => lsp::FileChangeType::DELETED,
-                                PathChange::Updated => lsp::FileChangeType::CHANGED,
-                                PathChange::AddedOrUpdated => lsp::FileChangeType::CHANGED,
-                            };
-                            if !watched_paths.is_match(path.as_std_path()) {
-                                return None;
-                            }
-                            let uri = lsp::Uri::from_file_path(
-                                worktree_handle.read(cx).absolutize(&path),
-                            )
-                            .ok()?;
-                            Some(lsp::FileEvent { uri, typ })
-                        })
-                        .collect(),
-                };
-                if !params.changes.is_empty() {
-                    server
-                        .notify::<lsp::notification::DidChangeWatchedFiles>(params)
-                        .ok();
-                }
-            }
-        }
         for (path, _, _) in changes {
             if let Some(file_name) = path.file_name()
                 && local.watched_manifest_filenames.contains(file_name)
@@ -16888,109 +16676,6 @@ impl RenameActionPredicate {
     }
 }
 
-#[derive(Default)]
-struct LanguageServerWatchedPaths {
-    worktree_paths: HashMap<WorktreeId, LazyGlobSet>,
-    abs_paths: HashMap<Arc<Path>, (LazyGlobSet, Task<()>)>,
-}
-
-#[derive(Default)]
-struct LazyGlobSet {
-    /// Globs keyed by registration ID.
-    globs: HashMap<String, Vec<Glob>>,
-    /// Compiled from `globs`, lazily on `is_match`. `None` when stale.
-    compiled: Option<GlobSet>,
-}
-
-impl LazyGlobSet {
-    fn add(&mut self, registration_id: &str, glob: Glob) {
-        self.globs
-            .entry(registration_id.to_string())
-            .or_default()
-            .push(glob);
-        self.compiled = None;
-    }
-
-    fn remove(&mut self, registration_id: &str) {
-        if self.globs.remove(registration_id).is_some() {
-            self.compiled = None;
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.globs.is_empty()
-    }
-
-    fn is_match<P: AsRef<Path>>(&mut self, path: P) -> bool {
-        let compiled = self.compiled.get_or_insert_with(|| {
-            let mut builder = GlobSetBuilder::new();
-            for glob in self.globs.values().flatten() {
-                builder.add(glob.clone());
-            }
-            builder.build().log_err().unwrap_or_default()
-        });
-        compiled.is_match(path)
-    }
-}
-
-impl LanguageServerWatchedPaths {
-    fn spawn_abs_path_watcher(
-        abs_path: Arc<Path>,
-        fs: Arc<dyn Fs>,
-        language_server_id: LanguageServerId,
-        cx: &mut Context<LspStore>,
-    ) -> Task<()> {
-        let lsp_store = cx.weak_entity();
-        const LSP_ABS_PATH_OBSERVE: Duration = Duration::from_millis(100);
-
-        cx.spawn({
-            async move |_, cx| {
-                maybe!(async move {
-                    let mut push_updates = cx
-                        .background_spawn({
-                            let abs_path = abs_path.clone();
-                            async move { fs.watch(&abs_path, LSP_ABS_PATH_OBSERVE).await }
-                        })
-                        .await;
-                    while let Some(update) = push_updates.0.next().await {
-                        let action = lsp_store
-                            .update(cx, |this, _| {
-                                let Some(local) = this.as_local_mut() else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some(watcher) = local
-                                    .language_server_watched_paths
-                                    .get_mut(&language_server_id)
-                                else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some((globs, _)) = watcher.abs_paths.get_mut(&abs_path) else {
-                                    return ControlFlow::Break(());
-                                };
-                                let matching_entries = update
-                                    .into_iter()
-                                    .filter(|event| globs.is_match(&event.path))
-                                    .collect::<Vec<_>>();
-                                this.lsp_notify_abs_paths_changed(
-                                    language_server_id,
-                                    matching_entries,
-                                );
-                                ControlFlow::Continue(())
-                            })
-                            .ok()?;
-
-                        if action.is_break() {
-                            break;
-                        }
-                    }
-                    Some(())
-                })
-                .await;
-            }
-        })
-    }
-}
-
 struct LspBufferSnapshot {
     version: i32,
     snapshot: TextBufferSnapshot,
@@ -17348,7 +17033,9 @@ pub enum ResolvedHint {
 pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
     glob.components()
         .take_while(|component| match component {
-            path::Component::Normal(part) => !part.to_string_lossy().contains(['*', '?', '{', '}']),
+            path::Component::Normal(part) => !part
+                .to_string_lossy()
+                .contains(['*', '?', '{', '}', '[', '\\']),
             _ => true,
         })
         .collect()

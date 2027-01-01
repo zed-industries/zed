@@ -54,7 +54,7 @@ use lsp::{
     Uri, WillRenameFiles, notification::DidRenameFiles,
 };
 use parking_lot::Mutex;
-use paths::{config_dir, global_gitignore_path, tasks_file};
+use paths::tasks_file;
 use postage::stream::Stream as _;
 use pretty_assertions::{assert_eq, assert_matches};
 use project::{
@@ -3286,36 +3286,23 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
     cx.executor().run_until_parked();
 
     // Start the language server by opening a buffer with a compatible file extension.
-    project
+    let (_buffer, _handle) = project
         .update(cx, |project, cx| {
             project.open_local_buffer_with_lsp(path!("/the-root/src/a.rs"), cx)
         })
         .await
         .unwrap();
 
-    // Initially, we don't load ignored files because the language server has not explicitly asked us to watch them.
-    project.update(cx, |project, cx| {
-        let worktree = project.worktrees(cx).next().unwrap();
-        assert_eq!(
-            worktree
-                .read(cx)
-                .snapshot()
-                .entries(true, 0)
-                .map(|entry| (entry.path.as_unix_str(), entry.is_ignored))
-                .collect::<Vec<_>>(),
-            &[
-                ("", false),
-                (".gitignore", false),
-                ("Cargo.lock", false),
-                ("src", false),
-                ("src/a.rs", false),
-                ("src/b.rs", false),
-                ("target", true),
-            ]
-        );
-    });
-
-    let prev_read_dir_count = fs.read_dir_call_count();
+    let assert_target_unloaded = |cx: &mut gpui::TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let worktree = project.visible_worktrees(cx).next().unwrap();
+            let snapshot = worktree.read(cx).snapshot();
+            let target = rel_path("target");
+            assert!(snapshot.entry_for_path(target).unwrap().is_ignored);
+            assert!(snapshot.child_entries(target).next().is_none());
+        });
+    };
+    assert_target_unloaded(cx);
 
     let fake_server = fake_servers.next().await.unwrap();
     cx.executor().run_until_parked();
@@ -3399,51 +3386,31 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 
     cx.executor().run_until_parked();
     assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
-    assert_eq!(fs.read_dir_call_count() - prev_read_dir_count, 4);
+    assert_target_unloaded(cx);
 
-    let mut new_watched_paths = fs.watched_paths();
-    new_watched_paths.retain(|path| {
-        !path.starts_with(config_dir()) && !path.starts_with(global_gitignore_path().unwrap())
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions = Some(SplicingVec::from(vec![
+                    "**/excluded".into(),
+                    "**/stdlib".into(),
+                ]));
+            });
+        });
     });
-    assert_eq!(
-        &new_watched_paths,
-        &[
-            Path::new(path!("/the-root")),
-            Path::new(path!("/the-registry/dep1/src/dep1.rs")),
-            Path::new(path!("/the/stdlib/src"))
-        ]
-    );
-
-    // Now the language server has asked us to watch an ignored directory path,
-    // so we recursively load it.
-    project.update(cx, |project, cx| {
-        let worktree = project.visible_worktrees(cx).next().unwrap();
-        assert_eq!(
-            worktree
-                .read(cx)
-                .snapshot()
-                .entries(true, 0)
-                .map(|entry| (entry.path.as_unix_str(), entry.is_ignored))
-                .collect::<Vec<_>>(),
-            &[
-                ("", false),
-                (".gitignore", false),
-                ("Cargo.lock", false),
-                ("src", false),
-                ("src/a.rs", false),
-                ("src/b.rs", false),
-                ("target", true),
-                ("target/x", true),
-                ("target/y", true),
-                ("target/y/out", true),
-                ("target/y/out/y.rs", true),
-                ("target/z", true),
-            ]
-        );
-    });
-
-    // Perform some file system mutations, two of which match the watched patterns,
-    // and one of which does not.
+    cx.executor().run_until_parked();
+    assert!(lsp_store.read_with(cx, |store, _| {
+        store.language_server_for_id(server_id).is_some()
+    }));
+    fs.create_dir(path!("/the-root/target/y/excluded").as_ref())
+        .await
+        .unwrap();
+    fs.create_file(
+        path!("/the-root/target/y/excluded/hidden.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     fs.create_file(path!("/the-root/src/c.rs").as_ref(), Default::default())
         .await
         .unwrap();
@@ -3473,15 +3440,15 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
     .await
     .unwrap();
     fs.save(
-        path!("/the-stdlib/LICENSE").as_ref(),
-        &"".into(),
+        path!("/the/stdlib/LICENSE").as_ref(),
+        &"updated license".into(),
         Default::default(),
     )
     .await
     .unwrap();
     fs.save(
         path!("/the/stdlib/src/string.rs").as_ref(),
-        &"".into(),
+        &"updated source".into(),
         Default::default(),
     )
     .await
@@ -3489,6 +3456,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
 
     // The language server receives events for the FS mutations that match its watch patterns.
     cx.executor().run_until_parked();
+    assert_target_unloaded(cx);
     assert_eq!(
         &*file_changes.lock(),
         &[

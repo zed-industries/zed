@@ -1845,6 +1845,127 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_remote_lsp_watches_ignored_files_without_expanding_the_directory(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".git": {},
+            ".gitignore": "target/",
+            "lib.rs": "",
+            "target": {"out": {"existing.rs": ""}},
+        }),
+    )
+    .await;
+
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let mut servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName("rust-analyzer".into()),
+            Default::default(),
+            None,
+        )
+    });
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.languages().add(rust_lang());
+            project.languages().register_fake_lsp_adapter(
+                "Rust",
+                FakeLspAdapter {
+                    name: "rust-analyzer",
+                    ..Default::default()
+                },
+            );
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("remote project should open");
+
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("opening lib.rs should start rust-analyzer");
+
+    let mut server = servers.next().await.expect("rust-analyzer should start");
+    cx.run_until_parked();
+    server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "target".into(),
+                    method: "workspace/didChangeWatchedFiles".into(),
+                    register_options: Some(json!({
+                        "watchers": [{"globPattern": path!("/project/target/**/*.rs")}]
+                    })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("the watcher should register");
+    cx.run_until_parked();
+
+    let target = rel_path("target");
+    let target_id = worktree.read_with(cx, |worktree, _| {
+        let entry = worktree.entry_for_path(target).expect("target exists");
+        assert!(entry.is_ignored);
+        assert!(worktree.child_entries(target).next().is_none());
+        entry.id
+    });
+
+    let file = path!("/project/target/out/new.rs");
+    fs.create_file(file.as_ref(), Default::default())
+        .await
+        .expect("target/out exists");
+    cx.run_until_parked();
+
+    let notification = server
+        .receive_notification::<lsp::notification::DidChangeWatchedFiles>()
+        .await;
+    assert_eq!(
+        notification.changes,
+        [lsp::FileEvent {
+            uri: lsp::Uri::from_file_path(file).expect("the file path is absolute"),
+            typ: lsp::FileChangeType::CREATED,
+        }]
+    );
+    worktree.read_with(cx, |worktree, _| {
+        assert!(worktree.child_entries(target).next().is_none());
+    });
+
+    project
+        .update(cx, |project, cx| {
+            project.expand_all_for_entry(worktree_id, target_id, cx)
+        })
+        .expect("target belongs to the remote worktree")
+        .await
+        .expect("target should expand");
+    cx.run_until_parked();
+
+    worktree.read_with(cx, |worktree, _| {
+        assert!(
+            worktree
+                .entry_for_path(rel_path("target/out/new.rs"))
+                .is_some()
+        );
+    });
+    assert!(
+        server
+            .receive_notification::<lsp::notification::DidChangeWatchedFiles>()
+            .now_or_never()
+            .is_none()
+    );
+}
+
+#[gpui::test]
 async fn test_remote_completions_with_concurrent_edit(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

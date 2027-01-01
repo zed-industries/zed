@@ -7,8 +7,8 @@
 //! the active registration is unregistered.
 
 use anyhow::{Context as _, Result};
-use collections::{HashMap, HashSet, IndexMap};
-use gpui::{Context, SharedString};
+use collections::{HashMap, IndexMap};
+use gpui::{Context, SharedString, Task};
 use lsp::{
     DiagnosticServerCapabilities, LanguageServer, LanguageServerId, OneOf,
     TextDocumentSyncSaveOptions,
@@ -64,7 +64,7 @@ pub(super) type TextDocumentRegistrations =
 
 #[derive(Default, Debug)]
 pub(super) struct DynamicRegistrations {
-    pub(super) did_change_watched_files: HashSet<String>,
+    pub(super) did_change_watched_files: HashMap<String, Task<()>>,
     pub(super) text_documents: TextDocumentRegistrations,
     workspace_folders: CapabilityRegistrations<lsp::WorkspaceFoldersServerCapabilities>,
     workspace_symbol: CapabilityRegistrations<OneOf<bool, lsp::WorkspaceSymbolOptions>>,
@@ -493,23 +493,20 @@ impl LspStore {
         server_id: LanguageServerId,
         params: lsp::RegistrationParams,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let server = self
-            .language_server_for_id(server_id)
-            .with_context(|| format!("no server {server_id} found"))?;
+    ) -> Task<Result<()>> {
+        let Some(server) = self.language_server_for_id(server_id) else {
+            return Task::ready(Err(anyhow::anyhow!("no server {server_id} found")));
+        };
+        let mut watch_registrations = Vec::new();
         let mut register_capability = |reg: lsp::Registration| -> Result<()> {
             match reg.method.as_str() {
                 "workspace/didChangeWatchedFiles" => {
                     if let Some(options) = reg.register_options {
-                        let notify = if let Some(local_lsp_store) = self.as_local_mut() {
+                        if let Some(local_lsp_store) = self.as_local_mut() {
                             let caps = serde_json::from_value(options)?;
-                            local_lsp_store
-                                .on_lsp_did_change_watched_files(server_id, &reg.id, caps, cx);
-                            true
-                        } else {
-                            false
-                        };
-                        if notify {
+                            let response = local_lsp_store
+                                .on_lsp_did_change_watched_files(server_id, &reg.id, caps, cx)?;
+                            watch_registrations.push((reg.id, response));
                             self.notify_server_capabilities_updated(&server, cx);
                         }
                     }
@@ -1056,14 +1053,25 @@ impl LspStore {
                 ));
             }
         }
-        if !registration_errors.is_empty() {
-            anyhow::bail!(
-                "Failed to register server capabilities:\n{}",
-                registration_errors.join("\n")
-            );
+        if watch_registrations.is_empty() && registration_errors.is_empty() {
+            return Task::ready(Ok(()));
         }
-
-        Ok(())
+        cx.spawn(async move |_, _| {
+            for (id, response) in watch_registrations {
+                if let Err(error) = response.await.context("watch registration canceled").and_then(|result| result) {
+                    registration_errors.push(format!(
+                        "server {server_id}, method workspace/didChangeWatchedFiles, registration {id:?}: {error:#}"
+                    ));
+                }
+            }
+            if !registration_errors.is_empty() {
+                anyhow::bail!(
+                    "Failed to register server capabilities:\n{}",
+                    registration_errors.join("\n")
+                );
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn unregister_server_capabilities(
