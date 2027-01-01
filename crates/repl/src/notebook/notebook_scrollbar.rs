@@ -103,27 +103,62 @@ impl ScrollableHandle for NotebookScrollHandle {
 
     fn set_offset(&self, point: Point<Pixels>) {
         let max_offset = self.max_offset().y;
-        let state = &mut *self.state.borrow_mut();
-        if let Some(drag) = &mut state.drag {
-            drag.offset = point.y;
+        if max_offset == px(0.) {
+            return;
         }
-        if -point.y >= max_offset - px(1.) {
-            self.cell_list.scroll_to_end();
+        let previous_offset = self.offset().y;
+        let offset = point.y.clamp(-max_offset, px(0.));
+        if offset == previous_offset {
             return;
         }
 
-        let progress = (-point.y / max_offset).max(0.);
-        let position = progress * (state.cells_above + state.cells_below);
-        let item_ix = position as usize;
-        // Start at the top of cells that haven't been laid out, as their height is unknown.
-        let offset_in_item = self
-            .cell_list
-            .bounds_for_item(item_ix)
-            .map_or(px(0.), |cell| cell.size.height * position.fract());
+        let state = &mut *self.state.borrow_mut();
+        if let Some(drag) = &mut state.drag {
+            drag.offset = offset;
+        }
+
+        // The number of hidden cells depends on how many fit into the viewport, so move relative
+        // to the current position to always follow the cursor and to reach both ends.
+        let hidden_cells = state.cells_above + state.cells_below;
+        let mut distance_in_last_cell = None;
+        if offset < previous_offset {
+            let progress = (previous_offset - offset) / (previous_offset + max_offset);
+            if state.cells_below < 1. {
+                distance_in_last_cell = self
+                    .cell_list
+                    .bounds_for_item(self.cell_list.item_count().saturating_sub(1))
+                    .map(|cell| (cell.bottom() - self.viewport().bottom()) * progress);
+            }
+            state.cells_above += state.cells_below * progress;
+        } else {
+            state.cells_above *= offset / previous_offset;
+        }
+        state.cells_below = hidden_cells - state.cells_above;
+
+        if -offset >= max_offset - px(1.) {
+            self.cell_list.scroll_to_end();
+            return;
+        }
+        // The cells at the top can be much shorter than the last one, so scrolling by a fraction
+        // of them would leave most of it for the very end.
+        if let Some(distance) = distance_in_last_cell {
+            self.cell_list.scroll_by(distance.max(px(0.)));
+            return;
+        }
+
+        let item_ix = state.cells_above as usize;
         self.cell_list.scroll_to(ListOffset {
             item_ix,
-            offset_in_item,
+            offset_in_item: px(0.),
         });
+        // Bounds are only available for cells below the scroll top. Cells that haven't been laid
+        // out have none, so start at their top.
+        if let Some(cell) = self.cell_list.bounds_for_item(item_ix) {
+            self.cell_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: cell.size.height * state.cells_above.fract(),
+            });
+        }
     }
 
     fn viewport(&self) -> Bounds<Pixels> {
@@ -293,5 +328,99 @@ mod tests {
         notebook.handle.forget_heights();
         notebook.draw();
         assert_eq!(notebook.handle.max_offset().y, px(80. * 128. - 1080.));
+    }
+
+    #[gpui::test]
+    fn test_dragging_never_moves_against_the_cursor(cx: &mut TestAppContext) {
+        let layouts: [(usize, fn(usize) -> f32); 3] = [
+            (60, |_| 128.),
+            (60, |index| if index % 2 == 0 { 70. } else { 700. }),
+            (6, |index| if index == 3 { 4000. } else { 70. }),
+        ];
+        for (cell_count, cell_height) in layouts {
+            let mut notebook = Notebook::new(cell_count, cell_height, cx);
+            let scroll_top = |notebook: &Notebook| {
+                let scroll_top = notebook.cell_list.logical_scroll_top();
+                (scroll_top.item_ix, scroll_top.offset_in_item)
+            };
+
+            let is_above = |a: (usize, Pixels), b: (usize, Pixels)| {
+                a.0 < b.0 || a.0 == b.0 && a.1 + px(0.01) < b.1
+            };
+
+            notebook.handle.drag_started();
+            let mut previous = scroll_top(&notebook);
+            for step in (0..=100).chain((0..100).rev()) {
+                let moving_down = -notebook.handle.offset().y / notebook.handle.max_offset().y
+                    < step as f32 / 100.;
+                notebook.scroll_to_progress(step as f32 / 100.);
+                let current = scroll_top(&notebook);
+                if moving_down {
+                    assert!(
+                        !is_above(current, previous),
+                        "{current:?} is above {previous:?}"
+                    );
+                } else {
+                    assert!(
+                        !is_above(previous, current),
+                        "{current:?} is below {previous:?}"
+                    );
+                }
+
+                notebook.scroll_to_progress(step as f32 / 100.);
+                assert_eq!(scroll_top(&notebook), current, "moved without the cursor");
+                previous = current;
+            }
+            assert_eq!(previous, (0, px(0.)));
+        }
+    }
+
+    #[gpui::test]
+    fn test_dragging_does_not_skip_tall_cells(cx: &mut TestAppContext) {
+        let layouts: [(usize, fn(usize) -> f32); 2] = [
+            (6, |index| if index == 3 { 4000. } else { 70. }),
+            (60, |index| if index == 59 { 5000. } else { 70. }),
+        ];
+        for (cell_count, cell_height) in layouts {
+            let mut notebook = Notebook::new(cell_count, cell_height, cx);
+            let scrolled_distance = |notebook: &Notebook| {
+                let scroll_top = notebook.cell_list.logical_scroll_top();
+                px((0..scroll_top.item_ix).map(cell_height).sum()) + scroll_top.offset_in_item
+            };
+
+            notebook.handle.drag_started();
+            let mut previous = scrolled_distance(&notebook);
+            for step in 1..=500 {
+                notebook.scroll_to_progress(step as f32 / 500.);
+                let current = scrolled_distance(&notebook);
+                assert!(current - previous < px(VIEWPORT_HEIGHT));
+                previous = current;
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_dragging_several_times_between_redraws(cx: &mut TestAppContext) {
+        let mut notebook = Notebook::new(80, |_| 128., cx);
+        let max_offset = notebook.handle.max_offset().y;
+        notebook.handle.drag_started();
+        for progress in [0.1, 0.2, 0.3, 0.4] {
+            notebook
+                .handle
+                .set_offset(point(px(0.), -max_offset * progress));
+        }
+        notebook.scroll_to_progress(0.5);
+        assert_eq!(notebook.cell_list.logical_scroll_top().item_ix, 35);
+    }
+
+    #[gpui::test]
+    fn test_scrolling_before_heights_are_known(cx: &mut TestAppContext) {
+        let notebook = Notebook::new(80, |_| 128., cx);
+        notebook.handle.forget_heights();
+        notebook.handle.set_offset(point(px(0.), px(-10.)));
+        assert_eq!(
+            notebook.cell_list.logical_scroll_top(),
+            ListOffset::default()
+        );
     }
 }
