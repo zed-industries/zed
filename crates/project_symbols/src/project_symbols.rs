@@ -590,6 +590,7 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked_with_frame();
 
         symbols.update_in(cx, |p, window, cx| {
             p.update_matches("안".to_string(), window, cx);

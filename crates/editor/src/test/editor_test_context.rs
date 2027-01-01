@@ -294,6 +294,7 @@ impl EditorTestContext {
     }
 
     pub fn pixel_position_for(&mut self, display_point: DisplayPoint) -> Point<Pixels> {
+        self.run_frame();
         self.update_editor(|editor, window, cx| {
             let newest_point = editor
                 .selections

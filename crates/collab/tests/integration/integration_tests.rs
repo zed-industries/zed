@@ -7856,6 +7856,7 @@ async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("cmd-n cmd-n cmd-n");
     cx.update(|window, _cx| window.refresh());
+    cx.run_until_parked_with_frame();
 
     let new_tab_button_bounds = cx.debug_bounds("ICON-Plus").unwrap();
 
@@ -7878,6 +7879,7 @@ async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
         click_count: 1,
         first_mouse: false,
     });
+    cx.run_until_parked_with_frame();
     assert!(cx.debug_bounds("MENU_ITEM-Close").is_some());
 }
 
@@ -8167,6 +8169,7 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.activate_pane_in_direction(workspace::SplitDirection::Left, window, cx)
     });
+    cx.run_until_parked_with_frame();
 
     // Open item 2 as preview in left pane
     workspace

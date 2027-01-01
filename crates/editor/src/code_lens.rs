@@ -1840,6 +1840,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.move_to_end(&crate::actions::MoveToEnd, window, cx);
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(500));
         cx.run_until_parked_with_frame();
 

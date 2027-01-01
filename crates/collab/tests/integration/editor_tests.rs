@@ -3058,6 +3058,7 @@ async fn test_mutual_editor_inlay_hint_cache_update(
     });
     let fake_language_server = fake_language_servers.next().await.unwrap();
     let editor_a = file_a.await.unwrap().downcast::<Editor>().unwrap();
+    cx_a.run_until_parked_with_frame();
     cx_a.advance_clock(Duration::from_millis(100));
     cx_a.run_until_parked_with_frame();
 
@@ -3079,6 +3080,7 @@ async fn test_mutual_editor_inlay_hint_cache_update(
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
+    cx_b.run_until_parked_with_frame();
 
     cx_a.advance_clock(Duration::from_millis(100));
     cx_a.run_until_parked_with_frame();
@@ -3403,6 +3405,7 @@ async fn test_inlay_hint_refresh_is_forwarded(
             "Host should get no hints due to them turned off"
         );
     });
+    cx_b.run_until_parked_with_frame();
 
     cx_a.run_until_parked_with_frame();
     editor_b.update(cx_b, |editor, cx| {
@@ -3735,6 +3738,7 @@ async fn test_lsp_document_color(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
+    cx_b.run_until_parked_with_frame();
 
     color_request_handle.next().await.unwrap();
     cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
@@ -4045,6 +4049,7 @@ async fn test_lsp_document_links(cx_a: &mut TestAppContext, cx_b: &mut TestAppCo
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
+    cx_b.run_until_parked_with_frame();
 
     cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
     cx_a.run_until_parked_with_frame();
@@ -6920,6 +6925,7 @@ async fn test_mutual_editor_semantic_token_cache_update(
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
+    cx_b.run_until_parked_with_frame();
 
     cx_a.advance_clock(Duration::from_millis(100));
     cx_a.run_until_parked_with_frame();
@@ -7187,6 +7193,7 @@ async fn test_semantic_token_refresh_is_forwarded(
 
     let other_tokens = Arc::new(AtomicBool::new(false));
     let fake_language_server = fake_language_servers.next().await.unwrap();
+    cx_b.run_until_parked_with_frame();
     let closure_other_tokens = Arc::clone(&other_tokens);
     fake_language_server
         .set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(move |params, _| {
@@ -7402,6 +7409,7 @@ async fn test_document_folding_ranges(cx_a: &mut TestAppContext, cx_b: &mut Test
         });
     });
     cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx_b.run_until_parked_with_frame();
     folding_request_handle.next().await.unwrap();
     cx_a.run_until_parked_with_frame();
 
@@ -7877,6 +7885,7 @@ async fn test_document_symbols(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
         .unwrap()
         .downcast::<Editor>()
         .unwrap();
+    cx_b.run_until_parked_with_frame();
     cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
     cx_a.run_until_parked_with_frame();
 

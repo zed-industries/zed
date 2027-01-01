@@ -161,6 +161,7 @@ async fn test_open_item_on_modifiers_release(cx: &mut gpui::TestAppContext) {
         let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
         assert_eq!(active_editor.read(cx).title(cx), "1.txt");
     });
+    cx.run_until_parked_with_frame();
     assert_tab_switcher_is_closed(workspace.clone(), cx);
 
     cx.simulate_modifiers_change(Modifiers::control());
@@ -174,6 +175,7 @@ async fn test_open_item_on_modifiers_release(cx: &mut gpui::TestAppContext) {
         let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
         assert_eq!(active_editor.read(cx).title(cx), "1.txt");
     });
+    cx.run_until_parked_with_frame();
     assert_tab_switcher_is_closed(workspace, cx);
 }
 
@@ -284,6 +286,7 @@ async fn test_close_selected_item(cx: &mut gpui::TestAppContext) {
         let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
         assert_eq!(active_editor.read(cx).title(cx), "3.txt");
     });
+    cx.run_until_parked_with_frame();
     assert_tab_switcher_is_closed(workspace, cx);
 }
 
@@ -304,6 +307,7 @@ fn open_tab_switcher(
     cx: &mut VisualTestContext,
 ) -> Entity<Picker<TabSwitcherDelegate>> {
     cx.dispatch_action(Toggle { select_last });
+    cx.run_until_parked_with_frame();
     get_active_tab_switcher(workspace, cx)
 }
 
@@ -523,6 +527,7 @@ async fn test_open_in_active_pane_moves_terminals_to_current_pane(cx: &mut gpui:
     });
 
     let panes = workspace.read_with(cx, |workspace, _| workspace.panes().to_vec());
+    cx.run_until_parked_with_frame();
 
     let tab_switcher = open_tab_switcher_for_active_pane(&workspace, cx);
     tab_switcher.update(cx, |picker, _| {
@@ -851,5 +856,6 @@ async fn test_show_file_preview_false(cx: &mut gpui::TestAppContext) {
         let active = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
         assert_eq!(active.read(cx).title(cx), "1.txt");
     });
+    cx.run_until_parked_with_frame();
     assert_tab_switcher_is_closed(workspace, cx);
 }

@@ -1284,6 +1284,7 @@ mod tests {
             struct A;
             let vˇariable = A;
         "});
+        cx.run_until_parked_with_frame();
         let screen_coord = cx.editor(|editor, _, cx| editor.pixel_position_of_cursor(cx));
 
         // Basic hold cmd+shift, expect highlight in region if response contains type definition
@@ -3090,7 +3091,8 @@ mod tests {
 
         let expected_uri = cx.buffer_lsp_url.clone();
         let hint_label = ": TestStruct";
-        cx.lsp
+        let mut inlay_hint_requests = cx
+            .lsp
             .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |params, _| {
                 let expected_uri = expected_uri.clone();
                 async move {
@@ -3121,9 +3123,9 @@ mod tests {
                         data: None,
                     }]))
                 }
-            })
-            .next()
-            .await;
+            });
+        cx.run_until_parked_with_frame();
+        inlay_hint_requests.next().await;
         cx.run_until_parked_with_frame();
         let mut command_requests = cx
             .lsp

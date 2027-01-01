@@ -382,6 +382,7 @@ async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext)
         .read_with(cx_b, |multi_workspace, _| {
             multi_workspace.workspace().clone()
         });
+    cx_b.run_until_parked_with_frame();
 
     cx_b.update(|window, cx| {
         window

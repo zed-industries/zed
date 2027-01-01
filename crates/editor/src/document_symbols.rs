@@ -692,6 +692,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -747,6 +748,7 @@ mod tests {
             );
 
         cx.set_state("struct Foo {\n    baˇr: u32,\n    baz: String,\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -867,6 +869,7 @@ mod tests {
             });
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -924,6 +927,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -970,6 +974,7 @@ mod tests {
             );
 
         cx.set_state("mod MyModule {\n    fn my_fuˇnction() {\n        let x = 1;\n    }\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -1023,6 +1028,7 @@ mod tests {
         // "/// αyzabc\n" = 12 bytes, then "fn test() {}\n"
         // search_start = 12 - 7 = 5, which is byte 5 = second byte of 'α' (not a char boundary)
         cx.set_state("/// αyzabc\nfn teˇst() {}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -1118,6 +1124,7 @@ mod tests {
             );
 
         cx.set_state("fn teˇst() {}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 
@@ -1173,6 +1180,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _window, _cx| {
@@ -1389,6 +1397,7 @@ mod tests {
             );
 
         cx.set_state("fn maˇin() {\n    let x = 1;\n}\n");
+        cx.run_until_parked_with_frame();
         assert!(symbol_request.next().await.is_some());
         cx.run_until_parked_with_frame();
 

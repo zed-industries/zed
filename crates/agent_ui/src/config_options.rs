@@ -1501,6 +1501,7 @@ mod tests {
         );
 
         let options = composer.read_with(cx, |composer, _| composer.options.clone());
+        cx.run_until_parked_with_frame();
         let effort_picker_deployed = options.update_in(cx, |options, window, cx| {
             options.toggle_category_picker(
                 acp::SessionConfigOptionCategory::ThoughtLevel,

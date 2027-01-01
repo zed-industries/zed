@@ -3200,6 +3200,7 @@ fn test_only_focused_editor_blinks_across_window_activation(cx: &mut TestAppCont
     });
 
     cx.deactivate_window();
+    cx.run_until_parked_with_frame();
     cx.update(|window, cx| {
         assert!(!window.is_window_active());
         assert!(!focused_editor.read(cx).blink_manager.read(cx).enabled());
@@ -3891,6 +3892,7 @@ async fn test_scroll_page_up_page_down(cx: &mut TestAppContext) {
         ten
         "#,
     );
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
@@ -4010,6 +4012,7 @@ async fn test_scroll_line_up_down_cursor_margin(cx: &mut TestAppContext) {
             "cursor clamped to min_row after scrolling down"
         );
     });
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, window, cx| {
         // Scroll up 1: top=0, visible rows 0-4, margin=2 (top==0 special case) → min_row=0, max_row=2.
@@ -4100,6 +4103,7 @@ async fn test_autoscroll(cx: &mut TestAppContext) {
             ]);
         })
     });
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
             editor.snapshot(window, cx).scroll_position(),
@@ -4111,6 +4115,7 @@ async fn test_autoscroll(cx: &mut TestAppContext) {
     cx.update_editor(|editor, window, cx| {
         editor.move_down(&Default::default(), window, cx);
     });
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
             editor.snapshot(window, cx).scroll_position(),
@@ -4128,6 +4133,7 @@ async fn test_autoscroll(cx: &mut TestAppContext) {
             ]);
         })
     });
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
             editor.snapshot(window, cx).scroll_position(),
@@ -4232,6 +4238,7 @@ async fn test_autoscroll_auto_height_has_no_margin(cx: &mut TestAppContext) {
         .expect("window should be open")
         .simulate_resize(size(px(1000.), 4. * line_height));
     cx.set_state("ˇ0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, _, _| {
         assert_eq!(editor.visible_line_count(), Some(4.));
     });
@@ -4372,6 +4379,7 @@ async fn test_autoscroll_relative(cx: &mut TestAppContext) {
             |selections| selections.select_ranges([Point::new(7, 0)..Point::new(7, 0)]),
         );
     });
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
             editor.snapshot(window, cx).scroll_position(),
@@ -4390,6 +4398,7 @@ async fn test_autoscroll_relative(cx: &mut TestAppContext) {
             |selections| selections.select_ranges([Point::new(10, 0)..Point::new(10, 0)]),
         );
     });
+    cx.run_until_parked_with_frame();
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
             editor.snapshot(window, cx).scroll_position(),
@@ -4407,6 +4416,7 @@ async fn test_autoscroll_relative(cx: &mut TestAppContext) {
             |selections| selections.select_ranges([Point::new(1, 0)..Point::new(1, 0)]),
         );
     });
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, window, cx| {
         assert_eq!(
@@ -4663,6 +4673,7 @@ async fn test_move_page_up_page_down(cx: &mut TestAppContext) {
         "#
         .unindent(),
     );
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, window, cx| {
         editor.move_page_down(&MovePageDown::default(), window, cx)
@@ -15897,6 +15908,7 @@ async fn test_select_all_matches_does_not_scroll(cx: &mut TestAppContext) {
     cx.set_state(&format!(
         "abc\nabc{large_body_1} «ˇa»bc{large_body_2}\nefabc\nabc"
     ));
+    cx.run_until_parked_with_frame();
     let initial_scroll_position = cx.update_editor(|editor, _, cx| {
         let scroll_position = editor.scroll_position(cx);
         assert!(scroll_position.y > 0.0, "Initial selection is between two large bodies and should have the editor scrolled to it");
@@ -15932,6 +15944,7 @@ async fn test_select_all_matches_does_not_scroll(cx: &mut TestAppContext) {
     cx.set_state(&format!(
         "abc\nabc{large_body_1} «aˇ»bc{large_body_2}\nefabc\nabc"
     ));
+    cx.run_until_parked_with_frame();
     let initial_scroll_position = cx.update_editor(|editor, _, cx| {
         let scroll_position = editor.scroll_position(cx);
         assert!(scroll_position.y > 0.0, "Initial selection is between two large bodies and should have the editor scrolled to it");
@@ -19704,6 +19717,7 @@ async fn test_format_and_save_skip_read_only_buffers_in_multi_buffer(cx: &mut Te
     let cx = &mut cx;
 
     fake_servers.next().await.unwrap();
+    cx.run_until_parked_with_frame();
 
     let format = editor
         .update_in(cx, |editor, window, cx| editor.format(&Format, window, cx))
@@ -19853,6 +19867,7 @@ async fn test_document_format_during_save(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| editor.is_dirty(cx)));
 
     let fake_server = fake_servers.next().await.unwrap();
+    cx.run_until_parked_with_frame();
 
     {
         fake_server.set_request_handler::<lsp::request::Formatting, _, _>(
@@ -20029,6 +20044,7 @@ async fn test_auto_formatter_skips_server_without_formatting(cx: &mut TestAppCon
 
     let _no_format_server = no_format_servers.next().await.unwrap();
     let format_server = format_servers.next().await.unwrap();
+    cx.run_until_parked_with_frame();
 
     format_server.set_request_handler::<lsp::request::Formatting, _, _>(
         move |params, _| async move {
@@ -22107,6 +22123,7 @@ async fn test_document_format_manual_trigger(cx: &mut TestAppContext) {
         editor.set_text("one\ntwo\nthree\n", window, cx)
     });
 
+    cx.run_until_parked_with_frame();
     let fake_server = fake_servers.next().await.unwrap();
 
     let format = editor
@@ -22324,6 +22341,7 @@ async fn test_multiple_formatters(cx: &mut TestAppContext) {
             }
         }
     });
+    cx.run_until_parked_with_frame();
 
     editor
         .update_in(cx, |editor, window, cx| {
@@ -22564,6 +22582,7 @@ async fn test_organize_imports_manual_trigger(cx: &mut TestAppContext) {
         )
     });
 
+    cx.run_until_parked_with_frame();
     let fake_server = fake_servers.next().await.unwrap();
 
     let format = editor
@@ -22694,6 +22713,7 @@ async fn test_formatter_failure_does_not_abort_subsequent_formatters(cx: &mut Te
     let cx = &mut cx;
 
     let fake_server = fake_servers.next().await.unwrap();
+    cx.run_until_parked_with_frame();
 
     // Formatter #1 (LanguageServer) returns an error to simulate failure
     fake_server.set_request_handler::<lsp::request::Formatting, _, _>(
@@ -22836,6 +22856,7 @@ async fn test_explicit_formatter_failure_is_recorded(cx: &mut TestAppContext) {
                 .map(str::to_string)
         })
     };
+    cx.run_until_parked_with_frame();
 
     format(&editor, cx).await;
     assert!(
@@ -28708,6 +28729,7 @@ async fn test_following(cx: &mut TestAppContext) {
         .unwrap()
         .await
         .unwrap();
+    cx.run_until_parked_with_frame();
     _ = follower.update(cx, |follower, _, cx| {
         assert_eq!(follower.scroll_position(cx), gpui::Point::new(1.5, 0.0));
         assert_eq!(
@@ -37172,6 +37194,7 @@ async fn test_goto_definition_preserve_scroll_strategy(cx: &mut TestAppContext) 
             range: lsp::Range::new(lsp::Position::new(10, 3), lsp::Position::new(10, 9)),
         })))
     });
+    cx.run_until_parked_with_frame();
 
     let caller_row = 20.0;
     let target_row = 10.0;
@@ -40199,6 +40222,7 @@ async fn test_edit_bookmark_updates_label_after_confirmation(cx: &mut TestAppCon
         .update_in(&mut ctx.cx, |editor: &mut Editor, window, cx| {
             editor.edit_bookmark(&actions::EditBookmark, window, cx);
         });
+    cx.run_until_parked_with_frame();
 
     assert!(ctx.confirm_action_available());
     ctx.cx.dispatch_action(SelectAll);
@@ -45324,7 +45348,8 @@ async fn test_click_on_parameter_inlay_hint_places_cursor_correctly(cx: &mut Tes
     let hint_position = cx.to_lsp(MultiBufferOffset(hint_start_offset));
     let hint_label = "value:";
     let expected_uri = cx.buffer_lsp_url.clone();
-    cx.lsp
+    let mut inlay_hint_requests = cx
+        .lsp
         .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |params, _| {
             let expected_uri = expected_uri.clone();
             async move {
@@ -45340,9 +45365,9 @@ async fn test_click_on_parameter_inlay_hint_places_cursor_correctly(cx: &mut Tes
                     data: None,
                 }]))
             }
-        })
-        .next()
-        .await;
+        });
+    cx.run_until_parked_with_frame();
+    inlay_hint_requests.next().await;
     cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, _window, cx| {
@@ -46463,6 +46488,7 @@ async fn test_race_in_multibuffer_save(cx: &mut TestAppContext) {
     });
     let cx = &mut cx;
 
+    cx.run_until_parked_with_frame();
     let fake_language_server = fake_servers.next().await.unwrap();
 
     buffer1.update(cx, |buffer, cx| buffer.edit([(0..0, "hello!")], None, cx));
@@ -47079,6 +47105,7 @@ async fn test_autoscroll_margin_reserves_sticky_header_space(cx: &mut TestAppCon
             .window(window)
             .expect("window should be open")
             .simulate_resize(size(px(1000.), visible_lines * line_height));
+        cx.run_until_parked_with_frame();
 
         // Center explicitly so the starting viewport does not depend on the
         // Fit calculation being tested.
@@ -52114,7 +52141,9 @@ async fn setup_range_format_test_with_capabilities(
         window.focus(&editor.focus_handle(cx), cx);
     });
 
+    cx.run_until_parked_with_frame();
     let fake_server = fake_servers.next().await.unwrap();
+    cx.run_until_parked_with_frame();
 
     (project, editor, cx, fake_server)
 }
@@ -53157,6 +53186,7 @@ async fn test_display_row_for_inline_code_action(cx: &mut gpui::TestAppContext) 
             Some(language::language_settings::SoftWrapIndent::Same);
         settings.defaults.preferred_line_length = Some(25);
     });
+    cx.run_until_parked_with_frame();
 
     let snapshot = editor
         .update(cx, |editor, window, cx| editor.snapshot(window, cx))
@@ -53274,6 +53304,7 @@ async fn test_soft_wrap_indent_updated_on_language_changed(cx: &mut gpui::TestAp
 
     let mut cx = EditorTestContext::new(cx).await;
     cx.set_state("ˇ    let a_long_variable = 123456789;\n");
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, _window, cx| {
         assert_eq!(
@@ -53287,6 +53318,7 @@ async fn test_soft_wrap_indent_updated_on_language_changed(cx: &mut gpui::TestAp
     cx.update_buffer(|buffer, cx| {
         buffer.set_language(Some(rust_lang()), cx);
     });
+    cx.run_until_parked_with_frame();
 
     cx.update_editor(|editor, _window, cx| {
         assert_eq!(
@@ -53347,6 +53379,7 @@ async fn test_soft_wrap_indent_updated_when_first_excerpt_changes(cx: &mut gpui:
             );
         })
         .unwrap();
+    cx.run_until_parked_with_frame();
 
     // Continuation line has 0 indent instead of inheriting the 4 spaces from the start of the line
     let snapshot = editor

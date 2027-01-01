@@ -1614,6 +1614,66 @@ mod tests {
 
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
 
+    #[gpui::test]
+    fn legacy_gpui_bindings_disable_defaults_and_can_be_removed(cx: &mut App) {
+        let mut contents = r#"[{"bindings":{
+            "ctrl-a": ["zed::Unbind", "test_keymap_file::StringAction"],
+            "ctrl-b": "zed::NoAction",
+            "ctrl-c": ["zed::NoAction", {}]
+        }}]"#
+            .to_owned();
+        let load = |contents: &str| {
+            let mut keymap = gpui::Keymap::new(vec![
+                gpui::KeyBinding::new("ctrl-a", StringAction, None),
+                gpui::KeyBinding::new("ctrl-b", StringAction, None),
+                gpui::KeyBinding::new("ctrl-c", StringAction, None),
+            ]);
+            let crate::KeymapFileLoadResult::Success { key_bindings } =
+                KeymapFile::load(contents, cx)
+            else {
+                panic!("could not load {contents}");
+            };
+            keymap.add_bindings(key_bindings);
+            keymap
+        };
+        assert_eq!(
+            load(&contents).bindings_for_action(&StringAction).count(),
+            0
+        );
+        for (key, action_name, action_arguments, restored) in [
+            (
+                "ctrl-a",
+                Unbind::name_for_type(),
+                Some(r#""test_keymap_file::StringAction""#),
+                1,
+            ),
+            ("ctrl-b", gpui::NoAction.name(), None, 2),
+            ("ctrl-c", gpui::NoAction.name(), None, 3),
+        ] {
+            contents = KeymapFile::update_keybinding(
+                KeybindUpdateOperation::Remove {
+                    target: KeybindUpdateTarget {
+                        context: None,
+                        keystrokes: &parse_keystrokes(key),
+                        action_name,
+                        action_arguments,
+                    },
+                    target_keybind_source: KeybindSource::User,
+                },
+                contents,
+                4,
+                &DummyKeyboardMapper,
+                &HashMap::default(),
+                gpui::OperatingSystem::Mac,
+            )
+            .expect("remove legacy binding by its canonical action");
+            assert_eq!(
+                load(&contents).bindings_for_action(&StringAction).count(),
+                restored
+            );
+        }
+    }
+
     #[test]
     fn all_base_keymaps_are_available_and_parse() -> anyhow::Result<()> {
         use anyhow::Context as _;
@@ -1780,7 +1840,7 @@ mod tests {
                 assert!(
                     error_message
                         .0
-                        .contains("can't use `\"zed::Unbind\"` as an unbind target.")
+                        .contains("can't use `\"gpui::Unbind\"` as an unbind target.")
                 );
             }
             other => panic!("expected SomeFailedToLoad, got {other:?}"),
@@ -1812,6 +1872,11 @@ mod tests {
             .pointer("/$defs/UnbindTargetAction")
             .expect("missing UnbindTargetAction schema");
 
+        for (alias, _) in super::gpui_action_aliases() {
+            let alias = Value::String(alias.into());
+            assert!(schema_allows(&schema, &alias));
+            assert!(!schema_allows(unbind_schema, &alias));
+        }
         assert!(!schema_allows(unbind_schema, &Value::Null));
         assert!(!schema_allows(
             unbind_schema,

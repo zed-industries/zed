@@ -345,27 +345,7 @@ fn run_streamed_edit(harness: &mut BenchmarkHarness) -> EditFileToolOutput {
             .run(input, event_stream, cx)
     });
 
-    let executor = harness
-        .cx
-        .as_ref()
-        .expect("benchmark harness should have a cx")
-        .executor();
-    block_on_executor(&executor, task).unwrap()
-}
-
-fn block_on_executor<R>(executor: &BackgroundExecutor, future: impl Future<Output = R>) -> R {
-    pin_mut!(future);
-    let waker = noop_waker();
-    let mut task_context = Context::from_waker(&waker);
-
-    for _ in 0..10_000 {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut task_context) {
-            return output;
-        }
-        executor.run_until_parked();
-    }
-
-    panic!("future did not complete while running edit_file_tool benchmark");
+    cx.driver().block_on(task).unwrap()
 }
 
 /// Builds the streamed partial payloads for a (possibly multi-edit) session,

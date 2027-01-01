@@ -142,6 +142,45 @@ impl CredentialsProvider for GpuiCredentialsProvider {
     }
 }
 
+#[gpui::test]
+async fn default_test_provider_keeps_credentials_in_the_simulated_app(
+    cx: &mut gpui::TestAppContext,
+) {
+    let provider = cx.update(|cx| global(cx));
+    let other_app = cx.new_app();
+    let other_cx = other_app.to_async();
+    let cx = cx.to_async();
+    let url = "https://credentials.example.invalid";
+    provider
+        .write_credentials(url, "test", b"fixture", &cx)
+        .await
+        .expect("test write");
+    assert_eq!(
+        provider
+            .read_credentials(url, &cx)
+            .await
+            .expect("test read"),
+        Some(("test".into(), b"fixture".to_vec()))
+    );
+    assert_eq!(
+        provider
+            .read_credentials(url, &other_cx)
+            .await
+            .expect("read from another app"),
+        None
+    );
+    provider
+        .delete_credentials(url, &cx)
+        .await
+        .expect("test delete");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_target_matches_previous_gpui_builds() {
+    assert_eq!(windows_target("https://zed.dev"), "zed:url=https://zed.dev");
+}
+
 /// A credentials provider that stores credentials in a local file.
 ///
 /// This MUST only be used in development, as this is not a secure way of storing

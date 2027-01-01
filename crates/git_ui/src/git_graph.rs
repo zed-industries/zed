@@ -7339,6 +7339,7 @@ mod tests {
         });
         let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked_with_frame();
 
         // A project diff is a `ProjectDiff` item wrapping a `SplittableEditor`, not
         // an `Editor` itself, so resolving the file-history target must go through

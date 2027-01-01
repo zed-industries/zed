@@ -304,6 +304,7 @@ impl NeovimBackedTestContext {
         self.neovim.set_option(&format!("scrolloff={}", 3)).await;
         // +2 to account for the vim command UI at the bottom.
         self.neovim.set_option(&format!("lines={}", rows + 2)).await;
+        self.run_frame();
         let (line_height, visible_line_count) = self.update_editor(|editor, window, cx| {
             (
                 editor
@@ -322,6 +323,7 @@ impl NeovimBackedTestContext {
             .unwrap();
 
         self.simulate_resize(size(px(1000.), margin + (rows as f32) * line_height));
+        self.run_frame();
     }
 
     pub async fn set_neovim_option(&mut self, option: &str) {

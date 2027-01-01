@@ -967,6 +967,7 @@ mod tests {
     ) -> Entity<Picker<OutlineViewDelegate>> {
         cx.dispatch_action(zed_actions::outline::ToggleOutline);
         cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked_with_frame();
         workspace.update(cx, |workspace, cx| {
             workspace
                 .active_modal::<OutlineView>(cx)

@@ -1144,6 +1144,7 @@ mod tests {
                 let uri = params.text_document_position.text_document.uri;
                 Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
             });
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
@@ -1394,6 +1395,7 @@ mod tests {
                 })
             });
         }
+        cx.run_until_parked_with_frame();
         let position = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");
@@ -1567,6 +1569,7 @@ mod tests {
                 }
             }
         });
+        cx.run_until_parked_with_frame();
         let position = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");

@@ -2341,6 +2341,7 @@ mod tests {
         let (_pane, terminal, _terminal_view) =
             add_display_only_terminal(&project, window_handle, true, false, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked_with_frame();
 
         let expected = cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
@@ -2375,6 +2376,7 @@ mod tests {
         let (_pane, terminal, _terminal_view) =
             add_display_only_terminal(&project, window_handle, true, false, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked_with_frame();
 
         let expected = cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
@@ -2577,6 +2579,7 @@ mod tests {
         let (pane, terminal, terminal_view) =
             add_display_only_terminal(&project, window_handle, true, true, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked_with_frame();
 
         for output in [
             b"provider output".as_slice(),
@@ -2636,6 +2639,7 @@ mod tests {
         let (_pane, terminal, _terminal_view) =
             add_display_only_terminal(&project, window_handle, true, true, cx);
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             terminal.update(cx, |terminal, cx| {
                 terminal.write_output(b"first line\nsecond line\n", cx);

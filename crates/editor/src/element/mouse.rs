@@ -1256,6 +1256,61 @@ mod tests {
     use gpui::{Modifiers, TestAppContext};
 
     #[gpui::test]
+    async fn scrolling_before_repaint_uses_the_current_buffer_and_position(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::InputEvent as _;
+
+        init_test(cx, |_| {});
+        let mut cx = EditorTestContext::new(cx).await;
+        cx.set_state(&format!("ˇ{}", "line\n".repeat(200)));
+        cx.run_until_parked();
+        let position = cx.update_editor(|editor, _, _| {
+            editor
+                .last_position_map
+                .as_ref()
+                .expect("editor was drawn")
+                .text_hitbox
+                .bounds
+                .center()
+        });
+        let buffer = cx.multibuffer(|buffer, _| buffer.as_singleton().expect("singleton editor"));
+        cx.update(|window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(10))], None, cx);
+            });
+            for lines in [3., -1., -2.] {
+                let event = ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(point(0., lines)),
+                    ..Default::default()
+                };
+                window.dispatch_event(event.to_platform_input(), cx);
+            }
+        });
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
+            3.
+        );
+
+        cx.update(|window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "inserted\n".repeat(300))], None, cx);
+            });
+            let event = ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(point(0., -1.)),
+                ..Default::default()
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+        });
+        assert_eq!(
+            cx.update_editor(|editor, _, cx| editor.scroll_position(cx).y),
+            304.
+        );
+    }
+
+    #[gpui::test]
     async fn test_mouse_drag_preserves_pending_sticky_header_autoscroll(cx: &mut TestAppContext) {
         init_test(cx, |_| {});
         let mut cx = EditorTestContext::new(cx).await;

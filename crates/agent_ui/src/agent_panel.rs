@@ -7418,6 +7418,7 @@ mod tests {
         panel.update_in(cx, |panel, window, cx| {
             panel.toggle_zoom(&ToggleZoom, window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         // The thread receives only tool-call updates, so entry index 0 should remain stable.
         let output_bounds = cx

@@ -2765,6 +2765,7 @@ mod tests {
         });
 
         delete_recent_project_in_picker(&picker, cx, target);
+        cx.run_until_parked_with_frame();
         assert_pinned_to_bottom(&picker, cx, "after delete");
 
         draw(cx);

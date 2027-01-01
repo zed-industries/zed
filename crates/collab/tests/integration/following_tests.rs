@@ -541,6 +541,7 @@ async fn test_basic_following(
             workspace.add_panel(panel, window, cx);
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
+        cx_b.run_until_parked_with_frame();
         cx_a.run_until_parked_with_frame();
         assert_eq!(
             workspace_a.update(cx_a, |workspace, cx| workspace
@@ -554,6 +555,7 @@ async fn test_basic_following(
         workspace_b.update_in(cx_b, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
+        cx_b.run_until_parked_with_frame();
         cx_a.run_until_parked_with_frame();
         workspace_a.update(cx_a, |workspace, cx| {
             assert_eq!(
@@ -824,6 +826,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
+    cx_b.run_until_parked_with_frame();
     cx_a.run_until_parked_with_frame();
 
     // Both clients see the other client's focused file in their right pane.
@@ -967,6 +970,7 @@ async fn test_peers_following_each_other(cx_a: &mut TestAppContext, cx_b: &mut T
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
+    cx_b.run_until_parked_with_frame();
     cx_a.run_until_parked_with_frame();
 
     // Client A sees that client B is now looking at the same file as them.
@@ -1371,6 +1375,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     editor_b2.update_in(cx_b, |editor, window, cx| {
         editor.set_scroll_position(point(0., 3.), window, cx)
     });
+    cx_b.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         None
@@ -1391,6 +1396,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
             workspace.split_and_clone(pane_b.clone(), SplitDirection::Right, window, cx)
         })
         .await;
+    cx_b.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())
@@ -1399,6 +1405,7 @@ async fn test_auto_unfollowing(cx_a: &mut TestAppContext, cx_b: &mut TestAppCont
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.activate_next_pane(window, cx)
     });
+    cx_b.run_until_parked_with_frame();
     assert_eq!(
         workspace_b.update(cx_b, |workspace, _| workspace.leader_for_pane(&pane_b)),
         Some(leader_id.into())

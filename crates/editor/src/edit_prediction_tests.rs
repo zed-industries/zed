@@ -1554,6 +1554,7 @@ fn propose_edits_with_cursor_position<T: ToOffset>(
     cx: &mut EditorTestContext,
 ) {
     let snapshot = cx.buffer_snapshot();
+    cx.run_until_parked_with_frame();
     let cursor_position = cursor_offset
         .map(|offset| PredictedCursorPosition::at_anchor(snapshot.anchor_after(offset)));
     let edits = edits.into_iter().map(|(range, text)| {

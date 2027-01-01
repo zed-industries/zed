@@ -837,6 +837,7 @@ mod tests {
             editor.enable_lsp_data = false;
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             for action in lsp_data_actions {
                 assert!(
@@ -851,6 +852,7 @@ mod tests {
             editor.enable_lsp_data = true;
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             for action in lsp_data_actions {
                 assert!(
@@ -901,6 +903,7 @@ mod tests {
         let mut cx = EditorTestContext::new(cx).await;
 
         cx.dispatch_action(ToggleDiagnostics);
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 !window.is_action_available(&ToggleInlineDiagnostics, cx),
@@ -909,6 +912,7 @@ mod tests {
         });
 
         cx.dispatch_action(ToggleDiagnostics);
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 window.is_action_available(&ToggleInlineDiagnostics, cx),
@@ -948,6 +952,7 @@ mod tests {
             editor.disable_inline_diagnostics();
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 !window.is_action_available(&ToggleInlineDiagnostics, cx),

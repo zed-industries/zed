@@ -1648,6 +1648,7 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
             cx.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
             let hover =
                 cx.update(|_, cx| u32::from(Rgba::from(cx.theme().colors().ghost_element_hover)));
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 sidebar_painted_background_at(row_bounds.center(), cx),
                 hover
@@ -1689,6 +1690,7 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
             cx.run_until_parked_with_frame();
         }
         cx.dispatch_action(SelectFirst);
+        cx.run_until_parked_with_frame();
         let row_bounds = cx.update(|window, cx| {
             window
                 .painted_quads()
@@ -7048,11 +7050,7 @@ impl SidebarClickFixture {
     }
 
     fn click(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(400.), px(400.)),
-            |_, _| self.sidebar.clone().into_any_element(),
-        );
+        cx.update(|window, cx| window.draw(cx));
         let entry_bounds = self.sidebar.read_with(cx, |sidebar, _cx| {
             sidebar
                 .list_state
@@ -18553,6 +18551,7 @@ fn assert_sidebar_action_hover(
     cx: &mut VisualTestContext,
 ) {
     cx.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
+    cx.run_until_parked_with_frame();
     let button_bounds = cx.debug_bounds(selector).expect("visible row action");
     assert_eq!(
         row_bounds.intersect(&button_bounds),
@@ -18560,6 +18559,7 @@ fn assert_sidebar_action_hover(
         "{selector}: action must belong to the row"
     );
     cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
+    cx.run_until_parked_with_frame();
     let background = sidebar_painted_background_at(button_bounds.center(), cx);
     assert_ne!(
         background,

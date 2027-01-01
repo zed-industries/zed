@@ -640,6 +640,7 @@ mod tests {
             .debug_bounds("PENDING_KEYSTROKES_INDICATOR")
             .expect("rendered pending keystrokes indicator");
         cx.simulate_mouse_move(indicator_bounds.center(), None, Modifiers::none());
+        cx.run_frame();
     }
 
     fn move_pointer_over_popover(cx: &mut VisualTestContext) {

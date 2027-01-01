@@ -308,6 +308,7 @@ mod test {
     #[gpui::test]
     async fn test_scroll(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
+        cx.run_until_parked_with_frame();
 
         let (line_height, visible_line_count) = cx.update_editor(|editor, window, cx| {
             (

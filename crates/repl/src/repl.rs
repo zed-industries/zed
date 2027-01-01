@@ -57,3 +57,22 @@ fn zed_dispatcher(executor: BackgroundExecutor) -> impl Dispatcher {
 
     ZedDispatcher(executor)
 }
+
+#[cfg(test)]
+#[gpui::test]
+fn dispatcher_uses_the_app_clock(cx: &mut gpui::TestAppContext) {
+    use futures::FutureExt as _;
+
+    let dispatcher = zed_dispatcher(cx.executor());
+    let (immediate, immediate_task) = async_task::spawn(async {}, drop);
+    let (delayed, delayed_task) = async_task::spawn(async {}, drop);
+    let delay = Duration::from_secs(1);
+    dispatcher.dispatch(immediate);
+    dispatcher.dispatch_after(delay, delayed);
+    cx.run_until_parked();
+    assert_eq!(immediate_task.now_or_never(), Some(()));
+    assert!(!delayed_task.is_finished());
+    cx.advance_clock(delay);
+    cx.run_until_parked();
+    assert_eq!(delayed_task.now_or_never(), Some(()));
+}

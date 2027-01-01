@@ -308,6 +308,7 @@ mod tests {
             header.stoppable = true;
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         let stop = cx
             .debug_bounds("ICON-Stop")
             .expect("owned process Stop control");

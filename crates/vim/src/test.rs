@@ -1488,6 +1488,7 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
 
     cx.simulate_keystrokes("c d");
     prepare_request.next().await.unwrap();
+    cx.run_until_parked_with_frame();
     cx.simulate_input("after");
     cx.simulate_keystrokes("enter");
     rename_request.next().await.unwrap();
@@ -1530,6 +1531,7 @@ async fn test_visual_rename_uses_visible_cursor_position(cx: &mut gpui::TestAppC
 
     cx.simulate_keystrokes("g r n");
     prepare_request.next().await.unwrap();
+    cx.run_until_parked_with_frame();
     cx.simulate_input("after");
     cx.simulate_keystrokes("enter");
     rename_request.next().await.unwrap();

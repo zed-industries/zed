@@ -395,6 +395,7 @@ mod tests {
             }
         "});
         cx.editor(|editor, _window, _app| assert!(editor.mouse_context_menu.is_none()));
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, window, cx| {
             deploy_context_menu(editor, Some(Default::default()), point, window, cx);

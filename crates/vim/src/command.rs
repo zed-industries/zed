@@ -3766,6 +3766,7 @@ mod test {
 
     fn start_matching_lines(cx: &mut VimTestContext, normal_command: bool) {
         let vim = cx.editor(|editor, _, _| editor.addon::<VimAddon>().unwrap().entity.clone());
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             vim.update(cx, |vim, cx| {
                 OnMatchingLines {

@@ -948,11 +948,11 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
 
     // Ensure that debounces fire.
     let mut events = cx.events(&extension_store);
-    let executor = cx.executor();
-    let _task = cx.executor().spawn(async move {
+    let driver = cx.driver().clone();
+    let _task = cx.foreground_executor().spawn(async move {
         while let Some(event) = events.next().await {
             if let Event::StartedReloading = event {
-                executor.advance_clock(RELOAD_DEBOUNCE_DURATION);
+                driver.advance_clock(RELOAD_DEBOUNCE_DURATION);
             }
         }
     });

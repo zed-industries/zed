@@ -14245,6 +14245,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(item1.clone()), None, true, window, cx);
         });
+        cx.run_until_parked_with_frame();
         item1.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(0)));
 
         // Adding an item that creates ambiguity increases the level of detail on
@@ -14257,6 +14258,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(item2.clone()), None, true, window, cx);
         });
+        cx.run_until_parked_with_frame();
         item1.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(1)));
         item2.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(1)));
 
@@ -14272,6 +14274,7 @@ mod tests {
             workspace.add_item_to_active_pane(Box::new(item3.clone()), None, true, window, cx);
         });
         item1.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(1)));
+        cx.run_until_parked_with_frame();
         item2.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(3)));
         item3.read_with(cx, |item, _| assert_eq!(item.tab_detail.get(), Some(3)));
     }
@@ -14371,6 +14374,7 @@ mod tests {
         assert_eq!(cx.window_title().as_deref(), Some("root2 — one.txt"));
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     async fn test_document_path_updates_with_active_item(cx: &mut TestAppContext) {
         init_test(cx);
@@ -16183,6 +16187,7 @@ mod tests {
         });
 
         cx.dispatch_action(ActivateLastPane);
+        cx.run_until_parked_with_frame();
 
         workspace.update(cx, |workspace, _| {
             assert_eq!(workspace.active_pane().entity_id(), target_last_pane_id);
@@ -16347,6 +16352,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(!workspace.right_dock().read(cx).is_open());
@@ -16434,6 +16440,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.toggle_panel_focus::<TestPanel>(window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         let activation_focus_handle = workspace.update_in(cx, |_workspace, window, cx| {
             let activation_focus_handle = panel
@@ -17022,6 +17029,7 @@ mod tests {
             );
             top_pane_id
         });
+        cx.run_until_parked_with_frame();
         let bottom_pane_id = workspace.update_in(cx, |workspace, window, cx| {
             let bottom_pane_id = workspace.active_pane().entity_id();
             workspace.add_item_to_active_pane(
@@ -17039,6 +17047,7 @@ mod tests {
             );
             bottom_pane_id
         });
+        cx.run_until_parked_with_frame();
         let left_pane_id = workspace.update_in(cx, |workspace, window, cx| {
             let left_pane_id = workspace.active_pane().entity_id();
             workspace.add_item_to_active_pane(Box::new(left_item.clone()), None, false, window, cx);
@@ -17050,6 +17059,7 @@ mod tests {
             );
             left_pane_id
         });
+        cx.run_until_parked_with_frame();
         let right_pane_id = workspace.update_in(cx, |workspace, window, cx| {
             let right_pane_id = workspace.active_pane().entity_id();
             workspace.add_item_to_active_pane(
@@ -17067,6 +17077,7 @@ mod tests {
             );
             right_pane_id
         });
+        cx.run_until_parked_with_frame();
         let center_pane_id = workspace.update_in(cx, |workspace, window, cx| {
             let center_pane_id = workspace.active_pane().entity_id();
             workspace.add_item_to_active_pane(
@@ -17086,6 +17097,7 @@ mod tests {
             // Join into next from center pane into right
             workspace.join_pane_into_next(workspace.active_pane().clone(), window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             let active_pane = workspace.active_pane();
@@ -17113,6 +17125,7 @@ mod tests {
             // Join into next from bottom pane into left
             workspace.join_pane_into_next(workspace.active_pane().clone(), window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             let active_pane = workspace.active_pane();
@@ -17163,6 +17176,7 @@ mod tests {
                 cx,
             )])
         });
+        cx.run_until_parked_with_frame();
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(Box::new(item.clone()), None, false, window, cx);
         });
@@ -18595,6 +18609,7 @@ mod tests {
         workspace.update_in(cx, |_workspace, window, cx| {
             cx.focus_self(window);
         });
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.zoomed, None);
             assert_eq!(workspace.zoomed_position, None);
@@ -21195,6 +21210,7 @@ mod tests {
         item
     }
 
+    #[cfg(target_os = "macos")]
     fn new_test_project_item(
         id: u64,
         path: &str,

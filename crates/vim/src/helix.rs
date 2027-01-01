@@ -3588,6 +3588,7 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
 
         cx.set_state("ˇhello two one two one two one", Mode::Visual);
+        cx.run_until_parked_with_frame();
         cx.simulate_keystrokes("/ o n e");
         cx.simulate_keystrokes("enter");
         cx.simulate_keystrokes("n n");
@@ -4908,6 +4909,7 @@ mod test {
 
         cx.simulate_keystrokes("space r");
         prepare_request.next().await.unwrap();
+        cx.run_until_parked_with_frame();
         cx.simulate_input("after");
         cx.simulate_keystrokes("enter");
         rename_request.next().await.unwrap();

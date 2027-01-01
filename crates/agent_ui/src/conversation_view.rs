@@ -9027,6 +9027,7 @@ pub(crate) mod tests {
             });
             let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+            cx.run_until_parked_with_frame();
             let thread_id = ThreadId::new();
             let session_id = acp_v2::SessionId::new(format!("early-title-{index}"));
             cx.update(|_, cx| {
@@ -11158,6 +11159,7 @@ pub(crate) mod tests {
             .update(&mut cx, |thread, cx| thread.send_raw(prompt, cx))
             .await
             .expect("prompt should succeed");
+        cx.run_until_parked_with_frame();
         cx.run_until_parked_with_frame();
         (conversation_view, cx)
     }
@@ -16417,6 +16419,7 @@ pub(crate) mod tests {
 
         // Focus
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
                 view.active_thread()
@@ -16925,6 +16928,7 @@ pub(crate) mod tests {
                 .expect("user message editor")
         });
         cx.focus(&editor);
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, _| assert_eq!(view.editing_message, Some(index)));
         thread.update(cx, |thread, cx| {
             thread.push_user_content_block(Some(client_id), unsupported.clone(), cx);
@@ -17162,6 +17166,7 @@ pub(crate) mod tests {
         user_message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("Edited message content", window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         // Send
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
@@ -17252,6 +17257,7 @@ pub(crate) mod tests {
 
         // Focus
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
 
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
@@ -17682,6 +17688,7 @@ pub(crate) mod tests {
         });
 
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
                 view.active_thread()
@@ -18299,6 +18306,7 @@ pub(crate) mod tests {
         cx.run_until_parked_with_frame();
 
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.run_until_parked_with_frame();
         let permission_buttons_selector = format!("PERMISSION_BUTTONS-{session_id}-Only this time");
         let permission_buttons = cx
             .debug_bounds(Box::leak(permission_buttons_selector.into_boxed_str()))
@@ -21068,6 +21076,7 @@ pub(crate) mod tests {
             assert_eq!(tool.status(), acp_thread::ToolCallStatus::InProgress);
             assert_eq!(thread.entries().len(), 1);
         });
+        cx.run_until_parked_with_frame();
         click_generic_permission(second_id, Some("custom"), cx);
         assert_eq!(
             second_response.await,
@@ -21111,6 +21120,7 @@ pub(crate) mod tests {
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
         cx.run_until_parked_with_frame();
         thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 1));
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         assert!(
             cx.debug_bounds("tool-call-late-permission-tool-standalone")
@@ -21224,6 +21234,7 @@ pub(crate) mod tests {
             cx,
         );
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
+        cx.run_until_parked_with_frame();
         cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         click_generic_permission(request_id, Some("always"), cx);
@@ -21339,6 +21350,7 @@ pub(crate) mod tests {
                     Some(&request)
                 );
             });
+            cx.run_until_parked_with_frame();
             click_generic_permission(request_id, None, cx);
             assert_eq!(
                 response.await,
@@ -22192,8 +22204,8 @@ pub(crate) mod tests {
             );
         });
 
-        // Dispatch the same AuthorizeToolCall action the row's Allow button
-        // wires up.
+        // The isolated list draw replaced the conversation's action handlers.
+        cx.update(|window, cx| window.draw(cx));
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(
                 crate::AuthorizeToolCall {

@@ -6511,6 +6511,7 @@ mod tests {
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gpui",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
@@ -8196,11 +8197,12 @@ mod tests {
             })
             .unwrap();
 
-        // Quit. With no dirty items there are no save prompts, so the quit flow
-        // runs the prepare_to_close loop and then flushes serialization. cx.quit() is
-        // a no-op in tests, so the window stays around for inspection.
-        cx.dispatch_action(*window, Quit);
-        cx.run_until_parked();
+        // Run the part of the quit flow that precedes `cx.quit()`, which would close the
+        // window before it can be inspected. With no dirty items there are no save prompts,
+        // so this runs the prepare_to_close loop and then flushes serialization.
+        let mut async_cx = cx.to_async();
+        assert!(workspace::prepare_windows_to_quit(&[window], &mut async_cx).await);
+        cx.run_until_parked_with_frame();
 
         window
             .read_with(cx, |mw, cx| {

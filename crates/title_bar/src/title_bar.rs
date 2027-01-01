@@ -1526,6 +1526,7 @@ mod tests {
         assert_eq!(chrome(&workspace, cx), Chrome::SHOWN);
     }
 
+    #[cfg(target_os = "macos")]
     #[gpui::test]
     async fn test_window_tabs_stay_mounted_without_title_bar(cx: &mut TestAppContext) {
         use gpui::{AnyWindowHandle, Empty, SystemWindowTab, SystemWindowTabController};
@@ -1705,6 +1706,7 @@ mod tests {
         })
     }
 
+    #[cfg(target_os = "macos")]
     fn window_tabs_mounted(cx: &mut VisualTestContext) -> bool {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked_with_frame();

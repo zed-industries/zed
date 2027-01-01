@@ -4534,6 +4534,7 @@ mod tests {
             touch_phase: gpui::TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
+        visual_cx.run_until_parked_with_frame();
         let thumb_bounds = visual_cx.update(|window, _| {
             let scale_factor = window.scale_factor();
             let quads = window.painted_quads();
@@ -4650,10 +4651,13 @@ mod tests {
                 };
                 let thumb_center = thumb_bounds.center();
                 cx.simulate_mouse_move(thumb_center, None, Modifiers::default());
+                cx.run_until_parked_with_frame();
                 assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
                 cx.simulate_mouse_down(thumb_center, MouseButton::Left, Modifiers::default());
+                cx.run_until_parked_with_frame();
                 assert_thumb(cx, preview_colors.scrollbar_thumb_active_background);
                 cx.simulate_mouse_up(thumb_center, MouseButton::Left, Modifiers::default());
+                cx.run_until_parked_with_frame();
                 assert_thumb(cx, preview_colors.scrollbar_thumb_hover_background);
             };
         assert_thumb_interaction(visual_cx, thumb_bounds);
@@ -4667,6 +4671,7 @@ mod tests {
             touch_phase: gpui::TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
+        visual_cx.run_until_parked_with_frame();
         let table_thumb_bounds = visual_cx.update(|window, _| {
             let scale_factor = window.scale_factor();
             let scaled_table = md_table_bounds.scale(scale_factor);

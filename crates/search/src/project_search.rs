@@ -5085,6 +5085,7 @@ pub mod tests {
                 .display(workspace.read(cx).path_style(cx))
                 .into_owned()
         });
+        cx.run_until_parked_with_frame();
         window
             .update(cx, |_, window, cx| {
                 window.dispatch_action(
@@ -5827,6 +5828,7 @@ pub mod tests {
             })
             .await
             .unwrap();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.update(|_, cx| second_pane.read(cx).items_len()), 1);
         assert!(
             window
@@ -5875,6 +5877,7 @@ pub mod tests {
             });
             workspace.activate_pane_in_direction(workspace::SplitDirection::Left, window, cx);
         });
+        cx.run_until_parked_with_frame();
         workspace.update_in(cx, |workspace, _, cx| {
             assert_eq!(workspace.active_pane(), &first_pane);
             assert_eq!(first_pane.read(cx).items_len(), 1);
@@ -6170,6 +6173,7 @@ pub mod tests {
             })
             .await
             .unwrap();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(&mut cx, |workspace, window, cx| {
             ProjectSearchView::new_search(workspace, &workspace::NewSearch, window, cx)
@@ -6234,6 +6238,7 @@ pub mod tests {
         });
 
         cx.dispatch_action(Deploy::find());
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             assert!(!workspace.has_active_modal(window, cx));
@@ -6378,6 +6383,7 @@ pub mod tests {
             .unwrap()
             .downcast::<Editor>()
             .unwrap();
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         singleton_editor.update(cx, |editor, cx| {

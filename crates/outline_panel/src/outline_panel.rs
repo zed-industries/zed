@@ -13376,6 +13376,7 @@ test/
                 });
             })
         });
+        cx.run_until_parked_with_frame();
 
         let icon_width =
             cx.update(|window, _cx| IconSize::default().rems().to_pixels(window.rem_size()));

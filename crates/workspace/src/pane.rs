@@ -8899,6 +8899,7 @@ mod tests {
         // Assert
         let tab_bar_scroll_handle =
             pane.update_in(cx, |pane, _window, _cx| pane.tab_bar_scroll_handle.clone());
+        cx.run_until_parked_with_frame();
         assert_eq!(tab_bar_scroll_handle.children_count(), 6);
         let tab_bounds = cx.debug_bounds("TAB-4").unwrap();
         let new_tab_button_bounds = cx.debug_bounds("ICON-Plus").unwrap();
@@ -9543,6 +9544,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         });
+        cx.run_until_parked_with_frame();
         assert_eq!(
             actual_states, expected_states,
             "pane items do not match expectation"

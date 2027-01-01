@@ -1443,6 +1443,7 @@ mod test {
             "ˇaa aa aa"
         })
         .await;
+        cx.run_until_parked_with_frame();
 
         cx.simulate_shared_keystrokes("/ a a").await;
         cx.simulate_shared_keystrokes("enter").await;

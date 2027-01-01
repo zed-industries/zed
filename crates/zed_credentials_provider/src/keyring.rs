@@ -93,3 +93,47 @@ impl CredentialsProvider for KeyringCredentialsProvider {
             .boxed_local()
     }
 }
+
+#[test]
+fn previous_and_current_builds_share_the_same_item() -> Result<()> {
+    futures::executor::block_on(async {
+        let directory = tempfile::tempdir()?;
+        let keyring = Keyring::sandboxed_with_path(
+            directory.path().join("test.keyring"),
+            oo7::Secret::from(vec![1; 32]),
+        )
+        .await?;
+        let url = "https://zed.dev";
+        let attributes = [("url", url), ("username", "42")];
+        keyring
+            .create_item(
+                "unrelated",
+                &[("url", url), ("username", "7")],
+                "other",
+                true,
+            )
+            .await?;
+        keyring
+            .create_item("zed-github-account", &attributes, "old", true)
+            .await?;
+        let item = find(&keyring, url)
+            .await?
+            .context("missing previous entry")?;
+        assert_eq!(item.secret().await?.to_vec(), b"old");
+        write(&keyring, url, "42", b"new".to_vec()).await?;
+        let items = keyring.search_items(&attributes).await?;
+        let [item] = items.as_slice() else {
+            anyhow::bail!("expected a single shared credential");
+        };
+        assert_eq!(item.label().await?, "zed-github-account");
+        assert_eq!(item.secret().await?.to_vec(), b"new");
+        delete(&keyring, url).await?;
+        assert!(find(&keyring, url).await?.is_none());
+        let remaining = keyring.search_items(&[("url", url)]).await?;
+        let [other] = remaining.as_slice() else {
+            anyhow::bail!("expected only the unrelated item");
+        };
+        assert_eq!(other.label().await?, "unrelated");
+        Ok(())
+    })
+}

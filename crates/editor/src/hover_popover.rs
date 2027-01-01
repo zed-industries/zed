@@ -3305,7 +3305,8 @@ mod tests {
             },
         ]));
         let closure_uri = uri.clone();
-        cx.lsp
+        let mut inlay_hint_requests = cx
+            .lsp
             .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |params, _| {
                 let task_uri = closure_uri.clone();
                 async move {
@@ -3324,9 +3325,9 @@ mod tests {
                         data: None,
                     }]))
                 }
-            })
-            .next()
-            .await;
+            });
+        cx.run_until_parked_with_frame();
+        inlay_hint_requests.next().await;
         cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             let expected_layers = vec![entire_hint_label.to_string()];
@@ -3549,6 +3550,7 @@ mod tests {
 
         cx.simulate_mouse_move(hint_a_point, None, Modifiers::none());
         cx.advance_clock(hover_delay);
+        cx.run_until_parked_with_frame();
         let popover_a_center = cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["tooltip a"]);
             editor.hover_state.info_popovers[0]
@@ -3652,6 +3654,7 @@ mod tests {
         cx.run_until_parked_with_frame();
         cx.simulate_mouse_move(text_point, None, Modifiers::none());
         cx.advance_clock(hover_delay);
+        cx.run_until_parked_with_frame();
         let diagnostic_popover_center = cx.update_editor(|editor, _, cx| {
             assert_eq!(rendered_popovers(editor, cx), vec!["text hover"]);
             editor

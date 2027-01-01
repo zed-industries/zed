@@ -1068,6 +1068,7 @@ mod tests {
         });
 
         cx.dispatch_action(Toggle);
+        cx.run_until_parked_with_frame();
         let history_button = cx.debug_bounds("command-history-0").unwrap();
         cx.simulate_mouse_move(history_button.center(), None, gpui::Modifiers::default());
         cx.simulate_mouse_down(

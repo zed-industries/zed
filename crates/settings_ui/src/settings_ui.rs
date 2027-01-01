@@ -5855,6 +5855,7 @@ pub mod test {
             list_state.remeasure();
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         let resized_height = list_state.bounds_for_item(4).unwrap().size.height;
         assert!(resized_height > last_height);
         assert_eq!(list_state.logical_scroll_top().item_ix, 4);

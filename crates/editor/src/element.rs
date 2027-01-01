@@ -13419,6 +13419,7 @@ mod tests {
                 style.text.line_height_in_pixels(window.rem_size())
             })
             .unwrap();
+        cx.run_until_parked_with_frame();
         let element = EditorElement::new(&editor, style);
         let snapshot = window
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))

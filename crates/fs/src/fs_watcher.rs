@@ -1679,17 +1679,20 @@ mod tests {
 
     #[test]
     fn watcher_retains_scheduler_until_teardown() {
-        let dispatcher = Arc::new(gpui::TestDispatcher::new(0));
-        let scheduler = Arc::downgrade(dispatcher.scheduler());
-        let executor = gpui::ForegroundExecutor::new(dispatcher.clone()).background_executor();
-        let watcher = OsWatcher::new(OsWatcherKind::Native, executor.clone());
-        executor.run_until_parked();
-        drop(executor);
+        gpui::run_test_once(
+            0,
+            Box::new(|runtime| {
+                let scheduler = Arc::downgrade(runtime.scheduler());
+                let executor = runtime.driver().background().into();
+                let watcher = OsWatcher::new(OsWatcherKind::Native, executor);
+                runtime.driver().run();
 
-        drop(dispatcher);
-        assert!(scheduler.upgrade().is_some());
-        drop(watcher);
-        assert!(scheduler.upgrade().is_none());
+                runtime.finish();
+                assert!(scheduler.upgrade().is_some());
+                drop(watcher);
+                assert!(scheduler.upgrade().is_none());
+            }),
+        );
     }
 
     fn test_os_watcher(

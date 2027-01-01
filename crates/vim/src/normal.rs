@@ -2489,6 +2489,7 @@ mod test {
             assert_eq!(workspace.items(cx).count(), 4);
             assert_eq!(workspace.active_pane().read(cx).active_item_index(), 3);
         });
+        cx.run_until_parked_with_frame();
 
         cx.simulate_keystrokes("2 g shift-t");
         cx.workspace(|workspace, _, cx| {

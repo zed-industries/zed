@@ -685,6 +685,7 @@ mod tests {
                 pane.navigate_backward(&workspace::GoBack, window, cx);
             })
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
         cx.run_until_parked_with_frame();
         let editor = workspace.update_in(cx, |workspace, _, cx| {

@@ -114,6 +114,7 @@ async fn test_hover_horizontal_scrollbar_drag_is_stable(
             .unwrap(),
         ))
         .await;
+    cx.run_until_parked_with_frame();
     editor_cx.run_until_parked_with_frame();
     trigger_hover(&editor, editor_cx, SOURCE.find("b =").unwrap());
     editor_cx.run_until_parked_with_frame();
@@ -347,6 +348,7 @@ async fn test_hover_values_after_debugger_stop_when_hover_is_retriggered(
             hit_breakpoint_ids: None,
         }))
         .await;
+    cx.run_until_parked_with_frame();
 
     editor_cx.run_until_parked_with_frame();
     trigger_hover(&editor, editor_cx, hover_offset);
@@ -582,6 +584,7 @@ async fn test_hover_values_load_children_on_expand(
 
     editor_cx.run_until_parked_with_frame();
     editor_cx.simulate_resize(gpui::size(gpui::px(320.), gpui::px(110.)));
+    cx.run_until_parked_with_frame();
 
     let hover_offset = source.find("value + 1").unwrap();
     trigger_hover(&editor, editor_cx, hover_offset);
@@ -771,6 +774,7 @@ async fn test_hover_values_default_keymaps(executor: BackgroundExecutor, cx: &mu
                 .expect("expected default keymap");
             cx.bind_keys(bindings);
         });
+        cx.run_until_parked_with_frame();
         trigger_hover(&editor, editor_cx, hover_offset);
         editor_cx.run_until_parked_with_frame();
         let selection_head = editor.read_with(editor_cx, |editor, _| {
@@ -945,6 +949,7 @@ async fn test_hover_values_keyboard_selection_scrolls_into_view(
             hit_breakpoint_ids: None,
         }))
         .await;
+    cx.run_until_parked_with_frame();
 
     editor_cx.run_until_parked_with_frame();
     let hover_offset = SOURCE.find("value + 1").unwrap();

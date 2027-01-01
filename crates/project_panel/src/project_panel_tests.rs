@@ -1175,6 +1175,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
 
     // Dismiss the rename editor when it loses focus.
     workspace.update_in(cx, |_, window, cx| window.blur(cx));
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[

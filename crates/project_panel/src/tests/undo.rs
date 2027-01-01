@@ -649,6 +649,7 @@ async fn undo_redo_unavailable_for_read_only_collab_guest(cx: &mut gpui::TestApp
         assert!(panel.project.read(cx).is_read_only(cx));
         cx.notify();
     });
+    cx.cx.run_frame();
 
     cx.cx.update(|window, cx| {
         assert!(!window.is_action_available_in(&crate::Undo, &focus_handle, cx));

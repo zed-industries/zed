@@ -3591,6 +3591,7 @@ pub mod tests {
                 );
             })
             .unwrap();
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         editor
@@ -5205,6 +5206,7 @@ let c = 3;"#
                 editor.handle_input("a", window, cx);
             })
             .unwrap();
+        cx.run_until_parked_with_frame();
         // Add more racy additive hint tasks.
         editor
             .update(cx, |editor, window, cx| {
@@ -6202,6 +6204,7 @@ let c = 3;"#
         .await;
         cx.set_state("fn main() { let valueˇ = 1; }\n");
         cx.advance_clock(debounce);
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec![": u32"]);
         });

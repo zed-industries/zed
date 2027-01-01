@@ -572,6 +572,7 @@ mod tests {
             cx,
         )
         .await;
+        cx.run_until_parked_with_frame();
 
         cx.set_state(indoc! {r#"ˇuse std::{collections::HashMap, future::Future};
 
@@ -809,6 +810,7 @@ where
         cx.update_editor(|editor, window, cx| {
             editor.move_to_end(&MoveToEnd, window, cx);
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         assert_eq!(
@@ -1111,6 +1113,7 @@ mod foo {
             comment_lines,
         ));
 
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         assert_eq!(
@@ -1143,6 +1146,7 @@ mod foo «1{
             editor.move_to_end(&MoveToEnd, window, cx);
             editor.move_up(&MoveUp, window, cx);
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         assert_eq!(
@@ -1174,6 +1178,7 @@ mod foo «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input("{{}}}", window, cx);
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         assert_eq!(
@@ -1205,6 +1210,7 @@ mod foo «1{
         cx.update_editor(|editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
+        cx.run_until_parked_with_frame();
         cx.advance_clock(Duration::from_millis(100));
         cx.run_until_parked_with_frame();
         assert_eq!(

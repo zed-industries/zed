@@ -791,8 +791,10 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked_with_frame();
 
         let tasks_picker = open_spawn_tasks(&workspace, cx);
+        cx.run_until_parked_with_frame();
         assert_eq!(
             query(&tasks_picker, cx),
             "",
@@ -966,6 +968,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.run_until_parked_with_frame();
 
         let tasks_picker = open_spawn_tasks(&workspace, cx);
         assert_eq!(

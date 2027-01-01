@@ -4150,6 +4150,7 @@ async fn test_quit_disconnects_released_project(
     }
     assert!(connection.upgrade().is_some());
     cx.quit();
+    cx.run_until_parked();
 
     assert!(connection.upgrade().is_none());
 }

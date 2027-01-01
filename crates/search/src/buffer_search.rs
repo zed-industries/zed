@@ -3209,6 +3209,7 @@ mod tests {
         // that pressing the "Replace Next Match" button will work, even if the
         // search bar is not focused.
         cx.focus(&editor);
+        cx.run_until_parked_with_frame();
 
         // We'll not simulate clicking the "Replace Next Match " button, asserting that
         // the replacement was done.
