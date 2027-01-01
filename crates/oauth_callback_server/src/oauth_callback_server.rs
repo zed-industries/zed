@@ -136,7 +136,43 @@ mod server {
     pub struct OAuthCallbackParams {
         pub code: String,
         pub state: String,
+        pub iss: Option<String>,
     }
+
+    impl std::fmt::Debug for OAuthCallbackParams {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("OAuthCallbackParams")
+                .field("code", &"[REDACTED]")
+                .field("state", &self.state)
+                .field("iss", &self.iss)
+                .finish()
+        }
+    }
+
+    /// Typed OAuth authorization error returned when the authorization server
+    /// redirects to the callback with error parameters (RFC 6749 §4.1.2.1).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OAuthAuthorizationError {
+        pub error: String,
+        pub error_description: Option<String>,
+        pub state: Option<String>,
+        pub iss: Option<String>,
+    }
+
+    impl std::fmt::Display for OAuthAuthorizationError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "OAuth authorization failed: {} ({})",
+                self.error,
+                self.error_description
+                    .as_deref()
+                    .unwrap_or("no description")
+            )
+        }
+    }
+
+    impl std::error::Error for OAuthAuthorizationError {}
 
     /// Configuration for the loopback OAuth callback server.
     ///
@@ -175,6 +211,7 @@ mod server {
             let mut state: Option<String> = None;
             let mut error: Option<String> = None;
             let mut error_description: Option<String> = None;
+            let mut iss: Option<String> = None;
 
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
                 match key.as_ref() {
@@ -198,23 +235,28 @@ mod server {
                             error_description = Some(value.into_owned());
                         }
                     }
+                    "iss" => {
+                        iss = Some(value.into_owned());
+                    }
                     _ => {}
                 }
             }
 
             if let Some(error_code) = error {
-                anyhow::bail!(
-                    "OAuth authorization failed: {} ({})",
-                    error_code,
-                    error_description.as_deref().unwrap_or("no description")
-                );
+                return Err(OAuthAuthorizationError {
+                    error: error_code,
+                    error_description,
+                    state,
+                    iss,
+                }
+                .into());
             }
 
             let code = code.ok_or_else(|| anyhow!("missing 'code' parameter in OAuth callback"))?;
             let state =
                 state.ok_or_else(|| anyhow!("missing 'state' parameter in OAuth callback"))?;
 
-            Ok(Self { code, state })
+            Ok(Self { code, state, iss })
         }
     }
 
@@ -488,6 +530,77 @@ mod server {
 
 #[cfg(not(target_family = "wasm"))]
 pub use server::{
-    OAuthCallbackParams, OAuthCallbackServerConfig, start_oauth_callback_server,
-    start_oauth_callback_server_with_config,
+    OAuthAuthorizationError, OAuthCallbackParams, OAuthCallbackServerConfig,
+    start_oauth_callback_server, start_oauth_callback_server_with_config,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_query_with_iss() {
+        let params = OAuthCallbackParams::parse_query(
+            "code=test_code&state=test_state&iss=https%3A%2F%2Fauth.example.com",
+        )
+        .unwrap();
+        assert_eq!(params.code, "test_code");
+        assert_eq!(params.state, "test_state");
+        assert_eq!(params.iss.as_deref(), Some("https://auth.example.com"));
+    }
+
+    #[test]
+    fn test_parse_query_without_iss() {
+        let params = OAuthCallbackParams::parse_query("code=test_code&state=test_state").unwrap();
+        assert_eq!(params.code, "test_code");
+        assert_eq!(params.state, "test_state");
+        assert_eq!(params.iss, None);
+    }
+
+    #[test]
+    fn test_parse_query_empty_iss() {
+        let params =
+            OAuthCallbackParams::parse_query("code=test_code&state=test_state&iss=").unwrap();
+        assert_eq!(params.code, "test_code");
+        assert_eq!(params.state, "test_state");
+        assert_eq!(params.iss.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn test_parse_query_error_response_typed() {
+        let err = OAuthCallbackParams::parse_query(
+            "error=access_denied&error_description=User%20cancelled&state=test_state&iss=https%3A%2F%2Fauth.example.com",
+        )
+        .unwrap_err();
+
+        let auth_error = err
+            .downcast_ref::<OAuthAuthorizationError>()
+            .expect("should be OAuthAuthorizationError");
+        assert_eq!(auth_error.error, "access_denied");
+        assert_eq!(
+            auth_error.error_description.as_deref(),
+            Some("User cancelled")
+        );
+        assert_eq!(auth_error.state.as_deref(), Some("test_state"));
+        assert_eq!(auth_error.iss.as_deref(), Some("https://auth.example.com"));
+        assert!(
+            auth_error
+                .to_string()
+                .contains("access_denied (User cancelled)")
+        );
+    }
+
+    #[test]
+    fn test_parse_query_error_response_minimal() {
+        let err = OAuthCallbackParams::parse_query("error=server_error").unwrap_err();
+
+        let auth_error = err
+            .downcast_ref::<OAuthAuthorizationError>()
+            .expect("should be OAuthAuthorizationError");
+        assert_eq!(auth_error.error, "server_error");
+        assert_eq!(auth_error.error_description, None);
+        assert_eq!(auth_error.state, None);
+        assert_eq!(auth_error.iss, None);
+        assert!(auth_error.to_string().contains("server_error"));
+    }
+}
