@@ -6565,6 +6565,42 @@ impl LspStore {
             })
     }
 
+    /// Whether a language server that completes at `position` registered `trigger` as a
+    /// completion trigger character. Always `false` when LSP completions are disabled.
+    pub fn is_completion_trigger_character(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: Anchor,
+        trigger: &str,
+        cx: &App,
+    ) -> bool {
+        if !LanguageSettings::for_buffer(buffer.read(cx), cx)
+            .completions
+            .lsp
+        {
+            return false;
+        }
+        let scope = buffer.read(cx).snapshot().language_scope_at(position);
+        self.check_if_any_relevant_text_document_server_matches(
+            buffer,
+            "textDocument/completion",
+            |server_name, capabilities| {
+                scope
+                    .as_ref()
+                    .is_none_or(|scope| scope.language_allowed(server_name))
+                    && capabilities
+                        .server_capabilities
+                        .completion_provider
+                        .as_ref()
+                        .and_then(|options| options.trigger_characters.as_ref())
+                        .is_some_and(|characters| {
+                            characters.iter().any(|character| character == trigger)
+                        })
+            },
+            cx,
+        )
+    }
+
     pub fn supports_range_formatting(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
         settings.formatter.as_ref().iter().any(|formatter| {

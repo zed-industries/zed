@@ -25820,6 +25820,412 @@ async fn test_completion_reuse(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_completion_requeries_on_trigger_that_is_also_query_character(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new(
+        Language::new(
+            LanguageConfig {
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["rb".into()],
+                    ..Default::default()
+                })
+                .into(),
+                completion_query_characters: ['.'].into_iter().collect(),
+                ..Default::default()
+            },
+            None,
+        ),
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    cx.set_state("repoˇ");
+    cx.simulate_keystroke("s");
+    let is_incomplete = false;
+    handle_completion_request(
+        "<repos|>",
+        vec!["repos"],
+        is_incomplete,
+        counter.clone(),
+        &mut cx,
+    )
+    .await;
+    cx.run_until_parked();
+    assert_eq!(counter.load(atomic::Ordering::Acquire), 1);
+    check_displayed_completions(vec!["repos"], &mut cx);
+
+    cx.simulate_keystroke(".");
+    // Not awaited: if the editor never sends the request, awaiting it would hang the test
+    // instead of reaching the assertions below.
+    drop(handle_completion_request(
+        "<repos.|>",
+        vec!["repos.cafe_repo", "repos.user_repo"],
+        is_incomplete,
+        counter.clone(),
+        &mut cx,
+    ));
+    cx.run_until_parked();
+    cx.assert_editor_state("repos.ˇ");
+    assert_eq!(
+        counter.load(atomic::Ordering::Acquire),
+        2,
+        "typing a trigger character should send a new completion request"
+    );
+    check_displayed_completions(vec!["repos.cafe_repo", "repos.user_repo"], &mut cx);
+
+    cx.simulate_keystroke("c");
+    cx.run_until_parked();
+    assert_eq!(counter.load(atomic::Ordering::Acquire), 2);
+    check_displayed_completions(vec!["repos.cafe_repo"], &mut cx);
+
+    // Typing before the server replies to the trigger character sends a new request as well,
+    // even when the input is not a completion trigger, like multiple characters at once.
+    for (input, column) in [("c", 7), ("ca", 8)] {
+        cx.set_state("repoˇ");
+        cx.simulate_keystroke("s");
+        handle_completion_request(
+            "<repos|>",
+            vec!["repos", "repos.cached"],
+            is_incomplete,
+            counter.clone(),
+            &mut cx,
+        )
+        .await;
+        cx.run_until_parked();
+        check_displayed_completions(vec!["repos", "repos.cached"], &mut cx);
+
+        let (release_response, response_released) = oneshot::channel::<()>();
+        let mut response_released = Some(response_released);
+        let (request_received, mut requests) = mpsc::unbounded();
+        cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, params, _| {
+            let position = params.text_document_position.position;
+            request_received.unbounded_send(position).ok();
+            let response_released = response_released.take();
+            async move {
+                if let Some(response_released) = response_released {
+                    response_released.await.ok();
+                }
+                let label = if position.character == 6 {
+                    "repos.cafe_repo"
+                } else {
+                    "repos.cart_repo"
+                };
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: label.to_string(),
+                        ..lsp::CompletionItem::default()
+                    },
+                ])))
+            }
+        });
+        cx.simulate_keystroke(".");
+        assert_eq!(requests.next().await, Some(lsp::Position::new(0, 6)));
+        cx.dispatch_action(HandleInput(input.to_string()));
+        release_response.send(()).ok();
+        cx.run_until_parked();
+        cx.assert_editor_state(&format!("repos.{input}ˇ"));
+        check_displayed_completions(vec!["repos.cart_repo"], &mut cx);
+        assert_eq!(requests.next().await, Some(lsp::Position::new(0, column)));
+    }
+}
+
+#[gpui::test]
+async fn test_completion_trigger_keeps_snippet_choices(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec![".".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    let (request_received, mut requests) = mpsc::unbounded();
+    cx.set_request_handler::<lsp::request::Completion, _, _>(move |_, _, _| {
+        request_received.unbounded_send(()).ok();
+        async move {
+            std::future::pending::<()>().await;
+            Ok(None)
+        }
+    });
+
+    cx.set_state("ˇ");
+    cx.update_editor(|editor, window, cx| {
+        let snippet = Snippet::parse("${1|one,two|}").unwrap();
+        editor
+            .insert_snippet(
+                &[MultiBufferOffset(0)..MultiBufferOffset(0)],
+                snippet,
+                window,
+                cx,
+            )
+            .unwrap();
+    });
+    cx.simulate_keystroke(".");
+    assert_eq!(requests.next().await, Some(()));
+
+    // Deleting the trigger character before the server replies must not replace the choices.
+    cx.update_editor(|editor, window, cx| editor.backspace(&Backspace, window, cx));
+    cx.run_until_parked();
+    assert!(requests.try_recv().is_err(), "expected no further requests");
+}
+
+#[gpui::test]
+async fn test_completion_ignores_triggers_of_servers_disabled_in_scope(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_file(path!("/file.tsx"), Vec::new()).await;
+    let project = Project::test(fs, [path!("/file.tsx").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(Arc::new(
+        Language::new(
+            LanguageConfig {
+                name: "TSX".into(),
+                matcher: (LanguageMatcher {
+                    path_suffixes: vec!["tsx".into()],
+                    ..Default::default()
+                })
+                .into(),
+                scope_opt_in_language_servers: vec!["emmet".into()],
+                overrides: [(
+                    "element".into(),
+                    LanguageConfigOverride {
+                        opt_into_language_servers: vec!["emmet".into()],
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                completion_query_characters: ['.'].into_iter().collect(),
+                ..Default::default()
+            },
+            Some(tree_sitter_typescript::LANGUAGE_TSX.into()),
+        )
+        .with_override_query("(jsx_element) @element")
+        .unwrap(),
+    ));
+
+    let typescript_contexts = Arc::new(Mutex::new(Vec::new()));
+    let [mut typescript_servers, _emmet_servers] = [
+        ("typescript", vec![":"]),
+        ("emmet", vec!["c", "a", "f", "e"]),
+    ]
+    .map(|(name, trigger_characters)| {
+        let typescript_contexts = typescript_contexts.clone();
+        language_registry.register_fake_lsp(
+            "TSX",
+            FakeLspAdapter {
+                name,
+                capabilities: lsp::ServerCapabilities {
+                    completion_provider: Some(lsp::CompletionOptions {
+                        trigger_characters: Some(
+                            trigger_characters.into_iter().map(String::from).collect(),
+                        ),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new(move |fake_server| {
+                    let typescript_contexts = typescript_contexts.clone();
+                    fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+                        move |params, _| {
+                            if name == "typescript" {
+                                typescript_contexts.lock().push(params.context);
+                            }
+                            async move {
+                                Ok(Some(lsp::CompletionResponse::Array(
+                                    ["cafe", "c.current"]
+                                        .map(|label| lsp::CompletionItem {
+                                            label: label.into(),
+                                            ..Default::default()
+                                        })
+                                        .to_vec(),
+                                )))
+                            }
+                        },
+                    );
+                })),
+                ..Default::default()
+            },
+        )
+    });
+
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/file.tsx"), cx)
+        })
+        .await
+        .unwrap();
+    let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let (editor, cx) = cx
+        .add_window_view(|window, cx| build_editor_with_project(project, multi_buffer, window, cx));
+    editor.update_in(cx, |editor, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx)
+    });
+    let typescript_server = typescript_servers.next().await.unwrap();
+    cx.run_until_parked();
+
+    for (text, cursor, expected_requests) in [("", 0, 1), ("<p></p>", 3, 4)] {
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text(text, window, cx);
+            editor.change_selections(SelectionEffects::default(), window, cx, |selections| {
+                selections.select_ranges([MultiBufferOffset(cursor)..MultiBufferOffset(cursor)])
+            });
+        });
+        cx.run_until_parked();
+        typescript_contexts.lock().clear();
+
+        for character in ["c", "a", "f", "e"] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.handle_input(character, window, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            typescript_contexts.lock().len(),
+            expected_requests,
+            "typing in {text:?}"
+        );
+    }
+
+    // A collaborator replaying old buffer state leaves the buffer with outdated triggers that
+    // lack `.`, although TypeScript has registered it since.
+    let stale_operations = buffer
+        .read_with(cx, |buffer, cx| {
+            buffer.serialize_ops(Some(buffer.version()), cx)
+        })
+        .await
+        .into_iter()
+        .map(|operation| language::proto::deserialize_operation(operation).unwrap())
+        .collect::<Vec<_>>();
+    typescript_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "completion".into(),
+                    method: "textDocument/completion".into(),
+                    register_options: Some(json!({ "triggerCharacters": ["."] })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .unwrap();
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.apply_ops(stale_operations, cx));
+
+    for text in [".", "c."] {
+        editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
+        for character in text.chars() {
+            typescript_contexts.lock().clear();
+            editor.update_in(cx, |editor, window, cx| {
+                editor.handle_input(&character.to_string(), window, cx)
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            *typescript_contexts.lock(),
+            [Some(lsp::CompletionContext {
+                trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
+                trigger_character: Some(".".into()),
+            })],
+            "typing {text:?}"
+        );
+    }
+
+    // Input that does not trigger completions in words relies on the outdated buffer triggers,
+    // so the provider is not queried and the existing completions are kept.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_text("", window, cx);
+        editor.handle_input("c", window, cx);
+    });
+    cx.run_until_parked();
+    typescript_contexts.lock().clear();
+    editor.update_in(cx, |editor, window, cx| {
+        editor.insert(".", window, cx);
+        editor.trigger_completion_on_input(".", false, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(typescript_contexts.lock().is_empty());
+    editor.update(cx, |editor, _| {
+        if let Some(CodeContextMenu::Completions(menu)) = editor.context_menu.borrow().as_ref() {
+            assert_eq!(completion_menu_entries(menu), &["c.current"]);
+        } else {
+            panic!("expected the completions menu to stay open");
+        }
+    });
+}
+
+#[gpui::test]
+async fn test_completion_ignores_lsp_triggers_when_lsp_completions_disabled(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |language_settings| {
+        language_settings.defaults.completions = Some(CompletionSettingsContent {
+            lsp: Some(false),
+            words: Some(WordsCompletionMode::Enabled),
+            words_min_length: Some(1),
+            ..Default::default()
+        });
+    });
+
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                trigger_characters: Some(vec!["a".into(), "f".into(), "e".into()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let request_count = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<lsp::request::Completion, _, _>({
+        let request_count = request_count.clone();
+        move |_, _, _| {
+            request_count.fetch_add(1, atomic::Ordering::Release);
+            async move { Ok(None) }
+        }
+    });
+
+    cx.set_state("ˇ\ncafeteria\n");
+    let mut menu_ids = Vec::new();
+    for character in ["c", "a", "f", "e"] {
+        cx.simulate_keystroke(character);
+        cx.run_until_parked();
+        check_displayed_completions(vec!["cafeteria"], &mut cx);
+        menu_ids.extend(cx.update_editor(
+            |editor, _, _| match editor.context_menu.borrow().as_ref() {
+                Some(CodeContextMenu::Completions(menu)) => Some(menu.id),
+                _ => None,
+            },
+        ));
+    }
+    menu_ids.dedup();
+    assert_eq!(menu_ids.len(), 1, "the word completions should be reused");
+    assert_eq!(request_count.load(atomic::Ordering::Acquire), 0);
+}
+
+#[gpui::test]
 async fn test_word_completion(cx: &mut TestAppContext) {
     let lsp_fetch_timeout_ms = 10;
     init_test(cx, |language_settings| {
