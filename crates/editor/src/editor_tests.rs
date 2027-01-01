@@ -54920,7 +54920,7 @@ async fn test_restore_keeps_unchanged_lines_beside_equal_added_ones_in_mode_4(
     init_test(cx, |_| {});
     for (head, worktree) in [
         ("p\n    x\n    y\nq\n", "p\n    x\n    y\n        x y\nq\n"),
-        ("p\nq s\n", "  p\nq\nr\np\nq s\n"),
+        ("x\n", "x\n  y\n  x\n"),
         ("left\ncopy right\n", "left\ncopy\ncopy\nright\n"),
     ] {
         let restored_worktree = guardrail_restore_all(

@@ -26444,6 +26444,17 @@ async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui:
             "left copy\ncopy\nright\n",
             "left\ncopy right\n",
         ),
+        // `p q r` and `q r p` can both be the removed lines, and HEAD and the index each indent
+        // another `p`. Unstage puts back the lines the change shows, which leaves the index's own
+        // spacing of the first `p`.
+        (
+            "start\n  p\nq\nr\np\nq s\nend\n",
+            "start\np\nq\nr\n  p\nq s\nend\n",
+            "start\np\nq s\nend\n",
+            HasSecondaryHunk,
+            "start\np\nq s\nend\n",
+            "start\np\nq\nr\np\nq s\nend\n",
+        ),
         // Any two of the three lines can be the removed ones, and only HEAD indents the first.
         (
             "  y\ny\ny\n",
@@ -26452,6 +26463,15 @@ async fn test_git_actions_on_a_change_with_equal_places_in_mode_4(cx: &mut gpui:
             HasSecondaryHunk,
             "y\n",
             "y\ny\ny\n",
+        ),
+        // The index already holds one of the two added lines, so its change is the shorter one.
+        (
+            "x\n",
+            "x y\nx\n",
+            "x\nx y\nx\n",
+            OverlapsWithSecondaryHunk,
+            "x\nx y\nx\n",
+            "x\n",
         ),
         // The added line holds the same tokens as the two unchanged lines above it.
         (

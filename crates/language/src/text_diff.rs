@@ -2,7 +2,7 @@ use crate::{CharClassifier, CharKind, CharScopeContext, LanguageScope};
 use anyhow::{Context, anyhow};
 use imara_diff::{Algorithm, Diff, Hunk, InternedInput, Interner, Token, sources::lines};
 use settings::WhitespaceDiffMode;
-use std::{fmt::Write, iter, ops::Range, sync::Arc};
+use std::{cmp::Reverse, fmt::Write, iter, ops::Range, sync::Arc};
 
 pub const HORIZONTAL_WHITESPACE: [char; 2] = [' ', '\t'];
 
@@ -566,12 +566,12 @@ pub fn move_token_hunks_to_whole_lines(
         };
         if hunk.after.is_empty() {
             let bounds = previous_old_end..next_old_start;
-            let start = old.whole_line_start(&hunk.before, bounds, &new, hunk.after.start);
+            let start = old.whole_line_start(&hunk.before, bounds, &new, &hunk.after);
             hunk.after = shifted(&hunk.after, hunk.before.start, start);
             hunk.before = shifted(&hunk.before, hunk.before.start, start);
         } else if hunk.before.is_empty() {
             let bounds = previous_new_end..next_new_start;
-            let start = new.whole_line_start(&hunk.after, bounds, &old, hunk.before.start);
+            let start = new.whole_line_start(&hunk.after, bounds, &new, &hunk.after);
             hunk.before = shifted(&hunk.before, hunk.after.start, start);
             hunk.after = shifted(&hunk.after, hunk.after.start, start);
         }
@@ -590,36 +590,34 @@ struct TokenizedText<'a> {
 }
 
 impl TokenizedText<'_> {
-    /// Where `tokens` starts once moved to whole lines, or where it starts now if it fits none. It
-    /// can move within `bounds` as long as it drops a token at one end and takes an equal one at
-    /// the other. `other_index` is where the other text lacks these tokens, which has to lie
-    /// between two lines too.
+    /// Where the change that holds `tokens` of this text starts once moved to whole lines, or where
+    /// it starts now if it fits none. It can move within `bounds` as long as it drops a token at one
+    /// end and takes an equal one at the other. `new_tokens` is the change's range in `new`, which is
+    /// empty where the change removes tokens.
     ///
-    /// Tokens that hold whole lines already stay. Otherwise only positions that still cover the
-    /// first token of the last position count. The staged status of a hunk compares where two diffs
-    /// of one buffer put a change, and lines added to that buffer overlap in both diffs at any two
-    /// of these positions, as long as the diffs agree on the last one.
+    /// The staged status of a hunk compares where two diffs of one buffer, `new`, put a change. Their
+    /// old texts can space and wrap the same tokens differently, so only `new` decides which
+    /// positions fit and which of them is best. The diffs can also hold more or fewer tokens in the
+    /// change, so only positions that still cover the first token of the last position count: lines
+    /// added to the buffer overlap at any two of them.
     ///
-    /// Of those positions this takes the one that leaves the most tokens outside the change with
-    /// the same spacing in both texts, so an unchanged line is not taken in place of a copy of it
-    /// that is spaced or wrapped differently. After that come the least indented first line, then
-    /// one below an empty line, then the last.
+    /// A change that sits between lines already stays. Otherwise this takes the position before the
+    /// least indented line, then one below an empty line, then the last.
     fn whole_line_start(
         &self,
         tokens: &Range<u32>,
         bounds: Range<u32>,
-        other: &TokenizedText,
-        other_index: u32,
+        new: &TokenizedText,
+        new_tokens: &Range<u32>,
     ) -> u32 {
         let token_count = tokens.end - tokens.start;
-        let other_index_at = |start: u32| other_index + start - tokens.start;
-        let holds_whole_lines = |start: u32| {
-            self.is_between_lines(start)
-                && self.is_between_lines(start + token_count)
-                && other.is_between_lines(other_index_at(start))
+        let new_tokens_at = |start: u32| shifted(new_tokens, tokens.start, start);
+        let fits = |start: u32| {
+            let new_tokens = new_tokens_at(start);
+            new.is_between_lines(new_tokens.start) && new.is_between_lines(new_tokens.end)
         };
 
-        if holds_whole_lines(tokens.start) {
+        if fits(tokens.start) {
             return tokens.start;
         }
 
@@ -637,40 +635,18 @@ impl TokenizedText<'_> {
             first_start -= 1;
         }
 
-        let is_spaced_differently = |index: u32, matching_index: u32| {
-            self.text[self.gap_before(index)] != other.text[other.gap_before(matching_index)]
-        };
-        // How many more tokens outside the change are spaced differently than at `first_start`.
-        let mut spacing_changes = 0;
-        let mut best = None;
-        for start in first_start..=last_start {
-            if start > first_start {
-                let previous = start - 1;
-                spacing_changes +=
-                    i32::from(is_spaced_differently(previous, other_index_at(previous)));
-                spacing_changes -= i32::from(is_spaced_differently(
-                    start + token_count,
-                    other_index_at(start),
-                ));
-            }
-            if holds_whole_lines(start) {
-                // Empty lines beside the change belong to neither side of it, so only the indent of
-                // the line after it counts.
-                let is_next_line_reindented = self.indent_before(start + token_count)
-                    != other.indent_before(other_index_at(start));
-                let is_below_empty_line =
-                    self.text[self.gap_before(start)].matches('\n').count() > 1;
-                let rank = (
-                    spacing_changes + i32::from(is_next_line_reindented),
-                    self.indent_before(start).len(),
+        (first_start..=last_start)
+            .filter(|start| fits(*start))
+            .min_by_key(|start| {
+                let index = new_tokens_at(*start).start;
+                let is_below_empty_line = new.text[new.gap_before(index)].matches('\n').count() > 1;
+                (
+                    new.indent_before(index).len(),
                     !is_below_empty_line,
-                );
-                if best.is_none_or(|(best_rank, _)| rank <= best_rank) {
-                    best = Some((rank, start));
-                }
-            }
-        }
-        best.map_or(tokens.start, |(_, start)| start)
+                    Reverse(*start),
+                )
+            })
+            .unwrap_or(tokens.start)
     }
 
     fn is_same_token(&self, first: u32, second: u32) -> bool {
@@ -916,6 +892,58 @@ mod tests {
             ignore_whitespace_and_empty_lines_tokens(text, None),
             vec![("one", 3..6), ("two", 8..11)]
         );
+    }
+
+    /// HEAD and the index can hold the same tokens, spaced or wrapped differently. A change then has
+    /// to take the same place in the worktree in the diffs against both, or its staged status is
+    /// wrong.
+    #[test]
+    fn test_move_token_hunks_to_whole_lines_to_the_same_place_for_any_old_spacing() {
+        let moved_hunks = |old_text: &str, new_text: &str| -> Vec<(Range<u32>, Range<u32>)> {
+            let old_tokens = ignore_whitespace_and_empty_lines_tokens(old_text, None);
+            let new_tokens = ignore_whitespace_and_empty_lines_tokens(new_text, None);
+            let mut input = InternedInput::default();
+            input.update_before(old_tokens.iter().map(|(text, _)| *text));
+            input.update_after(new_tokens.iter().map(|(text, _)| *text));
+            let mut diff = Diff::compute(Algorithm::Histogram, &input);
+            diff.postprocess_no_heuristic(&input);
+            let mut hunks: Vec<Hunk> = diff.hunks().collect();
+            move_token_hunks_to_whole_lines(
+                &mut hunks,
+                old_text,
+                &old_tokens,
+                new_text,
+                &new_tokens,
+            );
+            hunks
+                .into_iter()
+                .map(|hunk| (hunk.before, hunk.after))
+                .collect()
+        };
+
+        for (old_texts, new_text, expected) in [
+            // `q r p` is removed above `q s`, wherever the old text indents one of the two `p`s.
+            (
+                ["  p\nq\nr\np\nq s\n", "p\nq\nr\n  p\nq s\n"],
+                "p\nq s\n",
+                (1..4, 1..1),
+            ),
+            // Only the second old text holds the removed tokens as whole lines.
+            (["x y x\nz\n", "x y\nx z\n"], "x z\n", (0..2, 0..0)),
+            (
+                ["p\nq s\n", "  p q\ns\n"],
+                "p\nq\nr\np\nq s\n",
+                (1..1, 1..4),
+            ),
+        ] {
+            for old_text in old_texts {
+                assert_eq!(
+                    moved_hunks(old_text, new_text),
+                    [expected.clone()],
+                    "{old_text:?} to {new_text:?}"
+                );
+            }
+        }
     }
 
     #[test]

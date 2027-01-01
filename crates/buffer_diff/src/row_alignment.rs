@@ -561,9 +561,9 @@ fn align_rows_ignoring_empty_lines(
             let mut token_diff = Diff::compute(Algorithm::Histogram, &token_input);
             // Among repeated tokens a change has several valid positions, and the staged status of
             // a hunk compares by position where the uncommitted and the unstaged diff put it. Each
-            // change therefore slides to its last position, whichever one the diff found. Rows
-            // added in the buffer that then move to whole lines still overlap in two diffs that
-            // agree on that position, while a removal has no rows there to overlap by.
+            // change therefore slides to its last position, whichever one the diff found. The move to
+            // whole lines after that reads no spacing of the base text, which can differ between
+            // those two diffs.
             token_diff.postprocess_no_heuristic(&token_input);
 
             let mut token_hunks: Vec<Hunk> = token_diff.hunks().collect();
