@@ -11002,8 +11002,8 @@ mod tests {
     use util::rel_path::rel_path;
 
     use workspace::{
-        ActivatePaneLeft, ActivatePaneRight, ItemHandle as _, MultiWorkspace, ToolbarItemEvent,
-        ToolbarItemLocation, item::test::TestItem,
+        ActivatePaneLeft, ActivatePaneRight, AutosaveSetting, ItemHandle as _, MultiWorkspace,
+        ToolbarItemEvent, ToolbarItemLocation, item::test::TestItem,
     };
 
     use super::*;
@@ -20504,5 +20504,511 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(created_toasts.get(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_save_clears_dirty_state(cx: &mut TestAppContext) {
+        check_diff_save(cx, AutosaveSetting::Off).await;
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_delayed_autosave(cx: &mut TestAppContext) {
+        check_diff_save(cx, delayed_autosave()).await;
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_refresh_does_not_delay_autosave(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(800));
+        add_second_diff_file(&fs, &diff, &mut cx).await;
+        assert_eq!(fs.read_file_sync(path).expect("read file"), b"modified\n");
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"edited modified\n"
+        );
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_only_dirty_buffers(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        add_second_diff_file(&fs, &diff, &mut cx).await;
+        let path = path!("/project/file.txt");
+        let other_path = path!("/project/other.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+        let other_writes = fs.write_count_for_path(other_path);
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"edited modified\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes_before_edit, 1);
+        assert_eq!(fs.write_count_for_path(other_path), other_writes);
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_does_not_recreate_deleted_file(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        add_second_diff_file(&fs, &diff, &mut cx).await;
+        let path = path!("/project/file.txt");
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        fs.remove_file(path.as_ref(), Default::default())
+            .await
+            .expect("delete file externally");
+        cx.run_until_parked();
+        assert!(!fs.is_file(path.as_ref()).await);
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(
+            !fs.is_file(path.as_ref()).await,
+            "autosave recreated file.txt"
+        );
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_save_restored_file_after_refresh(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, AutosaveSetting::Off).await;
+        let path = path!("/project/file.txt");
+        let editor = diff.read_with(&cx, |diff, cx| {
+            diff.editor(cx).read(cx).rhs_editor().clone()
+        });
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.git_restore(&Default::default(), window, cx);
+        });
+        cx.run_until_parked();
+        add_second_diff_file(&fs, &diff, &mut cx).await;
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        assert_eq!(fs.read_file_sync(path).expect("read file"), b"modified\n");
+
+        cx.dispatch_action(workspace::SaveAll { save_intent: None });
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"original\n"
+        );
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_matching_head_after_refresh(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("original\n");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        cx.executor().advance_clock(Duration::from_millis(800));
+        add_second_diff_file(&fs, &diff, &mut cx).await;
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        assert_eq!(fs.read_file_sync(path).expect("read file"), b"modified\n");
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"original\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes_before_edit, 1);
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_after_external_commit(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "modified\n".into())],
+        );
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let repo = diff.read(cx).repo(cx).expect("expected repository");
+            assert!(repo.read(cx).cached_status().next().is_none());
+            assert!(diff.read(cx).is_dirty(cx));
+        });
+        assert_eq!(fs.write_count_for_path(path), writes_before_edit);
+
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"edited modified\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes_before_edit, 1);
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_after_manual_format(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        fs.insert_file(path, b"modified   \n".to_vec()).await;
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        let writes_before_format = fs.write_count_for_path(path);
+
+        cx.dispatch_action(editor::actions::Format);
+        cx.run_until_parked();
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        assert_eq!(fs.write_count_for_path(path), writes_before_format);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"modified\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes_before_format, 1);
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_after_undo(cx: &mut TestAppContext) {
+        let (fs, workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        cx.dispatch_action(editor::actions::Undo);
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+        assert!(!workspace.read_with(&cx, |workspace, _| workspace.is_edited()));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(fs.read_file_sync(path).expect("read file"), b"modified\n");
+        assert_eq!(fs.write_count_for_path(path), writes_before_edit);
+    }
+
+    #[gpui::test]
+    async fn test_split_project_diff_autosaves_once(cx: &mut TestAppContext) {
+        let (fs, workspace, first, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        cx.dispatch_action(workspace::pane::SplitRight::default());
+        cx.run_until_parked();
+        let second = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("split should open another project diff")
+        });
+        assert_ne!(first, second);
+        cx.read(|cx| {
+            let buffers = first.read(cx).multibuffer(cx).read(cx).all_buffers();
+            assert_eq!(buffers.len(), 1);
+            assert_eq!(
+                buffers,
+                second.read(cx).multibuffer(cx).read(cx).all_buffers()
+            );
+        });
+
+        cx.focus(&first);
+        cx.run_until_parked();
+        check_shared_buffer_autosave(&fs, &first, &second, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn test_editing_project_diff_with_regular_editor_open_autosaves_once(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, workspace, diff, editor, mut cx) = open_diff_and_regular_editor(cx).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.activate_item(&diff, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        check_shared_buffer_autosave(&fs, &diff, &editor, &mut cx);
+        assert!(!workspace.read_with(&cx, |workspace, _| workspace.is_edited()));
+    }
+
+    async fn open_diff_and_regular_editor(
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Workspace>,
+        Entity<ProjectDiff>,
+        Entity<Editor>,
+        VisualTestContext,
+    ) {
+        let (fs, workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let buffer = diff
+                .read(cx)
+                .multibuffer(cx)
+                .read(cx)
+                .all_buffers_iter()
+                .next()
+                .expect("diff should contain file.txt");
+            workspace.open_project_item::<Editor>(None, buffer, true, true, true, false, window, cx)
+        });
+        cx.run_until_parked();
+
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<Editor>(cx).as_ref(),
+                Some(&editor)
+            );
+        });
+
+        (fs, workspace, diff, editor, cx)
+    }
+
+    fn delayed_autosave() -> AutosaveSetting {
+        AutosaveSetting::AfterDelay {
+            milliseconds: 1000.into(),
+        }
+    }
+
+    fn check_shared_buffer_autosave(
+        fs: &FakeFs,
+        active: &Entity<impl Item>,
+        other: &Entity<impl Item>,
+        cx: &mut VisualTestContext,
+    ) {
+        let path = path!("/project/file.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| active.read(cx).is_dirty(cx) && other.read(cx).is_dirty(cx)));
+        assert_eq!(fs.write_count_for_path(path), writes_before_edit);
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"edited modified\n"
+        );
+        assert!(!cx.read(|cx| active.read(cx).is_dirty(cx) || other.read(cx).is_dirty(cx)));
+        assert_eq!(fs.write_count_for_path(path) - writes_before_edit, 1);
+    }
+
+    async fn add_second_diff_file(
+        fs: &FakeFs,
+        diff: &Entity<ProjectDiff>,
+        cx: &mut VisualTestContext,
+    ) {
+        fs.insert_file(path!("/project/other.txt"), b"other\n".to_vec())
+            .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("file.txt", "original\n".into()),
+                ("other.txt", "previous\n".into()),
+            ],
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| diff.read(cx).multibuffer(cx).read(cx).all_buffers().len()),
+            2
+        );
+    }
+
+    #[gpui::test]
+    async fn test_editor_and_diff_autosave_during_slow_write(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, editor, mut cx) = open_diff_and_regular_editor(cx).await;
+        check_autosave_during_slow_write(&fs, &editor, FirstSave::Automatic, &mut cx);
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_autosave_during_slow_manual_save(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        check_autosave_during_slow_write(&fs, &diff, FirstSave::Manual, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn test_autosave_skips_version_saved_by_slow_manual_save(cx: &mut TestAppContext) {
+        let (fs, _workspace, diff, mut cx) = open_diff_for_save(cx, delayed_autosave()).await;
+        let path = path!("/project/file.txt");
+        let writes = fs.write_count_for_path(path);
+        let resume = start_slow_save(&fs, FirstSave::Manual, &mut cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.simulate_input("second ");
+        cx.run_until_parked();
+        resume.send(()).expect("resume manual save");
+        cx.run_until_parked();
+
+        assert_eq!(fs.write_count_for_path(path) - writes, 1);
+        assert_eq!(
+            fs.read_file_sync(path).expect("manual save"),
+            b"first modified\n"
+        );
+        assert!(cx.read(|cx| diff.read(cx).is_dirty(cx)));
+
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(fs.write_count_for_path(path) - writes, 2);
+        assert_eq!(
+            fs.read_file_sync(path).expect("autosave"),
+            b"first second modified\n"
+        );
+        assert!(!cx.read(|cx| diff.read(cx).is_dirty(cx)));
+    }
+
+    #[derive(Clone, Copy)]
+    enum FirstSave {
+        Manual,
+        Automatic,
+    }
+
+    fn start_slow_save(
+        fs: &FakeFs,
+        first_save: FirstSave,
+        cx: &mut VisualTestContext,
+    ) -> futures::channel::oneshot::Sender<()> {
+        let (mut wait_for_start, resume) = fs.block_next_save(path!("/project/file.txt"));
+        cx.simulate_input("first ");
+        cx.run_until_parked();
+        match first_save {
+            FirstSave::Automatic => cx.executor().advance_clock(Duration::from_secs(1)),
+            FirstSave::Manual => cx.dispatch_action(workspace::Save {
+                save_intent: Some(workspace::SaveIntent::SaveWithoutFormat),
+            }),
+        }
+        cx.run_until_parked();
+        assert_eq!(wait_for_start.try_recv().expect("save start"), Some(()));
+        resume
+    }
+
+    fn check_autosave_during_slow_write(
+        fs: &FakeFs,
+        item: &Entity<impl Item>,
+        first_save: FirstSave,
+        cx: &mut VisualTestContext,
+    ) {
+        let path = path!("/project/file.txt");
+        let writes = fs.write_count_for_path(path);
+        let resume = start_slow_save(fs, first_save, cx);
+        cx.simulate_input("second ");
+        cx.run_until_parked();
+        // Let the second timer expire while the first write is still blocked.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.simulate_input("third ");
+        cx.run_until_parked();
+        resume.send(()).expect("resume save");
+        cx.run_until_parked();
+
+        cx.executor().advance_clock(Duration::from_millis(999));
+        cx.run_until_parked();
+        // Only a previous autosave keeps the second timer inside the Item's debouncer.
+        let (expected, completed_writes) = match first_save {
+            FirstSave::Automatic => ("first modified\n", 1),
+            FirstSave::Manual => ("first second modified\n", 2),
+        };
+        assert_eq!(
+            fs.read_file_sync(path).expect("saved file"),
+            expected.as_bytes()
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes, completed_writes);
+        assert!(cx.read(|cx| item.read(cx).is_dirty(cx)));
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(
+            fs.read_file_sync(path).expect("last save"),
+            b"first second third modified\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes, completed_writes + 1);
+        assert!(!cx.read(|cx| item.read(cx).is_dirty(cx)));
+    }
+
+    async fn open_diff_for_save(
+        cx: &mut TestAppContext,
+        autosave: AutosaveSetting,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Workspace>,
+        Entity<ProjectDiff>,
+        VisualTestContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git_panel
+                        .get_or_insert_default()
+                        .entry_primary_click_action = Some(GitPanelClickBehavior::ProjectDiff);
+                    settings.workspace.autosave = Some(autosave);
+                });
+            });
+        });
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "file.txt": "modified\n" }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("file.txt", "original\n".into())],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_entry = panel.entry_by_path(&repo_path("file.txt"));
+            panel.open_selected_entry_on_click(false, window, cx);
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("expected project diff to open")
+        });
+        cx.focus(&diff);
+        cx.run_until_parked();
+        (fs, workspace, diff, cx)
+    }
+
+    async fn check_diff_save(cx: &mut TestAppContext, autosave: AutosaveSetting) {
+        let (fs, workspace, item, mut cx) = open_diff_for_save(cx, autosave).await;
+        let path = path!("/project/file.txt");
+        let writes_before_edit = fs.write_count_for_path(path);
+
+        cx.simulate_input("edited ");
+        cx.run_until_parked();
+
+        assert!(cx.read(|cx| item.read(cx).is_dirty(cx)));
+        assert!(workspace.read_with(&cx, |workspace, _| workspace.is_edited()));
+        assert_eq!(fs.read_file_sync(path).expect("read file"), b"modified\n");
+
+        assert_eq!(fs.write_count_for_path(path), writes_before_edit);
+
+        if let AutosaveSetting::AfterDelay { milliseconds } = autosave {
+            cx.executor()
+                .advance_clock(Duration::from_millis(milliseconds.0));
+        } else {
+            cx.dispatch_action(workspace::Save {
+                save_intent: Some(workspace::SaveIntent::SaveWithoutFormat),
+            });
+        }
+        cx.run_until_parked();
+
+        assert_eq!(
+            fs.read_file_sync(path).expect("read saved file"),
+            b"edited modified\n"
+        );
+        assert_eq!(fs.write_count_for_path(path) - writes_before_edit, 1);
+        assert!(!cx.read(|cx| item.read(cx).is_dirty(cx)));
+        assert!(!workspace.read_with(&cx, |workspace, _| workspace.is_edited()));
     }
 }

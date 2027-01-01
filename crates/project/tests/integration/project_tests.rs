@@ -10371,6 +10371,264 @@ async fn test_rename_file_to_new_directory(cx: &mut gpui::TestAppContext) {
     );
 }
 
+async fn setup_save_test(
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Project>, Entity<Buffer>) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let path = path!("/dir/file.txt");
+    fs.insert_tree(path!("/dir"), json!({"file.txt": "original"}))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("open file");
+    (fs, project, buffer)
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_concurrent_autosaves_preserve_newer_edits(cx: &mut gpui::TestAppContext) {
+    let (fs, project, buffer) = setup_save_test(cx).await;
+    let path = path!("/dir/file.txt");
+    let writes = fs.write_count_for_path(path);
+
+    let saves = project.update(cx, |project, cx| {
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "first ")], None, cx));
+        let first = project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx);
+        let duplicate = project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx);
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "second ")], None, cx));
+        let second = project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx);
+        let second_duplicate = project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx);
+        [first, duplicate, second, second_duplicate]
+    });
+    for save in saves {
+        save.await.expect("autosave");
+    }
+    assert_eq!(fs.write_count_for_path(path) - writes, 2);
+    assert_eq!(
+        fs.read_file_sync(path).expect("read file"),
+        b"second first original"
+    );
+    assert!(!buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+}
+
+async fn start_blocked_autosave(
+    fs: &FakeFs,
+    project: &Entity<Project>,
+    buffer: &Entity<Buffer>,
+    cx: &mut TestAppContext,
+) -> (Task<Result<()>>, oneshot::Sender<()>) {
+    let (wait_for_start, resume) = fs.block_next_save(path!("/dir/file.txt"));
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "first ")], None, cx));
+    let autosave = project.update(cx, |project, cx| {
+        project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx)
+    });
+    wait_for_start.await.expect("autosave reached filesystem");
+    (autosave, resume)
+}
+
+#[gpui::test]
+async fn test_queued_autosave_survives_another_file_failing(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let path = path!("/dir/file.txt");
+    let failing_path = path!("/dir/failing.txt");
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"file.txt": "original", "failing.txt": "unchanged"}),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("open file");
+    let failing = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(failing_path, cx)
+        })
+        .await
+        .expect("open failing file");
+    let (autosave, resume) = start_blocked_autosave(&fs, &project, &buffer, cx).await;
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "second ")], None, cx));
+    failing.update(cx, |buffer, cx| buffer.edit([(0..0, "edit ")], None, cx));
+    fs.before_save(
+        failing_path,
+        Box::pin(async { anyhow::bail!("simulated write failure") }),
+    );
+    let batch = project.update(cx, |project, cx| {
+        project.autosave_buffers(HashSet::from_iter([buffer.clone(), failing.clone()]), cx)
+    });
+    cx.run_until_parked();
+    resume.send(()).expect("unblock autosave");
+    autosave.await.expect("first autosave");
+    let error = batch.await.expect_err("report failed write");
+    assert!(format!("{error:#}").contains("simulated write failure"));
+    cx.run_until_parked();
+
+    assert!(failing.read_with(cx, |buffer, _| buffer.is_dirty()));
+    assert_eq!(
+        fs.load(path.as_ref()).await.expect("read file"),
+        "second first original"
+    );
+    assert!(!buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+}
+
+#[gpui::test]
+async fn test_queued_save_uses_destination_of_pending_save_as(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let path = path!("/dir/destination.txt");
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"source.txt": "original", "other.txt": "replacement"}),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let source = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/source.txt"), cx)
+        })
+        .await
+        .expect("open source");
+    let other = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/other.txt"), cx)
+        })
+        .await
+        .expect("open other file");
+    let destination = project.read_with(cx, |project, cx| {
+        project
+            .project_path_for_absolute_path(path.as_ref(), cx)
+            .expect("destination path")
+    });
+    let (started, resume) = fs.block_next_save(path);
+    let first = project.update(cx, |project, cx| {
+        project.save_buffer_as(source.clone(), destination.clone(), cx)
+    });
+    started.await.expect("save as started");
+
+    source.update(cx, |buffer, cx| buffer.edit([(0..0, "edited ")], None, cx));
+    let queued = project.update(cx, |project, cx| project.save_buffer(source.clone(), cx));
+    let (queued_started, resume_queued) = fs.block_next_save(path);
+    resume.send(()).expect("unblock save as");
+    first.await.expect("first save as");
+    queued_started
+        .await
+        .expect("queued save reached destination");
+
+    let replacement = project.update(cx, |project, cx| {
+        project.save_buffer_as(other.clone(), destination, cx)
+    });
+    cx.run_until_parked();
+    resume_queued.send(()).expect("unblock queued save");
+    queued.await.expect("queued save");
+    replacement.await.expect("second save as");
+    assert_eq!(
+        fs.load(path.as_ref()).await.expect("read destination"),
+        "replacement"
+    );
+}
+
+#[gpui::test]
+async fn test_queued_autosave_preserves_edits_made_while_waiting(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup_save_test(cx).await;
+    let path = path!("/dir/file.txt");
+    let (autosave, resume) = start_blocked_autosave(&fs, &project, &buffer, cx).await;
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "second ")], None, cx));
+    let queued_autosave = project.update(cx, |project, cx| {
+        project.autosave_buffers(HashSet::from_iter([buffer.clone()]), cx)
+    });
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "third ")], None, cx));
+    resume.send(()).expect("unblock autosave");
+    autosave.await.expect("autosave");
+    queued_autosave.await.expect("queued autosave");
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs.load(path.as_ref()).await.expect("read file"),
+        "second first original"
+    );
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "third second first original");
+        assert!(buffer.is_dirty());
+    });
+}
+
+#[gpui::test]
+async fn test_queued_manual_saves_write_snapshots_in_order(cx: &mut TestAppContext) {
+    let (fs, project, buffer) = setup_save_test(cx).await;
+    let path = path!("/dir/file.txt");
+    let (autosave, resume) = start_blocked_autosave(&fs, &project, &buffer, cx).await;
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "second ")], None, cx));
+    let manual_save = project.update(cx, |project, cx| {
+        project.save_buffers(HashSet::from_iter([buffer.clone()]), cx)
+    });
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "third ")], None, cx));
+    let next_save = project.update(cx, |project, cx| project.save_buffer(buffer.clone(), cx));
+    cx.run_until_parked();
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "fourth ")], None, cx));
+    resume.send(()).expect("unblock autosave");
+    autosave.await.expect("autosave");
+    manual_save.await.expect("first manual save");
+    next_save.await.expect("second manual save");
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs.load(path.as_ref()).await.expect("read file"),
+        "third second first original"
+    );
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "fourth third second first original");
+        assert!(buffer.is_dirty());
+    });
+}
+
+#[gpui::test]
+async fn test_autosave_does_not_overwrite_save_as(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let path = path!("/dir/file.txt");
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"file.txt": "original", "other.txt": "replacement"}),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("open destination");
+    let other = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/dir/other.txt"), cx)
+        })
+        .await
+        .expect("open source");
+    let (autosave, resume) = start_blocked_autosave(&fs, &project, &buffer, cx).await;
+
+    let save_as = project.update(cx, |project, cx| {
+        let destination = project
+            .project_path_for_absolute_path(path.as_ref(), cx)
+            .expect("destination path");
+        project.save_buffer_as(other.clone(), destination, cx)
+    });
+    cx.run_until_parked();
+    resume.send(()).expect("unblock autosave");
+    autosave.await.expect("autosave");
+    save_as.await.expect("save as");
+    assert_eq!(
+        fs.load(path.as_ref()).await.expect("read file"),
+        "replacement"
+    );
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_save_file(cx: &mut gpui::TestAppContext) {
     init_test(cx);

@@ -80,7 +80,6 @@ pub use environment::ProjectEnvironment;
 use futures::{
     FutureExt as _, StreamExt,
     channel::mpsc::{self, UnboundedReceiver},
-    future::try_join_all,
 };
 pub use image_store::{ImageItem, ImageStore};
 use image_store::{ImageItemEvent, ImageStoreEvent};
@@ -3540,19 +3539,35 @@ impl Project {
         }
     }
 
+    pub fn autosave_buffers(
+        &self,
+        buffers: HashSet<Entity<Buffer>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.save_buffers_with(buffers, BufferStore::autosave_buffer, cx)
+    }
+
     pub fn save_buffers(
         &self,
         buffers: HashSet<Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        cx.spawn(async move |this, cx| {
-            let save_tasks = buffers.into_iter().filter_map(|buffer| {
-                this.update(cx, |this, cx| this.save_buffer(buffer, cx))
-                    .ok()
-            });
-            try_join_all(save_tasks).await?;
-            Ok(())
-        })
+        self.save_buffers_with(buffers, BufferStore::save_buffer, cx)
+    }
+
+    fn save_buffers_with(
+        &self,
+        buffers: HashSet<Entity<Buffer>>,
+        save: fn(&mut BufferStore, Entity<Buffer>, &mut Context<BufferStore>) -> Task<Result<()>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let saves = self.buffer_store.update(cx, |store, cx| {
+            buffers
+                .into_iter()
+                .map(|buffer| save(store, buffer, cx))
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |_, _| futures::future::join_all(saves).await.into_iter().collect())
     }
 
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
