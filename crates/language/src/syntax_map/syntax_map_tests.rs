@@ -1365,6 +1365,61 @@ fn test_comment_triggered_injection_toggle(cx: &mut App) {
 }
 
 #[gpui::test]
+fn test_regex_injection_toggle(cx: &mut App) {
+    let registry = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+
+    let python = Arc::new(python_lang());
+    let comment = Arc::new(comment_lang());
+    registry.add(python.clone());
+    registry.add(comment);
+
+    let mut buffer = Buffer::new(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        "re.compile(
+            # Match lowercase letters
+            r\"[a-z]+\"
+        )"
+        .to_string(),
+    );
+
+    let mut syntax_map = SyntaxMap::new(&buffer);
+    syntax_map.set_language_registry(registry);
+    syntax_map.reparse(python.clone(), &buffer);
+
+    assert!(
+        syntax_map.contains_unknown_injections(),
+        "Expected an injection to be triggered by re.compile(...)"
+    );
+
+    // re.compile -> re.escape
+    let initial = "re.compile";
+    let new = "re.escape";
+    let found = buffer.as_rope().to_string().find(initial).unwrap();
+    buffer.edit([(found..found + initial.len(), new)]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(python.clone(), &buffer);
+
+    assert!(
+        !syntax_map.contains_unknown_injections(),
+        "An injection should not be triggered by editing re.compile(...) -> re.escape(...)"
+    );
+
+    // re.escape -> re.compile
+    let initial = "re.escape";
+    let new = "re.compile";
+    let found = buffer.as_rope().to_string().find(initial).unwrap();
+    buffer.edit([(found..found + initial.len(), new)]);
+    syntax_map.interpolate(&buffer);
+    syntax_map.reparse(python.clone(), &buffer);
+
+    assert!(
+        syntax_map.contains_unknown_injections(),
+        "Expected an injection to be triggered again after re.escape(...) -> re.compile(...)"
+    );
+}
+
+#[gpui::test]
 fn test_injection_grouped_by_host(cx: &mut App) {
     // Each SQL layer is described by the buffer text of the fragments it is parsed from,
     // so that interpolated strings are asserted to produce a single layer covering every
