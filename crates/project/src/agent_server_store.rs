@@ -1000,16 +1000,26 @@ fn registry_asset_for_url(archive_url: &str) -> Result<ServerAsset> {
         let segment = archive_path
             .rsplit('/')
             .next()
-            .filter(|segment| !segment.is_empty())
-            .with_context(|| format!("no binary file name in URL: {archive_url}"))?;
-        let file_name = percent_decode_str(segment)
-            .decode_utf8()
-            .context("file name is not valid UTF-8")?;
+            .filter(|segment| !segment.is_empty());
+        let file_name = match segment {
+            Some(segment) => percent_decode_str(segment)
+                .decode_utf8()
+                .context("file name is not valid UTF-8")?
+                .into_owned(),
+            None => url
+                .as_ref()
+                .and_then(|url| {
+                    url.query_pairs()
+                        .find(|(key, _value)| key == "file")
+                        .map(|(_key, value)| value.into_owned())
+                })
+                .with_context(|| format!("no binary file name in URL: {archive_url}"))?,
+        };
         anyhow::ensure!(
             !matches!(file_name.as_ref(), "." | "..") && !file_name.contains(['/', '\\', '\0']),
             "invalid binary file name: {file_name}"
         );
-        Ok(ServerAsset::RawBinary(file_name.into_owned()))
+        Ok(ServerAsset::RawBinary(file_name))
     }
 }
 
@@ -1090,11 +1100,16 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
             env.extend(extra_env);
             env.extend(settings_env);
 
+            let asset = registry_asset_for_url(&target_config.archive)?;
+            let raw_binary_file_name = match &asset {
+                ServerAsset::RawBinary(file_name) => Some(file_name.clone()),
+                ServerAsset::Archive(_) => None,
+            };
             let archive = ArchiveSpec {
                 version: &version,
                 url: &target_config.archive,
                 sha256: target_config.sha256.as_deref(),
-                asset: registry_asset_for_url(&target_config.archive)?,
+                asset,
             };
             let installed = archive
                 .ensure_installed(
@@ -1134,12 +1149,22 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
 
                 if cmd.starts_with("./") || cmd.starts_with(".\\") {
                     let cmd_path = installed.directory.join(&cmd[2..]);
-                    anyhow::ensure!(
-                        fs.is_file(&cmd_path).await,
-                        "Missing command {} after extraction",
-                        cmd_path.to_string_lossy()
-                    );
-                    cmd_path
+                    if fs.is_file(&cmd_path).await {
+                        cmd_path
+                    } else if let Some(file_name) = &raw_binary_file_name {
+                        let raw_binary_path = installed.directory.join(file_name);
+                        anyhow::ensure!(
+                            fs.is_file(&raw_binary_path).await,
+                            "Missing command {} after extraction",
+                            raw_binary_path.to_string_lossy()
+                        );
+                        raw_binary_path
+                    } else {
+                        anyhow::bail!(
+                            "Missing command {} after extraction",
+                            cmd_path.to_string_lossy()
+                        );
+                    }
                 } else {
                     anyhow::bail!("command must be relative (start with './'): {}", cmd);
                 }
@@ -2011,6 +2036,10 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
             ("cli/agent", "agent"),
             ("agent.exe", "agent.exe"),
             ("agent%20binary?download=1#latest", "agent binary"),
+            (
+                "download/?channel=muse&version=1.5.5&file=muse-aarch64-macos",
+                "muse-aarch64-macos",
+            ),
         ] {
             let url = format!("https://example.com/{path}");
             assert_eq!(
@@ -2096,6 +2125,41 @@ printf '%s' 'repaired agent' > node_modules/@scope/agent/bin/agent.js
         assert_eq!(
             std::fs::read(command.path).expect("verified agent"),
             contents
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn registry_raw_binary_resolves_cmd_to_downloaded_file_name(cx: &mut TestAppContext) {
+        init_test_settings(cx);
+        cx.executor().allow_parking();
+        let temp_dir = tempfile::tempdir().expect("installation directory");
+        let installation_dir = temp_dir.path().join("agent");
+        let mut agent = make_registry_archive_agent(
+            cx,
+            installation_dir,
+            static_http_client(b"agent binary".to_vec()),
+            None,
+        );
+        for target in agent.targets.values_mut() {
+            target.archive =
+                "https://example.test/download/?channel=muse&file=muse-aarch64-macos".to_string();
+            target.cmd = "./muse".to_string();
+        }
+
+        let command = agent
+            .get_command(Vec::new(), HashMap::default(), &mut cx.to_async())
+            .await
+            .expect("cmd resolves to the downloaded raw binary")
+            .command;
+        cx.run_until_parked();
+        assert_eq!(
+            command.path.file_name().expect("installed file name"),
+            "muse-aarch64-macos"
+        );
+        assert_eq!(
+            std::fs::read(&command.path).expect("installed agent"),
+            b"agent binary"
         );
     }
 
