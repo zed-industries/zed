@@ -2988,6 +2988,49 @@ impl Snapshot {
             .any(Entry::should_skip_as_symlink)
     }
 
+    /// Like [`Self::entry_for_path`], but if no entry is spelled exactly like
+    /// `path`, returns the entry whose names differ from it only in Unicode
+    /// normalization, provided there is exactly one.
+    ///
+    /// Text from agents or users usually uses NFC, while entry names keep the
+    /// form they were created with, which is often NFD for files created on
+    /// macOS. This only matches against entries already in the snapshot, so it
+    /// is meant for resolving paths to existing entries, not for creating files.
+    pub fn entry_for_path_ignoring_normalization(&self, path: &RelPath) -> Option<&Entry> {
+        use unicode_normalization::UnicodeNormalization as _;
+
+        if let Some(entry) = self.entry_for_path(path) {
+            return Some(entry);
+        }
+        if path.as_unix_str().is_ascii() {
+            return None;
+        }
+
+        let mut entry = self.root_entry()?;
+        for component in path.components() {
+            let mut child_path = entry.path.to_rel_path_buf();
+            child_path.push_component(component).ok()?;
+            entry = match self.entry_for_path(&child_path) {
+                Some(child) => child,
+                None if component.is_ascii() => return None,
+                None => {
+                    let mut matches = self.child_entries(&entry.path).filter(|child| {
+                        child
+                            .path
+                            .file_name()
+                            .is_some_and(|name| name.nfc().eq(component.nfc()))
+                    });
+                    let child = matches.next()?;
+                    if matches.next().is_some() {
+                        return None;
+                    }
+                    child
+                }
+            };
+        }
+        Some(entry)
+    }
+
     /// Whether `path` is gitignored, or lies inside a gitignored directory.
     ///
     /// The contents of ignored directories aren't scanned until explicitly

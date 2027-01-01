@@ -97,6 +97,67 @@ async fn test_traversal(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_entry_for_path_ignoring_normalization(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "A\u{308}pfel": {
+                "gru\u{308}n.txt": "",
+                "plain.txt": "",
+            },
+            // Both spellings normalize to the NFC `\u{1e0d}\u{307}`.
+            "d\u{323}\u{307}.txt": "",
+            "d\u{307}\u{323}.txt": "",
+        }),
+    )
+    .await;
+
+    let tree = Worktree::local(
+        Path::new("/root"),
+        true,
+        fs,
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    tree.read_with(cx, |tree, _| {
+        let lookup = |path: &str| {
+            tree.entry_for_path_ignoring_normalization(rel_path(path))
+                .map(|entry| entry.path.as_ref())
+        };
+
+        assert_eq!(
+            tree.entry_for_path(rel_path("\u{c4}pfel/gr\u{fc}n.txt")),
+            None
+        );
+        assert_eq!(
+            lookup("\u{c4}pfel/gr\u{fc}n.txt"),
+            Some(rel_path("A\u{308}pfel/gru\u{308}n.txt"))
+        );
+        assert_eq!(
+            lookup("A\u{308}pfel/gru\u{308}n.txt"),
+            Some(rel_path("A\u{308}pfel/gru\u{308}n.txt"))
+        );
+        assert_eq!(
+            lookup("\u{c4}pfel/plain.txt"),
+            Some(rel_path("A\u{308}pfel/plain.txt"))
+        );
+        assert_eq!(lookup("\u{c4}pfel"), Some(rel_path("A\u{308}pfel")));
+        assert_eq!(lookup("\u{c4}pfel/m\u{fc}ll.txt"), None);
+        assert_eq!(lookup("missing.txt"), None);
+        assert_eq!(lookup("\u{1e0d}\u{307}.txt"), None);
+    })
+}
+
+#[gpui::test]
 async fn test_entry_id_is_reused_when_rename_overwrites_existing_path(cx: &mut TestAppContext) {
     init_test(cx);
     let result: Result<()> = async {
