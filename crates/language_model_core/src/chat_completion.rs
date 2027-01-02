@@ -181,14 +181,11 @@ pub enum ResponseThinkingPart {
 }
 
 #[derive(Serialize, Deserialize, Debug, Eq, PartialEq)]
+#[serde(from = "WireToolCallChunk")]
 pub struct ToolCallChunk {
     /// `None` when the provider omits the index, sends `null`, or sends a
     /// negative sentinel such as `-1` (#42584).
-    #[serde(
-        default,
-        deserialize_with = "lenient_index",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<usize>,
     pub id: Option<String>,
 
@@ -196,6 +193,43 @@ pub struct ToolCallChunk {
     // function is there. Sometimes this streams in with the `function` before
     // it streams in the `type`
     pub function: Option<FunctionChunk>,
+}
+
+/// A tool call delta as compatible APIs send it. Google's puts the thought
+/// signature in `extra_content`, beside `function` rather than inside it.
+#[derive(Deserialize)]
+struct WireToolCallChunk {
+    #[serde(default, deserialize_with = "lenient_index")]
+    index: Option<usize>,
+    id: Option<String>,
+    function: Option<FunctionChunk>,
+    // Untyped so that an unrelated shape from another provider cannot fail the stream.
+    extra_content: Option<Value>,
+}
+
+impl From<WireToolCallChunk> for ToolCallChunk {
+    fn from(chunk: WireToolCallChunk) -> Self {
+        let mut function = chunk.function;
+        if let Some(signature) = chunk
+            .extra_content
+            .as_ref()
+            .and_then(|extra| extra.get("google")?.get("thought_signature")?.as_str())
+            .filter(|signature| !signature.is_empty())
+        {
+            function
+                .get_or_insert(FunctionChunk {
+                    name: None,
+                    arguments: None,
+                    thought_signature: None,
+                })
+                .thought_signature = Some(signature.to_string());
+        }
+        Self {
+            index: chunk.index,
+            id: chunk.id,
+            function,
+        }
+    }
 }
 
 /// Treats an explicit `null` and negative sentinels like `-1` (#42584) as an
@@ -694,6 +728,40 @@ mod tests {
     use crate::LanguageModelToolUse;
     use pretty_assertions::assert_eq;
     use serde_json::json;
+
+    #[test]
+    fn reads_google_thought_signature_from_extra_content() -> anyhow::Result<()> {
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[{
+            "index":0,
+            "id":"call-1",
+            "type":"function",
+            "function":{"name":"search","arguments":"{}"},
+            "extra_content":{"google":{"thought_signature":"signature"}}
+        }]},"finish_reason":"tool_calls"}]});
+        let ResponseStreamResult::Ok(chunk) =
+            serde_json::from_value::<ResponseStreamResult>(chunk)?
+        else {
+            anyhow::bail!("expected a completion chunk");
+        };
+        let signatures = ChatCompletionEventMapper::new()
+            .map_event(chunk)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|event| match event {
+                LanguageModelCompletionEvent::ToolUse(tool_use) if tool_use.is_input_complete => {
+                    Some(tool_use.thought_signature)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(signatures, [Some("signature".to_string())]);
+
+        let unrelated: ToolCallChunk =
+            serde_json::from_value(json!({"index":0,"extra_content":"other"}))?;
+        assert_eq!(unrelated.function, None);
+        Ok(())
+    }
 
     #[test]
     fn maps_mistral_mixed_content_stream() -> anyhow::Result<()> {

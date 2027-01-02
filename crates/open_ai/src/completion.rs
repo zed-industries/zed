@@ -153,7 +153,17 @@ pub fn into_open_ai(
                             tool_use.name
                         ));
                     };
+                    // Only for Gemini: other APIs can reject a field they don't know, and a
+                    // thread can reach them holding a signature that a Gemini model produced.
+                    let extra_content = tool_use
+                        .thought_signature
+                        .as_ref()
+                        .filter(|_| model_id.to_ascii_lowercase().contains("gemini"))
+                        .map(|signature| {
+                            serde_json::json!({"google": {"thought_signature": signature}})
+                        });
                     let tool_call = ToolCall {
+                        extra_content,
                         id: tool_use.id.to_string(),
                         content: ToolCallContent::Function {
                             function: FunctionContent {
@@ -4822,6 +4832,51 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[test]
+    fn into_open_ai_replays_thought_signature_to_gemini_only() {
+        let request = LanguageModelRequest {
+            messages: vec![LanguageModelRequestMessage {
+                role: Role::Assistant,
+                content: vec![MessageContent::ToolUse(LanguageModelToolUse {
+                    id: LanguageModelToolUseId::from("call-1"),
+                    name: Arc::from("search"),
+                    raw_input: "{}".into(),
+                    input: LanguageModelToolUseInput::Json(json!({})),
+                    is_input_complete: true,
+                    thought_signature: Some("signature".into()),
+                })],
+                cache: false,
+                reasoning_details: None,
+            }],
+            ..Default::default()
+        };
+
+        for (model, expected) in [
+            (
+                "google/gemini-3-pro",
+                Some(json!({"google": {"thought_signature": "signature"}})),
+            ),
+            ("gpt-5", None),
+        ] {
+            let result = into_open_ai(
+                request.clone(),
+                model,
+                false,
+                false,
+                None,
+                ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+                None,
+                false,
+            )
+            .unwrap();
+            let serialized = serde_json::to_value(&result).unwrap();
+            assert_eq!(
+                serialized["messages"][0]["tool_calls"][0].get("extra_content"),
+                expected.as_ref()
+            );
+        }
     }
 
     #[test]
