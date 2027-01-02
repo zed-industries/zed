@@ -24,7 +24,7 @@ use std::mem;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use collections::{HashMap, HashSet};
@@ -501,6 +501,7 @@ pub struct Markdown {
     pressed_link: Option<RenderedLink>,
     pressed_footnote_ref: Option<RenderedFootnoteRef>,
     autoscroll_request: Option<usize>,
+    resize_scroll_anchor: Option<ResizeScrollAnchor>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
@@ -722,6 +723,7 @@ impl Markdown {
             pressed_link: None,
             pressed_footnote_ref: None,
             autoscroll_request: None,
+            resize_scroll_anchor: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
             active_root_block: None,
@@ -1873,6 +1875,14 @@ pub enum AutoscrollBehavior {
     Controlled(ScrollHandle),
 }
 
+struct ResizeScrollAnchor {
+    parsed_markdown: Weak<ParsedMarkdown>,
+    width: Pixels,
+    scroll_offset: Pixels,
+    source_start: usize,
+    distance_from_top: Pixels,
+}
+
 /// A noninteractive Markdown label for tooltips, pickers, and other compact UI.
 #[derive(IntoElement)]
 pub struct MarkdownLabel(pub SharedString);
@@ -1917,6 +1927,7 @@ pub struct MarkdownElement {
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
+    preserve_scroll_on_resize: bool,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
     /// reachable.
@@ -1945,6 +1956,7 @@ impl MarkdownElement {
             image_resolver: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
+            preserve_scroll_on_resize: false,
             #[cfg(test)]
             on_render: None,
         }
@@ -2061,6 +2073,13 @@ impl MarkdownElement {
 
     pub fn scroll_handle(mut self, scroll_handle: ScrollHandle) -> Self {
         self.autoscroll = AutoscrollBehavior::Controlled(scroll_handle);
+        self
+    }
+
+    /// Keep the text block at the top of the viewport in place when the content width changes.
+    /// Applies when the element is given the enclosing viewport's scroll handle.
+    pub fn preserve_scroll_on_resize(mut self) -> Self {
+        self.preserve_scroll_on_resize = true;
         self
     }
 
@@ -2753,6 +2772,69 @@ impl MarkdownElement {
             }
         }
         Some(())
+    }
+
+    fn anchor_scroll_on_resize(
+        &self,
+        rendered_text: &RenderedText,
+        width: Pixels,
+        scroll_handle: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let painted_offset = scroll_handle.offset();
+        let autoscrolled = self.autoscroll(rendered_text, window, cx).is_some();
+        let viewport = scroll_handle.bounds();
+        let min_offset = -scroll_handle.max_offset().y;
+
+        self.markdown.update(cx, |markdown, _| {
+            let parsed_markdown = Arc::downgrade(&markdown.parsed_markdown);
+            if !autoscrolled
+                && let Some(anchor) = markdown.resize_scroll_anchor.as_ref()
+                && anchor.width != width
+                && anchor.scroll_offset < Pixels::ZERO
+                && painted_offset.y == anchor.scroll_offset.clamp(min_offset, Pixels::ZERO)
+                && Weak::ptr_eq(&anchor.parsed_markdown, &parsed_markdown)
+                && let Some(line) = rendered_text.visible_lines().find(|line| {
+                    line.source_mappings
+                        .first()
+                        .is_some_and(|mapping| mapping.source_index == anchor.source_start)
+                })
+            {
+                let line_bounds = line.layout.bounds();
+                // If the block shrank, don't restore an inset below its last row.
+                let distance_from_top = if -anchor.distance_from_top >= line_bounds.size.height {
+                    (line.layout.line_height() - line_bounds.size.height).min(Pixels::ZERO)
+                } else {
+                    anchor.distance_from_top
+                };
+                let target_offset = (painted_offset.y + distance_from_top
+                    - (line_bounds.top() - viewport.top()))
+                .clamp(min_offset, Pixels::ZERO);
+                if target_offset != painted_offset.y {
+                    scroll_handle.set_offset(point(painted_offset.x, target_offset));
+                    // The parent already applied this frame's scroll offset to its children.
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }
+
+            let scroll_offset = scroll_handle.offset().y;
+            let viewport_top = viewport.top() + painted_offset.y - scroll_offset;
+            let viewport_bottom = viewport_top + viewport.size.height;
+            markdown.resize_scroll_anchor = rendered_text.visible_lines().find_map(|line| {
+                let bounds = line.layout.bounds();
+                let source_start = line.source_mappings.first()?.source_index;
+                (bounds.bottom() > viewport_top && bounds.top() < viewport_bottom).then(|| {
+                    ResizeScrollAnchor {
+                        parsed_markdown: parsed_markdown.clone(),
+                        width,
+                        scroll_offset,
+                        source_start,
+                        distance_from_top: bounds.top() - viewport_top,
+                    }
+                })
+            });
+        });
     }
 
     fn on_mouse_event<T: MouseEvent>(
@@ -3646,7 +3728,19 @@ impl Element for MarkdownElement {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
-        self.autoscroll(&rendered_markdown.text, window, cx);
+        if self.preserve_scroll_on_resize
+            && let AutoscrollBehavior::Controlled(scroll_handle) = &self.autoscroll
+        {
+            self.anchor_scroll_on_resize(
+                &rendered_markdown.text,
+                bounds.size.width,
+                scroll_handle,
+                window,
+                cx,
+            );
+        } else {
+            self.autoscroll(&rendered_markdown.text, window, cx);
+        }
         hitbox
     }
 
@@ -5546,6 +5640,89 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[gpui::test]
+    fn test_resize_keeps_the_same_markdown_paragraph_in_view(cx: &mut TestAppContext) {
+        struct Preview {
+            markdown: Entity<Markdown>,
+            scroll_handle: ScrollHandle,
+            rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        }
+
+        impl Render for Preview {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let rendered_text = self.rendered_text.clone();
+                div()
+                    .id("markdown-preview-scroll-test")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(
+                        MarkdownElement::new(
+                            self.markdown.clone(),
+                            MarkdownStyle::themed(MarkdownFont::Preview, window, cx),
+                        )
+                        .scroll_handle(self.scroll_handle.clone())
+                        .preserve_scroll_on_resize()
+                        .on_render(move |text| *rendered_text.borrow_mut() = Some(text)),
+                    )
+            }
+        }
+
+        ensure_theme_initialized(cx);
+        let filler = "A paragraph with enough words to wrap differently when the preview is wider or narrower.\n\n".repeat(16);
+        let target_source_index = filler.len() + 1;
+        let source = format!("{filler}Target paragraph.\n\n{filler}");
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        cx.run_until_parked();
+        let scroll_handle = ScrollHandle::new();
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| Preview {
+            markdown,
+            scroll_handle: scroll_handle.clone(),
+            rendered_text: rendered_text.clone(),
+        });
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        let resize = |cx: &mut VisualTestContext, width| {
+            cx.simulate_resize(size(width, px(240.)));
+            draw(cx);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            draw(cx);
+        };
+        let target_distance = || {
+            rendered_text
+                .borrow()
+                .as_ref()
+                .expect("Markdown preview should be rendered")
+                .position_for_source_index(target_source_index)
+                .expect("target paragraph should be rendered")
+                .0
+                .y
+                - scroll_handle.bounds().top()
+        };
+
+        let wide = px(640.);
+        let narrow = px(260.);
+        resize(cx, wide);
+        scroll_handle.set_offset(point(px(0.), -target_distance() - px(5.)));
+        draw(cx);
+        let original_distance = target_distance();
+        let original_offset = scroll_handle.offset().y;
+        assert!(original_offset < px(0.));
+        assert!((original_distance + px(5.)).abs() <= px(1.));
+
+        resize(cx, narrow);
+        assert!(scroll_handle.offset().y < original_offset);
+        assert!((target_distance() - original_distance).abs() <= px(1.));
+
+        resize(cx, wide);
+        assert!((target_distance() - original_distance).abs() <= px(1.));
+    }
 
     #[gpui::test]
     fn test_deferred_parsing_preserves_updates_and_autoscroll(cx: &mut TestAppContext) {

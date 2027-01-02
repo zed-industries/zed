@@ -1136,6 +1136,7 @@ impl MarkdownPreviewView {
                 border: false,
             })
             .scroll_handle(self.scroll_handle.clone())
+            .preserve_scroll_on_resize()
             .show_root_block_markers()
             .image_resolver({
                 let base_directory = self.base_directory.clone();
