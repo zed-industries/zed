@@ -3096,6 +3096,8 @@ mod tests {
         }
         notes.push_str("## Target Section\n\nfound it\n");
 
+        notes.push_str(&"\nfiller line\n".repeat(100));
+
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
@@ -3148,6 +3150,12 @@ mod tests {
             "preview should scroll down to the linked heading, got {heading_scroll_offset:?}"
         );
 
+        let scroll_handle = preview.read_with(cx, |preview, _| preview.scroll_handle.clone());
+        assert!(
+            -heading_scroll_offset.y > scroll_handle.max_offset().y / 2.,
+            "the heading halfway through the document should be above the viewport midpoint"
+        );
+
         let preview_editor = preview.read_with(cx, |preview, _| {
             preview.active_editor.as_ref().unwrap().editor.clone()
         });
@@ -3162,6 +3170,38 @@ mod tests {
             heading_scroll_offset,
             "reparsing after an edit must not replay the consumed heading scroll"
         );
+
+        let visible_heading_offset =
+            heading_scroll_offset.y + scroll_handle.bounds().size.height / 3.;
+        for (start_offset, scenario) in [
+            (-scroll_handle.max_offset().y, "below the heading"),
+            (visible_heading_offset, "with the heading already visible"),
+        ] {
+            preview.update_in(cx, |_, window, _| {
+                scroll_handle.set_offset(gpui::point(px(0.), start_offset));
+                window.refresh();
+            });
+            cx.run_until_parked();
+            assert!((scroll_handle.offset().y - start_offset).abs() < px(1.));
+            assert!((scroll_handle.offset().y - heading_scroll_offset.y).abs() > px(1.));
+
+            multi_workspace.update_in(cx, |_, window, cx| {
+                handle_url_click(
+                    "#target-section".into(),
+                    &preview.downgrade(),
+                    preview.read(cx).rendered_source_revision,
+                    preview.read(cx).base_directory.clone(),
+                    &workspace_weak,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert!(
+                (scroll_handle.offset().y - heading_scroll_offset.y).abs() < px(1.),
+                "a same-page jump starting {scenario} should restore the cross-file alignment"
+            );
+        }
 
         multi_workspace.update_in(cx, |_, window, cx| {
             open_preview_url(

@@ -497,12 +497,20 @@ impl Default for MermaidViewState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AutoscrollRequest {
+    /// Scroll only as far as needed to keep the target line within the viewport margins.
+    Fit(usize),
+    /// Align the target line near the top of the viewport even if it is already visible.
+    Top(usize),
+}
+
 pub struct Markdown {
     source: SharedString,
     selection: Selection,
     pressed_link: Option<RenderedLink>,
     pressed_footnote_ref: Option<RenderedFootnoteRef>,
-    autoscroll_request: Option<usize>,
+    autoscroll_request: Option<AutoscrollRequest>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
     active_root_block: Option<usize>,
@@ -993,7 +1001,7 @@ impl Markdown {
 
     pub fn scroll_to_heading(&mut self, slug: &str, cx: &mut Context<Self>) -> Option<usize> {
         if let Some(source_index) = self.parsed_markdown.heading_slugs.get(slug).copied() {
-            self.autoscroll_request = Some(source_index);
+            self.autoscroll_request = Some(AutoscrollRequest::Top(source_index));
             cx.notify();
             Some(source_index)
         } else {
@@ -1050,7 +1058,11 @@ impl Markdown {
         if self.pending_parse.is_some() || self.options.defer_parsing {
             self.pending_autoscroll = Some(source_index);
         } else {
-            self.autoscroll_request = Some(source_index);
+            // Following a heading also moves the editor selection, which can request
+            // the same position before the preview has rendered the jump.
+            if self.autoscroll_request != Some(AutoscrollRequest::Top(source_index)) {
+                self.autoscroll_request = Some(AutoscrollRequest::Fit(source_index));
+            }
         }
         cx.refresh_windows();
     }
@@ -1084,7 +1096,7 @@ impl Markdown {
                     self.pending_autoscroll = None;
                     self.scroll_to_heading(&slug, cx);
                 } else if let Some(source_index) = self.pending_autoscroll.take() {
-                    self.autoscroll_request = Some(source_index);
+                    self.autoscroll_request = Some(AutoscrollRequest::Fit(source_index));
                     cx.refresh_windows();
                 }
             }
@@ -1454,9 +1466,9 @@ impl Markdown {
                         this.parsed_markdown.heading_slugs.get(&slug).copied()
                 {
                     this.pending_autoscroll = None;
-                    this.autoscroll_request = Some(source_index);
+                    this.autoscroll_request = Some(AutoscrollRequest::Top(source_index));
                 } else if let Some(source_index) = this.pending_autoscroll.take() {
-                    this.autoscroll_request = Some(source_index);
+                    this.autoscroll_request = Some(AutoscrollRequest::Fit(source_index));
                 }
                 Self::notify_parsed(cx);
             })
@@ -2626,7 +2638,7 @@ impl MarkdownElement {
                     };
                     markdown.selection.set_head(source_index, &rendered_text);
                     markdown.autoscroll_code_block(source_index, event.position);
-                    markdown.autoscroll_request = Some(source_index);
+                    markdown.autoscroll_request = Some(AutoscrollRequest::Fit(source_index));
                     cx.notify();
                 } else {
                     let is_hitbox_hovered = hitbox.is_hovered(window);
@@ -2672,7 +2684,8 @@ impl MarkdownElement {
                         if let Some(source_index) =
                             markdown.footnote_definition_content_start(&pressed_footnote_ref.label)
                         {
-                            markdown.autoscroll_request = Some(source_index);
+                            markdown.autoscroll_request =
+                                Some(AutoscrollRequest::Fit(source_index));
                             cx.notify();
                         }
                     } else if let Some(pressed_link) = markdown.pressed_link.take()
@@ -2705,15 +2718,16 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
-        let autoscroll_index = self.markdown.update(cx, |markdown, _| {
-            let source_index = markdown.autoscroll_request?;
+        let request = self.markdown.update(cx, |markdown, _| {
             if markdown.has_pending_render() {
                 return None;
             }
-            markdown.autoscroll_request = None;
-            Some(source_index)
+            markdown.autoscroll_request.take()
         })?;
-        let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
+        let source_index = match request {
+            AutoscrollRequest::Fit(index) | AutoscrollRequest::Top(index) => index,
+        };
+        let (position, line_height) = rendered_text.position_for_source_index(source_index)?;
 
         match &self.autoscroll {
             AutoscrollBehavior::Controlled(scroll_handle) => {
@@ -2723,7 +2737,9 @@ impl MarkdownElement {
                 let bottom_goal = viewport.bottom() - margin;
                 let current_offset = scroll_handle.offset();
 
-                let new_offset_y = if position.y < top_goal {
+                let new_offset_y = if matches!(request, AutoscrollRequest::Top(_)) {
+                    current_offset.y + (viewport.top() + line_height - position.y)
+                } else if position.y < top_goal {
                     current_offset.y + (top_goal - position.y)
                 } else if position.y + line_height > bottom_goal {
                     current_offset.y + (bottom_goal - (position.y + line_height))
@@ -5594,7 +5610,7 @@ mod tests {
                     vec![0..7, 9..14]
                 );
                 assert_eq!(markdown.pending_autoscroll, None);
-                assert_eq!(markdown.autoscroll_request, Some(9));
+                assert_eq!(markdown.autoscroll_request, Some(AutoscrollRequest::Fit(9)));
                 markdown.ensure_parsed(cx);
                 assert!(!markdown.has_pending_render());
             });
