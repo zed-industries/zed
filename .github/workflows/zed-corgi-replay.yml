@@ -1,0 +1,83 @@
+name: Measure Zed Linux workspace tests with Corgi
+on:
+  push:
+    branches: [nathan-zed-corgi-replay]
+permissions:
+  contents: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        policy: [retain, scratch]
+    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=zed-corgi-replay-${{ matrix.policy }}
+    timeout-minutes: 75
+    env:
+      CC: clang
+      CXX: clang++
+      RUST_BACKTRACE: '1'
+      CARGO_INCREMENTAL: '0'
+      CORGI_STORE: /cache/corgi
+      CORGI_STORE_SNAPSHOT_BUDGET: 350G
+      CORGI_STORE_MIN_FREE_SPACE: 30G
+      POLICY: ${{ matrix.policy }}
+    services:
+      postgres:
+        image: postgres:15@sha256:1b92e7a80c021647bf70f5d3eb66066a998e4f5cf43c07bb9dc9f729782cf88e
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 500ms --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: 8ab7e0f63454980952a8ddc68d85137026598b60
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '24'
+          check-latest: true
+          package-manager-cache: false
+      - name: Prepare Linux runner
+        run: |
+          mountpoint -q /cache
+          df -h /cache "$RUNNER_TEMP"
+          test ! -e "$CORGI_STORE"
+          mkdir -p ../.cargo
+          cp .cargo/ci-config.toml ../.cargo/config.toml
+          ./script/linux
+          ./script/download-wasi-sdk
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.148/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
+          echo '3b7a35208fd35dbef1411bb72b60f0fda7e8caf913c535b563184d9905af7713  corgi.tar.gz' | sha256sum -c -
+          tar -xf corgi.tar.gz corgi
+      - name: Replay a Rust change and an asset change
+        shell: bash
+        run: |
+          args=(test --workspace --locked --no-incremental --force --timeout 300)
+          if [[ $POLICY == scratch ]]; then
+            export CORGI_SCRATCH_DIR="$RUNNER_TEMP"
+            args+=(--no-cache-binaries)
+          fi
+          "$RUNNER_TEMP/corgi" --version
+          for revision in 9e085372bd00dcf5013b2961a13a011a132b4cd2 aff4c779aa42db393db9dbc174550c54ba522776 8ab7e0f63454980952a8ddc68d85137026598b60; do
+            git checkout --detach "$revision"
+            (
+              while true; do
+                df -Pk /cache "$RUNNER_TEMP" | awk 'NR>1 {print $NF, $3, $4}'
+                sleep 5
+              done
+            ) > "$RUNNER_TEMP/samples" &
+            sampler=$!
+            start=$SECONDS
+            status=0
+            "$RUNNER_TEMP/corgi" "${args[@]}" || status=$?
+            echo "MEASURE $POLICY $revision seconds=$((SECONDS-start)) status=$status"
+            kill "$sampler"
+            awk '{if ($2>peak[$1]) peak[$1]=$2; if (!($1 in low) || $3<low[$1]) low[$1]=$3}
+                 END {for (v in peak) printf "PEAK %s used=%.2fGiB min_free=%.2fGiB\n",v,peak[v]/1048576,low[v]/1048576}' "$RUNNER_TEMP/samples"
+            du -sh "$CORGI_STORE"/* || true
+            if ((status)); then exit "$status"; fi
+          done
