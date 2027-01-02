@@ -619,6 +619,15 @@ impl Rope {
         self.clip_point(Point::new(row, u32::MAX), Bias::Left)
             .column
     }
+
+    // Shadow the blanket `ToString` implementation to preallocate
+    // the exact capacity instead of growing the string incrementally.
+    #[allow(clippy::inherent_to_string_shadow_display)]
+    pub fn to_string(&self) -> String {
+        let mut text = String::with_capacity(self.len());
+        text.extend(self.chunks());
+        text
+    }
 }
 
 impl<'a> From<&'a str> for Rope {
@@ -656,7 +665,7 @@ impl From<&String> for Rope {
 impl fmt::Display for Rope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for chunk in self.chunks() {
-            write!(f, "{}", chunk)?;
+            f.write_str(chunk)?;
         }
         Ok(())
     }
@@ -1735,7 +1744,7 @@ mod tests {
         let mut rope = Rope::new();
         let text = "🏀".repeat(256);
         rope.push(&text);
-        assert_eq!(rope.text(), text);
+        assert_eq!(rope.to_string(), text);
     }
 
     #[test]
@@ -1937,7 +1946,7 @@ mod tests {
 
             expected.replace_range(start_ix..end_ix, &new_text);
 
-            assert_eq!(actual.text(), expected);
+            assert_eq!(actual.to_string(), expected);
             log::info!("text: {:?}", expected);
 
             for _ in 0..5 {
@@ -2416,7 +2425,7 @@ mod tests {
     fn test_push_front_empty_text_on_empty_rope() {
         let mut rope = Rope::new();
         rope.push_front("");
-        assert_eq!(rope.text(), "");
+        assert_eq!(rope.to_string(), "");
         assert_eq!(rope.len(), 0);
     }
 
@@ -2424,7 +2433,7 @@ mod tests {
     fn test_push_front_empty_text_on_nonempty_rope() {
         let mut rope = Rope::from("hello");
         rope.push_front("");
-        assert_eq!(rope.text(), "hello");
+        assert_eq!(rope.to_string(), "hello");
     }
 
     #[test]
@@ -2444,7 +2453,7 @@ mod tests {
     fn test_push_front_on_empty_rope() {
         let mut rope = Rope::new();
         rope.push_front("hello");
-        assert_eq!(rope.text(), "hello");
+        assert_eq!(rope.to_string(), "hello");
         assert_eq!(rope.len(), 5);
         assert_eq!(rope.max_point(), Point::new(0, 5));
     }
@@ -2453,7 +2462,7 @@ mod tests {
     fn test_push_front_single_space() {
         let mut rope = Rope::from("hint");
         rope.push_front(" ");
-        assert_eq!(rope.text(), " hint");
+        assert_eq!(rope.to_string(), " hint");
         assert_eq!(rope.len(), 5);
     }
 
@@ -2473,7 +2482,7 @@ mod tests {
             expected.insert_str(0, &prefix);
 
             assert_eq!(
-                rope.text(),
+                rope.to_string(),
                 expected,
                 "text mismatch after push_front({:?})",
                 prefix
@@ -2528,7 +2537,7 @@ mod tests {
         rope.push_front(&prefix);
         let expected = format!("{}{}", prefix, initial_text);
 
-        assert_eq!(rope.text(), expected);
+        assert_eq!(rope.to_string(), expected);
         assert_eq!(rope.len(), expected.len());
 
         let actual_summary = rope.summary();
@@ -2546,15 +2555,5 @@ mod tests {
             }
         }
         offset
-    }
-
-    impl Rope {
-        fn text(&self) -> String {
-            let mut text = String::new();
-            for chunk in self.chunks.cursor::<()>(()) {
-                text.push_str(&chunk.text);
-            }
-            text
-        }
     }
 }
