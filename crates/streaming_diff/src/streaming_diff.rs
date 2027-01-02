@@ -145,6 +145,13 @@ impl StreamingDiff {
     }
 
     pub fn push_new(&mut self, text: &str) -> Vec<CharOperation> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if self.old_text_ix == self.old.len() {
+            return vec![CharOperation::Insert { text: text.into() }];
+        }
+
         self.new.extend(text.chars());
         self.scores.swap_columns(0, self.scores.cols - 1);
         self.scores
@@ -281,6 +288,37 @@ mod tests {
     use super::*;
     use rand::prelude::*;
     use std::env;
+
+    #[test]
+    fn test_insert_after_consuming_old_text() {
+        let mut diff = StreamingDiff::new("a🍐".into());
+        assert!(diff.push_new("").is_empty());
+        let mut operations = diff.push_new("a🍐");
+        let score_capacity = diff.scores.cells.capacity();
+        let suffix = "\n追加".repeat(128);
+        operations.extend(diff.push_new(&suffix));
+        assert!(diff.push_new("").is_empty());
+        assert_eq!(diff.scores.cells.capacity(), score_capacity);
+        assert!(diff.finish().is_empty());
+        assert_eq!(
+            apply_char_operations("a🍐", &operations),
+            format!("a🍐{suffix}")
+        );
+    }
+
+    #[test]
+    fn test_insert_into_empty_text() {
+        for mut diff in [StreamingDiff::default(), StreamingDiff::new(String::new())] {
+            assert!(diff.push_new("").is_empty());
+            for chunk in ["🎉", "\n"] {
+                assert!(matches!(
+                    diff.push_new(chunk).as_slice(),
+                    [CharOperation::Insert { text }] if text == chunk
+                ));
+            }
+            assert!(diff.finish().is_empty());
+        }
+    }
 
     #[test]
     fn test_random_diffs() {
