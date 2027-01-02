@@ -12876,10 +12876,10 @@ pub(crate) fn client_side_decorations_with_rounded_corners(
         }
     };
     let corner_radii = Corners {
-        top_left: radius(rounded_corners.top_left && !tiling.top && !tiling.left),
-        top_right: radius(rounded_corners.top_right && !tiling.top && !tiling.right),
-        bottom_left: radius(rounded_corners.bottom_left && !tiling.bottom && !tiling.left),
-        bottom_right: radius(rounded_corners.bottom_right && !tiling.bottom && !tiling.right),
+        top_left: radius(rounded_corners.top_left && !tiling.is_tiled()),
+        top_right: radius(rounded_corners.top_right && !tiling.is_tiled()),
+        bottom_left: radius(rounded_corners.bottom_left && !tiling.is_tiled()),
+        bottom_right: radius(rounded_corners.bottom_right && !tiling.is_tiled()),
     };
 
     match decorations {
