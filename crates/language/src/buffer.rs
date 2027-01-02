@@ -4697,9 +4697,7 @@ impl BufferSnapshot {
         range: Range<T>,
     ) -> impl Iterator<Item = Range<Point>> + '_ {
         let range = range.to_offset(self);
-        let mut matches = self.syntax.matches(range.clone(), &self.text, |grammar| {
-            grammar.outline_config.as_ref().map(|c| &c.query)
-        });
+        let mut matches = self.syntax.outline_matches(range.clone(), &self.text);
         let configs = matches
             .grammars()
             .iter()
@@ -4790,9 +4788,7 @@ impl BufferSnapshot {
         range_callback: fn(&Self, Range<Point>) -> Range<U>,
     ) -> Vec<OutlineItem<U>> {
         let range = range.to_offset(self);
-        let mut matches = self.syntax.matches(range.clone(), &self.text, |grammar| {
-            grammar.outline_config.as_ref().map(|c| &c.query)
-        });
+        let mut matches = self.syntax.outline_matches(range.clone(), &self.text);
 
         let mut items = Vec::new();
         let mut annotation_row_ranges: Vec<Range<u32>> = Vec::new();

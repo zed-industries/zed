@@ -233,6 +233,7 @@ pub struct OverrideEntry {
 pub struct InjectionPatternConfig {
     pub language: Option<Box<str>>,
     pub combined: bool,
+    pub exclude_from_outline: bool,
 }
 
 #[derive(Debug)]
@@ -689,7 +690,7 @@ impl Grammar {
                 }
                 _ => content_capture_ix,
             };
-            let patterns = (0..query.pattern_count())
+            let patterns: Vec<_> = (0..query.pattern_count())
                 .map(|ix| {
                     let mut config = InjectionPatternConfig::default();
                     for setting in query.property_settings(ix) {
@@ -700,12 +701,36 @@ impl Grammar {
                             "combined" | "injection.combined" => {
                                 config.combined = true;
                             }
+                            "injection.exclude_from_outline" => {
+                                config.exclude_from_outline = true;
+                            }
                             _ => {}
+                        }
+                    }
+                    // A required host always takes precedence over the global combined tree.
+                    if config.combined
+                        && let Some(host) = host_capture_ix
+                    {
+                        use tree_sitter::CaptureQuantifier::{One, OneOrMore};
+                        if matches!(
+                            query.capture_quantifiers(ix)[host as usize],
+                            One | OneOrMore
+                        ) {
+                            config.combined = false;
                         }
                     }
                     config
                 })
                 .collect();
+            // Static combined targets are resolved together on every parse. A dynamic
+            // target may be absent from the changed ranges during incremental parsing.
+            if let Some(dynamic) = patterns.iter().find(|p| p.combined && p.language.is_none())
+                && patterns
+                    .iter()
+                    .any(|p| p.combined && p.exclude_from_outline != dynamic.exclude_from_outline)
+            {
+                anyhow::bail!("dynamic combined injections require consistent outline settings");
+            }
             if let Some(content_capture_ix) = content_capture_ix {
                 self.injection_config = Some(InjectionConfig {
                     query,
