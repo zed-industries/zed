@@ -10,6 +10,7 @@ use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
+use collections::{HashMap, HashSet};
 use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
@@ -32,6 +33,7 @@ use text::{Anchor, ToOffset as _, ToPoint as _};
 use ui::IconName;
 use ui::prelude::*;
 use util::ResultExt as _;
+use util::disambiguate::compute_disambiguation_details;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
@@ -660,28 +662,32 @@ impl PromptCompletionProvider {
         source_range: Range<Anchor>,
         message_editor: WeakEntity<MessageEditor>,
         project: &Entity<Project>,
+        distinguishing_paths: &HashMap<(String, PathBuf), String>,
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
-        let (abs_path, file_name) = match &symbol.path {
-            SymbolLocation::InProject(project_path) => (
-                project.read(cx).absolute_path(&project_path, cx)?,
-                project_path.path.file_name()?.to_string().into(),
-            ),
-            SymbolLocation::OutsideProject {
-                abs_path,
-                signature: _,
-            } => (
-                PathBuf::from(abs_path.as_ref()),
-                abs_path.file_name().map(|f| f.to_string_lossy())?,
-            ),
+        let abs_path = symbol_abs_path(&symbol, project, cx)?;
+        let file_name = match &symbol.path {
+            SymbolLocation::InProject(project_path) => {
+                project_path.path.file_name()?.to_string().into()
+            }
+            SymbolLocation::OutsideProject { abs_path, .. } => {
+                abs_path.file_name().map(|f| f.to_string_lossy())?
+            }
         };
 
+        // Distinguishing paths are already shortened, and truncating their front would remove the
+        // directory that sets them apart.
+        let (path, path_max_chars) =
+            match distinguishing_paths.get(&(symbol.name.clone(), abs_path.clone())) {
+                Some(path) => (path.as_str(), usize::MAX),
+                None => (file_name.as_ref(), label_max_chars),
+            };
         let label = build_code_label_for_path(
             &symbol.name,
-            Some(&file_name),
+            Some(path),
             Some(symbol.range.start.0.row + 1),
-            label_max_chars,
+            path_max_chars,
             cx,
         );
 
@@ -1495,6 +1501,22 @@ impl CompletionProvider for PromptCompletionProvider {
                     }
 
                     let completions = cx.update(|cx| {
+                        let symbols = matches
+                            .iter()
+                            .filter_map(|mat| match mat {
+                                Match::Symbol(SymbolMatch { symbol }) => Some((
+                                    symbol.name.clone(),
+                                    symbol_abs_path(symbol, &project, cx)?,
+                                )),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let distinguishing_paths = distinguishing_symbol_paths(
+                            &symbols,
+                            project.read(cx).path_style(cx),
+                            label_max_chars,
+                        );
+
                         matches
                             .into_iter()
                             .filter_map(|mat| {
@@ -1555,6 +1577,7 @@ impl CompletionProvider for PromptCompletionProvider {
                                             source_range.clone(),
                                             message_editor.clone(),
                                             &project,
+                                            &distinguishing_paths,
                                             label_max_chars,
                                             cx,
                                         )
@@ -2320,6 +2343,148 @@ fn build_code_label_for_path(
     label.build()
 }
 
+fn symbol_abs_path(symbol: &Symbol, project: &Entity<Project>, cx: &App) -> Option<PathBuf> {
+    match &symbol.path {
+        SymbolLocation::InProject(project_path) => project.read(cx).absolute_path(project_path, cx),
+        SymbolLocation::OutsideProject { abs_path, .. } => Some(PathBuf::from(abs_path.as_ref())),
+    }
+}
+
+/// Returns the paths to show for symbols, given as `(name, absolute path)`, that share both their
+/// name and their file name with a symbol in another file. Symbols that are already
+/// distinguishable by file name are omitted.
+fn distinguishing_symbol_paths(
+    symbols: &[(String, PathBuf)],
+    path_style: PathStyle,
+    label_max_chars: usize,
+) -> HashMap<(String, PathBuf), String> {
+    let separator = path_style.primary_separator();
+
+    // The paths may belong to a remote host with a different path style, so they can't be split
+    // with `Path::components`. Splitting the text also keeps the Windows drive, which can be the
+    // only difference between two paths.
+    let mut seen = HashSet::default();
+    let symbols = symbols
+        .iter()
+        .filter(|symbol| seen.insert(*symbol))
+        .map(|symbol| {
+            let components = symbol
+                .1
+                .to_string_lossy()
+                .split(path_style.separators_ch())
+                .filter(|component| !component.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            (symbol, components)
+        })
+        .collect::<Vec<_>>();
+
+    let path_suffix = |components: &[String], detail: usize| {
+        let skipped = components.len().saturating_sub(detail + 1);
+        components.iter().skip(skipped).cloned().collect::<Vec<_>>()
+    };
+    let details = compute_disambiguation_details(&symbols, |(symbol, components), detail| {
+        (symbol.0.clone(), path_suffix(components, detail))
+    });
+    let mut clashing_symbols = HashMap::<_, Vec<_>>::default();
+    for ((symbol, components), detail) in symbols.iter().zip(details) {
+        if detail == 0 {
+            continue;
+        }
+        let mut directories = path_suffix(components, detail);
+        let Some(file_name) = directories.pop() else {
+            continue;
+        };
+        clashing_symbols
+            .entry((&symbol.0, file_name))
+            .or_default()
+            .push((*symbol, directories.join(separator)));
+    }
+
+    let mut paths = HashMap::default();
+    for ((name, file_name), symbols) in clashing_symbols {
+        let other_chars = name.chars().count() + 1 + separator.len() + file_name.chars().count();
+        let directories = symbols
+            .iter()
+            .map(|(_, directories)| directories.as_str())
+            .collect::<Vec<_>>();
+        let directories =
+            shorten_distinct_texts(&directories, label_max_chars.saturating_sub(other_chars));
+        for ((symbol, _), directories) in symbols.into_iter().zip(directories) {
+            paths.insert(
+                symbol.clone(),
+                format!("{directories}{separator}{file_name}"),
+            );
+        }
+    }
+    paths
+}
+
+/// Shortens distinct texts to about `max_chars` each, so that they remain distinct.
+///
+/// Every text keeps its start and each place where it begins to differ from another text. Two
+/// texts differ from any third text at the same places up to where they differ from each other, and
+/// all texts use the same lengths, so they're shortened identically up to their first difference,
+/// which is visible in both.
+fn shorten_distinct_texts(texts: &[&str], max_chars: usize) -> Vec<String> {
+    // With less room than this, it's better to let the menu cut off what follows the texts.
+    const MIN_CHARS: usize = 16;
+    let max_chars = max_chars.max(MIN_CHARS);
+
+    let texts = texts
+        .iter()
+        .map(|text| text.chars().collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let differences = texts
+        .iter()
+        .map(|text| {
+            texts
+                .iter()
+                .filter(|other_text| *other_text != text)
+                .map(|other_text| {
+                    text.iter()
+                        .zip(other_text)
+                        .take_while(|(char, other_char)| char == other_char)
+                        .count()
+                })
+                .filter(|difference| *difference > 0)
+                .collect::<HashSet<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    let max_differences = differences.iter().map(HashSet::len).max().unwrap_or(0);
+    let difference_len = (max_chars / (max_differences + 1))
+        .saturating_sub(1)
+        .clamp(2, 12);
+    // Leave room for an ellipsis after the start and after each difference.
+    let start_len = (max_chars - 1).saturating_sub(max_differences * (difference_len + 1));
+
+    texts
+        .iter()
+        .zip(differences)
+        .map(|(text, differences)| {
+            if text.len() <= max_chars {
+                return text.iter().collect();
+            }
+            let mut shortened = String::new();
+            let mut is_omitting = false;
+            for (index, char) in text.iter().enumerate() {
+                let is_visible = index < start_len
+                    || differences
+                        .iter()
+                        .any(|start| (*start..*start + difference_len).contains(&index));
+                if is_visible {
+                    shortened.push(*char);
+                } else if !is_omitting {
+                    shortened.push('…');
+                }
+                is_omitting = !is_visible;
+            }
+            shortened
+        })
+        .collect()
+}
+
 fn terminal_view_selection(terminal_view: &Entity<TerminalView>, cx: &App) -> Option<String> {
     terminal_view
         .read(cx)
@@ -2579,6 +2744,132 @@ mod tests {
         group_by_relevance(&mut items, |(_, key)| *key);
         let order: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
         assert_eq!(order, vec!["skill-a", "compact"]);
+    }
+
+    #[track_caller]
+    fn assert_symbol_paths(
+        path_style: PathStyle,
+        label_max_chars: usize,
+        expected: &[(&str, &str, Option<&str>)],
+    ) {
+        let symbols = expected
+            .iter()
+            .map(|(name, path, _)| (name.to_string(), PathBuf::from(path)))
+            .collect::<Vec<_>>();
+        let paths = distinguishing_symbol_paths(&symbols, path_style, label_max_chars);
+        let actual = symbols
+            .iter()
+            .map(|symbol| paths.get(symbol).map(String::as_str))
+            .collect::<Vec<_>>();
+        let expected = expected.iter().map(|(.., path)| *path).collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_distinguishing_symbol_paths() {
+        assert_symbol_paths(
+            PathStyle::Unix,
+            80,
+            &[
+                // Same symbol and file name: add only as many directories as needed.
+                ("run", "/p/src/agents.py", Some("src/agents.py")),
+                ("run", "/p/code/agents.py", Some("code/agents.py")),
+                ("run", "/p/a/lib/agents.py", Some("a/lib/agents.py")),
+                ("run", "/p/b/lib/agents.py", Some("b/lib/agents.py")),
+                // A different file name or symbol name is already distinguishable.
+                ("run", "/p/src/main.py", None),
+                ("stop", "/p/src/agents.py", None),
+                // Several symbols in one file are told apart by line number.
+                ("init", "/p/src/agents.py", None),
+                ("init", "/p/src/agents.py", None),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_distinguishing_symbol_paths_differing_only_by_windows_drive() {
+        assert_symbol_paths(
+            PathStyle::Windows,
+            80,
+            &[
+                ("run", r"C:\proj\src\x.txt", Some(r"C:\proj\src\x.txt")),
+                ("run", r"D:\proj\src\x.txt", Some(r"D:\proj\src\x.txt")),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_distinguishing_symbol_paths_survive_shortening() {
+        #[track_caller]
+        fn assert_distinct_when_shortened(directories: &[&str]) {
+            let label_max_chars = 40;
+            let symbols = directories
+                .iter()
+                .map(|directory| {
+                    let path = PathBuf::from(format!("/p/{directory}/agents.py"));
+                    ("run".to_string(), path)
+                })
+                .collect::<Vec<_>>();
+            let paths = distinguishing_symbol_paths(&symbols, PathStyle::Unix, label_max_chars);
+            let labels = symbols
+                .iter()
+                .map(|symbol| format!("run {}", paths[symbol]))
+                .collect::<HashSet<_>>();
+            assert_eq!(labels.len(), directories.len(), "{labels:?}");
+            for label in &labels {
+                // The menu cuts off anything longer, which could hide the difference.
+                assert!(label.chars().count() <= label_max_chars, "{label}");
+                assert!(label.ends_with("/agents.py"), "{label}");
+            }
+        }
+
+        // The directories differ at the start, in between, or only in a nested directory.
+        assert_distinct_when_shortened(&[
+            "client/some/deeply/nested/shared/directory",
+            "server/some/deeply/nested/shared/directory",
+        ]);
+        assert_distinct_when_shortened(&[
+            "a/first/quite/deeply/nested/directory",
+            "b/first/quite/deeply/nested/directory",
+            "a/second/quite/deeply/nested/directory",
+            "b/second/quite/deeply/nested/directory",
+        ]);
+
+        // A single long directory name differs at its end or in its middle.
+        assert_distinct_when_shortened(&[
+            "a-very-long-directory-name-for-the-service-client",
+            "a-very-long-directory-name-for-the-service-server",
+        ]);
+        assert_distinct_when_shortened(&[
+            "a-very-long-directory-name-for-client-in-the-shared-services",
+            "a-very-long-directory-name-for-server-in-the-shared-services",
+        ]);
+        // The names differ in several places, so showing only one of them isn't enough.
+        assert_distinct_when_shortened(&[
+            "a-very-long-directory-for-client-in-the-shared-services-one",
+            "a-very-long-directory-for-client-in-the-shared-services-two",
+            "a-very-long-directory-for-server-in-the-shared-services-one",
+            "a-very-long-directory-for-server-in-the-shared-services-two",
+        ]);
+        assert_distinct_when_shortened(&[
+            "packages/team-red/generated/client/library/version-1",
+            "packages/team-red/generated/client/library/version-2",
+            "packages/team-red/generated/server/library/version-1",
+            "packages/team-red/generated/server/library/version-2",
+            "packages/team-tan/generated/client/library/version-1",
+            "packages/team-tan/generated/client/library/version-2",
+            "packages/team-tan/generated/server/library/version-1",
+            "packages/team-tan/generated/server/library/version-2",
+        ]);
+        // One name is the start of the other.
+        assert_distinct_when_shortened(&[
+            "a-very-long-directory-name-for-the-service",
+            "a-very-long-directory-name-for-the-service-2",
+        ]);
+        assert_distinct_when_shortened(&[
+            "一个非常长的目录名称用于测试省略号显示是否仍然能够区分不同的文件夹之客户端",
+            "一个非常长的目录名称用于测试省略号显示是否仍然能够区分不同的文件夹之服务器",
+        ]);
     }
 
     #[test]
