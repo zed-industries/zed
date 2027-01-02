@@ -151,6 +151,29 @@ impl zed::Extension for TestExtension {
         })
     }
 
+    // Exists for `test_extension_store_with_test_extension` in
+    // `crates/extension_host`, which calls this repeatedly to check that the
+    // host releases the HTTP response stream when it is dropped here, and the
+    // key-value store it lends for the call. The URL is not expected to
+    // resolve to real docs.
+    fn index_docs(
+        &self,
+        _provider: String,
+        package: String,
+        database: &zed::KeyValueStore,
+    ) -> Result<()> {
+        let stream = zed::http_client::HttpRequest::builder()
+            .method(zed::http_client::HttpMethod::Get)
+            .url(format!("https://fake-docs.example.com/{package}"))
+            .build()?
+            .fetch_stream()?;
+        let mut docs = Vec::new();
+        while let Some(chunk) = stream.next_chunk()? {
+            docs.extend(chunk);
+        }
+        database.insert(&package, &String::from_utf8_lossy(&docs))
+    }
+
     fn label_for_completion(
         &self,
         _language_server_id: &LanguageServerId,
