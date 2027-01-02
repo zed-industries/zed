@@ -1055,6 +1055,8 @@ pub struct SettingsWindow {
     pub(crate) llm_provider_add_focus_handle: FocusHandle,
     /// State for the active "add/edit custom MCP server" form sub-page, if open.
     pub(crate) mcp_server_form: Option<McpServerForm>,
+    /// The server that the MCP server tools sub-page shows.
+    pub(crate) mcp_tools_page_server: Option<context_server::ContextServerId>,
     /// Stable focus handle for the MCP "Add Server" button, so it can show a
     /// focus ring when the page auto-focuses it on open (which happens via mouse,
     /// where `focus_visible` styling would otherwise be suppressed).
@@ -2106,6 +2108,7 @@ impl SettingsWindow {
             llm_provider_form: None,
             llm_provider_add_focus_handle: cx.focus_handle(),
             mcp_server_form: None,
+            mcp_tools_page_server: None,
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),
@@ -3898,7 +3901,8 @@ impl SettingsWindow {
             let is_llm_providers_page = current_sub_page.link.json_path == Some("llm_providers")
                 && current_sub_page.link.title.as_ref() == "LLM Providers";
             let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
-            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
+            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers")
+                && current_sub_page.link.title.as_ref() == "MCP Servers";
 
             page_header = h_flex()
                 .w_full()
@@ -5556,6 +5560,7 @@ pub mod test {
                 llm_provider_form: None,
                 llm_provider_add_focus_handle: cx.focus_handle(),
                 mcp_server_form: None,
+                mcp_tools_page_server: None,
                 mcp_add_server_focus_handle: cx.focus_handle(),
                 custom_agent_form: None,
                 external_agent_add_focus_handle: cx.focus_handle(),
@@ -5696,6 +5701,7 @@ pub mod test {
             llm_provider_form: None,
             llm_provider_add_focus_handle: cx.focus_handle(),
             mcp_server_form: None,
+            mcp_tools_page_server: None,
             mcp_add_server_focus_handle: cx.focus_handle(),
             custom_agent_form: None,
             external_agent_add_focus_handle: cx.focus_handle(),

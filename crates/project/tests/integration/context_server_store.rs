@@ -15,6 +15,7 @@ use serde_json::json;
 use settings::settings_content::SaturatingBool;
 use settings::{ContextServerCommand, Settings, SettingsStore};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use util::path;
 
@@ -90,6 +91,214 @@ async fn test_context_server_status(cx: &mut TestAppContext) {
             Some(ContextServerStatus::Stopped)
         );
     });
+}
+
+#[gpui::test]
+async fn test_context_server_tools_are_listed_on_demand(cx: &mut TestAppContext) {
+    const TOOLS_SERVER_ID: &str = "mcp-with-tools";
+    const NO_TOOLS_SERVER_ID: &str = "mcp-without-tools";
+
+    let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
+
+    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
+    let store = cx.new(|cx| {
+        ContextServerStore::test(
+            registry.clone(),
+            project.read(cx).worktree_store(),
+            Some(project.downgrade()),
+            cx,
+        )
+    });
+
+    let list_tools_requests = Arc::new(AtomicUsize::new(0));
+    let tools_transport = create_fake_transport(TOOLS_SERVER_ID, cx.executor())
+        .on_request::<context_server::types::requests::Initialize, _>(|_params| async {
+            initialize_response_with_tools(TOOLS_SERVER_ID)
+        })
+        .on_request::<context_server::types::requests::ListTools, _>({
+            let list_tools_requests = list_tools_requests.clone();
+            move |_params| {
+                list_tools_requests.fetch_add(1, Ordering::SeqCst);
+                async {
+                    context_server::types::ListToolsResponse {
+                        tools: vec![test_tool("echo")],
+                        next_cursor: None,
+                        meta: None,
+                    }
+                }
+            }
+        });
+
+    let tools_server_id = ContextServerId(TOOLS_SERVER_ID.into());
+    let no_tools_server_id = ContextServerId(NO_TOOLS_SERVER_ID.into());
+    let tools_server = Arc::new(ContextServer::new(
+        tools_server_id.clone(),
+        Arc::new(tools_transport),
+    ));
+    let no_tools_server = Arc::new(ContextServer::new(
+        no_tools_server_id.clone(),
+        Arc::new(create_fake_transport(NO_TOOLS_SERVER_ID, cx.executor())),
+    ));
+
+    store.update(cx, |store, cx| {
+        store.test_start_server(tools_server, cx);
+        store.test_start_server(no_tools_server, cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        store.read_with(cx, |store, _| store
+            .tools_for_server(&tools_server_id)
+            .is_none()),
+        "the store must not get the tool list before a request"
+    );
+    assert_eq!(list_tools_requests.load(Ordering::SeqCst), 0);
+
+    store.update(cx, |store, cx| {
+        store.load_tools(&tools_server_id, cx);
+        store.load_tools(&no_tools_server_id, cx);
+    });
+    assert!(store.read_with(cx, |store, _| matches!(
+        store.tools_for_server(&tools_server_id),
+        Some(ContextServerTools::Loading)
+    )));
+    cx.run_until_parked();
+
+    assert_eq!(
+        loaded_tool_names(&store, &tools_server_id, cx),
+        vec!["echo"]
+    );
+    assert!(
+        loaded_tool_names(&store, &no_tools_server_id, cx).is_empty(),
+        "a server without the tools capability must have an empty tool list"
+    );
+    assert_eq!(list_tools_requests.load(Ordering::SeqCst), 1);
+
+    store.update(cx, |store, cx| store.load_tools(&tools_server_id, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        list_tools_requests.load(Ordering::SeqCst),
+        1,
+        "the store must not request a tool list that it already has"
+    );
+
+    store
+        .update(cx, |store, cx| store.stop_server(&tools_server_id, cx))
+        .unwrap();
+    assert!(
+        store.read_with(cx, |store, _| store
+            .tools_for_server(&tools_server_id)
+            .is_none()),
+        "the store must clear the tool list of a stopped server"
+    );
+}
+
+#[gpui::test]
+async fn test_context_server_tools_reload_on_list_changed(cx: &mut TestAppContext) {
+    const SERVER_ID: &str = "mcp-list-changed";
+
+    let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
+
+    let registry = cx.new(|_| ContextServerDescriptorRegistry::new());
+    let store = cx.new(|cx| {
+        ContextServerStore::test(
+            registry.clone(),
+            project.read(cx).worktree_store(),
+            Some(project.downgrade()),
+            cx,
+        )
+    });
+
+    // Each `tools/list` response has one more tool than the previous response.
+    let list_tools_requests = Arc::new(AtomicUsize::new(0));
+    let transport = create_fake_transport(SERVER_ID, cx.executor())
+        .on_request::<context_server::types::requests::Initialize, _>(|_params| async {
+            initialize_response_with_tools(SERVER_ID)
+        })
+        .on_request::<context_server::types::requests::ListTools, _>({
+            let list_tools_requests = list_tools_requests.clone();
+            move |_params| {
+                let request_count = list_tools_requests.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    context_server::types::ListToolsResponse {
+                        tools: (0..request_count)
+                            .map(|index| test_tool(&format!("tool-{index}")))
+                            .collect(),
+                        next_cursor: None,
+                        meta: None,
+                    }
+                }
+            }
+        });
+    let server_messages = transport.server_message_sender();
+
+    let server_id = ContextServerId(SERVER_ID.into());
+    let server = Arc::new(ContextServer::new(server_id.clone(), Arc::new(transport)));
+    store.update(cx, |store, cx| store.test_start_server(server, cx));
+    cx.run_until_parked();
+
+    store.update(cx, |store, cx| store.load_tools(&server_id, cx));
+    cx.run_until_parked();
+    assert_eq!(loaded_tool_names(&store, &server_id, cx), vec!["tool-0"]);
+
+    server_messages
+        .unbounded_send(
+            json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}).to_string(),
+        )
+        .expect("the fake server should send the notification");
+    cx.run_until_parked();
+
+    assert_eq!(
+        loaded_tool_names(&store, &server_id, cx),
+        vec!["tool-0", "tool-1"],
+        "the store must get the tool list again after tools/list_changed"
+    );
+    assert_eq!(list_tools_requests.load(Ordering::SeqCst), 2);
+}
+
+fn initialize_response_with_tools(server_name: &str) -> context_server::types::InitializeResponse {
+    context_server::types::InitializeResponse {
+        protocol_version: context_server::types::ProtocolVersion(
+            context_server::types::LATEST_PROTOCOL_VERSION.to_string(),
+        ),
+        server_info: context_server::types::Implementation {
+            name: server_name.to_string(),
+            title: None,
+            version: "1.0.0".to_string(),
+            description: None,
+        },
+        capabilities: context_server::types::ServerCapabilities {
+            tools: Some(context_server::types::ToolsCapabilities {
+                list_changed: Some(true),
+            }),
+            ..Default::default()
+        },
+        meta: None,
+    }
+}
+
+fn test_tool(name: &str) -> context_server::types::Tool {
+    context_server::types::Tool {
+        name: name.to_string(),
+        title: None,
+        description: None,
+        input_schema: json!({"type": "object"}),
+        output_schema: None,
+        annotations: None,
+    }
+}
+
+fn loaded_tool_names(
+    store: &Entity<ContextServerStore>,
+    server_id: &ContextServerId,
+    cx: &mut TestAppContext,
+) -> Vec<String> {
+    store.read_with(cx, |store, _| match store.tools_for_server(server_id) {
+        Some(ContextServerTools::Loaded(tools)) => {
+            tools.iter().map(|tool| tool.name.clone()).collect()
+        }
+        tools => panic!("expected a loaded tool list, got {tools:?}"),
+    })
 }
 
 #[gpui::test]
