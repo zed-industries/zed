@@ -1187,6 +1187,18 @@ impl SplittableEditor {
         });
     }
 
+    pub fn update_diff_for_path(
+        &mut self,
+        path: PathKey,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rhs_multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.add_diff(diff.clone(), cx);
+        });
+        self.sync_lhs_for_paths(vec![(path, diff)], cx);
+    }
+
     pub fn update_excerpts_for_path(
         &mut self,
         path: PathKey,

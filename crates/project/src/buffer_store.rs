@@ -1,5 +1,5 @@
 use crate::{
-    ProjectPath,
+    ProjectItem, ProjectPath,
     lsp_store::OpenLspBufferHandle,
     worktree_store::{WorktreeStore, WorktreeStoreEvent},
 };
@@ -34,6 +34,7 @@ use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeS
 pub struct BufferStore {
     state: BufferStoreState,
     loading_buffers: HashMap<ProjectPath, Shared<Task<Result<Entity<Buffer>, Arc<anyhow::Error>>>>>,
+    pending_saves: Vec<PendingSave>,
     worktree_store: Entity<WorktreeStore>,
     opened_buffers: HashMap<BufferId, OpenBuffer>,
     path_to_buffer_id: HashMap<ProjectPath, BufferId>,
@@ -43,6 +44,50 @@ pub struct BufferStore {
     next_buffer_share_id: u64,
     non_searchable_buffers: HashSet<BufferId>,
     project_search: RemoteProjectSearchState,
+}
+
+enum SaveKind {
+    Autosave,
+    Save,
+    SaveAs(ProjectPath),
+}
+
+struct SaveSnapshot {
+    text: text::Rope,
+    line_ending: LineEnding,
+    encoding: &'static encoding_rs::Encoding,
+    has_bom: bool,
+    version: clock::Global,
+}
+
+impl SaveSnapshot {
+    fn new(buffer: &Buffer) -> Self {
+        Self {
+            text: buffer.as_rope().clone(),
+            line_ending: buffer.line_ending(),
+            encoding: buffer.encoding(),
+            has_bom: buffer.has_bom(),
+            version: buffer.version(),
+        }
+    }
+
+    fn can_autosave(&self, buffer: &Buffer) -> bool {
+        // An earlier write may have saved this snapshot even if newer edits are dirty.
+        !buffer.saved_version().observed_all(&self.version)
+            && buffer.is_dirty()
+            && !buffer.has_conflict()
+            && !buffer.read_only()
+            && buffer
+                .file()
+                .is_some_and(|file| !file.disk_state().is_deleted())
+    }
+}
+
+struct PendingSave {
+    buffer_id: BufferId,
+    paths: HashSet<ProjectPath>,
+    autosave_version: Option<clock::Global>,
+    task: Shared<Task<Result<(), Arc<anyhow::Error>>>>,
 }
 
 #[derive(Default)]
@@ -137,14 +182,15 @@ impl RemoteBufferStore {
         &self,
         buffer_handle: Entity<Buffer>,
         new_path: Option<proto::ProjectPath>,
+        version: clock::Global,
         cx: &Context<BufferStore>,
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
         let buffer_id = buffer.remote_id().into();
-        let version = buffer.version();
+        let old_file = new_path.as_ref().map(|_| buffer.file().cloned());
         let rpc = self.upstream_client.clone();
         let project_id = self.project_id;
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let response = rpc
                 .request(proto::SaveBuffer {
                     project_id,
@@ -160,6 +206,11 @@ impl RemoteBufferStore {
                 buffer.did_save(version.clone(), mtime, cx);
             });
 
+            if let Some(old_file) = old_file {
+                this.update(cx, |this, cx| {
+                    this.did_change_buffer_file_path(buffer_handle, old_file, cx)
+                })?;
+            }
             Ok(())
         })
     }
@@ -386,30 +437,43 @@ impl RemoteBufferStore {
 }
 
 impl LocalBufferStore {
-    /// `old_file` is given when saving the buffer to a new path, holding the file the buffer had
-    /// before, if any.
     fn save_local_buffer(
         &self,
         buffer_handle: Entity<Buffer>,
-        worktree: Entity<Worktree>,
-        path: Arc<RelPath>,
-        old_file: Option<Option<Arc<dyn language::File>>>,
+        new_path: Option<ProjectPath>,
+        snapshot: SaveSnapshot,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
-
-        let text = buffer.as_rope().clone();
-        let line_ending = buffer.line_ending();
-        let encoding = buffer.encoding();
-        let has_bom = buffer.has_bom();
-        let version = buffer.version();
         let buffer_id = buffer.remote_id();
-        let file = buffer.file().cloned();
+        let old_file = new_path.as_ref().map(|_| buffer.file().cloned());
+        let (worktree, path) = if let Some(path) = new_path {
+            let Some(worktree) = self
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(path.worktree_id, cx)
+            else {
+                return Task::ready(Err(anyhow!("no such worktree")));
+            };
+            (worktree, path.path)
+        } else {
+            let Some(file) = File::from_dyn(buffer.file()) else {
+                return Task::ready(Err(anyhow!("buffer doesn't have a file")));
+            };
+            (file.worktree.clone(), file.path.clone())
+        };
         let has_changed_file = old_file.is_some()
-            || file
-                .as_ref()
+            || buffer
+                .file()
                 .is_some_and(|file| file.disk_state() == DiskState::New);
 
+        let SaveSnapshot {
+            text,
+            line_ending,
+            encoding,
+            has_bom,
+            version,
+        } = snapshot;
         let save = worktree.update(cx, |worktree, cx| {
             worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
         });
@@ -657,35 +721,6 @@ impl LocalBufferStore {
             .is_some_and(|entry| entry.kind == worktree::EntryKind::UnloadedDir)
     }
 
-    fn save_buffer(
-        &self,
-        buffer: Entity<Buffer>,
-        cx: &mut Context<BufferStore>,
-    ) -> Task<Result<()>> {
-        let Some(file) = File::from_dyn(buffer.read(cx).file()) else {
-            return Task::ready(Err(anyhow!("buffer doesn't have a file")));
-        };
-        let worktree = file.worktree.clone();
-        self.save_local_buffer(buffer, worktree, file.path.clone(), None, cx)
-    }
-
-    fn save_buffer_as(
-        &self,
-        buffer: Entity<Buffer>,
-        path: ProjectPath,
-        cx: &mut Context<BufferStore>,
-    ) -> Task<Result<()>> {
-        let Some(worktree) = self
-            .worktree_store
-            .read(cx)
-            .worktree_for_id(path.worktree_id, cx)
-        else {
-            return Task::ready(Err(anyhow!("no such worktree")));
-        };
-        let old_file = buffer.read(cx).file().cloned();
-        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), cx)
-    }
-
     #[ztracing::instrument(skip_all)]
     fn open_buffer(
         &self,
@@ -862,6 +897,7 @@ impl BufferStore {
             pending_buffer_shares: HashMap::default(),
             next_buffer_share_id: 0,
             loading_buffers: Default::default(),
+            pending_saves: Default::default(),
             non_searchable_buffers: Default::default(),
             worktree_store,
             project_search: Default::default(),
@@ -887,6 +923,7 @@ impl BufferStore {
             opened_buffers: Default::default(),
             path_to_buffer_id: Default::default(),
             loading_buffers: Default::default(),
+            pending_saves: Default::default(),
             shared_buffers: Default::default(),
             pending_buffer_shares: HashMap::default(),
             next_buffer_share_id: 0,
@@ -984,15 +1021,20 @@ impl BufferStore {
         }
     }
 
+    pub(crate) fn autosave_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.save(buffer, SaveKind::Autosave, cx)
+    }
+
     pub fn save_buffer(
         &mut self,
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        match &mut self.state {
-            BufferStoreState::Local(this) => this.save_buffer(buffer, cx),
-            BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, cx),
-        }
+        self.save(buffer, SaveKind::Save, cx)
     }
 
     pub fn save_buffer_as(
@@ -1001,18 +1043,117 @@ impl BufferStore {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        match &self.state {
-            BufferStoreState::Local(this) => this.save_buffer_as(buffer, path, cx),
-            BufferStoreState::Remote(this) => {
-                let old_file = buffer.read(cx).file().cloned();
-                let task = this.save_remote_buffer(buffer.clone(), Some(path.to_proto()), cx);
-                cx.spawn(async move |this, cx| {
-                    task.await?;
-                    this.update(cx, |this, cx| {
-                        this.did_change_buffer_file_path(buffer, old_file, cx)
-                    })
-                })
+        self.save(buffer, SaveKind::SaveAs(path), cx)
+    }
+
+    fn save_paths(&self, buffer: &Buffer, kind: &SaveKind, cx: &App) -> HashSet<ProjectPath> {
+        if let SaveKind::SaveAs(path) = kind {
+            return HashSet::from_iter([path.clone()]);
+        }
+
+        // A queued save can still target the original path if a preceding Save As fails.
+        let mut paths = HashSet::from_iter(buffer.project_path(cx));
+        for save in &self.pending_saves {
+            if save.buffer_id == buffer.remote_id() {
+                paths.extend(save.paths.iter().cloned());
             }
+        }
+        paths
+    }
+
+    fn save(
+        &mut self,
+        buffer: Entity<Buffer>,
+        kind: SaveKind,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let state = buffer.read(cx);
+        let buffer_id = state.remote_id();
+        let paths = self.save_paths(state, &kind, cx);
+        let autosave_version = matches!(kind, SaveKind::Autosave).then(|| state.version());
+        let mut pending = self
+            .pending_saves
+            .iter()
+            .rev()
+            .filter(|save| save.buffer_id == buffer_id || !save.paths.is_disjoint(&paths))
+            .peekable();
+        // Manual saves must wait for older writes to avoid being overwritten.
+        // They can't share an autosave, which may skip the write entirely.
+        if autosave_version.is_some()
+            && let Some(save) = pending.peek()
+            && save.buffer_id == buffer_id
+            && save.paths == paths
+            && save.autosave_version == autosave_version
+        {
+            let task = save.task.clone();
+            return cx.spawn(async move |_, _| task.await.map_err(|error| anyhow!(error)));
+        }
+
+        // Edits made while waiting for an earlier write must stay dirty.
+        let snapshot = SaveSnapshot::new(state);
+        let previous = pending.map(|save| save.task.clone()).collect::<Vec<_>>();
+        let start_save = move |this: &mut Self, cx: &mut Context<Self>| {
+            this.save_snapshot(buffer, kind, snapshot, cx)
+        };
+        let save = if previous.is_empty() {
+            start_save(self, cx)
+        } else {
+            cx.spawn(async move |this, cx| {
+                for save in previous {
+                    save.await.log_err();
+                }
+                this.update(cx, start_save)?.await
+            })
+        };
+        let task = cx
+            .spawn(async move |this, cx| {
+                let result = save.await;
+                this.update(cx, |this, _| {
+                    // Saves for one buffer finish in order, so the first match is ours.
+                    if let Some(index) = this
+                        .pending_saves
+                        .iter()
+                        .position(|save| save.buffer_id == buffer_id)
+                    {
+                        this.pending_saves.remove(index);
+                    }
+                })?;
+                result.map_err(Arc::new)
+            })
+            .shared();
+        self.pending_saves.push(PendingSave {
+            buffer_id,
+            paths,
+            autosave_version,
+            task: task.clone(),
+        });
+        cx.spawn(async move |_, _| task.await.map_err(|error| anyhow!(error)))
+    }
+
+    fn save_snapshot(
+        &self,
+        buffer: Entity<Buffer>,
+        kind: SaveKind,
+        snapshot: SaveSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let new_path = match kind {
+            SaveKind::Autosave if !snapshot.can_autosave(buffer.read(cx)) => {
+                return Task::ready(Ok(()));
+            }
+            SaveKind::Autosave | SaveKind::Save => None,
+            SaveKind::SaveAs(path) => Some(path),
+        };
+        match &self.state {
+            BufferStoreState::Local(local) => {
+                local.save_local_buffer(buffer, new_path, snapshot, cx)
+            }
+            BufferStoreState::Remote(remote) => remote.save_remote_buffer(
+                buffer,
+                new_path.map(|path| path.to_proto()),
+                snapshot.version,
+                cx,
+            ),
         }
     }
 

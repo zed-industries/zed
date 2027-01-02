@@ -238,9 +238,7 @@ impl ProjectDiff {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_event_subscription = cx.subscribe(&diff, |_, _, event: &EditorEvent, cx| {
-            if event == &(EditorEvent::SelectionsChanged { local: true }) {
-                cx.emit(event.clone())
-            }
+            cx.emit(event.clone())
         });
         let diff_observation = cx.observe(&diff, |_, _, cx| cx.notify());
 
@@ -1343,6 +1341,7 @@ mod tests {
             path!("/project_b"),
             json!({
                 ".git": {},
+                "a.txt": "OTHER_A\n",
                 "b.txt": "CHANGED_B\n",
             }),
         )
@@ -1354,7 +1353,10 @@ mod tests {
         );
         fs.set_head_and_index_for_repo(
             Path::new(path!("/project_b/.git")),
-            &[("b.txt", "original_b\n".to_string())],
+            &[
+                ("a.txt", "base\n".into()),
+                ("b.txt", "original_b\n".to_string()),
+            ],
         );
 
         let project = Project::test(
@@ -1398,6 +1400,19 @@ mod tests {
         let paths_a = diff_item.read_with(cx, |diff, cx| diff.excerpt_paths(cx));
         assert_eq!(paths_a.len(), 1);
         assert_eq!(*paths_a[0], *"a.txt");
+
+        // Both repositories have a.txt, but the incoming dirty buffer has no hunks.
+        let incoming = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project_b/a.txt"), cx)
+            })
+            .await
+            .expect("open incoming file");
+        incoming.update(cx, |buffer, cx| {
+            buffer.edit([(0..buffer.len(), "base\n")], None, cx)
+        });
+        cx.run_until_parked();
+        assert!(incoming.read_with(cx, |buffer, _| buffer.is_dirty()));
 
         // Switch the explicit active repository to project B and re-run the diff action.
         workspace.update(cx, |workspace, cx| {

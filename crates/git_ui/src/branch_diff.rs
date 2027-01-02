@@ -937,6 +937,88 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_dirty_branch_diff_tracks_new_merge_base(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        let repository = Path::new(path!("/project/.git"));
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {}, "file.txt": "disk\n", "helper.txt": "same\n"
+            }),
+        )
+        .await;
+        fs.set_merge_base_content_for_repo(repository, &[("file.txt", "new\n".into())]);
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let branch_diff = cx
+            .update(|window, cx| {
+                BranchDiff::new_with_default_branch(project.clone(), workspace, window, cx)
+            })
+            .await
+            .expect("open branch diff");
+        cx.run_until_parked();
+        let editor = branch_diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/file.txt"), cx)
+            })
+            .await
+            .expect("open file");
+        let check_base = |cx: &App, expected: &str| {
+            let editor = editor.read(cx);
+            let rhs = editor.rhs_editor().read(cx).buffer().read(cx);
+            let diff = rhs
+                .diff_for(buffer.read(cx).remote_id())
+                .expect("attached diff");
+            let base = diff.read(cx).base_text_buffer();
+            assert_eq!(base.read(cx).text(), expected);
+            let lhs = editor
+                .lhs_editor()
+                .expect("split diff")
+                .read(cx)
+                .buffer()
+                .read(cx);
+            assert_eq!(lhs.buffer(base.read(cx).remote_id()).as_ref(), Some(base));
+        };
+        cx.read(|cx| check_base(cx, "new\n"));
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..buffer.len(), "base\n")], None, cx)
+        });
+        cx.run_until_parked();
+
+        // FakeFs assigns blob IDs by position, so move file.txt to the second slot.
+        fs.with_git_state(repository, true, |state| {
+            state.refs.insert("HEAD".into(), "next-head".into());
+        })
+        .expect("update HEAD");
+        fs.set_merge_base_content_for_repo(
+            repository,
+            &[
+                ("helper.txt", "same\n".into()),
+                ("file.txt", "base\n".into()),
+            ],
+        );
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(branch_diff.read(cx).is_dirty(cx));
+            check_base(cx, "base\n");
+        });
+    }
+
     #[gpui::test(iterations = 50)]
     async fn test_split_diff_conflict_path_transition_with_dirty_buffer_invalid_anchor_panics(
         cx: &mut TestAppContext,

@@ -17,10 +17,10 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
 };
-use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
+use language::{Anchor, Buffer, BufferEditSource, BufferId, Capability, OffsetRangeExt};
 use multi_buffer::{MultiBuffer, PathKey};
 use project::{
-    ConflictSet, Project, ProjectPath,
+    ConflictSet, Project, ProjectItem, ProjectPath,
     git_store::{
         Repository,
         diff_buffer_list::{self, BranchDiffEvent, DiffBase},
@@ -60,7 +60,7 @@ pub struct DiffMultibuffer {
     review_comment_count: usize,
     empty_label: SharedString,
     _task: Task<Result<()>>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl DiffMultibuffer {
@@ -94,6 +94,16 @@ impl DiffMultibuffer {
                 editor.set_show_diff_review_button(true, cx);
             });
             diff_display_editor
+        });
+        let multibuffer_subscription = cx.subscribe(&multibuffer, |_, _, event, cx| {
+            // Refreshing excerpts also emits Edited, but without an edited buffer.
+            if let multi_buffer::Event::Edited {
+                edited_buffer: Some(_),
+                source: BufferEditSource::User,
+            } = event
+            {
+                cx.emit(EditorEvent::BufferEdited);
+            }
         });
         let editor_subscription = cx.subscribe_in(&editor, window, Self::handle_editor_event);
 
@@ -172,10 +182,12 @@ impl DiffMultibuffer {
             review_comment_count: 0,
             empty_label: empty_label.into(),
             _task: task,
-            _subscription: Subscription::join(
+            _subscriptions: vec![
                 branch_diff_subscription,
-                Subscription::join(editor_subscription, review_comment_subscription),
-            ),
+                multibuffer_subscription,
+                editor_subscription,
+                review_comment_subscription,
+            ],
         }
     }
 
@@ -400,8 +412,9 @@ impl DiffMultibuffer {
             EditorEvent::Saved => {
                 self._task =
                     cx.spawn_in(window, async move |this, cx| Self::refresh(this, cx).await);
+                cx.emit(event.clone());
             }
-
+            EditorEvent::DirtyChanged => cx.emit(event.clone()),
             _ => {}
         }
         if editor.focus_handle(cx).contains_focused(window, cx)
@@ -506,18 +519,34 @@ impl DiffMultibuffer {
         };
 
         let buffer_id = snapshot.text.remote_id();
+        // Edits can match the diff base while still differing from disk. Removing
+        // the last excerpt would also remove the buffer from the pending save.
+        let keep_excerpts = excerpt_ranges.is_empty()
+            && display_buffer.read(cx).is_dirty()
+            && self
+                .multibuffer
+                .read(cx)
+                .snapshot(cx)
+                .path_for_buffer(buffer_id)
+                == Some(&path_key);
+
         let mut needs_fold = false;
 
         let (was_empty, is_excerpt_newly_added) = self.editor.update(cx, |editor, cx| {
             let was_empty = editor.rhs_editor().read(cx).buffer().read(cx).is_empty();
-            let is_newly_added = editor.update_excerpts_for_path(
-                path_key.clone(),
-                display_buffer,
-                excerpt_ranges,
-                multibuffer_context_lines(cx),
-                diff,
-                cx,
-            );
+            let is_newly_added = if keep_excerpts {
+                editor.update_diff_for_path(path_key.clone(), diff, cx);
+                false
+            } else {
+                editor.update_excerpts_for_path(
+                    path_key.clone(),
+                    display_buffer,
+                    excerpt_ranges,
+                    multibuffer_context_lines(cx),
+                    diff,
+                    cx,
+                )
+            };
             if let Some(conflict_set) = conflict_set {
                 editor.rhs_editor().update(cx, |editor, cx| {
                     conflict_view::buffer_ranges_updated(editor, conflict_set, cx);
@@ -610,10 +639,8 @@ impl DiffMultibuffer {
                         branch_diff.is_awaiting_tree_diff(),
                     )
                 });
-            let mut previous_paths = this
-                .multibuffer
-                .read(cx)
-                .snapshot(cx)
+            let snapshot = this.multibuffer.read(cx).snapshot(cx);
+            let mut previous_paths = snapshot
                 .buffers_with_paths()
                 .map(|(buffer_snapshot, path_key)| (path_key.clone(), buffer_snapshot.remote_id()))
                 .collect::<HashMap<_, _>>();
@@ -632,6 +659,23 @@ impl DiffMultibuffer {
                     );
                     previous_paths.remove(&path_key);
                     entries.insert(path_key, diff_buffer);
+                }
+
+                // An external commit can clean the on-disk status while the editor
+                // still needs the buffer's excerpts to save its pending edits.
+                for (repo_path, subscription) in &this.buffer_subscriptions {
+                    if live_repo_paths.contains(repo_path) {
+                        continue;
+                    }
+                    let buffer = subscription.display_buffer.read(cx);
+                    if buffer.is_dirty()
+                        && let Some(project_path) = buffer.project_path(cx)
+                        && repo.repo_path_to_project_path(repo_path, cx) == Some(project_path)
+                        && let Some(path) = snapshot.path_for_buffer(buffer.remote_id())
+                    {
+                        previous_paths.remove(path);
+                        live_repo_paths.insert(repo_path.clone());
+                    }
                 }
             }
 
