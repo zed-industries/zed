@@ -132,23 +132,27 @@ impl MountDefinition {
         mount.target = target.with_context(|| format!("mount string missing 'target': {value}"))?;
         Ok(mount)
     }
+
+    /// Mount `type`, assuming the MountDefinition was parsed in a Docker `--mount` context
+    pub(crate) fn effective_docker_mount_type(&self) -> &str {
+        self.mount_type.as_deref().unwrap_or_else(|| {
+            if let Some(source) = &self.source
+                && (source.starts_with('/')
+                    || source.starts_with("\\\\")
+                    || source.get(1..3) == Some(":\\")
+                    || source.get(1..3) == Some(":/"))
+            {
+                "bind"
+            } else {
+                "volume"
+            }
+        })
+    }
 }
 
 impl Display for MountDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mount_type = self.mount_type.clone().unwrap_or_else(|| {
-            if let Some(source) = &self.source {
-                if source.starts_with('/')
-                    || source.starts_with("\\\\")
-                    || source.get(1..3) == Some(":\\")
-                    || source.get(1..3) == Some(":/")
-                {
-                    return "bind".to_string();
-                }
-            }
-            "volume".to_string()
-        });
-        write!(f, "type={}", mount_type)?;
+        write!(f, "type={}", self.effective_docker_mount_type())?;
         for (key, value) in [
             ("source", self.source.as_deref()),
             ("target", Some(self.target.as_str())),
