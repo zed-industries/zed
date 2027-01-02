@@ -91,10 +91,14 @@ jobs:
             "$R2_URL" "${ACCESS_KEY:?}" "${SECRET_KEY:?}" > "$HOME/.config/corgi/credentials"
       - name: Replay a Rust change and an asset change
         shell: bash
+        env:
+          CORGI_R2_ACCESS_KEY_ID: ${{ inputs.mode == 'seed' && secrets.CORGI_R2_WRITE_ACCESS_KEY_ID || '' }}
+          CORGI_R2_SECRET_ACCESS_KEY: ${{ inputs.mode == 'seed' && secrets.CORGI_R2_WRITE_SECRET_ACCESS_KEY || '' }}
         run: |
           args=(test --workspace --locked --no-incremental --force --timeout 300)
           if [[ $MODE == seed ]]; then
-            args+=(--pending-uploads "$RUNNER_TEMP/seed.json")
+            export CORGI_R2_WRITE_URL="$R2_URL"
+            args+=(--upload --pending-uploads "$RUNNER_TEMP/seed.json")
           fi
           # Corgi prepends its host-only rustc to the test PATH. The nested
           # Cargo invocation in the extension test needs the WASI toolchain.
@@ -141,8 +145,9 @@ jobs:
                 end' "$report"
             fi
           done
-      - name: Publish the passing parent revision
+      - name: Finish pending uploads for the passing parent revision
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode == 'seed'
+        timeout-minutes: 5
         env:
           CORGI_R2_WRITE_URL: ${{ env.R2_URL }}
           CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_WRITE_ACCESS_KEY_ID }}
