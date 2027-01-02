@@ -632,6 +632,9 @@ pub struct NewCenterTerminal {
     /// If true, creates a local terminal even in remote projects.
     #[serde(default)]
     pub local: bool,
+    /// Optional working directory for the new terminal.
+    #[serde(default)]
+    pub working_directory: Option<PathBuf>,
 }
 
 /// Opens a new terminal.
@@ -642,6 +645,19 @@ pub struct NewTerminal {
     /// If true, creates a local terminal even in remote projects.
     #[serde(default)]
     pub local: bool,
+    /// Optional working directory for the new terminal.
+    #[serde(default)]
+    pub working_directory: Option<PathBuf>,
+}
+
+/// Opens a picker to choose a directory and start a new terminal there.
+#[derive(Default, PartialEq, Eq, Clone, Deserialize, JsonSchema, Action)]
+#[action(namespace = workspace)]
+#[serde(deny_unknown_fields)]
+pub struct NewTerminalInDirectory {
+    /// If true, opens the new terminal in the center pane instead of the terminal dock.
+    #[serde(default)]
+    pub center: bool,
 }
 
 /// Increases size of a currently focused dock by a given amount of pixels.
