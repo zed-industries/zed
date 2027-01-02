@@ -2454,24 +2454,27 @@ impl Project {
     }
 
     /// Reveals the given path in the system file manager.
-    ///
-    /// On Windows with a WSL remote connection, this converts the POSIX path
-    /// to a Windows UNC path before revealing.
     pub fn reveal_path(&self, path: &Path, cx: &mut Context<Self>) {
+        self.with_host_path(path, cx, App::reveal_path);
+    }
+
+    pub fn open_with_system(&self, path: &Path, cx: &mut Context<Self>) {
+        self.with_host_path(path, cx, App::open_with_system);
+    }
+
+    fn with_host_path(&self, path: &Path, cx: &mut Context<Self>, action: fn(&App, &Path)) {
         #[cfg(target_os = "windows")]
         if let Some(RemoteConnectionOptions::Wsl(wsl_options)) = self.remote_connection_options(cx)
         {
             let windows_path = wsl_path_to_windows_path(wsl_options, path);
             cx.spawn(async move |_, cx| {
-                windows_path
-                    .await
-                    .map(|path| cx.update(|cx| cx.reveal_path(&path)))
+                windows_path.await.map(|path| cx.update(|cx| action(cx, &path)))
             })
             .detach_and_log_err(cx);
             return;
         }
 
-        cx.reveal_path(path);
+        action(cx, path);
     }
 
     #[inline]
