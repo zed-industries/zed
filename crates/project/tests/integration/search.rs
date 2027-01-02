@@ -565,6 +565,11 @@ async fn searches_legacy_text_after_utf8_prefixes(cx: &mut gpui::TestAppContext)
             encoding_rs::WINDOWS_1251,
             "ЖЕТОН",
         ),
+        (
+            format!("R*M\x18{}é", "x".repeat(16 * 1024)),
+            encoding_rs::UTF_8,
+            "é",
+        ),
     ] {
         let (bytes, _, had_errors) = encoding.encode(&text);
         assert!(!had_errors);

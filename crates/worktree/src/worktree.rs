@@ -7816,7 +7816,8 @@ pub async fn decode_file_text_to_rope(
 
     let (prefix, reached_eof) = read_byte_header(&mut *file)
         .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
-    let (bom_encoding, byte_content) = decode_byte_header(&prefix);
+    let (bom_encoding, byte_content) = decode_byte_header(&prefix, &mut *file)
+        .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
     anyhow::ensure!(
         byte_content != ByteContent::Binary,
         "Binary files are not supported"

@@ -50,6 +50,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     future::Future,
+    io::Cursor,
     iter::{self, Iterator, Peekable},
     mem,
     num::NonZeroU32,
@@ -1633,7 +1634,7 @@ impl Buffer {
             let bytes = load_bytes_task.await?;
 
             anyhow::ensure!(
-                decode_byte_header(&bytes).1 != ByteContent::Binary,
+                decode_byte_header(&bytes, &mut Cursor::new(&bytes))?.1 != ByteContent::Binary,
                 "Binary files are not supported"
             );
 
