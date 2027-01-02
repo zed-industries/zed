@@ -17,7 +17,7 @@ use settings::{
 };
 use smol::future::yield_now;
 
-use text::{Anchor, Bias, OffsetUtf16, PointUtf16, Unclipped};
+use text::{Anchor, Bias, LineEnding, OffsetUtf16, Point, PointUtf16, Unclipped};
 use util::ResultExt as _;
 
 use crate::{
@@ -193,13 +193,15 @@ impl LspStore {
                             if version_queried_for == lsp_data.buffer_version
                                 && semantic_tokens_data.generation == query_generation
                             {
-                                for (server_id, new_tokens_response) in new_tokens {
+                                for (server_id, (new_tokens_response, line_ending)) in new_tokens {
                                     match new_tokens_response {
                                         SemanticTokensResponse::Full { data, result_id } => {
                                             semantic_tokens_data.raw_tokens.servers.insert(
                                                 server_id,
                                                 Arc::new(ServerSemanticTokens::from_full(
-                                                    data, result_id,
+                                                    data,
+                                                    result_id,
+                                                    line_ending,
                                                 )),
                                             );
                                         }
@@ -211,6 +213,7 @@ impl LspStore {
                                             {
                                                 let tokens = Arc::make_mut(tokens);
                                                 tokens.result_id = result_id;
+                                                tokens.line_ending = line_ending;
                                                 tokens.apply(&edits);
                                             }
                                         }
@@ -287,7 +290,7 @@ impl LspStore {
         buffer: &Entity<Buffer>,
         for_server: Option<LanguageServerId>,
         cx: &mut Context<Self>,
-    ) -> Task<Option<HashMap<LanguageServerId, SemanticTokensResponse>>> {
+    ) -> Task<Option<HashMap<LanguageServerId, (SemanticTokensResponse, LineEnding)>>> {
         if let Some((client, upstream_project_id)) = self.upstream_client() {
             let request = SemanticTokensFull { for_server };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {
@@ -304,6 +307,8 @@ impl LspStore {
                 cx.background_executor().clone(),
                 request.to_proto(upstream_project_id, buffer.read(cx)),
             );
+            // Remote guests do not receive the host's per-server document snapshots.
+            let line_ending = buffer.read(cx).line_ending();
             let buffer = buffer.clone();
             cx.spawn(async move |weak_lsp_store, cx| {
                 let lsp_store = weak_lsp_store.upgrade()?;
@@ -325,7 +330,7 @@ impl LspStore {
                             );
                             async move {
                                 match response.await {
-                                    Ok(tokens) => Some((server_id, tokens)),
+                                    Ok(tokens) => Some((server_id, (tokens, line_ending))),
                                     Err(e) => {
                                         log::error!("Failed to query remote semantic tokens for server {server_id:?}: {e:#}");
                                         None
@@ -349,6 +354,8 @@ impl LspStore {
                     for_server.is_none_or(|for_server_id| for_server_id == server_id)
                 })
                 .map(|server_id| {
+                    let line_ending =
+                        self.semantic_token_document_line_ending(buffer, server_id, cx);
                     let request_task = match self.semantic_tokens_result_id(server_id, buffer, cx) {
                         Some(result_id) => {
                             let delta_request = SemanticTokensDelta {
@@ -384,7 +391,7 @@ impl LspStore {
                             cx,
                         ),
                     };
-                    async move { (server_id, request_task.await) }
+                    async move { (server_id, request_task.await, line_ending) }
                 })
                 .collect::<Vec<_>>();
             if token_tasks.is_empty() {
@@ -396,9 +403,9 @@ impl LspStore {
                     join_all(token_tasks)
                         .await
                         .into_iter()
-                        .flat_map(|(server_id, response)| {
+                        .flat_map(|(server_id, response, line_ending)| {
                             match response {
-                                Ok(tokens) => Some((server_id, tokens)),
+                                Ok(tokens) => Some((server_id, (tokens, line_ending))),
                                 Err(e) => {
                                     log::error!("Failed to query remote semantic tokens for server {server_id:?}: {e:#}");
                                     None
@@ -488,6 +495,25 @@ impl LspStore {
             .unwrap_or_default();
         data.sort_by_key(|(server_id, _)| *server_id);
         data
+    }
+
+    fn semantic_token_document_line_ending(
+        &self,
+        buffer: &Entity<Buffer>,
+        server_id: LanguageServerId,
+        cx: &App,
+    ) -> LineEnding {
+        let buffer = buffer.read(cx);
+        self.as_local()
+            .and_then(|local| {
+                local
+                    .buffer_snapshots
+                    .get(&buffer.remote_id())
+                    .and_then(|snapshots_by_server| snapshots_by_server.get(&server_id))
+                    .and_then(|snapshots| snapshots.last())
+                    .map(|snapshot| snapshot.snapshot.line_ending())
+            })
+            .unwrap_or_else(|| buffer.line_ending())
     }
 
     fn semantic_tokens_result_id(
@@ -755,6 +781,57 @@ impl SemanticTokenStylizer {
     }
 }
 
+fn semantic_token_end_offset(
+    buffer_snapshot: &text::BufferSnapshot,
+    start: PointUtf16,
+    start_offset: OffsetUtf16,
+    length: u32,
+    line_ending: LineEnding,
+) -> usize {
+    let candidate_end = start_offset + OffsetUtf16(length as usize);
+    let candidate_byte_offset = buffer_snapshot.offset_utf16_to_offset(candidate_end);
+    if line_ending != LineEnding::Windows {
+        return candidate_byte_offset;
+    }
+
+    let candidate_row = buffer_snapshot.offset_to_point(candidate_byte_offset).row;
+    if candidate_row == start.row {
+        // A CRLF token that stays on its starting line has the same UTF-16 length in
+        // the LF-normalized buffer, so the naive end offset is already correct.
+        return candidate_byte_offset;
+    }
+
+    // LSP lengths are measured against the document text sent to the server.
+    // For CRLF files that text uses `\r\n`, while the buffer stores `\n`.
+    let server_end = start_offset.0 + start.row as usize + length as usize;
+    let mut low = start.row;
+    let mut high = candidate_row;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if crlf_server_offset_at_row_start(buffer_snapshot, mid) <= server_end {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    let row = low;
+    let row_start = crlf_server_offset_at_row_start(buffer_snapshot, row);
+    let line_end_column = buffer_snapshot
+        .clip_point_utf16(Unclipped(PointUtf16::new(row, u32::MAX)), Bias::Left)
+        .column;
+    let column = server_end
+        .saturating_sub(row_start)
+        .min(line_end_column as usize) as u32;
+    buffer_snapshot.point_utf16_to_offset(
+        buffer_snapshot.clip_point_utf16(Unclipped(PointUtf16::new(row, column)), Bias::Left),
+    )
+}
+
+fn crlf_server_offset_at_row_start(buffer_snapshot: &text::BufferSnapshot, row: u32) -> usize {
+    buffer_snapshot.point_to_offset_utf16(Point::new(row, 0)).0 + row as usize
+}
+
 async fn raw_to_buffer_semantic_tokens(
     raw_tokens: RawSemanticTokens,
     buffer_snapshot: text::BufferSnapshot,
@@ -777,13 +854,15 @@ async fn raw_to_buffer_semantic_tokens(
                 .take(CHUNK_LEN)
                 .inspect(|_| changed = true)
                 .filter_map(|token| {
+                    if token.length == 0 {
+                        return None;
+                    }
+
                     let start = Unclipped(PointUtf16::new(token.line, token.start));
                     let clipped_start = buffer_snapshot.clip_point_utf16(start, Bias::Left);
                     let start_offset = buffer_snapshot
                         .as_rope()
                         .point_utf16_to_offset_utf16(clipped_start);
-                    let end_offset = start_offset + OffsetUtf16(token.length as usize);
-
                     let start = buffer_snapshot
                         .as_rope()
                         .offset_utf16_to_offset(start_offset);
@@ -791,7 +870,13 @@ async fn raw_to_buffer_semantic_tokens(
                         return None;
                     }
 
-                    let end = buffer_snapshot.as_rope().offset_utf16_to_offset(end_offset);
+                    let end = semantic_token_end_offset(
+                        &buffer_snapshot,
+                        clipped_start,
+                        start_offset,
+                        token.length,
+                        server_tokens.line_ending,
+                    );
                     last = end;
 
                     if start == end {
@@ -868,6 +953,8 @@ pub struct ServerSemanticTokens {
     data: Vec<u32>,
 
     pub(crate) result_id: Option<SharedString>,
+    /// Line ending of the document this server computed these tokens against.
+    line_ending: LineEnding,
 }
 
 pub struct SemanticTokensIter<'a> {
@@ -895,8 +982,16 @@ pub struct SemanticToken {
 }
 
 impl ServerSemanticTokens {
-    pub fn from_full(data: Vec<u32>, result_id: Option<SharedString>) -> Self {
-        ServerSemanticTokens { data, result_id }
+    pub fn from_full(
+        data: Vec<u32>,
+        result_id: Option<SharedString>,
+        line_ending: LineEnding,
+    ) -> Self {
+        ServerSemanticTokens {
+            data,
+            result_id,
+            line_ending,
+        }
     }
 
     pub(crate) fn apply(&mut self, edits: &[SemanticTokensEdit]) {
@@ -957,6 +1052,7 @@ mod tests {
     use super::*;
     use crate::lsp_command::SemanticTokensEdit;
     use lsp::SEMANTIC_TOKEN_MODIFIERS;
+    use text::OffsetRangeExt as _;
 
     fn modifier_names(bits: u32) -> String {
         if bits == 0 {
@@ -1068,7 +1164,8 @@ mod tests {
                         edit.data.len()
                     );
                 }
-                let mut tokens = ServerSemanticTokens::from_full(current_data.clone(), None);
+                let mut tokens =
+                    ServerSemanticTokens::from_full(current_data.clone(), None, LineEnding::Unix);
                 tokens.apply(&delta_edits);
                 current_data = tokens.data;
             }
@@ -1088,7 +1185,7 @@ mod tests {
         );
         println!("{:-<100}", "");
 
-        let tokens = ServerSemanticTokens::from_full(current_data, None);
+        let tokens = ServerSemanticTokens::from_full(current_data, None, LineEnding::Unix);
         for token in tokens.tokens() {
             println!(
                 "{:>5} {:>6} {:>4}  {:<15} {}",
@@ -1167,6 +1264,7 @@ mod tests {
         let tokens = ServerSemanticTokens::from_full(
             vec![2, 5, 3, 0, 3, 0, 5, 4, 1, 0, 3, 2, 7, 2, 0],
             None,
+            LineEnding::Unix,
         )
         .tokens()
         .collect::<Vec<SemanticToken>>();
@@ -1211,6 +1309,7 @@ mod tests {
         let mut tokens = ServerSemanticTokens::from_full(
             vec![2, 5, 3, 0, 3, 0, 5, 4, 1, 0, 3, 2, 7, 2, 0],
             None,
+            LineEnding::Unix,
         );
 
         tokens.apply(&[SemanticTokensEdit {
@@ -1249,9 +1348,164 @@ mod tests {
         );
     }
 
+    fn resolved_token_ranges(
+        text: &str,
+        data: Vec<u32>,
+    ) -> (text::BufferSnapshot, Vec<Range<usize>>) {
+        let buffer = text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).expect("buffer id"),
+            text.to_string(),
+        );
+        resolved_token_ranges_for_snapshot(buffer.snapshot().clone(), data, None)
+    }
+
+    fn resolved_token_ranges_for_snapshot(
+        snapshot: text::BufferSnapshot,
+        data: Vec<u32>,
+        token_line_ending: Option<LineEnding>,
+    ) -> (text::BufferSnapshot, Vec<Range<usize>>) {
+        let mut raw_tokens = RawSemanticTokens::default();
+        raw_tokens.servers.insert(
+            LanguageServerId(1),
+            Arc::new(ServerSemanticTokens::from_full(
+                data,
+                None,
+                token_line_ending.unwrap_or_else(|| snapshot.line_ending()),
+            )),
+        );
+        let resolved = smol::block_on(raw_to_buffer_semantic_tokens(raw_tokens, snapshot.clone()));
+        let ranges = resolved
+            .get(&LanguageServerId(1))
+            .expect("resolved tokens for test server")
+            .iter()
+            .map(|token| token.range.to_offset(&snapshot))
+            .collect();
+        (snapshot, ranges)
+    }
+
+    #[test]
+    fn multiline_semantic_token_range_uses_buffer_line_endings() {
+        // Language servers see CRLF text, so a multiline token length counts each
+        // `\r\n` as two UTF-16 units. The buffer itself is LF-normalized.
+        let crlf_source = "\"\"\"\r\n@author: Someone\r\n@contact: someone@sample.com\r\n\"\"\"\r\nimport struct\r\n";
+        let docstring_crlf_len = 3 + 2 + 16 + 2 + 28 + 2 + 3;
+        let (crlf_snapshot, crlf_ranges) = resolved_token_ranges(
+            crlf_source,
+            vec![0, 0, docstring_crlf_len, 0, 0, 4, 0, 6, 0, 0],
+        );
+        assert_eq!(crlf_snapshot.line_ending(), text::LineEnding::Windows);
+        let crlf_buffer_text = crlf_snapshot.text();
+        assert_eq!(
+            crlf_ranges
+                .first()
+                .map(|range| &crlf_buffer_text[range.clone()]),
+            Some("\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\"")
+        );
+        assert_eq!(crlf_ranges.len(), 2);
+        assert_eq!(&crlf_buffer_text[crlf_ranges[1].clone()], "import");
+
+        let lf_text =
+            "\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\"\nimport struct\n";
+        let docstring_lf_len = 3 + 1 + 16 + 1 + 28 + 1 + 3;
+        let (lf_snapshot, lf_ranges) =
+            resolved_token_ranges(lf_text, vec![0, 0, docstring_lf_len, 0, 0, 4, 0, 6, 0, 0]);
+        assert_eq!(lf_snapshot.line_ending(), text::LineEnding::Unix);
+        let lf_buffer_text = lf_snapshot.text();
+        assert_eq!(
+            &lf_buffer_text[lf_ranges[0].clone()],
+            "\"\"\"\n@author: Someone\n@contact: someone@sample.com\n\"\"\""
+        );
+        assert_eq!(&lf_buffer_text[lf_ranges[1].clone()], "import");
+
+        let (single_line_snapshot, single_line_ranges) =
+            resolved_token_ranges("let value = 1\r\n", vec![0, 0, 3, 0, 0]);
+        assert_eq!(
+            single_line_snapshot.line_ending(),
+            text::LineEnding::Windows
+        );
+        let single_line_text = single_line_snapshot.text();
+        assert_eq!(&single_line_text[single_line_ranges[0].clone()], "let");
+
+        // 😀 is two UTF-16 units; the CRLF after it is also two units.
+        let (utf16_snapshot, utf16_ranges) =
+            resolved_token_ranges("😀\r\nfoo\r\n", vec![0, 0, 2 + 2 + 3, 0, 0]);
+        let utf16_text = utf16_snapshot.text();
+        assert_eq!(&utf16_text[utf16_ranges[0].clone()], "😀\nfoo");
+    }
+
+    #[test]
+    fn lf_tokens_keep_their_range_after_reload_to_crlf() {
+        // ty computed this token against the LF document the server still has.
+        // Reloading CRLF line endings updates the buffer without a didChange, so
+        // the cached length must still be interpreted as LF.
+        let mut buffer = text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).expect("buffer id"),
+            "\"\"\"a\nb\nc\nd\"\"\"".to_string(),
+        );
+        assert_eq!(buffer.snapshot().line_ending(), LineEnding::Unix);
+        buffer.set_line_ending(LineEnding::Windows);
+        let snapshot = buffer.snapshot().clone();
+        assert_eq!(snapshot.line_ending(), LineEnding::Windows);
+
+        let (_, ranges) = resolved_token_ranges_for_snapshot(
+            snapshot.clone(),
+            vec![0, 0, 13, 0, 0],
+            Some(LineEnding::Unix),
+        );
+        let text = snapshot.text();
+        assert_eq!(ranges, vec![0..13]);
+        assert_eq!(&text[ranges[0].clone()], "\"\"\"a\nb\nc\nd\"\"\"");
+    }
+
+    #[test]
+    fn cached_tokens_use_each_servers_document_line_endings() {
+        let mut buffer = text::Buffer::new(
+            text::ReplicaId::LOCAL,
+            text::BufferId::new(1).expect("buffer id"),
+            "\"\"\"a\nb\"\"\" suffix".to_string(),
+        );
+        buffer.set_line_ending(LineEnding::Windows);
+        let snapshot = buffer.snapshot().clone();
+
+        let mut raw_tokens = RawSemanticTokens::default();
+        raw_tokens.servers.insert(
+            LanguageServerId(1),
+            Arc::new(ServerSemanticTokens::from_full(
+                vec![0, 0, 10, 0, 0],
+                None,
+                LineEnding::Windows,
+            )),
+        );
+        raw_tokens.servers.insert(
+            LanguageServerId(2),
+            Arc::new(ServerSemanticTokens::from_full(
+                vec![0, 0, 9, 0, 0],
+                None,
+                LineEnding::Unix,
+            )),
+        );
+        let resolved = smol::block_on(raw_to_buffer_semantic_tokens(raw_tokens, snapshot.clone()));
+        let range_for = |server_id| {
+            resolved
+                .get(&server_id)
+                .expect("resolved tokens for test server")
+                .iter()
+                .map(|token| token.range.to_offset(&snapshot))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(range_for(LanguageServerId(1)), vec![0..9]);
+        assert_eq!(range_for(LanguageServerId(2)), vec![0..9]);
+    }
+
     #[test]
     fn applies_out_of_bounds_delta_edit_without_panic() {
-        let mut tokens = ServerSemanticTokens::from_full(vec![2, 5, 3, 0, 3, 0, 5, 4, 1, 0], None);
+        let mut tokens = ServerSemanticTokens::from_full(
+            vec![2, 5, 3, 0, 3, 0, 5, 4, 1, 0],
+            None,
+            LineEnding::Unix,
+        );
 
         // start beyond data length
         tokens.apply(&[SemanticTokensEdit {
@@ -1265,7 +1519,8 @@ mod tests {
         );
 
         // delete_count extends past data length
-        let mut tokens = ServerSemanticTokens::from_full(vec![2, 5, 3, 0, 3], None);
+        let mut tokens =
+            ServerSemanticTokens::from_full(vec![2, 5, 3, 0, 3], None, LineEnding::Unix);
         tokens.apply(&[SemanticTokensEdit {
             start: 3,
             delete_count: 100,
@@ -1274,7 +1529,7 @@ mod tests {
         assert_eq!(tokens.data, vec![2, 5, 3, 9, 9]);
 
         // empty data
-        let mut tokens = ServerSemanticTokens::from_full(Vec::new(), None);
+        let mut tokens = ServerSemanticTokens::from_full(Vec::new(), None, LineEnding::Unix);
         tokens.apply(&[SemanticTokensEdit {
             start: 0,
             delete_count: 5,

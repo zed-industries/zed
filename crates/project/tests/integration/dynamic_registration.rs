@@ -2546,6 +2546,204 @@ async fn test_semantic_tokens_refresh_during_fetch_does_not_resurrect_stale_data
     );
 }
 
+fn resolved_semantic_token_ranges(
+    tokens: &project::lsp_store::BufferSemanticTokens,
+    buffer: &Entity<language::Buffer>,
+    cx: &mut gpui::TestAppContext,
+) -> Vec<Range<usize>> {
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    tokens
+        .tokens
+        .as_ref()
+        .into_iter()
+        .flat_map(|tokens_by_server| tokens_by_server.values())
+        .flat_map(|server_tokens| server_tokens.iter())
+        .map(|token| token.range.to_offset(&snapshot))
+        .collect()
+}
+
+#[gpui::test]
+async fn test_in_flight_lf_semantic_tokens_survive_crlf_switch(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/the-root"),
+        json!({ "a.rs": "\"\"\"a\nb\nc\nd\"\"\" suffix" }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/the-root").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                    lsp::TextDocumentSyncKind::INCREMENTAL,
+                )),
+                semantic_tokens_provider: Some(
+                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                        lsp::SemanticTokensOptions {
+                            full: Some(lsp::SemanticTokensFullOptions::Bool(true)),
+                            ..lsp::SemanticTokensOptions::default()
+                        },
+                    ),
+                ),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _lsp_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let (gate_tx, gate_rx) = futures::channel::oneshot::channel::<()>();
+    let gate_rx = Arc::new(Mutex::new(Some(gate_rx)));
+    fake_server.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>({
+        let gate_rx = gate_rx.clone();
+        move |_, _| {
+            let gate = gate_rx.lock().take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.ok();
+                }
+                Ok(Some(lsp::SemanticTokensResult::Tokens(
+                    lsp::SemanticTokens {
+                        result_id: None,
+                        data: vec![0, 0, 13, 0, 0],
+                    },
+                )))
+            }
+        }
+    });
+
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let fetch = lsp_store.update(cx, |lsp_store, cx| {
+        lsp_store.semantic_tokens(buffer.clone(), cx)
+    });
+    cx.executor().run_until_parked();
+
+    buffer.update(cx, |buffer, cx| {
+        buffer.set_line_ending(LineEnding::Windows, cx);
+    });
+    cx.executor().run_until_parked();
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.line_ending()),
+        LineEnding::Windows
+    );
+
+    gate_tx.send(()).unwrap();
+    let tokens = fetch.await.unwrap();
+    assert_eq!(
+        resolved_semantic_token_ranges(&tokens, &buffer, cx),
+        vec![0..13],
+        "expected the in-flight LF token to keep its LF length after the CRLF switch",
+    );
+}
+
+#[gpui::test]
+async fn test_lf_semantic_tokens_survive_reload_to_crlf_without_did_change(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/the-root"),
+        json!({ "a.rs": "\"\"\"a\nb\nc\nd\"\"\" suffix" }),
+    )
+    .await;
+    let project = Project::test(fs.clone(), [path!("/the-root").as_ref()], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(rust_lang());
+    let mut fake_servers = language_registry.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                semantic_tokens_provider: Some(
+                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(
+                        lsp::SemanticTokensOptions {
+                            full: Some(lsp::SemanticTokensFullOptions::Bool(true)),
+                            ..lsp::SemanticTokensOptions::default()
+                        },
+                    ),
+                ),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (buffer, _lsp_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_servers.next().await.unwrap();
+    fake_server.set_request_handler::<lsp::request::SemanticTokensFullRequest, _, _>(
+        |_, _| async move {
+            Ok(Some(lsp::SemanticTokensResult::Tokens(
+                lsp::SemanticTokens {
+                    result_id: None,
+                    data: vec![0, 0, 13, 0, 0],
+                },
+            )))
+        },
+    );
+    cx.executor().run_until_parked();
+
+    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
+    let tokens = lsp_store
+        .update(cx, |lsp_store, cx| {
+            lsp_store.semantic_tokens(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved_semantic_token_ranges(&tokens, &buffer, cx),
+        vec![0..13]
+    );
+
+    fs.save(
+        path!("/the-root/a.rs").as_ref(),
+        &"\"\"\"a\nb\nc\nd\"\"\" suffix".into(),
+        LineEnding::Windows,
+    )
+    .await
+    .unwrap();
+    cx.executor().run_until_parked();
+    assert_eq!(
+        buffer.read_with(cx, |buffer, _| buffer.line_ending()),
+        LineEnding::Windows
+    );
+
+    fake_server
+        .request::<lsp::request::SemanticTokensRefresh>((), DEFAULT_LSP_REQUEST_TIMEOUT)
+        .await
+        .into_response()
+        .unwrap();
+    cx.executor().run_until_parked();
+
+    let tokens = lsp_store
+        .update(cx, |lsp_store, cx| {
+            lsp_store.semantic_tokens(buffer.clone(), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved_semantic_token_ranges(&tokens, &buffer, cx),
+        vec![0..13],
+        "expected LF token lengths to survive a CRLF reload that does not resync the server",
+    );
+}
+
 #[gpui::test]
 async fn test_code_lens_concurrent_fetches_are_deduplicated(cx: &mut gpui::TestAppContext) {
     init_test(cx);

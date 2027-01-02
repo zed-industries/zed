@@ -11703,7 +11703,12 @@ impl LspStore {
                         &buffer,
                         buffer_version,
                         cx.background_spawn(async move {
-                            semantic_tokens_task.await.unwrap_or_default()
+                            semantic_tokens_task
+                                .await
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|(server_id, (response, _))| (server_id, response))
+                                .collect()
                         }),
                         cx,
                     );
