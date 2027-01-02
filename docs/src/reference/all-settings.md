@@ -4410,6 +4410,7 @@ See [Windows & Projects](../windows-and-projects.md#via-settings).
 
 - `"existing_window"`: Open projects in the current window.
 - `"new_window"`: Prefer a new window, but reuse an existing project for matching subpaths.
+- `"classic"`: Focus the window that already has the folder or file open, including a project's root folder. Otherwise, open folders in a new window. This matches `zed --classic`.
 
 See [CLI Reference](./cli.md).
 
