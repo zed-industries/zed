@@ -199,6 +199,9 @@ pub struct CompanionExcerptPatch {
     pub edited_range: Range<MultiBufferPoint>,
     pub source_excerpt_range: Range<MultiBufferPoint>,
     pub target_excerpt_range: Range<MultiBufferPoint>,
+    /// Whether the diff view that supplied `patch` keeps two edits that touch apart, which can end
+    /// the earlier one at the end of its last row.
+    pub keeps_touching_edits_apart: bool,
 }
 
 /// Decides how text in a [`MultiBuffer`] should be displayed in a buffer, handling inlay hints,

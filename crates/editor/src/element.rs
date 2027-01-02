@@ -655,6 +655,11 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_staged_selected_diff_hunks);
         register_action(editor, window, Editor::stage_and_next);
         register_action(editor, window, Editor::unstage_and_next);
+        if editor.read(cx).can_restore_diff_hunks(cx) {
+            register_action(editor, window, Editor::restore_file);
+            register_action(editor, window, Editor::git_restore);
+            register_action(editor, window, Editor::restore_and_next);
+        }
         register_action(editor, window, Editor::expand_all_diff_hunks);
         register_action(editor, window, Editor::collapse_all_diff_hunks);
         register_action(editor, window, Editor::toggle_all_diff_hunks);
@@ -778,9 +783,6 @@ impl EditorElement {
             register_action(editor, window, Editor::accept_next_word_edit_prediction);
             register_action(editor, window, Editor::accept_next_line_edit_prediction);
             register_action(editor, window, Editor::accept_edit_prediction);
-            register_action(editor, window, Editor::restore_file);
-            register_action(editor, window, Editor::git_restore);
-            register_action(editor, window, Editor::restore_and_next);
             register_action(editor, window, Editor::apply_all_diff_hunks);
             register_action(editor, window, Editor::apply_selected_diff_hunks);
             register_action(editor, window, Editor::insert_uuid_v4);

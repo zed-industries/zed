@@ -340,11 +340,13 @@ impl Diff {
 
     pub fn new(buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Self {
         let buffer_text_snapshot = buffer.read(cx).text_snapshot();
+        let buffer_file = buffer.read(cx).file().cloned();
         let language = buffer.read(cx).language().cloned();
         let language_registry = buffer.read(cx).language_registry();
         let buffer_diff = cx.new(|cx| {
             let mut diff =
                 BufferDiff::new_unchanged(&buffer_text_snapshot, language, language_registry, cx);
+            diff.set_file(buffer_file);
             diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
             diff
         });
@@ -823,6 +825,7 @@ async fn build_buffer_diff(
 
     let diff = cx.new(|cx| {
         let mut diff = BufferDiff::new(&buffer, language, language_registry, cx);
+        diff.set_file(buffer.file().cloned());
         diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
         diff
     });

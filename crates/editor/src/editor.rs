@@ -104,7 +104,7 @@ pub use edit_prediction_types::EditPredictionRequestTrigger;
 pub use editor_settings::{
     CompletionDetailAlignment, CompletionMenuItemKind, CurrentLineHighlight, DiffViewStyle,
     DocumentColorsRenderMode, EditorSettings, EditorSettingsScrollbarProxy, OpenResultsIn,
-    ScrollBeyondLastLine, ScrollbarAxes, SearchSettings, ShowMinimap,
+    ScrollBeyondLastLine, ScrollbarAxes, SearchSettings, ShowMinimap, WhitespaceDiffMode,
     ui_scrollbar_settings_from_raw,
 };
 pub use element::{
@@ -117,7 +117,7 @@ pub use git::{
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
 };
 pub(crate) use git::{DiffHunkKey, StoredReviewComment};
-use git::{DiffReviewDragState, DiffReviewOverlay, InlineBlamePopover};
+use git::{DiffReviewDragState, DiffReviewOverlay, InlineBlamePopover, PendingSelectedHunkStage};
 pub(crate) use git::{DisplayDiffHunk, PhantomDiffReviewIndicator};
 pub use hover_popover::hover_markdown_style;
 pub use inlays::Inlay;
@@ -132,7 +132,11 @@ pub use multi_buffer::{
     MultiBufferOffset, MultiBufferOffsetUtf16, MultiBufferSnapshot, PathKey, RowInfo, ToOffset,
     ToPoint,
 };
-pub use split::{DiffStyleControls, SplittableEditor, ToggleSplitDiff};
+pub use split::{
+    CycleWhitespaceDiffMode, DiffStyleControls, SplittableEditor, ToggleSplitDiff,
+    ToggleWhitespaceDiffModeMenu, WhitespaceDiffModeIgnore, WhitespaceDiffModeIgnoreEmptyLines,
+    WhitespaceDiffModeNone, WhitespaceDiffModeTrim,
+};
 pub use split_editor_view::SplitEditorView;
 pub use text::Bias;
 
@@ -1175,6 +1179,8 @@ pub struct Editor {
     load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
+    /// The newest selected-hunk stage or unstage still waiting for its index write.
+    pending_selected_hunk_stage: Option<PendingSelectedHunkStage>,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
     _scroll_cursor_center_top_bottom_task: Task<()>,
@@ -2570,6 +2576,7 @@ impl Editor {
             load_diff_task: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
+            pending_selected_hunk_stage: None,
             minimap: None,
             change_list: ChangeList::new(),
             mode,

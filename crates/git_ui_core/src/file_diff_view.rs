@@ -1,7 +1,7 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, DiffSettings, WhitespaceDiffFilter};
 use editor::{
     DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer,
     MultiBuffer, SplittableEditor,
@@ -13,7 +13,7 @@ use gpui::{
 };
 use language::{Buffer, HighlightedText, Point};
 use project::{Project, ProjectPath};
-use settings::Settings;
+use settings::{Settings, SettingsStore};
 use std::{
     any::{Any, TypeId},
     path::PathBuf,
@@ -177,6 +177,23 @@ impl FileDiffView {
             .detach();
         }
 
+        let last_settings = std::cell::Cell::new(DiffSettings::for_buffer(
+            new_buffer.read(cx),
+            WhitespaceDiffFilter::FollowSettings,
+            cx,
+        ));
+        crate::observe_settings_after_buffers(cx, move |this, cx| {
+            let settings = DiffSettings::for_buffer(
+                this.new_buffer.read(cx),
+                WhitespaceDiffFilter::FollowSettings,
+                cx,
+            );
+            if settings != last_settings.replace(settings) {
+                this.buffer_changes_tx.send(()).ok();
+            }
+        })
+        .detach();
+
         Self {
             editor,
             buffer_changes_tx,
@@ -236,6 +253,7 @@ pub async fn build_buffer_diff(
             language_registry,
             cx,
         );
+        diff.set_file(new_buffer_snapshot.file().cloned());
         diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
         diff
     });
@@ -416,7 +434,9 @@ pub struct FileDiffStyleToolbar {
 }
 
 impl FileDiffStyleToolbar {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<SettingsStore>(|_, cx| cx.notify())
+            .detach();
         Self { file_diff: None }
     }
 

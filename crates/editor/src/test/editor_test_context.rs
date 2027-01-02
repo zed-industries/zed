@@ -347,6 +347,16 @@ impl EditorTestContext {
         self.cx.run_until_parked();
     }
 
+    /// Makes every index write fail with `message` until called with `None`.
+    pub fn set_index_write_error(&mut self, message: Option<&str>) {
+        let fs =
+            self.update_editor(|editor, _, cx| editor.project().unwrap().read(cx).fs().as_fake());
+        fs.set_error_message_for_index_write(
+            &Self::root_path().join(".git"),
+            message.map(str::to_owned),
+        );
+    }
+
     #[track_caller]
     pub fn assert_index_text(&mut self, expected: Option<&str>) {
         let fs =

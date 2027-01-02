@@ -93,8 +93,10 @@ use syntax_map::{QueryCursorHandle, TextProvider, flatten_capture_regions};
 use task::RunnableTag;
 pub use task_context::{ContextLocation, ContextProvider};
 pub use text_diff::{
-    DiffOptions, apply_diff_patch, apply_reversed_diff_patch, char_diff, line_diff, text_diff,
-    text_diff_with_options, unified_diff, unified_diff_with_context, unified_diff_with_offsets,
+    DiffOptions, HORIZONTAL_WHITESPACE, apply_diff_patch, apply_reversed_diff_patch, char_diff,
+    ignore_whitespace_and_empty_lines_tokens, ignore_whitespace_tokens, is_horizontal_whitespace,
+    line_diff, move_token_hunks_to_whole_lines, text_diff, text_diff_with_options,
+    tokenize_with_newlines, unified_diff, unified_diff_with_context, unified_diff_with_offsets,
     word_diff_ranges,
 };
 use theme::SyntaxTheme;
