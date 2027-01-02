@@ -955,6 +955,15 @@ struct SettledScrollRange {
     editor_bounds_size: Size<Pixels>,
 }
 
+/// A mouse selection over a deleted diff block. Deleted rows are not part of
+/// the live buffer, but users still need to select and copy that text, so this
+/// selection is kept separately from the editor's normal selections.
+#[derive(Clone, Debug)]
+pub(crate) struct GhostSelection {
+    pub anchor: DisplayPoint,
+    pub head: DisplayPoint,
+}
+
 /// Zed's primary implementation of text input, allowing users to edit a [`MultiBuffer`].
 ///
 /// See the [module level documentation](self) for more information.
@@ -1152,6 +1161,9 @@ pub struct Editor {
     gutter_hover_button: (Option<GutterHoverButton>, Option<Task<()>>),
     pub(crate) gutter_diff_review_indicator: (Option<PhantomDiffReviewIndicator>, Option<Task<()>>),
     pub(crate) diff_review_drag_state: Option<DiffReviewDragState>,
+    /// Mouse selection over deleted diff rows, which are not part of the live buffer.
+    pub(crate) ghost_selection: Option<GhostSelection>,
+    pub(crate) ghost_drag_active: bool,
     /// Active diff review overlays. Multiple overlays can be open simultaneously
     /// when hunks have comments stored.
     pub(crate) diff_review_overlays: Vec<DiffReviewOverlay>,
@@ -2526,6 +2538,8 @@ impl Editor {
             gutter_hover_button: (None, None),
             gutter_diff_review_indicator: (None, None),
             diff_review_drag_state: None,
+            ghost_selection: None,
+            ghost_drag_active: false,
             diff_review_overlays: Vec::new(),
             stored_review_comments: Vec::new(),
             next_review_comment_id: 0,
@@ -5236,6 +5250,177 @@ impl Editor {
         });
     }
 
+    pub(crate) fn clear_ghost_selection(&mut self) {
+        self.ghost_selection = None;
+        self.ghost_drag_active = false;
+    }
+
+    pub(crate) fn begin_ghost_selection(
+        &mut self,
+        point: DisplayPoint,
+        map: &DisplaySnapshot,
+    ) -> bool {
+        if !movement::is_deleted_diff_row(map, point.row()) {
+            return false;
+        }
+
+        let point = map.clip_point(point, Bias::Left);
+        self.ghost_selection = Some(GhostSelection {
+            anchor: point,
+            head: point,
+        });
+        self.ghost_drag_active = true;
+        true
+    }
+
+    pub(crate) fn begin_ghost_word_selection(
+        &mut self,
+        point: DisplayPoint,
+        map: &DisplaySnapshot,
+    ) -> bool {
+        let point = map.clip_point(point, Bias::Left);
+        if !movement::is_deleted_diff_row(map, point.row()) {
+            return false;
+        }
+
+        let offset = point.to_offset(map, Bias::Left);
+        let (word_range, _) = map.buffer_snapshot().surrounding_word(offset, None);
+        let start = word_range.start.to_display_point(map);
+        let end = word_range.end.to_display_point(map);
+        if start == end {
+            return self.begin_ghost_selection(point, map);
+        }
+
+        self.ghost_selection = Some(GhostSelection {
+            anchor: start,
+            head: end,
+        });
+        self.ghost_drag_active = true;
+        true
+    }
+
+    pub(crate) fn begin_ghost_line_selection(
+        &mut self,
+        point: DisplayPoint,
+        map: &DisplaySnapshot,
+    ) -> bool {
+        let point = map.clip_point(point, Bias::Left);
+        if !movement::is_deleted_diff_row(map, point.row()) {
+            return false;
+        }
+
+        let row = point.row();
+        self.ghost_selection = Some(GhostSelection {
+            anchor: DisplayPoint::new(row, 0),
+            head: DisplayPoint::new(row, map.line_len(row)),
+        });
+        self.ghost_drag_active = true;
+        true
+    }
+
+    pub(crate) fn extend_ghost_selection(&mut self, point: DisplayPoint, map: &DisplaySnapshot) {
+        let Some(selection) = &mut self.ghost_selection else {
+            return;
+        };
+        selection.head = map.clip_point(point, Bias::Left);
+    }
+
+    pub(crate) fn finish_ghost_selection(&mut self) {
+        self.ghost_drag_active = false;
+    }
+
+    pub(crate) fn ghost_selection_range(
+        &self,
+        map: &DisplaySnapshot,
+    ) -> Option<Range<DisplayPoint>> {
+        let selection = self.ghost_selection.as_ref()?;
+        let (start, end) = if selection.anchor <= selection.head {
+            (selection.anchor, selection.head)
+        } else {
+            (selection.head, selection.anchor)
+        };
+
+        if start.row() > map.max_point().row() || end.row() > map.max_point().row() {
+            return None;
+        }
+
+        Some(start..end)
+    }
+
+    pub(crate) fn ghost_selection_ranges(&self, map: &DisplaySnapshot) -> Vec<Range<DisplayPoint>> {
+        let Some(range) = self.ghost_selection_range(map) else {
+            return Vec::new();
+        };
+        if range.start == range.end {
+            return Vec::new();
+        }
+
+        let mut ranges: Vec<Range<DisplayPoint>> = Vec::new();
+        let mut row = range.start.row();
+        while row <= range.end.row() {
+            if movement::is_deleted_diff_row(map, row) {
+                let start = if row == range.start.row() {
+                    range.start
+                } else {
+                    DisplayPoint::new(row, 0)
+                };
+                let end = if row == range.end.row() {
+                    range.end
+                } else {
+                    DisplayPoint::new(row.next_row(), 0)
+                };
+                if start < end {
+                    if let Some(last) = ranges.last_mut()
+                        && last.end == start
+                    {
+                        last.end = end;
+                    } else {
+                        ranges.push(start..end);
+                    }
+                }
+            }
+            row = row.next_row();
+        }
+        ranges
+    }
+
+    pub(crate) fn ghost_selection_text(&self, map: &DisplaySnapshot) -> Option<String> {
+        let range = self.ghost_selection_range(map)?;
+        if range.start == range.end {
+            return Some(String::new());
+        }
+
+        let buffer = map.buffer_snapshot();
+        let mut text = String::new();
+        let mut included_row = false;
+        let mut row = range.start.row();
+        while row <= range.end.row() {
+            if movement::is_deleted_diff_row(map, row) {
+                let start = if row == range.start.row() {
+                    range.start
+                } else {
+                    DisplayPoint::new(row, 0)
+                };
+                let end = if row == range.end.row() {
+                    range.end
+                } else {
+                    DisplayPoint::new(row, map.line_len(row))
+                };
+                if included_row {
+                    text.push('\n');
+                }
+                if start < end {
+                    let start_offset = start.to_offset(map, Bias::Left);
+                    let end_offset = end.to_offset(map, Bias::Right);
+                    text.extend(buffer.text_for_range(start_offset..end_offset));
+                }
+                included_row = true;
+            }
+            row = row.next_row();
+        }
+        Some(text)
+    }
+
     pub fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
@@ -5250,9 +5435,12 @@ impl Editor {
             for selection in &mut selections {
                 if selection.is_empty() {
                     let old_head = selection.head();
+                    let old_head_display = old_head.to_display_point(&display_map);
+                    if movement::is_deleted_diff_row(&display_map, old_head_display.row()) {
+                        continue;
+                    }
                     let mut new_head =
-                        movement::left(&display_map, old_head.to_display_point(&display_map))
-                            .to_point(&display_map);
+                        movement::left(&display_map, old_head_display).to_point(&display_map);
                     if let Some((buffer, line_buffer_range)) = display_map
                         .buffer_snapshot()
                         .buffer_line_for_row(MultiBufferRow(old_head.row))
@@ -5302,6 +5490,9 @@ impl Editor {
             this.change_selections(Default::default(), window, cx, |s| {
                 s.move_with(&mut |map, selection| {
                     if selection.is_empty() {
+                        if movement::is_deleted_diff_row(map, selection.head().row()) {
+                            return;
+                        }
                         let cursor = movement::right(map, selection.head());
                         selection.end = cursor;
                         selection.reversed = true;
@@ -10094,6 +10285,7 @@ impl Editor {
                 edited_buffer,
                 source,
             } => {
+                self.clear_ghost_selection();
                 self.scrollbar_marker_state.dirty = true;
                 self.active_indent_guides_state.dirty = true;
                 self.fit_gutter_line_number_width(false, cx);
@@ -10293,6 +10485,7 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_ghost_selection();
         self.inlay_hint_visibility_changed(cx);
         cx.notify();
     }

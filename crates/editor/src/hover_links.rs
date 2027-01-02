@@ -1362,6 +1362,7 @@ mod tests {
             next_valid: point,
             nearest_valid: point,
             exact_unclipped: point,
+            on_deleted_diff_row: false,
         };
 
         let buffer = cx.editor(|editor, _, cx| {
