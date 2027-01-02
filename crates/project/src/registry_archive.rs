@@ -87,7 +87,7 @@ impl ArchiveSpec<'_> {
         }
         let archive_hash = format!("{:x}", archive_hasher.finalize());
         base_dir.join(format!(
-            "{VERSION_PREFIX}{version}_{}_{}",
+            "{VERSION_PREFIX}{version}_{}_{}_{ARCHIVE_CACHE_FORMAT_VERSION}",
             &version_hash[..16],
             &archive_hash[..16],
         ))
@@ -141,6 +141,9 @@ pub(crate) fn sanitize_path_component(input: &str) -> String {
 }
 
 const VERSION_PREFIX: &str = "v_";
+// Bumping this retires every cached installation, which is how a bundle that an
+// older build extracted incorrectly gets replaced instead of reused.
+const ARCHIVE_CACHE_FORMAT_VERSION: u8 = 2;
 const LEASE_EXTENSION: &str = "lease";
 // A stale version is renamed before deletion so a partial deletion never looks installed.
 const RETIRED_PREFIX: &str = "retired_";
@@ -395,6 +398,12 @@ mod tests {
             .version_dir(Path::new("/cache"))
         };
         let unverified = directory("release/2.3.5", None);
+        assert!(
+            unverified
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with("_2")),
+            "{unverified:?}"
+        );
         assert_ne!(unverified, directory("release:2.3.5", None));
         let verified = directory("release/2.3.5", Some(&"a".repeat(64)));
         assert_ne!(unverified, verified);
@@ -408,8 +417,9 @@ mod tests {
         let fs = fs::RealFs::new(None, executor.clone());
         let temp_dir = tempfile::tempdir().expect("installation directory");
         let base_dir = temp_dir.path();
-        // Pin the cache layout used by existing ACP installs, not the code under test.
-        let version_dir = base_dir.join("v_1.0.0_92521fc3cbd964bd_9307e6351558c9b6");
+        // Pinned literally so that any change to the cache layout fails here rather
+        // than silently reinstalling every existing ACP installation.
+        let version_dir = base_dir.join("v_1.0.0_92521fc3cbd964bd_9307e6351558c9b6_2");
         std::fs::create_dir(&version_dir).expect("existing installation");
         let archive = ArchiveSpec {
             version: "1.0.0",
