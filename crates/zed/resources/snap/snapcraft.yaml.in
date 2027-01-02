@@ -130,3 +130,4 @@ apps:
     environment:
       ZED_BUNDLE_TYPE: snap
       ZED_UPDATE_EXPLANATION: "Please use snap to update Zed."
+      BAMF_DESKTOP_FILE_HINT: $SNAP_APP_DESKTOP_FILE
