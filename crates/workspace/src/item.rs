@@ -283,7 +283,8 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         Capability::ReadWrite
     }
 
-    fn read_only_toggle_buffer(&self, _: &App) -> Option<Entity<Buffer>> {
+    /// The buffer of a standalone singleton editor, not an editor embedded in another view.
+    fn singleton_editor_buffer(&self, _: &App) -> Option<Entity<Buffer>> {
         None
     }
 
@@ -529,7 +530,7 @@ pub trait ItemHandle: 'static + Send {
     fn to_any_view(&self) -> AnyView;
     fn is_dirty(&self, cx: &App) -> bool;
     fn capability(&self, cx: &App) -> Capability;
-    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
+    fn singleton_editor_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App);
     fn has_deleted_file(&self, cx: &App) -> bool;
     fn has_conflict(&self, cx: &App) -> bool;
@@ -1057,12 +1058,12 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.read(cx).capability(cx)
     }
 
-    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
-        self.read(cx).read_only_toggle_buffer(cx)
+    fn singleton_editor_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+        self.read(cx).singleton_editor_buffer(cx)
     }
 
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App) {
-        let Some(buffer) = self.read_only_toggle_buffer(cx) else {
+        let Some(buffer) = self.singleton_editor_buffer(cx) else {
             return;
         };
         buffer.update(cx, |buffer, cx| {

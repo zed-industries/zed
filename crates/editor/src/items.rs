@@ -920,7 +920,7 @@ impl Item for Editor {
         self.capability(cx)
     }
 
-    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+    fn singleton_editor_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
         self.buffer.read(cx).as_singleton()
     }
 
@@ -2636,7 +2636,7 @@ mod tests {
 
         cx.update(|window, cx| {
             assert_eq!(
-                singleton_editor.read_only_toggle_buffer(cx).as_ref(),
+                singleton_editor.singleton_editor_buffer(cx).as_ref(),
                 Some(&buffer)
             );
             singleton_editor.toggle_read_only(window, cx);
@@ -2644,7 +2644,7 @@ mod tests {
             singleton_editor.toggle_read_only(window, cx);
             assert_eq!(buffer.read(cx).capability(), Capability::ReadWrite);
 
-            assert_eq!(multibuffer_editor.read_only_toggle_buffer(cx), None);
+            assert_eq!(multibuffer_editor.singleton_editor_buffer(cx), None);
             multibuffer_editor.toggle_read_only(window, cx);
             assert_eq!(multibuffer.read(cx).capability(), Capability::ReadWrite);
         });

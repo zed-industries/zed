@@ -3389,7 +3389,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn preview_does_not_offer_read_only_toggle(cx: &mut TestAppContext) {
+    async fn preview_does_not_offer_source_editor_tab_actions(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
         app_state
             .fs
@@ -3421,12 +3421,26 @@ mod tests {
                     MarkdownPreviewView::create_markdown_view(workspace, editor.clone(), window, cx)
                 });
 
-                assert_eq!(preview.read_only_toggle_buffer(cx), None);
+                assert_eq!(preview.singleton_editor_buffer(cx), None);
                 preview.toggle_read_only(window, cx);
                 assert_eq!(
                     editor.read(cx).capability(cx),
                     language::Capability::ReadWrite
                 );
+
+                workspace.update(cx, |workspace, cx| {
+                    workspace.add_item_to_active_pane(
+                        preview.boxed_clone(),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    let editor = editor.entity_id();
+                    let preview = preview.entity_id();
+                    assert!(workspace.buffers_to_compare(editor, preview, cx).is_none());
+                    assert!(workspace.buffers_to_compare(preview, editor, cx).is_none());
+                });
             })
             .unwrap();
     }

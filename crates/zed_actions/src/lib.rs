@@ -281,7 +281,7 @@ pub mod remote_debug {
 }
 
 pub mod workspace {
-    use gpui::actions;
+    use gpui::{Action, EntityId, actions};
 
     actions!(
         workspace,
@@ -295,6 +295,13 @@ pub mod workspace {
             OpenWithSystem,
         ]
     );
+
+    #[derive(Clone, PartialEq, Action)]
+    #[action(namespace = workspace, no_json, no_register)]
+    pub struct CompareWithActiveTab {
+        pub item_id: EntityId,
+        pub active_item_id: EntityId,
+    }
 }
 
 /// Describes which ref to base a new git worktree on. The worktree is

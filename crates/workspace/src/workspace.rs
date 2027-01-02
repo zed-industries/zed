@@ -4116,6 +4116,13 @@ impl Workspace {
             .flat_map(|pane| {
                 pane.read(cx).items().filter_map(|item| {
                     if item.is_dirty(cx) {
+                        // Let an open file tab save or serialize its own buffer instead of a diff.
+                        if item.buffer_kind(cx) != ItemBufferKind::Singleton
+                            && item.can_save_as(cx)
+                            && Pane::skip_save_on_close(item.as_ref(), self, cx)
+                        {
+                            return None;
+                        }
                         item.tab_content_text(0, cx);
                         Some((pane.clone(), item.boxed_clone()))
                     } else {
@@ -4186,13 +4193,12 @@ impl Workspace {
             };
 
             for (pane, item) in dirty_items {
-                let (singleton, project_entry_ids) = cx.update(|_, cx| {
-                    (
-                        item.buffer_kind(cx) == ItemBufferKind::Singleton,
-                        item.project_entry_ids(cx),
-                    )
+                let should_save = cx.update(|_, cx| {
+                    item.buffer_kind(cx) == ItemBufferKind::Singleton
+                        || item.can_save_as(cx)
+                        || !item.project_entry_ids(cx).is_empty()
                 })?;
-                if (singleton || !project_entry_ids.is_empty())
+                if should_save
                     && !Pane::save_item(project.clone(), pane, &*item, save_intent, cx).await?
                 {
                     return Ok(false);
@@ -4563,6 +4569,24 @@ impl Workspace {
 
     pub fn active_item(&self, cx: &App) -> Option<Box<dyn ItemHandle>> {
         self.active_pane().read(cx).active_item()
+    }
+
+    /// The target tab supplies the base; the active tab supplies the editable side.
+    pub fn buffers_to_compare(
+        &self,
+        item_id: EntityId,
+        active_item_id: EntityId,
+        cx: &App,
+    ) -> Option<(Entity<Buffer>, Entity<Buffer>)> {
+        if item_id == active_item_id {
+            return None;
+        }
+        let buffer_for = |id| {
+            self.items(cx)
+                .find(|item| item.item_id() == id)?
+                .singleton_editor_buffer(cx)
+        };
+        Some((buffer_for(item_id)?, buffer_for(active_item_id)?))
     }
 
     pub fn item_for_action(&self, window: &Window, cx: &App) -> Option<Box<dyn ItemHandle>> {
