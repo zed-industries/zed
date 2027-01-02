@@ -511,6 +511,40 @@ async fn test_realfs_atomic_write_non_existing_file(executor: BackgroundExecutor
 }
 
 #[gpui::test]
+async fn test_realfs_is_git_dir(executor: BackgroundExecutor) {
+    let fs = RealFs::new(None, executor);
+    let temp_dir = TempDir::new().unwrap();
+
+    let empty = temp_dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    assert!(!fs.is_git_dir(&empty).await);
+
+    let repository = temp_dir.path().join("repository");
+    std::fs::create_dir_all(repository.join("objects")).unwrap();
+    std::fs::create_dir_all(repository.join("refs")).unwrap();
+    assert!(!fs.is_git_dir(&repository).await);
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert!(fs.is_git_dir(&repository).await);
+
+    // A linked worktree's git directory finds `objects` and `refs` through `commondir`.
+    let linked_worktree = repository.join("worktrees").join("feature");
+    std::fs::create_dir_all(&linked_worktree).unwrap();
+    std::fs::write(linked_worktree.join("HEAD"), "ref: refs/heads/feature\n").unwrap();
+    assert!(!fs.is_git_dir(&linked_worktree).await);
+    std::fs::write(linked_worktree.join("commondir"), "../..\n").unwrap();
+    assert!(fs.is_git_dir(&linked_worktree).await);
+
+    #[cfg(unix)]
+    {
+        let dangling_head = temp_dir.path().join("dangling_head");
+        std::fs::create_dir_all(dangling_head.join("objects")).unwrap();
+        std::fs::create_dir_all(dangling_head.join("refs")).unwrap();
+        std::os::unix::fs::symlink("refs/heads/missing", dangling_head.join("HEAD")).unwrap();
+        assert!(fs.is_git_dir(&dangling_head).await);
+    }
+}
+
+#[gpui::test]
 #[cfg(target_os = "windows")]
 async fn test_realfs_canonicalize(executor: BackgroundExecutor) {
     use util::paths::SanitizedPath;
