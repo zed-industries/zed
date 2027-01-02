@@ -1056,7 +1056,15 @@ struct LoadingView {
 /// alive while the sign-in callout occupies the panel.
 struct DeferredSessionStart {
     loading: Entity<LoadingView>,
-    signed_in: Option<futures::channel::oneshot::Sender<()>>,
+    signed_in: Option<futures::channel::oneshot::Sender<SignInOutcome>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignInOutcome {
+    KeepConnection,
+    // A terminal login stores credentials from a separate process, which a running agent
+    // that read its credentials at startup never sees.
+    RestartConnection,
 }
 
 #[derive(Debug)]
@@ -1497,13 +1505,16 @@ impl ConversationView {
                 thread_location = thread_location
             );
 
-            if preflight_new_session
-                && existing_session.is_none()
-                && Self::preflight_auth(&this, &connection, cx).await.is_err()
-            {
-                // The view or its pending startup was replaced.
-                return;
-            }
+            let connection = if preflight_new_session && existing_session.is_none() {
+                match Self::preflight_auth(&this, &connection, cx).await {
+                    Ok(connection) => connection,
+                    // The view or its pending startup was replaced, or the agent failed to
+                    // restart after sign-in and has already reported the load error.
+                    Err(_) => return,
+                }
+            } else {
+                connection
+            };
 
             let mut history_unavailable = false;
             let Some(task) = this
@@ -1642,18 +1653,18 @@ impl ConversationView {
         this: &WeakEntity<Self>,
         connection: &Rc<dyn AgentConnection>,
         cx: &mut gpui::AsyncWindowContext,
-    ) -> Result<()> {
+    ) -> Result<Rc<dyn AgentConnection>> {
         use gpui::FutureExt as _;
 
         let Some(mut status) = connection.auth_status() else {
-            return Ok(());
+            return Ok(connection.clone());
         };
         if !connection
             .auth_methods()
             .iter()
             .any(acp_thread::auth_methods::is_supported)
         {
-            return Ok(());
+            return Ok(connection.clone());
         }
         // The query is shared by all views. A slow agent must not hold up session/new.
         if status.borrow().is_none()
@@ -1665,14 +1676,14 @@ impl ConversationView {
                 Ok(Ok(()))
             )
         {
-            return Ok(());
+            return Ok(connection.clone());
         }
         if !status
             .borrow()
             .as_ref()
             .is_some_and(|s| s.state == acp_v2::AuthState::Unauthenticated)
         {
-            return Ok(());
+            return Ok(connection.clone());
         }
 
         let (signed_in, wait) = futures::channel::oneshot::channel();
@@ -1687,9 +1698,10 @@ impl ConversationView {
             )
         })?;
         let mut wait = wait.fuse();
+        let mut outcome = SignInOutcome::KeepConnection;
         loop {
             futures::select_biased! {
-                result = wait => { result?; break; },
+                result = wait => { outcome = result?; break; },
                 update = status.recv().fuse() => {
                     if !update?.is_some_and(|snapshot| snapshot.state == acp_v2::AuthState::Unauthenticated)
                         && this.read_with(cx, |view, _| view.auth_task.is_none())? {
@@ -1699,12 +1711,41 @@ impl ConversationView {
             }
         }
 
+        let connection = match outcome {
+            SignInOutcome::KeepConnection => connection.clone(),
+            SignInOutcome::RestartConnection => {
+                let entry = this.update(cx, |view, cx| {
+                    view.connection_store.update(cx, |store, cx| {
+                        store.restart_connection(
+                            view.connection_key.clone(),
+                            view.agent.clone(),
+                            cx,
+                        )
+                    })
+                })?;
+                let restarted = entry
+                    .read_with(cx, |entry, _| entry.wait_for_connection())
+                    .await;
+                match restarted {
+                    Ok(AgentConnectedState { connection }) => connection,
+                    Err(error) => {
+                        this.update_in(cx, |this, window, cx| {
+                            this.handle_load_error(error, window, cx);
+                            cx.notify();
+                        })
+                        .log_err();
+                        anyhow::bail!("Agent failed to restart after sign-in");
+                    }
+                }
+            }
+        };
+
         this.update(cx, |view, cx| -> Result<()> {
             let deferred = view
                 .as_connected_mut()
                 .and_then(|s| s.deferred_start.take())
                 .context("Session startup was replaced")?;
-            let subscription = Self::request_elicitation_subscription(connection, cx);
+            let subscription = Self::request_elicitation_subscription(&connection, cx);
             view.set_server_state(
                 ServerState::Loading {
                     _loading: deferred.loading,
@@ -1714,7 +1755,8 @@ impl ConversationView {
                 cx,
             );
             Ok(())
-        })?
+        })??;
+        Ok(connection)
     }
 
     fn new_thread_view(
@@ -1919,7 +1961,7 @@ impl ConversationView {
         this: WeakEntity<Self>,
         err: AuthRequired,
         connection: Rc<dyn AgentConnection>,
-        resume_start: Option<futures::channel::oneshot::Sender<()>>,
+        resume_start: Option<futures::channel::oneshot::Sender<SignInOutcome>>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2609,7 +2651,7 @@ impl ConversationView {
                         if let Err(err) = result {
                             this.authentication_failed(err, cx);
                         } else {
-                            this.authentication_succeeded(window, cx);
+                            this.terminal_authentication_succeeded(window, cx);
                         }
                         this.auth_task.take()
                     })
@@ -2685,7 +2727,7 @@ impl ConversationView {
             connected.connection.refresh_auth_status(cx);
             if let Some(deferred) = &mut connected.deferred_start {
                 if let Some(signed_in) = deferred.signed_in.take() {
-                    signed_in.send(()).ok();
+                    signed_in.send(SignInOutcome::KeepConnection).ok();
                 }
                 return;
             }
@@ -2704,6 +2746,26 @@ impl ConversationView {
             cx.notify();
         } else {
             self.reset(window, cx);
+        }
+    }
+
+    fn terminal_authentication_succeeded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(connected) = self.as_connected_mut()
+            && let Some(deferred) = &mut connected.deferred_start
+        {
+            if let Some(signed_in) = deferred.signed_in.take() {
+                signed_in.send(SignInOutcome::RestartConnection).ok();
+            }
+            return;
+        }
+
+        let keeps_thread = self
+            .root_thread_view()
+            .is_some_and(|view| view.read(cx).thread.read(cx).uses_reported_activity());
+        if keeps_thread {
+            self.authentication_succeeded(window, cx);
+        } else {
+            self.retry_connection(window, cx);
         }
     }
 
@@ -9702,6 +9764,97 @@ pub(crate) mod tests {
                 view.as_connected().expect("open thread").auth_state.is_ok()
             }));
             assert_eq!(*connection.new_session_calls.lock(), 1);
+        }
+    }
+
+    fn connection_of(
+        view: &Entity<ConversationView>,
+        cx: &mut VisualTestContext,
+    ) -> Rc<dyn AgentConnection> {
+        view.read_with(cx, |view, _| {
+            view.as_connected().expect("connected").connection.clone()
+        })
+    }
+
+    #[gpui::test]
+    async fn terminal_sign_in_restarts_agent_before_retrying_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = AuthGatedAgentConnection::new();
+        let (view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        assert_eq!(*connection.new_session_calls.lock(), 1);
+        assert!(view.read_with(cx, |view, _| view.active_thread().is_none()));
+        let stale_connection = connection_of(&view, cx);
+
+        *connection.authenticated.lock() = true;
+        view.update_in(cx, |view, window, cx| {
+            view.terminal_authentication_succeeded(window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(!Rc::ptr_eq(&stale_connection, &connection_of(&view, cx)));
+        assert_eq!(*connection.new_session_calls.lock(), 2);
+        assert!(view.read_with(cx, |view, _| view.active_thread().is_some()));
+    }
+
+    #[gpui::test]
+    async fn terminal_sign_in_restarts_agent_and_keeps_pending_start(cx: &mut TestAppContext) {
+        init_test(cx);
+        let mut connection = AuthGatedAgentConnection::new();
+        let (_reports, receiver) = watch::channel(Some(acp_v2::AuthStatusResponse::new(
+            acp_v2::AuthState::Unauthenticated,
+        )));
+        connection.auth_status = Some(receiver);
+        let initial_content = AgentInitialContent::ContentBlock {
+            blocks: vec!["keep my draft".into()],
+            auto_submit: false,
+        };
+        let (view, cx) = setup_conversation_view_with_initial_content(
+            StubAgentServer::new(connection.clone()),
+            initial_content,
+            cx,
+        )
+        .await;
+        assert_eq!(*connection.new_session_calls.lock(), 0);
+        let stale_connection = connection_of(&view, cx);
+
+        *connection.authenticated.lock() = true;
+        view.update_in(cx, |view, window, cx| {
+            view.terminal_authentication_succeeded(window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(!Rc::ptr_eq(&stale_connection, &connection_of(&view, cx)));
+        assert_eq!(*connection.new_session_calls.lock(), 1);
+        assert_eq!(
+            message_editor(&view, cx).read_with(cx, |editor, cx| editor.text(cx)),
+            "keep my draft"
+        );
+    }
+
+    #[gpui::test]
+    async fn terminal_sign_in_restarts_open_thread_unless_activity_is_reported(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        for reported_activity in [true, false] {
+            let connection = StubAgentConnection::new()
+                .with_receipt_submissions(reported_activity)
+                .with_supports_load_session(true);
+            let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+            let thread = active_thread(&view, cx);
+            let connection_before = connection_of(&view, cx);
+
+            view.update_in(cx, |view, window, cx| {
+                view.terminal_authentication_succeeded(window, cx)
+            });
+            cx.run_until_parked();
+
+            assert_eq!(
+                Rc::ptr_eq(&connection_before, &connection_of(&view, cx)),
+                reported_activity
+            );
+            assert_eq!(active_thread(&view, cx) == thread, reported_activity);
         }
     }
 
