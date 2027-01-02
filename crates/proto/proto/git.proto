@@ -300,6 +300,7 @@ message LoadCommitDiff {
   uint64 repository_id = 3;
   string commit = 4;
   bool ignore_shallow_boundary = 5;
+  optional string file_path = 6;
 }
 
 message LoadCommitDiffResponse {
@@ -312,6 +313,7 @@ message CommitFile {
   optional string old_text = 2;
   optional string new_text = 3;
   bool is_binary = 4;
+  optional string old_path = 5;
 }
 
 message GitReset {
@@ -782,6 +784,7 @@ message InitialGraphCommit {
   string sha = 1;
   repeated string parents = 2;
   repeated string ref_names = 3;
+  optional string file_path = 4;
 }
 
 message GetInitialGraphDataResponse {

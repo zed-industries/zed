@@ -8,6 +8,7 @@ use crate::branch_diff::BranchDiff;
 use crate::commit_context_menu::{
     CommitContextMenuData, CommitContextMenuSource, commit_context_menu,
 };
+use crate::commit_file_diff_view::CommitFileDiffView;
 use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::CommitView;
@@ -8019,11 +8020,12 @@ impl GitPanel {
     fn update_active_history_sha(&mut self, cx: &mut Context<Self>) {
         let active_history_sha = maybe!({
             let repository = self.active_repository.as_ref()?;
-            let commit_view = self
-                .workspace
-                .upgrade()?
-                .read(cx)
-                .active_item_as::<CommitView>(cx)?;
+            let workspace = self.workspace.upgrade()?;
+            let workspace = workspace.read(cx);
+            if let Some(file_diff) = workspace.active_item_as::<CommitFileDiffView>(cx) {
+                return file_diff.read(cx).commit_sha(repository)?.parse().ok();
+            }
+            let commit_view = workspace.active_item_as::<CommitView>(cx)?;
             let commit_view = commit_view.read(cx);
             if commit_view.repository() != repository {
                 return None;
@@ -11854,6 +11856,7 @@ mod tests {
             state.current_branch_name = None;
             state.refs.insert("HEAD".into(), sha.to_string());
             state.graph_commits = vec![Arc::new(git::repository::InitialGraphCommitData {
+                file_path: None,
                 sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -11889,6 +11892,7 @@ mod tests {
             state.current_branch_name = None;
             state.refs.insert("HEAD".into(), sha.to_string());
             state.graph_commits = vec![Arc::new(git::repository::InitialGraphCommitData {
+                file_path: None,
                 sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -11964,6 +11968,7 @@ mod tests {
                 .into_iter()
                 .map(|sha| {
                     Arc::new(git::repository::InitialGraphCommitData {
+                        file_path: None,
                         sha,
                         parents: SmallVec::new(),
                         ref_names: Vec::new(),

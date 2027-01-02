@@ -51,6 +51,10 @@ pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 /// %x00 - Null byte separator, used to split up commit data
 static GRAPH_COMMIT_FORMAT: &str = "--format=%H%x00%P%x00%D";
 
+// An empty field before each header separates commits from the variable-length
+// list of paths. Paths can contain newlines but cannot be empty or contain NUL.
+static FILE_HISTORY_COMMIT_FORMAT: &str = "--format=%x00%H%x00%P%x00%D";
+
 /// Used to get commits that match with a search
 /// %H - Full commit hash
 static SEARCH_COMMIT_FORMAT: &str = "--format=%H";
@@ -113,6 +117,8 @@ pub struct InitialGraphCommitData {
     pub sha: Oid,
     pub parents: SmallVec<[Oid; 1]>,
     pub ref_names: Vec<SharedString>,
+    /// The path at this revision, before following any rename to the parent.
+    pub file_path: Option<RepoPath>,
 }
 
 impl InitialGraphCommitData {
@@ -533,9 +539,10 @@ pub enum CommitFileStatus {
     Deleted,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CommitFile {
     pub path: RepoPath,
+    pub old_path: Option<RepoPath>,
     pub old_content: Option<Vec<u8>>,
     pub new_content: Option<Vec<u8>>,
     pub is_binary: bool,
@@ -944,6 +951,7 @@ pub trait GitRepository: Send + Sync {
         &self,
         commit: String,
         ignore_shallow_boundary: bool,
+        file_path: Option<RepoPath>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>>;
     fn blame(
@@ -1461,6 +1469,7 @@ impl GitRepository for RealGitRepository {
         &self,
         commit: String,
         ignore_shallow_boundary: bool,
+        file_path: Option<RepoPath>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<CommitDiff>> {
         let git = self.git_binary();
@@ -1476,18 +1485,27 @@ impl GitRepository for RealGitRepository {
                 });
             }
 
-            let show_output = git
-                .build_command(&[
-                    "show",
-                    "--format=",
-                    "-z",
-                    "--no-renames",
-                    "--raw",
-                    "--no-abbrev",
-                    "--first-parent",
-                ])
-                .arg(&commit)
-                .arg("--")
+            let mut show = git.build_command(&[
+                "show",
+                "--format=",
+                "-z",
+                "--raw",
+                "--no-abbrev",
+                "--first-parent",
+            ]);
+            if let Some(path) = &file_path {
+                // A pathspec alone hides the source of a rename from Git.
+                show.env("GIT_LITERAL_PATHSPECS", "1").args([
+                    "--follow",
+                    "--find-renames",
+                    &commit,
+                    "--",
+                    path.as_unix_str(),
+                ]);
+            } else {
+                show.args(["--no-renames", &commit, "--"]);
+            }
+            let show_output = show
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1527,6 +1545,12 @@ impl GitRepository for RealGitRepository {
             for change in changes {
                 let change = change?;
                 let path = change.path;
+                if file_path
+                    .as_ref()
+                    .is_some_and(|requested| requested.as_unix_str() != path)
+                {
+                    continue;
+                }
                 // git-show outputs `/`-delimited paths even on Windows.
                 let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
                     continue;
@@ -1559,6 +1583,7 @@ impl GitRepository for RealGitRepository {
 
                 files.push(CommitFile {
                     path: RepoPath(Arc::from(rel_path)),
+                    old_path: change.old_path.map(RepoPath::new).transpose()?,
                     old_content,
                     new_content,
                     is_binary,
@@ -3367,9 +3392,31 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args()?;
-            let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
+            let file_history = match &log_source {
+                LogSource::Path(path) => {
+                    !smol::fs::symlink_metadata(self.command_directory().join(path.as_std_path()))
+                        .await
+                        .is_ok_and(|metadata| metadata.is_dir())
+                }
+                _ => false,
+            };
+            let mut git_log_command = vec!["log", log_order.as_arg()];
+            if file_history {
+                git_log_command.extend([
+                    FILE_HISTORY_COMMIT_FORMAT,
+                    "--name-only",
+                    "--root",
+                    "--find-renames",
+                    "-z",
+                ]);
+            } else {
+                git_log_command.push(GRAPH_COMMIT_FORMAT);
+            }
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
+            if matches!(log_source, LogSource::Path(_)) {
+                command.env("GIT_LITERAL_PATHSPECS", "1");
+            }
             command.stdout(Stdio::piped());
             command.stderr(Stdio::piped());
 
@@ -3378,36 +3425,18 @@ impl GitRepository for RealGitRepository {
             let stderr = child.stderr.take().context("failed to get stderr")?;
             let mut reader = BufReader::new(stdout);
 
-            let mut line_buffer = String::new();
-            let mut lines: Vec<String> = Vec::with_capacity(GRAPH_CHUNK_SIZE);
-
-            loop {
-                line_buffer.clear();
-                let bytes_read = reader.read_line(&mut line_buffer).await?;
-
-                if bytes_read == 0 {
-                    if !lines.is_empty() {
-                        let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
-                        if request_tx.send(commits).await.is_err() {
-                            log::warn!(
-                                "initial_graph_data: receiver dropped while sending commits"
-                            );
-                        }
-                    }
-                    break;
+            let mut records = Vec::with_capacity(GRAPH_CHUNK_SIZE);
+            while let Some(record) = read_graph_record(&mut reader, file_history).await? {
+                records.push(record);
+                if records.len() == GRAPH_CHUNK_SIZE {
+                    let commits = parse_initial_graph_output(&records, file_history)?;
+                    request_tx.send(commits).await?;
+                    records.clear();
                 }
-
-                let line = line_buffer.trim_end_matches('\n').to_string();
-                lines.push(line);
-
-                if lines.len() >= GRAPH_CHUNK_SIZE {
-                    let commits = parse_initial_graph_output(lines.iter().map(|s| s.as_str()));
-                    if request_tx.send(commits).await.is_err() {
-                        log::warn!("initial_graph_data: receiver dropped while streaming commits");
-                        break;
-                    }
-                    lines.clear();
-                }
+            }
+            if !records.is_empty() {
+                let commits = parse_initial_graph_output(&records, file_history)?;
+                request_tx.send(commits).await?;
             }
 
             let status = child.status().await?;
@@ -3458,6 +3487,9 @@ impl GitRepository for RealGitRepository {
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&args);
+            if matches!(log_source, LogSource::Path(_)) {
+                command.env("GIT_LITERAL_PATHSPECS", "1");
+            }
             command.stdout(Stdio::piped());
             command.stderr(Stdio::null());
 
@@ -3705,39 +3737,89 @@ fn parse_file_history_changed_files_output(
     histories
 }
 
-fn parse_initial_graph_output<'a>(
-    lines: impl Iterator<Item = &'a str>,
-) -> Vec<Arc<InitialGraphCommitData>> {
-    lines
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| {
-            // Format: "SHA\x00PARENT1 PARENT2...\x00REF1, REF2, ..."
-            let mut parts = line.split('\x00');
+async fn read_graph_record(
+    reader: &mut (impl smol::io::AsyncBufRead + Unpin),
+    file_history: bool,
+) -> Result<Option<String>> {
+    if !file_history {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        if line.ends_with('\n') {
+            line.pop();
+        }
+        return Ok(Some(line));
+    }
 
-            let sha = Oid::from_str(parts.next()?).ok()?;
-            let parents_str = parts.next()?;
+    let mut marker = [0];
+    if reader.read(&mut marker).await? == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(marker == [0], "missing file history record marker");
+
+    // Parents and refs may be empty, so only look for the next marker after
+    // consuming all three header fields.
+    let mut record = Vec::new();
+    let mut fields = 0;
+    while fields < 3 || !matches!(reader.fill_buf().await?.first(), None | Some(0)) {
+        let bytes = reader.read_until(0, &mut record).await?;
+        anyhow::ensure!(
+            bytes > 0 && record.last() == Some(&0),
+            "unterminated file history field"
+        );
+        fields += 1;
+    }
+    record.pop();
+    Ok(Some(String::from_utf8(record)?))
+}
+
+fn parse_initial_graph_output(
+    records: &[String],
+    file_history: bool,
+) -> Result<Vec<Arc<InitialGraphCommitData>>> {
+    records
+        .iter()
+        .map(|record| {
+            let mut parts = record.split('\0');
+            let sha = parts.next().and_then(|sha| Oid::from_str(sha).ok());
+            let (Some(sha), Some(parents_str)) = (sha, parts.next()) else {
+                if file_history {
+                    bail!("invalid file history header");
+                }
+                return Ok(None);
+            };
             let parents = parents_str
                 .split_whitespace()
                 .filter_map(|p| Oid::from_str(p).ok())
                 .collect();
+            let ref_names = parts
+                .next()
+                .unwrap_or_default()
+                .split(", ")
+                .filter(|name| !matches!(*name, "" | "grafted" | "replaced"))
+                .map(|name| SharedString::from(name.to_string()))
+                .collect();
 
-            let ref_names_str = parts.next().unwrap_or("");
-            let ref_names = if ref_names_str.is_empty() {
-                Vec::new()
+            // --name-only gives the destination of a rename. Never pick an arbitrary
+            // file if a historical path was a directory with multiple changes.
+            let file_path = if file_history && let (Some(path), None) = (parts.next(), parts.next())
+            {
+                let path = path
+                    .strip_prefix('\n')
+                    .context("missing file history separator")?;
+                Some(RepoPath::new(path)?)
             } else {
-                ref_names_str
-                    .split(", ")
-                    .filter(|decoration| *decoration != "grafted" && *decoration != "replaced")
-                    .map(|s| SharedString::from(s.to_string()))
-                    .collect()
+                None
             };
-
-            Some(Arc::new(InitialGraphCommitData {
+            Ok(Some(Arc::new(InitialGraphCommitData {
                 sha,
                 parents,
                 ref_names,
-            }))
+                file_path,
+            })))
         })
+        .filter_map(Result::transpose)
         .collect()
 }
 
@@ -4927,7 +5009,7 @@ mod tests {
         );
         assert!(
             repository
-                .load_commit(revision.clone(), false, cx.to_async())
+                .load_commit(revision.clone(), false, None, cx.to_async())
                 .await
                 .unwrap_err()
                 .to_string()
@@ -4935,7 +5017,7 @@ mod tests {
         );
         assert!(
             repository
-                .load_commit(revision, true, cx.to_async())
+                .load_commit(revision, true, None, cx.to_async())
                 .await
                 .unwrap_err()
                 .to_string()
@@ -5225,7 +5307,7 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "type change"]);
 
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .load_commit("HEAD".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load type-changed commit");
         assert_eq!(commit_diff.files.len(), 1);
@@ -5278,7 +5360,7 @@ mod tests {
         .expect("failed to open repository");
 
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .load_commit("HEAD".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load commit that adds a gitlink");
         assert_eq!(commit_diff.files.len(), 2);
@@ -5308,7 +5390,7 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "update submodule"]);
 
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .load_commit("HEAD".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load commit that updates a gitlink");
         let [gitlink] = commit_diff.files.as_slice() else {
@@ -5329,7 +5411,7 @@ mod tests {
         git_command(repo_dir.path(), ["commit", "-m", "remove submodule"]);
 
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .load_commit("HEAD".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load commit that deletes a gitlink");
         let [gitlink] = commit_diff.files.as_slice() else {
@@ -5379,14 +5461,37 @@ mod tests {
         .expect("failed to open shallow repository");
 
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), false, cx.to_async())
+            .load_commit("HEAD".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load boundary commit");
         assert!(commit_diff.is_shallow_boundary);
         assert_eq!(commit_diff.files.len(), 0);
 
+        let path = RepoPath::new("a.txt").expect("valid file path");
+        let (tx, rx) = async_channel::unbounded();
+        repository
+            .initial_graph_data(LogSource::Path(path.clone()), LogOrder::DateOrder, tx)
+            .await
+            .expect("shallow file history");
+        let commits = rx.recv().await.expect("boundary commit");
+        let change = commits
+            .first()
+            .and_then(|commit| commit.file_path.clone())
+            .expect("boundary file");
+        let diff = repository
+            .load_commit("HEAD".into(), false, Some(change), cx.to_async())
+            .await
+            .expect("boundary should not load the snapshot implicitly");
+        assert!(diff.is_shallow_boundary);
+        let snapshot = repository
+            .load_commit("HEAD".into(), true, Some(path.clone()), cx.to_async())
+            .await
+            .expect("load single file snapshot");
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files.first().expect("snapshot file").path, path);
+
         let commit_diff = repository
-            .load_commit("HEAD".to_string(), true, cx.to_async())
+            .load_commit("HEAD".to_string(), true, None, cx.to_async())
             .await
             .expect("failed to load boundary commit snapshot");
         assert!(!commit_diff.is_shallow_boundary);
@@ -5409,6 +5514,17 @@ mod tests {
             ]
         );
 
+        git_command(&clone_dir.path().join("shallow"), ["fetch", "--unshallow"]);
+        let diff = repository
+            .load_commit("HEAD".into(), false, Some(path), cx.to_async())
+            .await
+            .expect("load file against the fetched parent");
+        assert!(!diff.is_shallow_boundary);
+        assert_eq!(diff.files.len(), 1);
+        let file = diff.files.first().expect("requested file");
+        assert_eq!(file.old_content.as_deref(), Some(b"one\n".as_slice()));
+        assert_eq!(file.new_content.as_deref(), Some(b"two\n".as_slice()));
+
         let source_repository = RealGitRepository::new(
             &source_dir.path().join(".git"),
             None,
@@ -5417,7 +5533,7 @@ mod tests {
         )
         .expect("failed to open source repository");
         let commit_diff = source_repository
-            .load_commit("HEAD~1".to_string(), false, cx.to_async())
+            .load_commit("HEAD~1".to_string(), false, None, cx.to_async())
             .await
             .expect("failed to load root commit");
         assert!(!commit_diff.is_shallow_boundary);
@@ -5778,6 +5894,7 @@ mod tests {
     #[test]
     fn test_initial_graph_commit_data_tag_names() {
         let commit = InitialGraphCommitData {
+            file_path: None,
             sha: Oid::from_bytes(&[0; 20]).unwrap(),
             parents: SmallVec::new(),
             ref_names: vec![
@@ -5865,16 +5982,128 @@ mod tests {
     #[test]
     fn test_parse_initial_graph_output_filters_graft_decorations() {
         let line = "0f36a166633a057bf7dd660508d237cad2606cab\x00\x00grafted, HEAD -> refs/heads/main, refs/remotes/origin/main";
-        let commits = parse_initial_graph_output([line].into_iter());
-        assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].parents.len(), 0);
+        let commits =
+            parse_initial_graph_output(&[line.into()], false).expect("valid graph output");
+        let commit = commits.first().expect("valid graph commit");
+        assert!(commit.file_path.is_none());
+        assert_eq!(commit.parents.len(), 0);
         assert_eq!(
-            commits[0].ref_names,
+            commit.ref_names,
             vec![
                 SharedString::from("HEAD -> refs/heads/main"),
                 SharedString::from("refs/remotes/origin/main"),
             ]
         );
+    }
+
+    #[test]
+    fn test_file_history_record_boundaries() -> Result<()> {
+        smol::block_on(async {
+            let sha = "0f36a166633a057bf7dd660508d237cad2606cab";
+            let output = format!(
+                "\0{sha}\0{sha}\0HEAD -> main\0\n\nfile\nname.txt\0\
+                 \0{sha}\0{sha}\0\0\nold/a\0old/b\0\
+                 \0{sha}\0\0\0\noriginal.txt\0"
+            );
+            let mut reader = BufReader::with_capacity(3, output.as_bytes());
+            let mut records = Vec::new();
+            while let Some(record) = read_graph_record(&mut reader, true).await? {
+                records.push(record);
+            }
+            let commits = parse_initial_graph_output(&records, true)?;
+            let [file, directory, root] = commits.as_slice() else {
+                bail!("expected three separate records");
+            };
+            assert_eq!(file.file_path, Some(RepoPath::new("\nfile\nname.txt")?));
+            assert!(directory.file_path.is_none());
+            assert!(root.parents.is_empty());
+            assert!(root.ref_names.is_empty());
+            assert_eq!(root.file_path, Some(RepoPath::new("original.txt")?));
+
+            let truncated = format!("\0{sha}\0\0\0\nincomplete");
+            assert!(
+                read_graph_record(&mut truncated.as_bytes(), true)
+                    .await
+                    .is_err()
+            );
+            Ok(())
+        })
+    }
+
+    #[gpui::test]
+    async fn test_file_history_loads_only_the_tracked_file_across_renames(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("temporary repository");
+        let root = directory.path();
+        git_init_repo(root);
+        fs::create_dir(root.join("src")).expect("create directory");
+        let original = "src/old name.txt";
+        let intermediate = "src/moved.txt";
+        let current = "src/[file].txt";
+        let before = "first\nsecond\nthird\nfourth\n";
+        let after = "first\nsecond\nthird\nchanged\n";
+        fs::write(root.join(original), before).expect("write original");
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "create"]);
+        git_command(root, ["mv", original, intermediate]);
+        fs::write(root.join(intermediate), after).expect("edit during rename");
+        fs::write(root.join("other.txt"), "unrelated\n").expect("write unrelated file");
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "rename and edit"]);
+        git_command(root, ["mv", intermediate, current]);
+        git_command(root, ["commit", "-m", "rename only"]);
+        git_command(root, ["checkout", "-b", "side"]);
+        fs::write(root.join(current), "last\n").expect("edit tracked file");
+        fs::write(root.join("src/f.txt"), "not a glob\n").expect("write glob match");
+        fs::write(root.join("binary"), b"\0binary").expect("write binary");
+        git_command(root, ["add", "."]);
+        git_command(root, ["commit", "-m", "edit several files"]);
+        // Like `git log --follow`, don't include an extra entry for this merge.
+        git_command(root, ["checkout", "main"]);
+        git_command(root, ["merge", "--no-ff", "-m", "merge side", "side"]);
+
+        let repo =
+            RealGitRepository::new(&root.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("open repository");
+        let path = RepoPath::new(current).expect("valid file path");
+        let (tx, rx) = async_channel::unbounded();
+        repo.initial_graph_data(LogSource::Path(path.clone()), LogOrder::DateOrder, tx)
+            .await
+            .expect("load file history");
+        let commits = rx.recv().await.expect("history batch");
+        assert_eq!(commits.len(), 4);
+        for (commit, (name, old_name, old, new)) in commits.iter().zip([
+            (current, None, Some(after), "last\n"),
+            (current, Some(intermediate), Some(after), after),
+            (intermediate, Some(original), Some(before), after),
+            (original, None, None, before),
+        ]) {
+            let change = commit.file_path.clone().expect("historical path");
+            assert_eq!(change.as_unix_str(), name);
+            let diff = repo
+                .load_commit(commit.sha.to_string(), false, Some(change), cx.to_async())
+                .await
+                .expect("load historical objects");
+            assert_eq!(diff.files.len(), 1);
+            let file = diff.files.first().expect("tracked file");
+            assert_eq!(file.path.as_unix_str(), name);
+            assert_eq!(file.old_path.as_ref().map(|p| p.as_unix_str()), old_name);
+            assert_eq!(file.old_content.as_deref(), old.map(str::as_bytes));
+            assert_eq!(file.new_content.as_deref(), Some(new.as_bytes()));
+        }
+
+        let (tx, rx) = async_channel::unbounded();
+        repo.initial_graph_data(
+            LogSource::Path(RepoPath::new("src").expect("valid directory")),
+            LogOrder::DateOrder,
+            tx,
+        )
+        .await
+        .expect("load directory history");
+        let commits = rx.recv().await.expect("directory batch");
+        assert!(!commits.is_empty());
+        assert!(commits.iter().all(|commit| commit.file_path.is_none()));
     }
 
     #[gpui::test]
