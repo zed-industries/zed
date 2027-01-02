@@ -20,6 +20,11 @@ impl Editor {
         cx.notify();
     }
 
+    /// Allow an auto-height editor to scroll horizontally when soft wrapping is disabled.
+    pub fn allow_auto_height_horizontal_scroll(&mut self) {
+        self.allow_auto_height_horizontal_scroll = true;
+    }
+
     pub fn set_hard_wrap(&mut self, hard_wrap: Option<usize>, cx: &mut Context<Self>) {
         self.hard_wrap = hard_wrap;
         cx.notify();
