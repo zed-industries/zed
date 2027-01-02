@@ -315,6 +315,15 @@ impl SelectionsCollection {
             .unwrap()
     }
 
+    pub fn newest_unexpanded<D>(&self, snapshot: &DisplaySnapshot) -> Selection<D>
+    where
+        D: MultiBufferDimension + Sub + AddAssign<<D as Sub>::Output> + Ord,
+    {
+        resolve_selections_without_display_round_trip([self.newest_anchor()], snapshot)
+            .next()
+            .unwrap()
+    }
+
     pub fn newest_display(&self, snapshot: &DisplaySnapshot) -> Selection<DisplayPoint> {
         resolve_selections_display([self.newest_anchor()], &snapshot)
             .next()
