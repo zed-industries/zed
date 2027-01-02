@@ -117,7 +117,15 @@ unsafe extern "system" fn dialog_proc<F: FnOnce(HWND)>(
     1
 }
 
-pub(crate) fn show_error(mut content: String) {
+pub(crate) fn show_error(content: String) {
+    show_message("Error: Zed update failed.", content, MB_ICONERROR);
+}
+
+pub(crate) fn show_warning(title: &str, content: String) {
+    show_message(title, content, MB_ICONWARNING);
+}
+
+fn show_message(title: &str, mut content: String, icon: MESSAGEBOX_STYLE) {
     if content.len() > 600 {
         content.truncate(content.floor_char_boundary(600));
         content.push_str("...");
@@ -126,13 +134,13 @@ pub(crate) fn show_error(mut content: String) {
         MessageBoxW(
             None,
             &HSTRING::from(content),
-            w!("Error: Zed update failed."),
-            MB_ICONERROR | MB_SYSTEMMODAL,
+            &HSTRING::from(title),
+            icon | MB_SYSTEMMODAL,
         )
     };
     if result.0 == 0 {
         log::error!(
-            "Failed to show update error: {}",
+            "Failed to show update message: {}",
             windows::core::Error::from_thread()
         );
     }
