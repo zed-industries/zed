@@ -4,7 +4,7 @@ use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
     Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
-    SplittableEditor, ToPoint, actions::DiffClipboardWithSelectionData,
+    SplittableEditor, actions::DiffClipboardWithSelectionData,
 };
 use futures::{FutureExt, select_biased};
 use gpui::{
@@ -16,7 +16,6 @@ use project::{Project, ProjectPath};
 use settings::Settings;
 use std::{
     any::{Any, TypeId},
-    cmp,
     ops::Range,
     pin::pin,
     sync::Arc,
@@ -50,70 +49,26 @@ impl TextDiffView {
     ) -> Option<Task<Result<Entity<Self>>>> {
         let source_editor = diff_data.editor.clone();
 
-        let selection_data = source_editor.update(cx, |editor, cx| {
-            let multibuffer = editor.buffer();
-            let multibuffer_snapshot = multibuffer.read(cx).snapshot(cx);
-            let first_selection = editor.selections.newest_anchor();
-
-            let (source_buffer, buffer_range) = multibuffer_snapshot
-                .anchor_range_to_buffer_anchor_range(first_selection.range())?;
-            let max_point = source_buffer.max_point();
-            let buffer_range = buffer_range.to_point(source_buffer);
-            let source_buffer = multibuffer.read(cx).buffer(source_buffer.remote_id())?;
-
-            if buffer_range.is_empty() {
-                let full_range = Point::new(0, 0)..max_point;
-                return Some((source_buffer, full_range));
+        let (source_buffer, selection_range) = {
+            let editor = source_editor.read(cx);
+            let multibuffer = editor.buffer().read(cx);
+            let snapshot = multibuffer.snapshot(cx);
+            let selection = editor.selections.newest_anchor();
+            let (buffer, range) =
+                snapshot.anchor_range_to_buffer_anchor_range(selection.range())?;
+            let mut range = range.to_point(buffer);
+            if range.is_empty() {
+                range = Point::new(0, 0)..buffer.max_point();
             }
-
-            let expanded_start = Point::new(buffer_range.start.row, 0);
-            let expanded_end = if buffer_range.end.column > 0 {
-                let next_row = buffer_range.end.row + 1;
-                cmp::min(max_point, Point::new(next_row, 0))
-            } else {
-                buffer_range.end
-            };
-            Some((source_buffer, expanded_start..expanded_end))
-        });
-
-        let Some((source_buffer, expanded_selection_range)) = selection_data else {
-            log::warn!("There should always be at least one selection in Zed. This is a bug.");
-            return None;
+            (multibuffer.buffer(buffer.remote_id())?, range)
         };
 
-        source_editor.update(cx, |source_editor, cx| {
-            let multibuffer = source_editor.buffer();
-            let mb_range = {
-                let mb = multibuffer.read(cx);
-                let start_anchor =
-                    mb.buffer_point_to_anchor(&source_buffer, expanded_selection_range.start, cx);
-                let end_anchor =
-                    mb.buffer_point_to_anchor(&source_buffer, expanded_selection_range.end, cx);
-                start_anchor.zip(end_anchor).map(|(s, e)| {
-                    let snapshot = mb.snapshot(cx);
-                    s.to_point(&snapshot)..e.to_point(&snapshot)
-                })
-            };
-
-            if let Some(range) = mb_range {
-                source_editor.change_selections(Default::default(), window, cx, |s| {
-                    s.select_ranges(vec![range]);
-                });
-            }
-        });
-
         let source_buffer_snapshot = source_buffer.read(cx).snapshot();
-        let mut clipboard_text = diff_data.clipboard_text.clone();
-
-        if !clipboard_text.ends_with("\n") {
-            clipboard_text.push_str("\n");
-        }
-
         let workspace = workspace.weak_handle();
         let clipboard_buffer = build_clipboard_buffer(
-            clipboard_text,
+            diff_data.clipboard_text.clone(),
             &source_buffer,
-            expanded_selection_range.clone(),
+            selection_range.clone(),
             cx,
         );
         let diff_buffer = cx.new(|cx| {
@@ -126,13 +81,12 @@ impl TextDiffView {
             diff
         });
 
-        let expanded_selection_range =
-            source_buffer_snapshot.anchor_range_outside(expanded_selection_range);
+        let selection_range = source_buffer_snapshot.anchor_range_outside(selection_range);
         let task = window.spawn(cx, async move |cx| {
-            update_diff_buffer(&diff_buffer, &source_buffer, &clipboard_buffer, cx).await;
+            update_diff_buffer(&diff_buffer, &source_buffer_snapshot, &clipboard_buffer, cx).await;
 
             workspace.update_in(cx, |workspace, window, cx| {
-                let source_range = expanded_selection_range.to_point(source_buffer.read(cx));
+                let source_range = selection_range.to_point(source_buffer.read(cx));
 
                 let project = workspace.project().clone();
                 let workspace_entity = cx.entity();
@@ -173,10 +127,26 @@ impl TextDiffView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let location = selection_location_text(&source_range);
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(language::Capability::ReadWrite);
 
-            multibuffer.set_excerpts_for_buffer(source_buffer.clone(), [source_range], 0, cx);
+            // Repeated lines can shift a hunk outside the selection. Include its rows
+            // without changing the range we replace or the selection in the editor.
+            let source = source_buffer.read(cx).text_snapshot();
+            let diff = diff_buffer.read(cx).snapshot(cx);
+            let mut ranges = vec![source_range.clone()];
+            if !source_range.is_empty() {
+                ranges.extend(diff.hunks(&source).map(|hunk| {
+                    let mut range = hunk.range;
+                    if !range.is_empty() && range.end.column == 0 {
+                        range.end.row -= 1;
+                        range.end.column = source.line_len(range.end.row);
+                    }
+                    range
+                }));
+            }
+            multibuffer.set_excerpts_for_buffer(source_buffer.clone(), ranges, 0, cx);
 
             multibuffer.add_diff(diff_buffer.clone(), cx);
             multibuffer
@@ -211,12 +181,6 @@ impl TextDiffView {
 
         let editor = source_editor.read(cx);
         let title = editor.buffer().read(cx).title(cx).to_string();
-        let selection_location_text = selection_location_text(editor, cx);
-        let selection_location_title = selection_location_text
-            .as_ref()
-            .map(|text| format!("{} @ {}", title, text))
-            .unwrap_or(title);
-
         let path = editor
             .buffer()
             .read(cx)
@@ -228,14 +192,10 @@ impl TextDiffView {
             })
             .unwrap_or(MultiBuffer::DEFAULT_TITLE.into());
 
-        let selection_location_path = selection_location_text
-            .map(|text| format!("{} @ {}", path, text))
-            .unwrap_or(path);
-
         Self {
             diff_editor,
-            title: format!("Clipboard ↔ {selection_location_title}").into(),
-            path: Some(format!("Clipboard ↔ {selection_location_path}").into()),
+            title: format!("Clipboard ↔ {title} @ {location}").into(),
+            path: Some(format!("Clipboard ↔ {path} @ {location}").into()),
             buffer_changes_tx,
             _recalculate_diff_task: cx.spawn(async move |_, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
@@ -252,7 +212,8 @@ impl TextDiffView {
                     }
 
                     log::trace!("start recalculating");
-                    update_diff_buffer(&diff_buffer, &source_buffer, &clipboard_buffer, cx).await;
+                    let source = source_buffer.read_with(cx, |buffer, _| buffer.snapshot());
+                    update_diff_buffer(&diff_buffer, &source, &clipboard_buffer, cx).await;
                     log::trace!("finish recalculating");
                 }
                 Ok(())
@@ -288,11 +249,10 @@ fn build_clipboard_buffer(
 
 async fn update_diff_buffer(
     diff: &Entity<BufferDiff>,
-    source_buffer: &Entity<Buffer>,
+    source_buffer_snapshot: &language::BufferSnapshot,
     clipboard_buffer: &Entity<Buffer>,
     cx: &mut AsyncApp,
 ) {
-    let source_buffer_snapshot = source_buffer.read_with(cx, |buffer, _| buffer.snapshot());
     let base_buffer_snapshot = clipboard_buffer.read_with(cx, |buffer, _| buffer.snapshot());
     let base_text = Arc::<str>::from(base_buffer_snapshot.text());
 
@@ -430,20 +390,13 @@ impl Item for TextDiffView {
     }
 }
 
-pub fn selection_location_text(editor: &Editor, cx: &App) -> Option<String> {
-    let buffer = editor.buffer().read(cx);
-    let buffer_snapshot = buffer.snapshot(cx);
-    let first_selection = editor.selections.disjoint_anchors().first()?;
+fn selection_location_text(range: &Range<Point>) -> String {
+    let start_row = range.start.row;
+    let start_column = range.start.column;
+    let end_row = range.end.row;
+    let end_column = range.end.column;
 
-    let selection_start = first_selection.start.to_point(&buffer_snapshot);
-    let selection_end = first_selection.end.to_point(&buffer_snapshot);
-
-    let start_row = selection_start.row;
-    let start_column = selection_start.column;
-    let end_row = selection_end.row;
-    let end_column = selection_end.column;
-
-    let range_text = if start_row == end_row {
+    if start_row == end_row {
         format!("L{}:{}-{}", start_row + 1, start_column + 1, end_column + 1)
     } else {
         format!(
@@ -453,9 +406,7 @@ pub fn selection_location_text(editor: &Editor, cx: &App) -> Option<String> {
             end_row + 1,
             end_column + 1
         )
-    };
-
-    Some(range_text)
+    }
 }
 
 impl Render for TextDiffView {
@@ -514,23 +465,105 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_diffing_clipboard_against_multiline_selection_expands_to_full_lines(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_diffing_clipboard_against_multiline_selection(cx: &mut TestAppContext) {
         base_test(
             path!("/test"),
             path!("/test/text.txt"),
-            "def process_incoming_inventory(items, warehouse_id):\n    pass\n",
+            "def process_incoming_inventory(items, warehouse_id):\n    pass",
             "«def process_outgoing_inventory(items, warehouse_id):\n    passˇ»\n",
             &unindent(
                 "
                 - def process_incoming_inventory(items, warehouse_id):
                 + ˇdef process_outgoing_inventory(items, warehouse_id):
-                      pass
-                ",
+                      pass",
             ),
-            "Clipboard ↔ text.txt @ L1:1-L3:1",
-            &format!("Clipboard ↔ {} @ L1:1-L3:1", path!("test/text.txt")),
+            "Clipboard ↔ text.txt @ L1:1-L2:9",
+            &format!("Clipboard ↔ {} @ L1:1-L2:9", path!("test/text.txt")),
+            cx,
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_diffing_clipboard_preserves_trailing_newlines(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+
+        for (source, selection, clipboard, expected_base) in [
+            ("hello", 0..0, "hello", "hello"),
+            ("a\na\na\na\n", 0..3, "a", "a\na\na\n"),
+            ("hello\n", 0..0, "hello", "hello"),
+            ("hello", 0..5, "hello\n", "hello\n"),
+            ("hello", 0..5, "hello\n\n", "hello\n\n"),
+            ("hello", 0..5, "hello\r\n", "hello\n"),
+            ("hello\n", 0..6, "hello\r\n", "hello\n"),
+            ("hello\nnext", 0..5, "hello\n", "hello\n\nnext"),
+        ] {
+            let buffer = cx.new(|cx| Buffer::local(source, cx));
+            let editor = cx.new_window_entity(|window, cx| {
+                let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([
+                        MultiBufferOffset(selection.start)..MultiBufferOffset(selection.end)
+                    ]);
+                });
+                editor
+            });
+            let original_selection =
+                editor.read_with(cx, |editor, _| editor.selections.newest_anchor().range());
+            let diff_view = workspace
+                .update_in(cx, |workspace, window, cx| {
+                    TextDiffView::open(
+                        &DiffClipboardWithSelectionData {
+                            clipboard_text: clipboard.to_string(),
+                            editor: editor.clone(),
+                        },
+                        workspace,
+                        window,
+                        cx,
+                    )
+                })
+                .expect("open clipboard diff")
+                .await
+                .expect("load clipboard diff");
+
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(
+                    editor.selections.newest_anchor().range(),
+                    original_selection
+                );
+            });
+            diff_view.read_with(cx, |diff_view, cx| {
+                let editor = diff_view.diff_editor.read(cx).rhs_editor().read(cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let diff = snapshot
+                    .diff_for_buffer_id(buffer.read(cx).remote_id())
+                    .expect("clipboard diff");
+                assert_eq!(diff.base_text().text(), expected_base);
+                assert_eq!(
+                    snapshot.diff_hunks().next().is_some(),
+                    source != expected_base
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_diffing_clipboard_against_identical_selection_without_trailing_newline(
+        cx: &mut TestAppContext,
+    ) {
+        base_test(
+            path!("/test"),
+            path!("/test/text.txt"),
+            "√",
+            "«√ˇ»",
+            "ˇ√",
+            "Clipboard ↔ text.txt @ L1:1-4",
+            &format!("Clipboard ↔ {} @ L1:1-4", path!("test/text.txt")),
             cx,
         )
         .await;
@@ -583,11 +616,11 @@ mod tests {
             "    «bbˇ»",
             &unindent(
                 "
-                - a
+                -     a
                 + ˇ    bb",
             ),
-            "Clipboard ↔ text.txt @ L1:1-7",
-            &format!("Clipboard ↔ {} @ L1:1-7", path!("test/text.txt")),
+            "Clipboard ↔ text.txt @ L1:5-7",
+            &format!("Clipboard ↔ {} @ L1:5-7", path!("test/text.txt")),
             cx,
         )
         .await;
@@ -625,11 +658,11 @@ mod tests {
             "    «bbˇ»",
             &unindent(
                 "
-                -     a
+                -         a
                 + ˇ    bb",
             ),
-            "Clipboard ↔ text.txt @ L1:1-7",
-            &format!("Clipboard ↔ {} @ L1:1-7", path!("test/text.txt")),
+            "Clipboard ↔ text.txt @ L1:5-7",
+            &format!("Clipboard ↔ {} @ L1:5-7", path!("test/text.txt")),
             cx,
         )
         .await;
@@ -657,7 +690,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_diffing_clipboard_against_partial_selection_expands_to_include_trailing_characters(
+    async fn test_diffing_clipboard_against_partial_selection_preserves_trailing_characters(
         cx: &mut TestAppContext,
     ) {
         base_test(
@@ -667,11 +700,11 @@ mod tests {
             "«bˇ»b",
             &unindent(
                 "
-                - a
+                - ab
                 + ˇbb",
             ),
-            "Clipboard ↔ text.txt @ L1:1-3",
-            &format!("Clipboard ↔ {} @ L1:1-3", path!("test/text.txt")),
+            "Clipboard ↔ text.txt @ L1:1-2",
+            &format!("Clipboard ↔ {} @ L1:1-2", path!("test/text.txt")),
             cx,
         )
         .await;
@@ -869,8 +902,8 @@ mod tests {
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
 
         for (edit_range, replacement, expected_range) in [
-            (0..7, "😀\n\tprefix\n", Point::new(2, 0)..Point::new(3, 0)),
-            (0..7, "", Point::new(0, 0)..Point::new(1, 0)),
+            (0..7, "😀\n\tprefix\n", Point::new(2, 0)..Point::new(2, 6)),
+            (0..7, "", Point::new(0, 0)..Point::new(0, 6)),
             (0..21, "", Point::new(0, 0)..Point::new(0, 0)),
             (0..21, "\tchanged😀\n", Point::new(1, 0)..Point::new(1, 0)),
         ] {
@@ -937,9 +970,10 @@ mod tests {
         });
         {
             let mut async_cx = cx.to_async();
+            let source = buffer.read_with(cx, |buffer, _| buffer.snapshot());
             let mut initial_update = pin!(update_diff_buffer(
                 &diff_buffer,
-                &buffer,
+                &source,
                 &clipboard_buffer,
                 &mut async_cx,
             ));
