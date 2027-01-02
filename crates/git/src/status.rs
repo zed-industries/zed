@@ -578,22 +578,21 @@ pub struct GitDiffStat {
     pub entries: Arc<[(RepoPath, DiffStat)]>,
 }
 
-/// Parses the output of `git diff --numstat` where output looks like:
+/// Parses the output of `git diff --numstat -z`.
 ///
-/// ```text
-/// 24   12   dir/file.txt
-/// ```
+/// With `-z` git terminates each record with NUL and writes paths raw instead
+/// of C-quoting them, so `added<TAB>deleted<TAB>path<NUL>` can carry spaces,
+/// tabs, quotes and non-ASCII bytes in the path without escaping.
 pub fn parse_numstat(output: &str) -> GitDiffStat {
     let mut entries = Vec::new();
-    for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    for record in output.split_terminator('\0') {
+        if record.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '\t');
-        let (Some(added_str), Some(deleted_str), Some(path_str)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
+        let Some((added_str, rest)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some((deleted_str, path_str)) = rest.split_once('\t') else {
             continue;
         };
         let Ok(added) = added_str.parse::<u32>() else {
@@ -634,7 +633,7 @@ mod tests {
 
     #[test]
     fn test_parse_numstat_normal() {
-        let input = "10\t5\tsrc/main.rs\n3\t1\tREADME.md\n";
+        let input = concat!("10\t5\tsrc/main.rs\0", "3\t1\tREADME.md\0");
         let result = parse_numstat(input);
         assert_eq!(result.entries.len(), 2);
         assert_eq!(
@@ -656,7 +655,7 @@ mod tests {
     #[test]
     fn test_parse_numstat_binary_files_skipped() {
         // git diff --numstat outputs "-\t-\tpath" for binary files
-        let input = "-\t-\timage.png\n5\t2\tsrc/lib.rs\n";
+        let input = concat!("-\t-\timage.png\0", "5\t2\tsrc/lib.rs\0");
         let result = parse_numstat(input);
         assert_eq!(result.entries.len(), 1);
         assert!(lookup(&result.entries, "image.png").is_none());
@@ -672,13 +671,12 @@ mod tests {
     #[test]
     fn test_parse_numstat_empty_input() {
         assert!(parse_numstat("").entries.is_empty());
-        assert!(parse_numstat("\n\n").entries.is_empty());
-        assert!(parse_numstat("   \n  \n").entries.is_empty());
+        assert!(parse_numstat("\0\0").entries.is_empty());
     }
 
     #[test]
     fn test_parse_numstat_malformed_lines_skipped() {
-        let input = "not_a_number\t5\tfile.rs\n10\t5\tvalid.rs\n";
+        let input = concat!("not_a_number\t5\tfile.rs\0", "10\t5\tvalid.rs\0");
         let result = parse_numstat(input);
         assert_eq!(result.entries.len(), 1);
         assert_eq!(
@@ -693,7 +691,7 @@ mod tests {
     #[test]
     fn test_parse_numstat_incomplete_lines_skipped() {
         // Lines with fewer than 3 tab-separated fields are skipped
-        let input = "10\t5\n7\t3\tok.rs\n";
+        let input = concat!("10\t5\0", "7\t3\tok.rs\0");
         let result = parse_numstat(input);
         assert_eq!(result.entries.len(), 1);
         assert_eq!(
@@ -707,7 +705,7 @@ mod tests {
 
     #[test]
     fn test_parse_numstat_zero_stats() {
-        let input = "0\t0\tunchanged_but_present.rs\n";
+        let input = "0\t0\tunchanged_but_present.rs\0";
         let result = parse_numstat(input);
         assert_eq!(
             lookup(&result.entries, "unchanged_but_present.rs"),
@@ -716,6 +714,63 @@ mod tests {
                 deleted: 0
             })
         );
+    }
+
+    #[test]
+    fn test_parse_numstat_keeps_paths_git_would_quote() {
+        let input = concat!(
+            "1\t0\tcafé.txt\0",
+            "2\t1\t日志.txt\0",
+            "3\t2\twith\"quote.txt\0",
+            "4\t3\twith\\backslash.txt\0",
+            "5\t4\twith\ttab.txt\0",
+            "6\t5\twith\nnewline.txt\0",
+        );
+        let result = parse_numstat(input);
+        assert_eq!(result.entries.len(), 6);
+        for (path, added, deleted) in [
+            ("café.txt", 1, 0),
+            ("日志.txt", 2, 1),
+            ("with\"quote.txt", 3, 2),
+            ("with\\backslash.txt", 4, 3),
+            ("with\ttab.txt", 5, 4),
+            ("with\nnewline.txt", 6, 5),
+        ] {
+            assert_eq!(
+                lookup(&result.entries, path),
+                Some(&DiffStat { added, deleted }),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_numstat_preserves_edge_spaces_in_paths() {
+        let input = "3\t2\t leading and trailing .txt\0";
+        let result = parse_numstat(input);
+        assert_eq!(
+            lookup(&result.entries, " leading and trailing .txt"),
+            Some(&DiffStat {
+                added: 3,
+                deleted: 2
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_numstat_keeps_escaped_paths_literal() {
+        // With -z the path is raw. A file named caf\303\251.txt must not be
+        // unescaped into café.txt; the parser never interprets C escapes.
+        let input = "1\t0\tcaf\\303\\251.txt\0";
+        let result = parse_numstat(input);
+        assert_eq!(
+            lookup(&result.entries, "caf\\303\\251.txt"),
+            Some(&DiffStat {
+                added: 1,
+                deleted: 0
+            })
+        );
+        assert!(lookup(&result.entries, "café.txt").is_none());
     }
 
     #[test]
