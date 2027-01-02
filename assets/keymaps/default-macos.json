@@ -1809,6 +1809,7 @@
       "cmd-shift-down": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
       "cmd-shift-left": ["tabular_data::ExtendSelection", { "direction": "left", "unit": "edge" }],
       "cmd-shift-right": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
+      "cmd-a": "tabular_data::SelectAll",
       "escape": "tabular_data::ClearSelection",
     },
   },

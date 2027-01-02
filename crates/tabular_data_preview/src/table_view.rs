@@ -23,7 +23,7 @@ use ui::{
 };
 
 use crate::{
-    ClearSelection, ExtendSelection, MoveFocusedCell, MoveUnit, NavigationDirection,
+    ClearSelection, ExtendSelection, MoveFocusedCell, MoveUnit, NavigationDirection, SelectAll,
     settings::TableViewSettings,
     table_data_engine::{DisplayToDataMapping, TableDataEngine},
     types::{AnyColumn, DataCellId, DisplayRow, TableLikeContent},
@@ -348,6 +348,36 @@ impl TableView {
         if self.selection.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub fn select_all(&mut self, _: &SelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_selection_enabled() {
+            return;
+        }
+
+        let row_count = self.engine.d2d_mapping().visible_row_count();
+        let column_count = self.engine.contents.number_of_cols;
+
+        if row_count == 0 || column_count == 0 {
+            return;
+        }
+
+        let Some(first_data_row) = self.engine.d2d_mapping().get_data_row(DisplayRow(0)) else {
+            return;
+        };
+        let Some(last_data_row) = self
+            .engine
+            .d2d_mapping()
+            .get_data_row(DisplayRow(row_count.saturating_sub(1)))
+        else {
+            return;
+        };
+
+        let anchor = DataCellId::new(first_data_row, AnyColumn(0));
+        let focus = DataCellId::new(last_data_row, AnyColumn(column_count.saturating_sub(1)));
+
+        self.selection = Some(CellSelection::new(anchor, focus));
+        cx.notify();
     }
 
     pub(crate) fn handle_cell_mouse_down(
@@ -707,7 +737,11 @@ mod tests {
         assert_eq!(selection_cells(&view, cx), Some((cell(1, 1), cell(9, 2))));
         assert_eq!(selection_bounds(&view, cx), Some((1..=9, 1..=2)));
 
-        // 5. Clear selection
+        // 5. Select all -> (0..=9, 0..=4)
+        dispatch(&view, &SelectAll, cx);
+        assert_eq!(selection_bounds(&view, cx), Some((0..=9, 0..=4)));
+
+        // 6. Clear selection
         dispatch(&view, &ClearSelection, cx);
         assert_eq!(selection_bounds(&view, cx), None);
     }

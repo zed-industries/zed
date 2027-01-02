@@ -19,7 +19,7 @@ pub mod types;
 
 actions!(
     tabular_data,
-    [OpenPreview, OpenPreviewToTheSide, ClearSelection]
+    [OpenPreview, OpenPreviewToTheSide, ClearSelection, SelectAll]
 );
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, JsonSchema)]
