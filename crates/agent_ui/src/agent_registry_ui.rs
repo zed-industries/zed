@@ -1,13 +1,10 @@
-use std::ops::Range;
-
 use client::zed_urls;
-use editor::Editor;
 use fs::Fs;
-use gpui::{Entity, EventEmitter, Focusable, UniformListScrollHandle, point, uniform_list};
+use gpui::{Entity, EventEmitter, Focusable};
 use project::agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings};
 use project::{AgentRegistryStore, RegistryAgent};
 use settings::{Settings, SettingsStore, update_settings_file};
-use ui::{ScrollableHandle, WithScrollbar, prelude::*};
+use ui::prelude::*;
 use workspace::item::{Item, ItemEvent};
 
 use crate::ui::registry::{self, RegistryAction, RegistryCard, RegistryFilter, RegistryPage};
@@ -16,10 +13,9 @@ const TITLE: &str = "ACP Registry";
 
 pub struct AgentRegistryPage {
     registry_store: Entity<AgentRegistryStore>,
-    list: UniformListScrollHandle,
+    page: RegistryPage,
     registry_agents: Vec<RegistryAgent>,
     filtered_registry_indices: Vec<usize>,
-    query_editor: Entity<Editor>,
     filter: RegistryFilter,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -27,13 +23,15 @@ pub struct AgentRegistryPage {
 impl AgentRegistryPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let registry_store = AgentRegistryStore::global(cx);
-        let query_editor = cx.new(|cx| {
-            let mut input = Editor::single_line(window, cx);
-            input.set_placeholder_text("Search agents...", window, cx);
-            input
-        });
+        let page = RegistryPage::new(
+            TITLE,
+            "Search agents...",
+            zed_urls::acp_registry_blog,
+            window,
+            cx,
+        );
         let subscriptions = vec![
-            cx.subscribe(&query_editor, |this, _, event, cx| {
+            cx.subscribe(&page.query_editor, |this, _, event, cx| {
                 if matches!(event, editor::EditorEvent::Edited { .. }) {
                     this.filters_changed(cx);
                 }
@@ -45,10 +43,9 @@ impl AgentRegistryPage {
         ];
         let mut this = Self {
             registry_store,
-            list: UniformListScrollHandle::new(),
+            page,
             registry_agents: Vec::new(),
             filtered_registry_indices: Vec::new(),
-            query_editor,
             filter: RegistryFilter::All,
             _subscriptions: subscriptions,
         };
@@ -70,12 +67,12 @@ impl AgentRegistryPage {
     }
 
     fn filters_changed(&mut self, cx: &mut Context<Self>) {
-        self.list.set_offset(point(px(0.), px(0.)));
+        self.page.reset_scroll();
         self.filter_registry_agents(cx);
     }
 
     fn search_query(&self, cx: &App) -> Option<String> {
-        let search = self.query_editor.read(cx).text(cx);
+        let search = self.page.query_editor.read(cx).text(cx);
         (!search.trim().is_empty()).then_some(search)
     }
 
@@ -103,87 +100,49 @@ impl AgentRegistryPage {
 
     fn render_empty_state(&self, cx: &Context<Self>) -> Div {
         let store = self.registry_store.read(cx);
-        let error = store.fetch_error();
-        let message = if store.is_fetching() {
-            "Loading registry..."
-        } else if error.is_some() {
-            "Failed to load the agent registry. Please check your connection and try again."
-        } else {
-            match (self.filter, self.search_query(cx).is_some()) {
-                (RegistryFilter::All, false) => "No agents available.",
-                (RegistryFilter::All, true) => "No agents match your search.",
-                (RegistryFilter::Installed, false) => "No installed agents.",
-                (RegistryFilter::Installed, true) => "No installed agents match your search.",
-                (RegistryFilter::NotInstalled, false) => "No uninstalled agents.",
-                (RegistryFilter::NotInstalled, true) => "No uninstalled agents match your search.",
-            }
-        };
-
-        registry::empty_state(
-            message,
-            error,
-            cx.listener(|this, _, _, cx| {
-                this.registry_store
-                    .update(cx, |store, cx| store.refresh(cx))
-            }),
-        )
+        if store.is_fetching() {
+            return registry::status("Loading registry...");
+        }
+        if let Some(error) = store.fetch_error() {
+            return registry::error(
+                "Failed to load the agent registry. Please check your connection and try again.",
+                error,
+                cx.listener(|this, _, _, cx| {
+                    this.registry_store.update(cx, AgentRegistryStore::refresh)
+                }),
+            );
+        }
+        registry::status(match (self.filter, self.search_query(cx).is_some()) {
+            (RegistryFilter::All, false) => "No agents available.",
+            (RegistryFilter::All, true) => "No agents match your search.",
+            (RegistryFilter::Installed, false) => "No installed agents.",
+            (RegistryFilter::Installed, true) => "No installed agents match your search.",
+            (RegistryFilter::NotInstalled, false) => "No uninstalled agents.",
+            (RegistryFilter::NotInstalled, true) => "No uninstalled agents match your search.",
+        })
     }
 
-    fn render_agents(
-        &mut self,
-        range: Range<usize>,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<RegistryCard> {
-        range
-            .filter_map(|index| self.filtered_registry_indices.get(index))
-            .filter_map(|&index| self.registry_agents.get(index))
-            .map(|agent| Self::registry_card(agent, cx))
-            .collect()
-    }
-
-    fn registry_card(agent: &RegistryAgent, cx: &App) -> RegistryCard {
-        let id = agent.id();
+    fn registry_card(&self, index: usize, cx: &App) -> Option<RegistryCard> {
+        let index = *self.filtered_registry_indices.get(index)?;
+        let agent = self.registry_agents.get(index)?;
         let icon = match agent.icon_path() {
             Some(icon_path) => Icon::from_external_svg(icon_path.clone()),
             None => Icon::new(IconName::Sparkle),
         };
-        let links = [
-            (
-                "repo",
-                IconName::Github,
-                "Visit Agent Repository",
-                agent.repository(),
-            ),
-            (
-                "website",
-                IconName::Link,
-                "Visit Agent Website",
-                agent.website(),
-            ),
-            (
-                "license",
-                IconName::FileTextOutlined,
-                "View Agent License or Terms of Service",
-                agent.license_url(),
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(kind, icon, tooltip, url)| {
-            url.map(|url| registry::link_button(format!("agent-{kind}-{id}"), icon, tooltip, url))
-        })
-        .collect();
-        RegistryCard {
-            id: id.0.clone(),
+        Some(RegistryCard {
+            id: agent.id().0.clone(),
             name: agent.name().clone(),
             version: agent.version().clone(),
             description: agent.description().clone(),
             icon,
             warning: (!agent.supports_current_platform())
                 .then_some("Not supported on this platform"),
+            method: None,
             action: Self::install_button(agent, cx),
-            links,
-        }
+            repository: agent.repository().cloned(),
+            website: agent.website().cloned(),
+            license_url: agent.license_url().cloned(),
+        })
     }
 
     fn install_button(agent: &RegistryAgent, cx: &App) -> Button {
@@ -236,30 +195,19 @@ impl AgentRegistryPage {
 
 impl Render for AgentRegistryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = v_flex().px_4().size_full().overflow_y_hidden();
         let count = self.filtered_registry_indices.len();
-        let content = if count == 0 {
-            body.child(self.render_empty_state(cx)).into_any_element()
-        } else {
-            body.child(
-                uniform_list("registry-entries", count, cx.processor(Self::render_agents))
-                    .flex_grow_1()
-                    .pb_4()
-                    .track_scroll(&self.list),
-            )
-            .vertical_scrollbar_for(&self.list, window, cx)
-            .into_any_element()
-        };
-        RegistryPage {
-            title: TITLE,
-            learn_more_url: zed_urls::acp_registry_blog,
-            query_editor: self.query_editor.clone(),
-            filters: self.filter.buttons(cx, |this, filter, cx| {
-                this.filter = filter;
-                this.filters_changed(cx);
-            }),
-            content,
-        }
+        let filters = self.filter.buttons(cx, |this, filter, cx| {
+            this.filter = filter;
+            this.filters_changed(cx);
+        });
+        self.page.render(
+            count,
+            Some(filters),
+            (count == 0).then(|| self.render_empty_state(cx)),
+            window,
+            cx,
+            Self::registry_card,
+        )
     }
 }
 
@@ -267,7 +215,7 @@ impl EventEmitter<ItemEvent> for AgentRegistryPage {}
 
 impl Focusable for AgentRegistryPage {
     fn focus_handle(&self, cx: &App) -> gpui::FocusHandle {
-        self.query_editor.read(cx).focus_handle(cx)
+        self.page.query_editor.read(cx).focus_handle(cx)
     }
 }
 
@@ -338,8 +286,9 @@ mod tests {
             ("unsupported", "Unavailable"),
             ("manual", "Installed"),
         ] {
-            page.update_in(cx, |page, window, cx| {
-                page.query_editor
+            page.update_in(cx, |this, window, cx| {
+                this.page
+                    .query_editor
                     .update(cx, |editor, cx| editor.set_text(query, window, cx));
             });
             cx.run_until_parked();

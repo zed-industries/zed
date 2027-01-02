@@ -11,6 +11,7 @@ mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
 mod external_source_prompt;
+mod mcp_registry_ui;
 mod mention_set;
 mod message_editor;
 mod mode_selector;
@@ -713,6 +714,8 @@ pub fn init(
         );
     })
     .detach();
+    cx.observe_new(mcp_registry_ui::McpRegistryPage::register)
+        .detach();
     cx.observe_new(ManageProfilesModal::register).detach();
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(

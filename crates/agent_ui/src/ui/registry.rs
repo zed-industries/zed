@@ -1,10 +1,12 @@
+use std::ops::Range;
+
 use editor::{Editor, EditorElement, EditorStyle};
-use gpui::{ClickEvent, Entity, KeyContext, TextStyle};
+use gpui::{ClickEvent, Entity, KeyContext, TextStyle, UniformListScrollHandle, uniform_list};
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
 use ui::{
-    TintColor, ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle,
-    ToggleButtonSimple, Tooltip, prelude::*,
+    Chip, ScrollableHandle, TintColor, ToggleButtonGroup, ToggleButtonGroupSize,
+    ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip, WithScrollbar, prelude::*,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,17 +52,47 @@ impl RegistryFilter {
     }
 }
 
-#[derive(IntoElement)]
 pub(crate) struct RegistryPage {
-    pub title: &'static str,
-    pub learn_more_url: fn(&App) -> String,
+    title: &'static str,
+    learn_more_url: fn(&App) -> String,
     pub query_editor: Entity<Editor>,
-    pub filters: Div,
-    pub content: AnyElement,
+    list: UniformListScrollHandle,
 }
 
-impl RenderOnce for RegistryPage {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl RegistryPage {
+    pub fn new(
+        title: &'static str,
+        placeholder: &'static str,
+        learn_more_url: fn(&App) -> String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let query_editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(placeholder, window, cx);
+            editor
+        });
+        Self {
+            title,
+            learn_more_url,
+            query_editor,
+            list: UniformListScrollHandle::new(),
+        }
+    }
+
+    pub fn reset_scroll(&self) {
+        self.list.set_offset(Default::default());
+    }
+
+    pub fn render<V: 'static>(
+        &self,
+        count: usize,
+        filters: Option<Div>,
+        footer: Option<Div>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        render_card: fn(&V, usize, &App) -> Option<RegistryCard>,
+    ) -> Div {
         let learn_more_url = self.learn_more_url;
         let learn_more = Button::new("learn-more", "Learn More")
             .style(ButtonStyle::Outlined)
@@ -90,13 +122,37 @@ impl RenderOnce for RegistryPage {
                     .flex_wrap()
                     .gap_2()
                     .child(search_input(&self.query_editor, cx))
-                    .child(self.filters),
+                    .children(filters),
             );
+        let body = v_flex()
+            .size_full()
+            .min_h_0()
+            .px_4()
+            .overflow_y_hidden()
+            .when(count > 0, |body| {
+                let render_cards = cx.processor(move |view, range: Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| render_card(view, index, cx))
+                        .collect()
+                });
+                let list = uniform_list("registry-entries", count, render_cards)
+                    .size_full()
+                    .pb_4()
+                    .track_scroll(&self.list);
+                body.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(list)
+                        .vertical_scrollbar_for(&self.list, window, cx),
+                )
+            })
+            .children(footer);
         v_flex()
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .child(header)
-            .child(self.content)
+            .child(body)
     }
 }
 
@@ -108,11 +164,7 @@ fn search_input(editor: &Entity<Editor>, cx: &App) -> Div {
         background: cx.theme().colors().editor_background,
         local_player: cx.theme().players().local(),
         text: TextStyle {
-            color: if editor.read(cx).read_only(cx) {
-                cx.theme().colors().text_disabled
-            } else {
-                cx.theme().colors().text
-            },
+            color: cx.theme().colors().text,
             font_family: font.family.clone(),
             font_features: font.features.clone(),
             font_fallbacks: font.fallbacks.clone(),
@@ -138,32 +190,45 @@ fn search_input(editor: &Entity<Editor>, cx: &App) -> Div {
         .child(EditorElement::new(editor, style))
 }
 
-pub(crate) fn empty_state(
+fn status_text(message: &'static str) -> gpui::Stateful<Div> {
+    v_flex()
+        .id("registry-status")
+        .role(gpui::Role::Status)
+        .aria_label(message)
+        .min_w_0()
+        .gap_1()
+        .child(Label::new(message))
+}
+
+pub(crate) fn status(message: &'static str) -> Div {
+    div().py_4().child(status_text(message))
+}
+
+pub(crate) fn error(
     message: &'static str,
-    error: Option<SharedString>,
+    error: SharedString,
     on_retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let row = h_flex().py_4().min_w_0().w_full().gap_1p5().items_start();
-    let text = v_flex()
-        .min_w_0()
+    let text = status_text(message)
         .flex_1()
-        .gap_1()
-        .child(Label::new(message));
-    let Some(error) = error else {
-        return row.child(text);
-    };
-    row.child(
-        Icon::new(IconName::Warning)
-            .size(IconSize::Small)
-            .color(Color::Warning),
-    )
-    .child(text.child(Label::new(error).size(LabelSize::Small).color(Color::Muted)))
-    .child(
-        Button::new("retry-agent-registry", "Retry")
-            .style(ButtonStyle::Outlined)
-            .size(ButtonSize::Compact)
-            .on_click(on_retry),
-    )
+        .child(Label::new(error).size(LabelSize::Small).color(Color::Muted));
+    h_flex()
+        .py_4()
+        .min_w_0()
+        .gap_1p5()
+        .items_start()
+        .child(
+            Icon::new(IconName::Warning)
+                .size(IconSize::Small)
+                .color(Color::Warning),
+        )
+        .child(text)
+        .child(
+            Button::new("retry-registry", "Retry")
+                .style(ButtonStyle::Outlined)
+                .size(ButtonSize::Compact)
+                .on_click(on_retry),
+        )
 }
 
 pub(crate) enum RegistryAction {
@@ -202,17 +267,33 @@ pub(crate) struct RegistryCard {
     pub description: SharedString,
     pub icon: Icon,
     pub warning: Option<&'static str>,
+    pub method: Option<Chip>,
     pub action: Button,
-    pub links: Vec<IconButton>,
+    pub repository: Option<SharedString>,
+    pub website: Option<SharedString>,
+    pub license_url: Option<SharedString>,
 }
 
 impl RenderOnce for RegistryCard {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let version = self.version.strip_prefix('v').unwrap_or(&self.version);
+        let version = format!("v{version}");
+        let card = div()
+            .id(self.id.clone())
+            .role(gpui::Role::Group)
+            .aria_label(format!("{}, {version}", self.name))
+            .aria_description(format!("{} — {}", self.id, self.description));
         let title = h_flex()
+            .min_w_0()
             .gap_2()
             .child(self.icon.size(IconSize::Medium).color(Color::Muted))
-            .child(Headline::new(self.name).size(HeadlineSize::Small))
-            .child(Label::new(format!("v{}", self.version)).color(Color::Muted))
+            .child(
+                div()
+                    .truncate()
+                    .child(Headline::new(self.name).size(HeadlineSize::Small)),
+            )
+            .child(Label::new(version).color(Color::Muted).truncate())
+            .children(self.method)
             .when_some(self.warning, |this, warning| {
                 this.child(
                     Label::new(warning)
@@ -221,6 +302,7 @@ impl RenderOnce for RegistryCard {
                 )
             });
         let links = h_flex()
+            .min_w_0()
             .gap_1()
             .child(
                 Label::new(format!("ID: {}", self.id))
@@ -228,11 +310,29 @@ impl RenderOnce for RegistryCard {
                     .color(Color::Muted)
                     .truncate(),
             )
-            .children(self.links);
+            .when_some(self.repository, |row, url| {
+                row.child(link_button(
+                    "repository",
+                    IconName::Github,
+                    "Visit Repository",
+                    url,
+                ))
+            })
+            .when_some(self.website, |row, url| {
+                row.child(link_button("website", IconName::Link, "Visit Website", url))
+            })
+            .when_some(self.license_url, |row, url| {
+                row.child(link_button(
+                    "license",
+                    IconName::FileTextOutlined,
+                    "View License or Terms of Service",
+                    url,
+                ))
+            });
         let description = Label::new(self.description)
             .size(LabelSize::Small)
             .truncate();
-        div().w_full().child(
+        card.w_full().child(
             v_flex()
                 .p_3()
                 .mt_4()
@@ -243,7 +343,13 @@ impl RenderOnce for RegistryCard {
                 .border_1()
                 .border_color(cx.theme().colors().border_variant)
                 .rounded_md()
-                .child(h_flex().justify_between().child(title).child(self.action))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .child(title)
+                        .child(self.action),
+                )
                 .child(
                     h_flex()
                         .gap_2()
@@ -255,14 +361,14 @@ impl RenderOnce for RegistryCard {
     }
 }
 
-pub(crate) fn link_button(
-    id: impl Into<ElementId>,
+fn link_button(
+    id: &'static str,
     icon: IconName,
     tooltip: &'static str,
-    url: &SharedString,
+    url: SharedString,
 ) -> IconButton {
-    let url = url.clone();
     IconButton::new(id, icon)
+        .aria_label(tooltip)
         .icon_size(IconSize::Small)
         .tooltip({
             let url = url.clone();

@@ -4,10 +4,11 @@ use collections::HashMap;
 use context_server::ContextServerId;
 use editor::Editor;
 use extension_host::ExtensionStore;
-use gpui::{Action as _, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
+use gpui::{Action, Entity, Focusable as _, ScrollHandle, WeakEntity, prelude::*};
 use project::context_server_store::{
     ContextServerConfiguration, ContextServerStatus, ContextServerStore,
 };
+use project::mcp_registry_store::McpRegistryStore;
 use project::project_settings::ContextServerSettings;
 use settings::{ContextServerCommand, ContextServerSettingsContent, OAuthClientSettings};
 use ui::{
@@ -526,6 +527,17 @@ pub(crate) fn render_add_server_popover(
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let original_window = settings_window.original_window;
+    let open_in_workspace = move |action: Box<dyn Action>, cx: &mut App| {
+        if let Some(original_window) = original_window {
+            cx.activate(true);
+            original_window
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    window.dispatch_action(action, cx);
+                })
+                .log_err();
+        }
+    };
     // Stable handle so the button keeps focus state across renders and can show a
     // focus ring even when the page is opened (and the button auto-focused) via a
     // mouse click, where `focus_visible` styling is suppressed.
@@ -555,67 +567,40 @@ pub(crate) fn render_add_server_popover(
                 .label_size(LabelSize::Small),
         )
         .anchor(gpui::Anchor::TopRight)
-        .menu({
-            move |window, cx| {
-                let settings_window = settings_window.clone();
-                Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry("Add Local Server", None, {
-                        let settings_window = settings_window.clone();
-                        move |window, cx| {
-                            settings_window
-                                .update(cx, |this, cx| {
-                                    open_mcp_server_form(
-                                        this,
-                                        McpTransport::Stdio,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                        }
+        .menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
+                for (label, transport) in [
+                    ("Add Local Server", McpTransport::Stdio),
+                    ("Add Remote Server", McpTransport::Http),
+                ] {
+                    let settings_window = settings_window.clone();
+                    menu = menu.entry(label, None, move |window, cx| {
+                        settings_window
+                            .update(cx, |this, cx| {
+                                open_mcp_server_form(this, transport, None, window, cx);
+                            })
+                            .log_err();
+                    });
+                }
+                menu.separator()
+                    .when(
+                        original_window.is_some() && McpRegistryStore::is_enabled(cx),
+                        |menu| {
+                            menu.entry("Browse MCP Registry", None, move |_, cx| {
+                                open_in_workspace(Box::new(zed_actions::McpRegistry), cx);
+                            })
+                        },
+                    )
+                    .entry("Install from Extensions", None, move |_, cx| {
+                        open_in_workspace(
+                            Box::new(zed_actions::Extensions {
+                                category_filter: Some(ExtensionCategoryFilter::ContextServers),
+                                id: None,
+                            }),
+                            cx,
+                        );
                     })
-                    .entry("Add Remote Server", None, {
-                        let settings_window = settings_window.clone();
-                        move |window, cx| {
-                            settings_window
-                                .update(cx, |this, cx| {
-                                    open_mcp_server_form(
-                                        this,
-                                        McpTransport::Http,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                })
-                                .log_err();
-                        }
-                    })
-                    .separator()
-                    .entry("Install from Extensions", None, {
-                        move |_window, cx| {
-                            if let Some(original_window) = original_window.as_ref() {
-                                cx.activate(true);
-                                original_window
-                                    .update(cx, |_, window, cx| {
-                                        window.activate_window();
-                                        window.dispatch_action(
-                                            zed_actions::Extensions {
-                                                category_filter: Some(
-                                                    ExtensionCategoryFilter::ContextServers,
-                                                ),
-                                                id: None,
-                                            }
-                                            .boxed_clone(),
-                                            cx,
-                                        );
-                                    })
-                                    .log_err();
-                            }
-                        }
-                    })
-                }))
-            }
+            }))
         });
 
     div()
