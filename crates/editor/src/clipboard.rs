@@ -444,7 +444,9 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
+        self.finalize_last_transaction(cx);
         let item = self.cut_common(true, window, cx);
+        self.finalize_last_transaction(cx);
         cx.write_to_clipboard(item);
     }
 
