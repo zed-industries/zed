@@ -5119,6 +5119,53 @@ async fn test_add_path_to_git_info_exclude_in_remote_linked_worktree(
 }
 
 #[gpui::test]
+async fn test_remote_submodule_diff(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    use project::git_store::diff_buffer_list::{DiffBase, DiffBufferList};
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        "/code",
+        json!({"project": {".git": {}, "child": {"file": "contents"}}}),
+    )
+    .await;
+    let path = RepoPath::new("child").expect("valid path");
+    let index = format!("Subproject commit {}\n", "1".repeat(40));
+    let worktree = format!("Subproject commit {}\n", "2".repeat(40));
+    fs.with_git_state(Path::new("/code/project/.git"), true, |state| {
+        state.submodule_diffs.insert(
+            path.clone(),
+            git::repository::SubmoduleDiffContent {
+                head: Some(index.clone()),
+                index: Some(index.clone()),
+                worktree: Some(worktree.clone()),
+            },
+        );
+    })
+    .expect("fake repository");
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/code/project", true, cx)
+        })
+        .await
+        .expect("remote worktree");
+    cx.executor().run_until_parked();
+    let store = project.read_with(cx, |project, _| project.git_store().clone());
+    let list = cx.new(|cx| DiffBufferList::new(DiffBase::Index, store, None, cx));
+    let entry = list
+        .update(cx, |list, cx| list.load_buffers(cx))
+        .into_iter()
+        .find(|entry| entry.repo_path == path)
+        .expect("changed child");
+    let loaded = entry.load.await.expect("remote submodule diff");
+    assert!(loaded.is_submodule);
+    cx.update(|cx| {
+        assert_eq!(loaded.display_buffer.read(cx).text(), worktree);
+        assert_eq!(loaded.diff.read(cx).base_text_string(cx), Some(index));
+    });
+}
+
+#[gpui::test]
 async fn test_remote_git_diffs(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let text_2 = "
         fn one() -> usize {

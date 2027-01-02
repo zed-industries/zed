@@ -43,7 +43,8 @@ use git::{
         CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
         PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        SubmoduleDiffContent, UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag,
+        is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -222,6 +223,12 @@ fn pending_hunks(
             )
         })
         .collect()
+}
+
+struct SubmoduleLoad {
+    path: RepoPath,
+    include_worktree: bool,
+    result: oneshot::Sender<Result<Option<SubmoduleDiffContent>>>,
 }
 
 struct DiffBaseLoad {
@@ -851,6 +858,9 @@ pub struct Repository {
     job_debug_queue: job_debug_queue::GitJobDebugQueue,
     pending_ops: SumTree<PendingOps>,
     job_id: JobId,
+    submodule_buffers: HashMap<(RepoPath, bool), WeakEntity<Buffer>>,
+    scanned_paths: Vec<RepoPath>,
+    pending_submodules: Weak<RefCell<Vec<SubmoduleLoad>>>,
     // The most recent diff base load job's loads, and `job_id` just after that job was queued.
     pending_diff_base_loads: (JobId, Weak<RefCell<Vec<DiffBaseLoad>>>),
     askpass_delegates: RemoteAskPassDelegates,
@@ -1246,6 +1256,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_askpass);
         client.add_entity_request_handler(Self::handle_check_for_pushed_commits);
         client.add_entity_request_handler(Self::handle_git_diff);
+        client.add_entity_request_handler(Self::handle_load_submodule_diffs);
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
         client.add_entity_request_handler(Self::handle_load_commit_template);
@@ -4821,6 +4832,43 @@ impl GitStore {
         })
     }
 
+    async fn handle_load_submodule_diffs(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::LoadSubmoduleDiffs>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::LoadSubmoduleDiffsResponse> {
+        let request = envelope.payload;
+        let repository =
+            Self::repository_for_request(&this, RepositoryId(request.repository_id), &mut cx)?;
+        let paths = request
+            .paths
+            .iter()
+            .map(|path| RepoPath::from_proto(path))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            paths.iter().all(|path| !path.is_empty()),
+            "empty submodule path"
+        );
+        let diffs = repository
+            .read_with(&cx, |repo, cx| {
+                repo.load_submodule_diffs(paths, request.include_worktree, cx)
+            })
+            .await?;
+        Ok(proto::LoadSubmoduleDiffsResponse {
+            entries: diffs
+                .into_iter()
+                .map(
+                    |(path, content)| proto::load_submodule_diffs_response::Entry {
+                        path: path.as_unix_str().to_owned(),
+                        head: content.head,
+                        index: content.index,
+                        worktree: content.worktree,
+                    },
+                )
+                .collect(),
+        })
+    }
+
     async fn handle_git_diff(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::GitDiff>,
@@ -4900,8 +4948,15 @@ impl GitStore {
                             proto::tree_diff_status::Status::Deleted.into()
                         }
                     },
+                    deleted_submodule: matches!(
+                        status,
+                        TreeDiffStatus::Deleted {
+                            is_submodule: true,
+                            ..
+                        }
+                    ),
                     oid: match status {
-                        TreeDiffStatus::Deleted { old } | TreeDiffStatus::Modified { old } => {
+                        TreeDiffStatus::Deleted { old, .. } | TreeDiffStatus::Modified { old } => {
                             Some(old.to_string())
                         }
                         TreeDiffStatus::Added => None,
@@ -6784,6 +6839,9 @@ impl Repository {
             latest_askpass_id: 0,
             job_sender: mpsc::unbounded().0,
             job_id: 0,
+            submodule_buffers: HashMap::default(),
+            scanned_paths: Vec::new(),
+            pending_submodules: Default::default(),
             pending_diff_base_loads: Default::default(),
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
@@ -6840,6 +6898,9 @@ impl Repository {
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             job_id: 0,
+            submodule_buffers: HashMap::default(),
+            scanned_paths: Vec::new(),
+            pending_submodules: Default::default(),
             pending_diff_base_loads: Default::default(),
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
@@ -10023,6 +10084,7 @@ impl Repository {
                                 }
                                 proto::tree_diff_status::Status::Deleted => {
                                     TreeDiffStatus::Deleted {
+                                        is_submodule: entry.deleted_submodule,
                                         old: git::Oid::from_str(
                                             &entry.oid.context("missing oid").log_err()?,
                                         )
@@ -10327,7 +10389,7 @@ impl Repository {
                     }),
             )
             .collect::<Vec<_>>();
-        if conflicts_changed || !edits.is_empty() {
+        if self.scanned_submodule(Vec::new()) || conflicts_changed || !edits.is_empty() {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
         self.snapshot.statuses_by_path.edit(edits, ());
@@ -10634,6 +10696,119 @@ impl Repository {
         })
     }
 
+    pub fn status_scan_includes(&self, path: &RepoPath) -> bool {
+        self.scanned_paths.is_empty()
+            || self
+                .scanned_paths
+                .iter()
+                .any(|prefix| path.starts_with(prefix) || prefix.starts_with(path))
+    }
+
+    // A child can move between two different commits while its parent status
+    // and diff stat both stay "modified, +1/-1".
+    fn scanned_submodule(&mut self, paths: Vec<RepoPath>) -> bool {
+        self.scanned_paths = paths;
+        self.submodule_buffers
+            .retain(|_, buffer| buffer.upgrade().is_some());
+        self.submodule_buffers
+            .keys()
+            .any(|(path, _)| self.status_scan_includes(path))
+    }
+
+    fn load_submodule_diff(
+        &mut self,
+        path: RepoPath,
+        include_worktree: bool,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<Option<SubmoduleDiffContent>>> {
+        let (result, receiver) = oneshot::channel();
+        let load = SubmoduleLoad {
+            path,
+            include_worktree,
+            result,
+        };
+        if let Some(pending) = self.pending_submodules.upgrade() {
+            pending.borrow_mut().push(load);
+            return receiver;
+        }
+        let pending = Rc::new(RefCell::new(vec![load]));
+        self.pending_submodules = Rc::downgrade(&pending);
+        cx.spawn(async move |this, cx| {
+            let Some(loads) = Rc::into_inner(pending) else {
+                return;
+            };
+            let loads = loads.into_inner();
+            let paths = loads
+                .iter()
+                .map(|load| load.path.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let include_worktree = loads.iter().any(|load| load.include_worktree);
+            let Ok(task) = this.read_with(cx, |repo, cx| {
+                repo.load_submodule_diffs(paths, include_worktree, cx)
+            }) else {
+                return;
+            };
+            let diffs = task.await;
+            for load in loads {
+                let content = diffs
+                    .as_ref()
+                    .map(|diffs| diffs.get(&load.path).cloned())
+                    .map_err(|error| anyhow!("{error:#}"));
+                load.result.send(content).ok();
+            }
+        })
+        .detach();
+        receiver
+    }
+
+    fn load_submodule_diffs(
+        &self,
+        paths: Vec<RepoPath>,
+        include_worktree: bool,
+        cx: &App,
+    ) -> Task<Result<HashMap<RepoPath, SubmoduleDiffContent>>> {
+        let repository_id = self.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.load_submodule_diffs(paths, include_worktree).await
+                }
+                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    let response = client
+                        .request(proto::LoadSubmoduleDiffs {
+                            project_id: project_id.to_proto(),
+                            repository_id: repository_id.to_proto(),
+                            paths: paths
+                                .iter()
+                                .map(|path| path.as_unix_str().to_owned())
+                                .collect(),
+                            include_worktree,
+                        })
+                        .await?;
+                    response
+                        .entries
+                        .into_iter()
+                        .map(|entry| {
+                            Ok((
+                                RepoPath::from_proto(&entry.path)?,
+                                SubmoduleDiffContent {
+                                    head: entry.head,
+                                    index: entry.index,
+                                    worktree: entry.worktree,
+                                },
+                            ))
+                        })
+                        .collect()
+                }
+            }
+        })
+    }
+
     /// Bypasses the serial git job queue: blobs are content-addressed, so this read
     /// doesn't depend on the status snapshot, and a diff issues one per changed file.
     fn load_blob_content(&self, oid: Oid, cx: &App) -> Task<Result<String>> {
@@ -10692,7 +10867,7 @@ impl Repository {
 
                 let has_head = prev_snapshot.head_commit.is_some();
 
-                let changed_path_statuses = cx
+                let (changed_path_statuses, scanned_paths) = cx
                     .background_spawn(async move {
                         let changed_paths =
                             GitStore::limit_repo_paths(GitStore::coalesce_repo_paths(
@@ -10783,12 +10958,12 @@ impl Repository {
                                 unstaged_diff_stat: current_unstaged_diff_stat,
                             }));
                         }
-                        anyhow::Ok(changed_path_statuses)
+                        anyhow::Ok((changed_path_statuses, changed_paths_vec))
                     })
                     .await?;
 
                 this.update(&mut cx, |this, cx| {
-                    if !changed_path_statuses.is_empty() {
+                    if this.scanned_submodule(scanned_paths) || !changed_path_statuses.is_empty() {
                         cx.emit(RepositoryEvent::StatusesChanged);
                         this.snapshot
                             .statuses_by_path
@@ -13110,6 +13285,59 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_merge_base_deleted_submodule(cx: &mut TestAppContext) {
+        init_test(cx);
+        let root = Path::new(util::path!("/project"));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(root, json!({ ".git": {} })).await;
+        let project = Project::test(fs, [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (repository, worktree_id) = project.read_with(cx, |project, cx| {
+            (
+                project.active_repository(cx).expect("repository"),
+                project
+                    .worktrees(cx)
+                    .next()
+                    .expect("worktree")
+                    .read(cx)
+                    .id(),
+            )
+        });
+        let old = "0123456789abcdef0123456789abcdef01234567";
+        let mut tree: git::status::TreeDiff =
+            format!(":160000 000000 {old} 0000000000000000000000000000000000000000 D\0child\0")
+                .parse()
+                .expect("tree diff");
+        let path = RepoPath::new("child").expect("valid path");
+        let loaded = diff_buffer_list::load_diff_buffer(
+            diff_buffer_list::DiffBase::Merge {
+                base_ref: "main".into(),
+            },
+            tree.entries.remove(&path),
+            path,
+            (worktree_id, util::rel_path::rel_path("child")).into(),
+            repository,
+            true,
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("deleted gitlink needs no blob");
+        assert!(loaded.is_submodule);
+        loaded.display_buffer.read_with(cx, |buffer, _| {
+            assert!(buffer.text().is_empty());
+            assert_eq!(buffer.capability(), Capability::ReadOnly);
+        });
+        loaded.diff.read_with(cx, |diff, cx| {
+            assert_eq!(
+                diff.base_text_string(cx).as_deref(),
+                Some(format!("Subproject commit {old}\n").as_str())
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_merge_base_status_uses_worktree_contents(cx: &mut TestAppContext) {
         use util::{path, rel_path::rel_path};
 
@@ -14457,7 +14685,10 @@ async fn compute_snapshot(
     log::debug!("new merge details: {merge_details:?}");
 
     this.update(cx, |this, cx| {
-        if conflicts_changed || statuses_by_path != this.snapshot.statuses_by_path {
+        if this.scanned_submodule(Vec::new())
+            || conflicts_changed
+            || statuses_by_path != this.snapshot.statuses_by_path
+        {
             cx.emit(RepositoryEvent::StatusesChanged);
         }
         if stash_entries != this.snapshot.stash_entries {

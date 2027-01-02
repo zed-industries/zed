@@ -531,7 +531,9 @@ message Envelope {
     ResourceApprovalResponse resource_approval_response = 506;
     StageRemoteCommand stage_remote_command = 507;
     StageRemoteCommandResponse stage_remote_command_response = 508;
-    ReleaseStagedCommand release_staged_command = 509; // current max
+    ReleaseStagedCommand release_staged_command = 509;
+    LoadSubmoduleDiffs load_submodule_diffs = 510;
+    LoadSubmoduleDiffsResponse load_submodule_diffs_response = 511; // current max
   }
 
   reserved 87 to 88;

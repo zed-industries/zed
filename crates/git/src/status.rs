@@ -521,7 +521,7 @@ pub struct TreeDiff {
 pub enum TreeDiffStatus {
     Added,
     Modified { old: Oid },
-    Deleted { old: Oid },
+    Deleted { old: Oid, is_submodule: bool },
 }
 
 impl FromStr for TreeDiff {
@@ -533,6 +533,7 @@ impl FromStr for TreeDiff {
         while let Some((status, path)) = fields.next().zip(fields.next()) {
             let path = RepoPath::from_rel_path(RelPath::from_unix_str(path)?);
 
+            let is_submodule = status.starts_with(":160000 ");
             let mut fields = status.split(" ").skip(2);
             let old_sha = fields
                 .next()
@@ -556,7 +557,10 @@ impl FromStr for TreeDiff {
             let result = match StatusCode::from_byte(*status)? {
                 StatusCode::Modified => TreeDiffStatus::Modified { old: old_sha },
                 StatusCode::Added => TreeDiffStatus::Added,
-                StatusCode::Deleted => TreeDiffStatus::Deleted { old: old_sha },
+                StatusCode::Deleted => TreeDiffStatus::Deleted {
+                    old: old_sha,
+                    is_submodule,
+                },
                 _status => continue,
             };
 
@@ -774,7 +778,8 @@ mod tests {
                     (
                         RepoPath::new("README.md").unwrap(),
                         TreeDiffStatus::Deleted {
-                            old: "bb3e9ed2e97a8c02545bae243264d342c069afb3".parse().unwrap()
+                            old: "bb3e9ed2e97a8c02545bae243264d342c069afb3".parse().unwrap(),
+                            is_submodule: false,
                         }
                     ),
                     (
