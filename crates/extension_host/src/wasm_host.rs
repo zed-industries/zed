@@ -817,16 +817,11 @@ impl WasmExtension {
     ) -> Result<Self> {
         let path = extension_dir.join("extension.wasm");
 
-        let mut wasm_file = wasm_host
+        let wasm_bytes = wasm_host
             .fs
-            .open_sync(&path)
+            .load_bytes(&path)
             .await
             .context(format!("opening wasm file, path: {path:?}"))?;
-
-        let mut wasm_bytes = Vec::new();
-        wasm_file
-            .read_to_end(&mut wasm_bytes)
-            .context(format!("reading wasm file, path: {path:?}"))?;
 
         wasm_host
             .load_extension(wasm_bytes, manifest, cx)

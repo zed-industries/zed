@@ -63,10 +63,11 @@ async fn handle_envs(
             continue;
         };
 
-        if let Ok(file) = fs.open_sync(&path).await {
-            let file_envs: HashMap<String, String> = dotenvy::from_read_iter(file)
-                .filter_map(Result::ok)
-                .collect();
+        if let Ok(file_contents) = fs.load_bytes(&path).await {
+            let file_envs: HashMap<String, String> =
+                dotenvy::from_read_iter(file_contents.as_slice())
+                    .filter_map(Result::ok)
+                    .collect();
             env_vars.extend(file_envs);
         } else {
             warn!("While starting Python debug session: failed to read env file {path:?}");
