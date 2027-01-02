@@ -39,7 +39,7 @@ use crate::kernels::{
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
 
-use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent, UpdateDisplayData};
 use picker::Picker;
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -495,6 +495,18 @@ impl NotebookEditor {
             }
         };
 
+        // Nothing the previous kernel still sends, such as a delayed
+        // `clear_output`, may change the outputs the notebook keeps.
+        self.execution_requests.clear();
+        for cell in self.cell_map.values() {
+            if let Cell::Code(cell) = cell {
+                cell.update(cx, |cell, cx| {
+                    cell.end_kernel_session();
+                    cx.notify();
+                });
+            }
+        }
+
         let pending_kernel = cx
             .spawn(async move |this, cx| {
                 let kernel = kernel_task.await;
@@ -537,8 +549,6 @@ impl NotebookEditor {
         if let Kernel::RunningKernel(kernel) = &mut self.kernel {
             kernel.force_shutdown(window, cx).detach();
         }
-
-        self.execution_requests.clear();
 
         self.launch_kernel_with_spec(spec, window, cx);
     }
@@ -599,6 +609,11 @@ impl NotebookEditor {
             Kernel::ShuttingDown | Kernel::Shutdown => Err("the kernel is shut down".to_string()),
             Kernel::Restarting => Err("the kernel is restarting".to_string()),
         };
+
+        // Messages for an earlier run of this cell, such as a delayed
+        // `clear_output`, must not reach the outputs of this run.
+        self.execution_requests
+            .retain(|_, request_cell_id| *request_cell_id != cell_id);
 
         if let Some(Cell::Code(cell)) = self.cell_map.get(&cell_id) {
             cell.update(cx, |cell, cx| {
@@ -1961,6 +1976,9 @@ impl Item for NotebookEditor {
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
+                // The reloaded cells keep their IDs, so messages for executions
+                // started before the reload would otherwise reach them.
+                this.execution_requests.clear();
                 this.cell_list =
                     ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
                 cx.notify();
@@ -2011,6 +2029,49 @@ impl KernelSession for NotebookEditor {
             cx.notify();
         }
 
+        // A display update targets outputs by display ID, which may belong to
+        // any cell, so it goes to all of them as `Session::route` does.
+        let session = &message.header.session;
+        if let JupyterMessageContent::UpdateDisplayData(update) = &message.content {
+            for cell in self.cell_map.values() {
+                if let Cell::Code(cell) = cell {
+                    cell.update(cx, |cell, cx| {
+                        cell.update_display_data(update, session, window, cx);
+                    });
+                }
+            }
+            return;
+        }
+
+        // Showing a display again updates every existing instance of it, as
+        // IPython's `DisplayHandle.display` documents and JupyterLab does for
+        // both message types, and the new instance is still added below to
+        // the cell that sent it.
+        let shown_display = match &message.content {
+            JupyterMessageContent::DisplayData(display) => {
+                Some((&display.data, &display.metadata, &display.transient))
+            }
+            JupyterMessageContent::ExecuteResult(result) => {
+                Some((&result.data, &result.metadata, &result.transient))
+            }
+            _ => None,
+        };
+        if let Some((data, metadata, transient)) = shown_display
+            && let Some(display_id) = transient
+                .as_ref()
+                .and_then(|transient| transient.display_id.as_deref())
+        {
+            let mut update = UpdateDisplayData::new(data.clone(), display_id);
+            update.metadata = metadata.clone();
+            for cell in self.cell_map.values() {
+                if let Cell::Code(cell) = cell {
+                    cell.update(cx, |cell, cx| {
+                        cell.update_display_data(&update, session, window, cx);
+                    });
+                }
+            }
+        }
+
         // Handle cell-specific messages
         if let Some(parent_header) = &message.parent_header {
             if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
@@ -2045,7 +2106,8 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use crate::kernels::RunningKernel;
+    use gpui::{TestAppContext, VisualTestContext};
     use project::{FakeFs, Project, ProjectItem as _};
     use serde_json::json;
     use settings::SettingsStore;
@@ -2241,6 +2303,494 @@ mod tests {
                 other => panic!("expected a single error output, got: {other:?}"),
             }
         });
+    }
+
+    // A kernel may update a display from any cell's execution, so the update
+    // must reach the cell that owns the display, and the saved notebook must
+    // contain the replacement rather than the original output.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_update_from_another_execution_is_saved(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("0%", "progress"));
+
+        // Its parent is an execution the notebook does not know, as when
+        // another cell updates this cell's display.
+        let unrelated_execution = JupyterMessage::new(
+            jupyter_protocol::ExecuteRequest::new("update()".to_string()),
+            None,
+        );
+        notebook.reply(
+            &unrelated_execution,
+            jupyter_protocol::UpdateDisplayData::new(plain_media("100%"), "progress"),
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["100%"]);
+    }
+
+    /// A kernel that records the requests the notebook sends, so tests can
+    /// reply to a real execution without starting a process.
+    #[derive(Debug)]
+    struct FakeKernel {
+        request_tx: futures::channel::mpsc::Sender<JupyterMessage>,
+        stdin_tx: futures::channel::mpsc::Sender<JupyterMessage>,
+        working_directory: PathBuf,
+        execution_state: jupyter_protocol::ExecutionState,
+        kernel_info: Option<jupyter_protocol::KernelInfoReply>,
+    }
+
+    impl RunningKernel for FakeKernel {
+        fn request_tx(&self) -> futures::channel::mpsc::Sender<JupyterMessage> {
+            self.request_tx.clone()
+        }
+
+        fn stdin_tx(&self) -> futures::channel::mpsc::Sender<JupyterMessage> {
+            self.stdin_tx.clone()
+        }
+
+        fn working_directory(&self) -> &PathBuf {
+            &self.working_directory
+        }
+
+        fn execution_state(&self) -> &jupyter_protocol::ExecutionState {
+            &self.execution_state
+        }
+
+        fn set_execution_state(&mut self, state: jupyter_protocol::ExecutionState) {
+            self.execution_state = state;
+        }
+
+        fn kernel_info(&self) -> Option<&jupyter_protocol::KernelInfoReply> {
+            self.kernel_info.as_ref()
+        }
+
+        fn set_kernel_info(&mut self, info: jupyter_protocol::KernelInfoReply) {
+            self.kernel_info = Some(info);
+        }
+
+        fn force_shutdown(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut App,
+        ) -> Task<anyhow::Result<()>> {
+            Task::ready(Ok(()))
+        }
+
+        fn kill(&mut self) {}
+    }
+
+    struct TestNotebook<'a> {
+        editor: Entity<NotebookEditor>,
+        cell_ids: Vec<CellId>,
+        broken_spec: KernelSpecification,
+        requests: futures::channel::mpsc::Receiver<JupyterMessage>,
+        /// The session ID the running kernel stamps on its messages. The
+        /// protocol gives each kernel process a new one.
+        kernel_session: String,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl TestNotebook<'_> {
+        /// Opens a notebook of `cell_count` empty code cells. Its own kernel
+        /// cannot launch; a fake kernel stands in for it.
+        async fn open(cell_count: usize, cx: &mut TestAppContext) -> TestNotebook<'_> {
+            cx.update(|cx| {
+                let settings_store = SettingsStore::test(cx);
+                cx.set_global(settings_store);
+                theme_settings::init(theme::LoadThemes::JustBase, cx);
+                editor::init(cx);
+            });
+
+            let cells = (0..cell_count)
+                .map(|index| {
+                    json!({
+                        "cell_type": "code",
+                        "id": format!("cell-{index}"),
+                        "metadata": {},
+                        "execution_count": null,
+                        "outputs": [],
+                        "source": [format!("cell_{index}()")]
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut notebook: serde_json::Value =
+                serde_json::from_str(NOTEBOOK_WITH_ONE_CODE_CELL).unwrap();
+            notebook["cells"] = json!(cells);
+
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree(
+                path!("/notebooks"),
+                json!({ "test.ipynb": notebook.to_string() }),
+            )
+            .await;
+            let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+            cx.update(|cx| ReplStore::init(fs.clone(), cx));
+            let worktree_id = project.read_with(cx, |project, cx| {
+                project.worktrees(cx).next().unwrap().read(cx).id()
+            });
+
+            let missing_interpreter = path!("/nonexistent/python3");
+            let broken_spec = KernelSpecification::Jupyter(LocalKernelSpecification {
+                name: "python3".to_string(),
+                path: PathBuf::from(missing_interpreter),
+                kernelspec: JupyterKernelspec {
+                    argv: vec![missing_interpreter.to_string()],
+                    display_name: "Python 3".to_string(),
+                    language: "python".to_string(),
+                    interrupt_mode: None,
+                    metadata: None,
+                    env: None,
+                },
+            });
+            cx.update(|cx| {
+                ReplStore::global(cx).update(cx, |store, cx| {
+                    store.set_active_kernelspec(worktree_id, broken_spec.clone(), cx);
+                })
+            });
+
+            let notebook_item = cx
+                .update(|cx| {
+                    NotebookItem::try_open(
+                        &project,
+                        &ProjectPath {
+                            worktree_id,
+                            path: rel_path("test.ipynb").into(),
+                        },
+                        cx,
+                    )
+                    .expect("ipynb files should be openable as notebooks")
+                })
+                .await
+                .expect("notebook should parse");
+
+            let cx = cx.add_empty_window();
+            cx.executor().allow_parking();
+            let editor = cx.update(|window, cx| {
+                cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
+            });
+            let cell_ids = editor.read_with(cx, |editor, _| editor.cell_order.clone());
+            let (_, requests) = futures::channel::mpsc::channel(1);
+            let mut notebook = TestNotebook {
+                editor,
+                cell_ids,
+                broken_spec,
+                requests,
+                kernel_session: String::new(),
+                cx,
+            };
+            notebook.replace_launching_kernel_with_fake().await;
+            notebook
+        }
+
+        async fn replace_launching_kernel_with_fake(&mut self) {
+            let pending_kernel = self
+                .editor
+                .read_with(self.cx, |editor, _| match &editor.kernel {
+                    Kernel::StartingKernel(task) => task.clone(),
+                    _ => panic!("a kernel should be launching"),
+                });
+            pending_kernel.await;
+
+            let (request_tx, requests) = futures::channel::mpsc::channel(16);
+            let (stdin_tx, _) = futures::channel::mpsc::channel(1);
+            self.requests = requests;
+            self.kernel_session = uuid::Uuid::new_v4().to_string();
+            self.editor.update(self.cx, |editor, _| {
+                editor.kernel = Kernel::RunningKernel(Box::new(FakeKernel {
+                    request_tx,
+                    stdin_tx,
+                    working_directory: PathBuf::from(path!("/notebooks")),
+                    execution_state: jupyter_protocol::ExecutionState::Idle,
+                    kernel_info: None,
+                }));
+            });
+        }
+
+        async fn restart_kernel(&mut self) {
+            self.editor.update_in(self.cx, |editor, window, cx| {
+                editor.restart_kernel(&RestartKernel, window, cx);
+            });
+            self.replace_launching_kernel_with_fake().await;
+        }
+
+        async fn change_kernel(&mut self) {
+            let spec = self.broken_spec.clone();
+            self.editor.update_in(self.cx, |editor, window, cx| {
+                editor.change_kernel(spec, window, cx);
+            });
+            self.replace_launching_kernel_with_fake().await;
+        }
+
+        /// Runs a cell and returns the execute request the kernel received.
+        fn run(&mut self, cell_index: usize) -> JupyterMessage {
+            let cell_id = self.cell_ids[cell_index].clone();
+            self.editor.update_in(self.cx, |editor, window, cx| {
+                editor.execute_cell(cell_id, window, cx);
+            });
+            match self.requests.try_recv() {
+                Ok(request) => request,
+                Err(error) => panic!("the cell did not send an execute request: {error:?}"),
+            }
+        }
+
+        fn reply(&mut self, request: &JupyterMessage, content: impl Into<JupyterMessageContent>) {
+            let session = self.kernel_session.clone();
+            self.reply_in_session(&session, request, content);
+        }
+
+        /// Replies as a kernel with the given session, such as one that has
+        /// since been restarted or replaced.
+        fn reply_in_session(
+            &mut self,
+            session: &str,
+            request: &JupyterMessage,
+            content: impl Into<JupyterMessageContent>,
+        ) {
+            let mut message = JupyterMessage::new(content.into(), Some(request));
+            message.header.session = session.to_string();
+            self.editor.update_in(self.cx, |editor, window, cx| {
+                editor.route(&message, window, cx);
+            });
+        }
+
+        /// The text of each output the cell would save.
+        fn saved_outputs(&mut self, cell_index: usize) -> Vec<String> {
+            let cell_id = self.cell_ids[cell_index].clone();
+            self.editor.read_with(self.cx, |editor, cx| {
+                let Some(Cell::Code(cell)) = editor.cell_map.get(&cell_id) else {
+                    panic!("expected a code cell");
+                };
+                let nbformat::v4::Cell::Code { outputs, .. } = cell.read(cx).to_nbformat_cell(cx)
+                else {
+                    panic!("expected a code cell");
+                };
+                outputs
+                    .iter()
+                    .map(|output| {
+                        let output = serde_json::to_value(output).unwrap();
+                        let text = match output.get("text") {
+                            Some(text) => text.clone(),
+                            None => output["data"]["text/plain"].clone(),
+                        };
+                        match text {
+                            serde_json::Value::String(text) => text,
+                            serde_json::Value::Array(lines) => lines
+                                .iter()
+                                .filter_map(|line| line.as_str())
+                                .collect::<String>(),
+                            other => panic!("output has no text: {other}"),
+                        }
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    fn plain_media(text: &str) -> jupyter_protocol::Media {
+        let mut data = jupyter_protocol::Media::default();
+        data.content
+            .push(jupyter_protocol::MediaType::Plain(text.to_string()));
+        data
+    }
+
+    fn display(text: &str, display_id: &str) -> jupyter_protocol::DisplayData {
+        jupyter_protocol::DisplayData {
+            data: plain_media(text),
+            metadata: serde_json::Map::new(),
+            transient: Some(jupyter_protocol::Transient {
+                display_id: Some(display_id.to_string()),
+            }),
+        }
+    }
+
+    fn stdout(text: &str) -> jupyter_protocol::StreamContent {
+        jupyter_protocol::StreamContent {
+            name: jupyter_protocol::Stdio::Stdout,
+            text: text.to_string(),
+        }
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_clear_from_previous_run_keeps_current_outputs(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let first_run = notebook.run(0);
+        let second_run = notebook.run(0);
+        notebook.reply(&second_run, display("new", "a"));
+        notebook.reply(&first_run, jupyter_protocol::ClearOutput { wait: false });
+        assert_eq!(notebook.saved_outputs(0), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_waiting_clear_from_previous_run_keeps_current_outputs(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let first_run = notebook.run(0);
+        let second_run = notebook.run(0);
+        notebook.reply(&second_run, display("new", "a"));
+        notebook.reply(&first_run, jupyter_protocol::ClearOutput { wait: true });
+        notebook.reply(&second_run, stdout("more"));
+        assert_eq!(notebook.saved_outputs(0), ["new", "more"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_ids_do_not_survive_kernel_restart(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(2, cx).await;
+        let run_a = notebook.run(0);
+        notebook.reply(&run_a, display("old", "progress"));
+
+        notebook.restart_kernel().await;
+        let run_b = notebook.run(1);
+        notebook.reply(&run_b, display("new", "progress"));
+        notebook.reply(
+            &run_b,
+            jupyter_protocol::UpdateDisplayData::new(plain_media("done"), "progress"),
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+        assert_eq!(notebook.saved_outputs(1), ["done"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_ids_do_not_survive_kernel_change(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(2, cx).await;
+        let run_a = notebook.run(0);
+        notebook.reply(&run_a, display("old", "progress"));
+
+        notebook.change_kernel().await;
+        let run_b = notebook.run(1);
+        notebook.reply(&run_b, display("new", "progress"));
+        notebook.reply(
+            &run_b,
+            jupyter_protocol::UpdateDisplayData::new(plain_media("done"), "progress"),
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+        assert_eq!(notebook.saved_outputs(1), ["done"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_repeated_display_updates_existing_instances(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(2, cx).await;
+        let run_a = notebook.run(0);
+        notebook.reply(&run_a, display("old", "progress"));
+        let run_b = notebook.run(1);
+        notebook.reply(&run_b, display("new", "progress"));
+
+        assert_eq!(notebook.saved_outputs(0), ["new"]);
+        assert_eq!(notebook.saved_outputs(1), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_clear_from_before_restart_keeps_outputs(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "a"));
+
+        notebook.restart_kernel().await;
+        notebook.reply(&run, jupyter_protocol::ClearOutput { wait: false });
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_execute_result_updates_existing_display(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "progress"));
+        notebook.reply(
+            &run,
+            jupyter_protocol::ExecuteResult {
+                execution_count: jupyter_protocol::ExecutionCount::new(1),
+                data: plain_media("new"),
+                metadata: serde_json::Map::new(),
+                transient: Some(jupyter_protocol::Transient {
+                    display_id: Some("progress".to_string()),
+                }),
+            },
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["new", "new"]);
+    }
+
+    // A kernel can restart without the notebook asking, and its new session
+    // must not update displays from the old one.
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_display_ids_do_not_survive_kernel_session(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(2, cx).await;
+        let run_a = notebook.run(0);
+        notebook.reply(&run_a, display("old", "progress"));
+
+        notebook.kernel_session = uuid::Uuid::new_v4().to_string();
+        let run_b = notebook.run(1);
+        notebook.reply(&run_b, display("new", "progress"));
+
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
+        assert_eq!(notebook.saved_outputs(1), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_late_update_from_previous_kernel_is_ignored(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let previous_session = notebook.kernel_session.clone();
+        let previous_run = notebook.run(0);
+
+        notebook.change_kernel().await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("new", "progress"));
+        notebook.reply_in_session(
+            &previous_session,
+            &previous_run,
+            jupyter_protocol::UpdateDisplayData::new(plain_media("late"), "progress"),
+        );
+
+        assert_eq!(notebook.saved_outputs(0), ["new"]);
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_reload_drops_pending_executions(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+
+        let reload = notebook
+            .editor
+            .update_in(notebook.cx, |editor, window, cx| {
+                let project = editor.project.clone();
+                editor.reload(project, window, cx)
+            });
+        reload.await.unwrap();
+        notebook.reply(&run, stdout("late"));
+
+        assert!(notebook.saved_outputs(0).is_empty());
+    }
+
+    // https://github.com/zed-industries/zed/pull/63064
+    #[gpui::test]
+    async fn test_restart_finishes_running_cells(cx: &mut TestAppContext) {
+        let mut notebook = TestNotebook::open(1, cx).await;
+        let run = notebook.run(0);
+        notebook.reply(&run, display("old", "a"));
+
+        notebook.restart_kernel().await;
+
+        let cell_id = notebook.cell_ids[0].clone();
+        let is_executing = notebook.editor.read_with(notebook.cx, |editor, cx| {
+            let Some(Cell::Code(cell)) = editor.cell_map.get(&cell_id) else {
+                panic!("expected a code cell");
+            };
+            cell.read(cx).is_executing()
+        });
+        assert!(!is_executing, "the cell still shows as running");
+        assert_eq!(notebook.saved_outputs(0), ["old"]);
     }
 
     /// Opening a notebook as a single file (its own worktree) leaves the
