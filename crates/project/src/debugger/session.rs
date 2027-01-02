@@ -694,6 +694,7 @@ pub struct Session {
     active_snapshot: SessionSnapshot,
     snapshots: VecDeque<SessionSnapshot>,
     selected_snapshot_index: Option<usize>,
+    stopped_event_count: usize,
     id: SessionId,
     label: Option<SharedString>,
     adapter: DebugAdapterName,
@@ -875,6 +876,7 @@ impl Session {
                 snapshots: VecDeque::with_capacity(DEBUG_HISTORY_LIMIT),
                 selected_snapshot_index: None,
                 active_snapshot: Default::default(),
+                stopped_event_count: 0,
                 id: session_id,
                 child_session_ids: HashSet::default(),
                 parent_session,
@@ -1476,6 +1478,7 @@ impl Session {
     fn handle_stopped_event(&mut self, event: StoppedEvent, cx: &mut Context<Self>) {
         self.push_to_history();
 
+        self.stopped_event_count += 1;
         self.state.stopped();
         // todo(debugger): Find a clean way to get around the clone
         let breakpoint_store = self.breakpoint_store.clone();
@@ -2157,6 +2160,7 @@ impl Session {
 
     fn on_continue_response(
         thread_id: ThreadId,
+        stopped_event_count: usize,
     ) -> impl FnOnce(
         &mut Self,
         Result<dap::ContinueResponse>,
@@ -2165,6 +2169,11 @@ impl Session {
     + 'static {
         move |this, response, cx| match response.log_err() {
             Some(response) => {
+                // Responses and events are handled by separate tasks, so the next stop can be
+                // handled before the response to the request that led to it.
+                if this.stopped_event_count != stopped_event_count {
+                    return Some(response);
+                }
                 if response.all_threads_continued.unwrap_or(true) {
                     this.active_snapshot.thread_states.continue_all_threads();
                 } else {
@@ -2369,7 +2378,7 @@ impl Session {
                     single_thread,
                 },
             },
-            Self::on_continue_response(thread_id),
+            Self::on_continue_response(thread_id, self.stopped_event_count),
             cx,
         )
         .detach();
