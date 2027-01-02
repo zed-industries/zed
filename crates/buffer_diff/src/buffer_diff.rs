@@ -212,12 +212,27 @@ pub enum PendingSense {
     Suppress,
 }
 
+/// Holds where hunks end but not where they start: hunks are ordered and disjoint, so a lookup
+/// seeks to the first hunk that reaches its range and stops at the first one past it.
 #[derive(Debug, Clone)]
 pub struct DiffHunkSummary {
-    buffer_range: Range<Anchor>,
-    diff_base_byte_range: Range<usize>,
+    buffer_end: Anchor,
+    diff_base_byte_end: usize,
     added_rows: u32,
     removed_rows: u32,
+}
+
+impl InternalDiffHunk {
+    fn without_secondary_status(&self, buffer: &text::BufferSnapshot) -> DiffHunk {
+        DiffHunk {
+            range: self.buffer_range.to_point(buffer),
+            diff_base_byte_range: self.diff_base_byte_range.clone(),
+            buffer_range: self.buffer_range.clone(),
+            secondary_status: DiffHunkSecondaryStatus::NoSecondaryHunk,
+            base_word_diffs: self.base_word_diffs.clone(),
+            buffer_word_diffs: self.buffer_word_diffs.clone(),
+        }
+    }
 }
 
 impl sum_tree::Item for InternalDiffHunk {
@@ -227,8 +242,8 @@ impl sum_tree::Item for InternalDiffHunk {
         let buffer_start = self.buffer_range.start.to_point(buffer);
         let buffer_end = self.buffer_range.end.to_point(buffer);
         DiffHunkSummary {
-            buffer_range: self.buffer_range.clone(),
-            diff_base_byte_range: self.diff_base_byte_range.clone(),
+            buffer_end: self.buffer_range.end,
+            diff_base_byte_end: self.diff_base_byte_range.end,
             added_rows: buffer_end.row.saturating_sub(buffer_start.row),
             removed_rows: self
                 .diff_base_point_range
@@ -244,8 +259,8 @@ impl sum_tree::Item for PendingHunk {
 
     fn summary(&self, _cx: &text::BufferSnapshot) -> Self::Summary {
         DiffHunkSummary {
-            buffer_range: self.buffer_range.clone(),
-            diff_base_byte_range: self.diff_base_byte_range.clone(),
+            buffer_end: self.buffer_range.end,
+            diff_base_byte_end: self.diff_base_byte_range.end,
             added_rows: 0,
             removed_rows: 0,
         }
@@ -257,28 +272,16 @@ impl sum_tree::Summary for DiffHunkSummary {
 
     fn zero(buffer: &text::BufferSnapshot) -> Self {
         DiffHunkSummary {
-            buffer_range: Anchor::min_min_range_for_buffer(buffer.remote_id()),
-            diff_base_byte_range: 0..0,
+            buffer_end: Anchor::min_for_buffer(buffer.remote_id()),
+            diff_base_byte_end: 0,
             added_rows: 0,
             removed_rows: 0,
         }
     }
 
     fn add_summary(&mut self, other: &Self, buffer: Self::Context<'_>) {
-        self.buffer_range.start = *self
-            .buffer_range
-            .start
-            .min(&other.buffer_range.start, buffer);
-        self.buffer_range.end = *self.buffer_range.end.max(&other.buffer_range.end, buffer);
-
-        self.diff_base_byte_range.start = self
-            .diff_base_byte_range
-            .start
-            .min(other.diff_base_byte_range.start);
-        self.diff_base_byte_range.end = self
-            .diff_base_byte_range
-            .end
-            .max(other.diff_base_byte_range.end);
+        self.buffer_end = *self.buffer_end.max(&other.buffer_end, buffer);
+        self.diff_base_byte_end = self.diff_base_byte_end.max(other.diff_base_byte_end);
 
         self.added_rows += other.added_rows;
         self.removed_rows += other.removed_rows;
@@ -287,28 +290,29 @@ impl sum_tree::Summary for DiffHunkSummary {
 
 impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for Anchor {
     fn cmp(&self, cursor_location: &DiffHunkSummary, buffer: &text::BufferSnapshot) -> Ordering {
-        if self
-            .cmp(&cursor_location.buffer_range.start, buffer)
-            .is_lt()
-        {
-            Ordering::Less
-        } else if self.cmp(&cursor_location.buffer_range.end, buffer).is_gt() {
+        if self.cmp(&cursor_location.buffer_end, buffer).is_gt() {
             Ordering::Greater
         } else {
+            // Never `Less`, which `seek_forward` rejects: when several narrower pending hunks
+            // replace a wide one, the cursor is already past it when seeking to the second.
             Ordering::Equal
         }
     }
 }
 
-impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for usize {
-    fn cmp(&self, cursor_location: &DiffHunkSummary, _cx: &text::BufferSnapshot) -> Ordering {
-        if *self < cursor_location.diff_base_byte_range.start {
-            Ordering::Less
-        } else if *self > cursor_location.diff_base_byte_range.end {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
+struct BufferOffset(usize);
+
+impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for BufferOffset {
+    fn cmp(&self, cursor_location: &DiffHunkSummary, buffer: &text::BufferSnapshot) -> Ordering {
+        Ord::cmp(&self.0, &cursor_location.buffer_end.to_offset(buffer))
+    }
+}
+
+struct BaseTextOffset(usize);
+
+impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for BaseTextOffset {
+    fn cmp(&self, cursor_location: &DiffHunkSummary, _: &text::BufferSnapshot) -> Ordering {
+        Ord::cmp(&self.0, &cursor_location.diff_base_byte_end)
     }
 }
 
@@ -366,15 +370,10 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let unstaged_counterpart = self.secondary_diff.as_deref();
-        let range = range.to_offset(buffer);
-        let filter = move |summary: &DiffHunkSummary| {
-            let summary_range = summary.buffer_range.to_offset(buffer);
-            let before_start = summary_range.end < range.start;
-            let after_end = summary_range.start > range.end;
-            !before_start && !after_end
-        };
-        self.hunks_intersecting_range_impl(filter, buffer, unstaged_counterpart)
+        self.hunks_with_secondary_status(
+            self.internal_hunks_intersecting_range(range, buffer),
+            buffer,
+        )
     }
 
     /// Like [`hunks_intersecting_range`], but ignores optimistic pending hunks
@@ -385,24 +384,8 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let range = range.to_offset(buffer);
-        let filter = move |summary: &DiffHunkSummary| {
-            let summary_range = summary.buffer_range.to_offset(buffer);
-            !(summary_range.end < range.start) && !(summary_range.start > range.end)
-        };
-        self.hunks
-            .filter::<_, DiffHunkSummary>(buffer, filter)
-            .map(move |hunk| {
-                let buffer_range = hunk.buffer_range.clone();
-                DiffHunk {
-                    range: buffer_range.to_point(buffer),
-                    diff_base_byte_range: hunk.diff_base_byte_range.clone(),
-                    buffer_range,
-                    secondary_status: DiffHunkSecondaryStatus::NoSecondaryHunk,
-                    base_word_diffs: hunk.base_word_diffs.clone(),
-                    buffer_word_diffs: hunk.buffer_word_diffs.clone(),
-                }
-            })
+        self.internal_hunks_intersecting_range(range, buffer)
+            .map(move |hunk| hunk.without_secondary_status(buffer))
     }
 
     /// Maps a range in this diff's main buffer to the range it covers in the
@@ -432,12 +415,11 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let filter = move |summary: &DiffHunkSummary| {
-            let before_start = summary.buffer_range.end.cmp(&range.start, buffer).is_lt();
-            let after_end = summary.buffer_range.start.cmp(&range.end, buffer).is_gt();
-            !before_start && !after_end
-        };
-        self.hunks_intersecting_range_rev_impl(filter, buffer)
+        let mut cursor = self.hunks.cursor::<DiffHunkSummary>(buffer);
+        self.hunk_before_buffer_anchor(range.end, &mut cursor, buffer);
+        hunks_rev(cursor)
+            .take_while(move |hunk| hunk.buffer_range.end.cmp(&range.start, buffer).is_ge())
+            .map(move |hunk| hunk.without_secondary_status(buffer))
     }
 
     pub fn hunks_intersecting_base_text_range<'a>(
@@ -445,13 +427,12 @@ impl BufferDiffSnapshot {
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let unstaged_counterpart = self.secondary_diff.as_deref();
-        let filter = move |summary: &DiffHunkSummary| {
-            let before_start = summary.diff_base_byte_range.end < range.start;
-            let after_end = summary.diff_base_byte_range.start > range.end;
-            !before_start && !after_end
-        };
-        self.hunks_intersecting_range_impl(filter, main_buffer, unstaged_counterpart)
+        let mut cursor = self.hunks.cursor::<DiffHunkSummary>(main_buffer);
+        cursor.seek(&BaseTextOffset(range.start), Bias::Left);
+        self.hunks_with_secondary_status(
+            cursor.take_while(move |hunk| hunk.diff_base_byte_range.start <= range.end),
+            main_buffer,
+        )
     }
 
     pub fn hunks_intersecting_base_text_range_rev<'a>(
@@ -459,12 +440,11 @@ impl BufferDiffSnapshot {
         range: Range<usize>,
         main_buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let filter = move |summary: &DiffHunkSummary| {
-            let before_start = summary.diff_base_byte_range.end.cmp(&range.start).is_lt();
-            let after_end = summary.diff_base_byte_range.start.cmp(&range.end).is_gt();
-            !before_start && !after_end
-        };
-        self.hunks_intersecting_range_rev_impl(filter, main_buffer)
+        let mut cursor = self.hunks.cursor::<DiffHunkSummary>(main_buffer);
+        self.hunk_before_base_text_offset(range.end, &mut cursor);
+        hunks_rev(cursor)
+            .take_while(move |hunk| hunk.diff_base_byte_range.end >= range.start)
+            .map(move |hunk| hunk.without_secondary_status(main_buffer))
     }
 
     pub fn hunks<'a>(
@@ -530,7 +510,7 @@ impl BufferDiffSnapshot {
         target: usize,
         cursor: &mut sum_tree::Cursor<'a, '_, InternalDiffHunk, DiffHunkSummary>,
     ) -> Option<&'a InternalDiffHunk> {
-        cursor.seek_forward(&target, Bias::Left);
+        cursor.seek_forward(&BaseTextOffset(target), Bias::Left);
         if cursor
             .item()
             .is_none_or(|hunk| target < hunk.diff_base_byte_range.start)
@@ -1029,37 +1009,44 @@ impl BufferDiffSnapshot {
 }
 
 impl BufferDiffSnapshot {
-    fn hunks_intersecting_range_impl<'a>(
+    fn internal_hunks_intersecting_range<'a>(
         &'a self,
-        filter: impl 'a + Fn(&DiffHunkSummary) -> bool,
+        range: Range<Anchor>,
         buffer: &'a text::BufferSnapshot,
-        secondary: Option<&'a Self>,
+    ) -> impl 'a + Iterator<Item = &'a InternalDiffHunk> {
+        let range = range.to_offset(buffer);
+        let mut cursor = self.hunks.cursor::<DiffHunkSummary>(buffer);
+        cursor.seek(&BufferOffset(range.start), Bias::Left);
+        cursor.take_while(move |hunk| hunk.buffer_range.start.to_offset(buffer) <= range.end)
+    }
+
+    fn hunks_with_secondary_status<'a>(
+        &'a self,
+        hunks: impl 'a + Iterator<Item = &'a InternalDiffHunk>,
+        buffer: &'a text::BufferSnapshot,
     ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let anchor_iter = self
-            .hunks
-            .filter::<_, DiffHunkSummary>(buffer, filter)
-            .flat_map(move |hunk| {
-                [
+        let anchor_iter = hunks.flat_map(move |hunk| {
+            [
+                (
+                    hunk.buffer_range.start,
                     (
                         hunk.buffer_range.start,
-                        (
-                            hunk.buffer_range.start,
-                            hunk.diff_base_byte_range.start,
-                            hunk,
-                        ),
+                        hunk.diff_base_byte_range.start,
+                        hunk,
                     ),
-                    (
-                        hunk.buffer_range.end,
-                        (hunk.buffer_range.end, hunk.diff_base_byte_range.end, hunk),
-                    ),
-                ]
-            });
+                ),
+                (
+                    hunk.buffer_range.end,
+                    (hunk.buffer_range.end, hunk.diff_base_byte_range.end, hunk),
+                ),
+            ]
+        });
 
         let mut pending_hunks_cursor = self.pending_hunks.cursor::<DiffHunkSummary>(buffer);
         pending_hunks_cursor.next();
 
         let mut secondary_cursor = None;
-        if let Some(secondary) = secondary.as_ref() {
+        if let Some(secondary) = self.secondary_diff.as_deref() {
             let mut cursor = secondary.hunks.cursor::<DiffHunkSummary>(buffer);
             cursor.next();
             secondary_cursor = Some(cursor);
@@ -1088,12 +1075,7 @@ impl BufferDiffSnapshot {
                 let mut secondary_status = DiffHunkSecondaryStatus::NoSecondaryHunk;
 
                 let mut has_pending = false;
-                if start_anchor
-                    .cmp(&pending_hunks_cursor.start().buffer_range.start, buffer)
-                    .is_gt()
-                {
-                    pending_hunks_cursor.seek_forward(&start_anchor, Bias::Left);
-                }
+                pending_hunks_cursor.seek_forward(&start_anchor, Bias::Left);
 
                 if let Some(pending_hunk) = pending_hunks_cursor.item() {
                     let mut pending_range = pending_hunk.buffer_range.to_point(buffer);
@@ -1123,12 +1105,7 @@ impl BufferDiffSnapshot {
                 }
 
                 if let (Some(secondary_cursor), false) = (secondary_cursor.as_mut(), has_pending) {
-                    if start_anchor
-                        .cmp(&secondary_cursor.start().buffer_range.start, buffer)
-                        .is_gt()
-                    {
-                        secondary_cursor.seek_forward(&start_anchor, Bias::Left);
-                    }
+                    secondary_cursor.seek_forward(&start_anchor, Bias::Left);
 
                     if let Some(secondary_hunk) = secondary_cursor.item() {
                         let mut secondary_range = secondary_hunk.buffer_range.to_point(buffer);
@@ -1159,31 +1136,17 @@ impl BufferDiffSnapshot {
             }
         })
     }
+}
 
-    fn hunks_intersecting_range_rev_impl<'a>(
-        &'a self,
-        filter: impl 'a + Fn(&DiffHunkSummary) -> bool,
-        buffer: &'a text::BufferSnapshot,
-    ) -> impl 'a + Iterator<Item = DiffHunk> {
-        let mut cursor = self.hunks.filter::<_, DiffHunkSummary>(buffer, filter);
-
-        iter::from_fn(move || {
-            cursor.prev();
-
-            let hunk = cursor.item()?;
-            let range = hunk.buffer_range.to_point(buffer);
-
-            Some(DiffHunk {
-                range,
-                diff_base_byte_range: hunk.diff_base_byte_range.clone(),
-                buffer_range: hunk.buffer_range.clone(),
-                // The secondary status is not used by callers of this method.
-                secondary_status: DiffHunkSecondaryStatus::NoSecondaryHunk,
-                base_word_diffs: hunk.base_word_diffs.clone(),
-                buffer_word_diffs: hunk.buffer_word_diffs.clone(),
-            })
-        })
-    }
+/// Yields the hunk under the cursor, then those before it.
+fn hunks_rev<'a>(
+    mut cursor: sum_tree::Cursor<'a, 'a, InternalDiffHunk, DiffHunkSummary>,
+) -> impl 'a + Iterator<Item = &'a InternalDiffHunk> {
+    iter::from_fn(move || {
+        let hunk = cursor.item();
+        cursor.prev();
+        hunk
+    })
 }
 
 fn build_diff_options(
@@ -1372,6 +1335,17 @@ impl HunkSink<'_> {
         } else {
             (Vec::default(), Vec::default())
         };
+
+        if let Some(previous) = self.hunks.last() {
+            debug_assert!(previous.diff_base_byte_range.end < diff_base_byte_range.start);
+            debug_assert!(
+                previous
+                    .buffer_range
+                    .end
+                    .cmp(&buffer_range.start, self.buffer)
+                    .is_lt()
+            );
+        }
 
         self.hunks.push(InternalDiffHunk {
             buffer_range,
@@ -2679,6 +2653,152 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_range_lookups_match_linear_scan(cx: &mut TestAppContext) {
+        // More than fit in one leaf of the tree, so that lookups cross subtrees.
+        const HUNK_COUNT: usize = 16;
+
+        let mut base_text = String::new();
+        let mut buffer_text = String::new();
+        for index in 0..HUNK_COUNT {
+            let letter = char::from(b'a' + index as u8);
+            base_text.push_str(&format!("{letter}\n"));
+            buffer_text.push_str(&format!("{letter}\n"));
+            // Modified, deleted and added lines in turn.
+            if index % 3 != 2 {
+                base_text.push_str(&format!("{letter}-\n"));
+            }
+            if index % 3 != 1 {
+                buffer_text.push_str(&format!("{letter}+\n"));
+            }
+        }
+        let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let diff = BufferDiffSnapshot::new_sync(buffer.snapshot(), base_text, cx);
+        assert_eq!(diff.hunks.iter().count(), HUNK_COUNT);
+        assert_range_lookups_match_linear_scan(&diff, &buffer);
+
+        // Without the lines between them, neighboring hunks touch in the edited buffer.
+        for separator in ["d\n", "m\n"] {
+            let start = buffer.text().find(separator).unwrap();
+            buffer.edit([(start..start + separator.len(), "")]);
+        }
+        let start = buffer.text().find("h\n").unwrap();
+        buffer.edit([(start..start, "inserted\n")]);
+        assert_range_lookups_match_linear_scan(&diff, &buffer);
+
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), "a\nb\n");
+        let unchanged = BufferDiffSnapshot::new_sync(buffer.snapshot(), "a\nb\n".to_string(), cx);
+        assert_eq!(unchanged.hunks.iter().count(), 0);
+        assert_range_lookups_match_linear_scan(&unchanged, &buffer);
+
+        let created = BufferDiffSnapshot {
+            hunks: compute_hunks(None, &buffer, None),
+            base_text_exists: false,
+            ..unchanged
+        };
+        assert_eq!(created.hunks.iter().count(), 1);
+        assert_range_lookups_match_linear_scan(&created, &buffer);
+    }
+
+    #[track_caller]
+    fn assert_range_lookups_match_linear_scan(
+        diff: &BufferDiffSnapshot,
+        buffer: &text::BufferSnapshot,
+    ) {
+        let hunks = diff.hunks.iter().collect::<Vec<_>>();
+        // Every hunk has its own base text range, which identifies it.
+        let check = |found: Vec<DiffHunk>, expected: &[&InternalDiffHunk], lookup: &str| {
+            let found = found.iter().map(|hunk| &hunk.diff_base_byte_range);
+            let expected = expected.iter().map(|hunk| &hunk.diff_base_byte_range);
+            assert_eq!(
+                found.collect::<Vec<_>>(),
+                expected.collect::<Vec<_>>(),
+                "{lookup}"
+            );
+        };
+        // Lookups that compute a secondary status leave out hunks whose start was deleted.
+        let has_valid_start = |hunk: &&InternalDiffHunk| hunk.buffer_range.start.is_valid(buffer);
+
+        for start in 0..=buffer.len() {
+            for end in start..=buffer.len() {
+                let range = buffer.anchor_before(start)..buffer.anchor_after(end);
+                let mut expected = hunks.clone();
+                expected.retain(|hunk| {
+                    let hunk_range = hunk.buffer_range.to_offset(buffer);
+                    hunk_range.end >= start && hunk_range.start <= end
+                });
+                check(
+                    diff.raw_hunks_intersecting_range(range.clone(), buffer)
+                        .collect(),
+                    &expected,
+                    &format!("raw hunks in {start}..{end}"),
+                );
+                expected.retain(has_valid_start);
+                check(
+                    diff.hunks_intersecting_range(range.clone(), buffer)
+                        .collect(),
+                    &expected,
+                    &format!("hunks in {start}..{end}"),
+                );
+
+                let mut expected = hunks.clone();
+                expected.retain(|hunk| {
+                    hunk.buffer_range.end.cmp(&range.start, buffer).is_ge()
+                        && hunk.buffer_range.start.cmp(&range.end, buffer).is_le()
+                });
+                expected.reverse();
+                check(
+                    diff.hunks_intersecting_range_rev(range, buffer).collect(),
+                    &expected,
+                    &format!("reversed hunks in {start}..{end}"),
+                );
+            }
+        }
+
+        let base_text_len = diff.base_text().len();
+        for start in 0..=base_text_len {
+            for end in start..=base_text_len {
+                let mut expected = hunks.clone();
+                expected.retain(|hunk| {
+                    hunk.diff_base_byte_range.end >= start && hunk.diff_base_byte_range.start <= end
+                });
+                expected.reverse();
+                check(
+                    diff.hunks_intersecting_base_text_range_rev(start..end, buffer)
+                        .collect(),
+                    &expected,
+                    &format!("reversed hunks in base text {start}..{end}"),
+                );
+                expected.reverse();
+                expected.retain(has_valid_start);
+                check(
+                    diff.hunks_intersecting_base_text_range(start..end, buffer)
+                        .collect(),
+                    &expected,
+                    &format!("hunks in base text {start}..{end}"),
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_deletion_at_buffer_start_is_found_before_other_hunks(cx: &mut TestAppContext) {
+        const HUNK_COUNT: usize = 200;
+
+        let base_text = "deleted\n".to_string() + &"same\nold\n".repeat(HUNK_COUNT);
+        let buffer_text = "same\nnew\n".repeat(HUNK_COUNT);
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let diff = BufferDiffSnapshot::new_sync(buffer.snapshot(), base_text, cx);
+
+        let deletion = Anchor::min_min_range_for_buffer(buffer.remote_id());
+        assert_eq!(
+            diff.hunks_intersecting_range(deletion.clone(), &buffer)
+                .map(|hunk| (hunk.buffer_range, hunk.diff_base_byte_range))
+                .collect::<Vec<_>>(),
+            [(deletion, 0..8)]
+        );
+    }
+
+    #[gpui::test]
     async fn test_stage_hunk(cx: &mut TestAppContext) {
         struct Example {
             name: &'static str,
@@ -3169,19 +3289,35 @@ mod tests {
         let subscription =
             cx.update(|cx| cx.subscribe(&diff, move |_, event, _| tx.send(event.clone()).unwrap()));
 
-        // Replace it with a narrower hunk; the emitted change must still cover
+        // Replace it with narrower hunks; the emitted change must still cover
         // the whole extent of the replaced hunk.
+        let replacements = [
+            PendingHunk::new(
+                buffer.anchor_before(Point::new(3, 0))..buffer.anchor_before(Point::new(4, 0)),
+                base_text.find("three").unwrap()..base_text.find("four").unwrap(),
+                version.clone(),
+                PendingSense::Suppress,
+            ),
+            PendingHunk::new(
+                buffer.anchor_before(Point::new(5, 0))..buffer.anchor_before(Point::new(6, 0)),
+                base_text.find("five").unwrap()..base_text.len(),
+                version,
+                PendingSense::Suppress,
+            ),
+        ];
         diff.update(cx, |diff, cx| {
-            diff.set_pending_hunks(
-                &[PendingHunk::new(
-                    buffer.anchor_before(Point::new(3, 0))..buffer.anchor_before(Point::new(4, 0)),
-                    base_text.find("three").unwrap()..base_text.find("four").unwrap(),
-                    version,
-                    PendingSense::Suppress,
-                )],
-                &buffer,
-                cx,
-            )
+            diff.set_pending_hunks(&replacements, &buffer, cx);
+            let pending_hunks = &diff.diff_snapshot.as_ref().unwrap().pending_hunks;
+            assert_eq!(
+                pending_hunks
+                    .iter()
+                    .map(|hunk| hunk.buffer_range.to_point(&buffer))
+                    .collect::<Vec<_>>(),
+                [
+                    Point::new(3, 0)..Point::new(4, 0),
+                    Point::new(5, 0)..Point::new(6, 0),
+                ]
+            );
         });
 
         drop(subscription);
