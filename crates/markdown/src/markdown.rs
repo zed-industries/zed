@@ -35,7 +35,7 @@ use gpui::{
     MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
     StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
     TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
-    actions, canvas, img, point, quad, relative, size,
+    TextDirection, actions, canvas, img, natural_text_direction, point, quad, relative, size,
 };
 use language::{
     Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
@@ -2938,7 +2938,13 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    parsed_markdown
+                                        .source()
+                                        .get(range.clone())
+                                        .map(markdown_text_align)
+                                });
                             self.push_markdown_paragraph(
                                 &mut builder,
                                 range,
@@ -2950,7 +2956,13 @@ impl Element for MarkdownElement {
                             let text_align_override = builder
                                 .table
                                 .current_cell_alignment()
-                                .and_then(alignment_to_text_align);
+                                .and_then(alignment_to_text_align)
+                                .or_else(|| {
+                                    parsed_markdown
+                                        .source()
+                                        .get(range.clone())
+                                        .map(markdown_text_align)
+                                });
                             self.push_markdown_heading(
                                 &mut builder,
                                 *level,
@@ -10075,5 +10087,36 @@ mod tests {
         (318, "- a\n- ```\n  b\n\n\n  ```\n- c\n", &["b\n\n\n"]),
         (321, "- a\n  > b\n  ```\n  c\n  ```\n- d\n", &["c\n"]),
         (324, "1. ```\n   foo\n   ```\n\n   bar\n", &["foo\n"]),
+/// Align each rendered Markdown text block using its first strong Unicode
+/// directional character. Inline code is ignored so identifiers do not
+/// determine the direction of their surrounding prose.
+fn markdown_text_align(source: &str) -> TextAlign {
+    let mut prose = String::with_capacity(source.len());
+    for (index, segment) in source.split('`').enumerate() {
+        if index % 2 == 0 {
+            prose.push_str(segment);
+        }
+    }
+
+    match natural_text_direction(&prose) {
+        TextDirection::RightToLeft => TextAlign::Right,
+        TextDirection::LeftToRight => TextAlign::Left,
+    }
+}
+
+#[cfg(test)]
+mod markdown_direction_tests {
+    use super::*;
+
+    #[test]
+    fn markdown_blocks_follow_their_first_strong_character() {
+        assert_eq!(markdown_text_align("العربية"), TextAlign::Right);
+        assert_eq!(markdown_text_align("עברית"), TextAlign::Right);
+        assert_eq!(markdown_text_align("English العربية"), TextAlign::Left);
+        assert_eq!(markdown_text_align("123 العربية"), TextAlign::Right);
+        assert_eq!(markdown_text_align("123"), TextAlign::Left);
+        assert_eq!(markdown_text_align("`code` العربية"), TextAlign::Right);
+    }
+}
     ];
 }

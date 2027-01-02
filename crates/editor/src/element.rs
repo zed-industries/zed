@@ -1239,19 +1239,28 @@ impl EditorElement {
                         [cursor_position.row().minus(visible_display_row_range.start) as usize];
                     let cursor_column = cursor_position.column() as usize;
 
-                    let cursor_character_x = cursor_row_layout.x_for_index(cursor_column)
-                        + cursor_row_layout
-                            .alignment_offset(self.style.text.text_align, text_hitbox.size.width);
-                    let cursor_next_x = cursor_row_layout.x_for_index(cursor_column + 1)
-                        + cursor_row_layout
-                            .alignment_offset(self.style.text.text_align, text_hitbox.size.width);
-                    let mut cell_width = cursor_next_x - cursor_character_x;
+                    let alignment_offset = cursor_row_layout
+                        .alignment_offset(self.style.text.text_align, text_hitbox.size.width);
+                    let cursor_x_range = cursor_row_layout
+                        .right_to_left_x_range_for_index(cursor_column)
+                        .unwrap_or_else(|| {
+                            cursor_row_layout.x_for_index(cursor_column)
+                                ..cursor_row_layout.x_for_index(cursor_column + 1)
+                        });
+                    let cursor_x = if selection.cursor_shape == CursorShape::Bar {
+                        cursor_row_layout.caret_x_for_index(cursor_column)
+                    } else {
+                        cursor_x_range.start
+                    };
+                    let mut cursor_character_x = cursor_x + alignment_offset;
+                    let mut cell_width = cursor_x_range.end - cursor_x_range.start;
                     if cell_width == Pixels::ZERO {
                         cell_width = em_advance;
                     }
 
                     let mut block_width = cell_width;
                     let mut block_text = None;
+                    let mut clip_block_text = false;
 
                     let is_cursor_in_redacted_range = redacted_ranges
                         .iter()
@@ -1296,21 +1305,30 @@ impl EditorElement {
                                 cx.theme().colors().editor_background
                             };
 
-                            let shaped = window.text_system().shape_line(
-                                text,
-                                cursor_row_layout.font_size,
-                                &[TextRun {
-                                    len,
-                                    font,
-                                    color,
-                                    ..Default::default()
-                                }],
-                                None,
-                            );
-                            if !is_ascii_whitespace_only {
-                                block_width = block_width.max(shaped.width);
+                            if let Some((span, cell)) = cursor_row_layout
+                                .right_to_left_cell_for_index(cursor_column, color, window)
+                            {
+                                cursor_character_x = span.start + alignment_offset;
+                                block_width = span.end - span.start;
+                                block_text = Some(cell);
+                                clip_block_text = true;
+                            } else {
+                                let shaped = window.text_system().shape_line(
+                                    text,
+                                    cursor_row_layout.font_size,
+                                    &[TextRun {
+                                        len,
+                                        font,
+                                        color,
+                                        ..Default::default()
+                                    }],
+                                    None,
+                                );
+                                if !is_ascii_whitespace_only {
+                                    block_width = block_width.max(shaped.width);
+                                }
+                                block_text = Some(shaped);
                             }
-                            block_text = Some(shaped);
                         }
                     }
 
@@ -1325,6 +1343,7 @@ impl EditorElement {
                         line_height,
                         shape: selection.cursor_shape,
                         block_text,
+                        clip_block_text,
                         cursor_name: None,
                         animated_corners: None,
                     };
@@ -6653,7 +6672,7 @@ impl EditorElement {
                     ..cmp::min(range.end.row().next_row(), end_row)
             };
 
-            let highlighted_range = HighlightedRange {
+            let mut highlighted_range = HighlightedRange {
                 color,
                 line_height: layout.position_map.line_height,
                 corner_radius,
@@ -6705,7 +6724,64 @@ impl EditorElement {
                     .collect(),
             };
 
-            highlighted_range.paint(fill, layout.position_map.text_hitbox.bounds, window);
+            // Right-to-left text: a logical range is not one span from x(start) to x(end),
+            // so paint each visual span on its own.
+            let bidi_rows: Vec<_> = row_range
+                .iter_rows()
+                .map(|row| {
+                    let line = &layout.position_map.line_layouts[row.minus(start_row) as usize];
+                    let from = if row == range.start.row() {
+                        range.start.column() as usize
+                    } else {
+                        0
+                    };
+                    let to = if row == range.end.row() {
+                        range.end.column() as usize
+                    } else {
+                        line.len
+                    };
+                    let mut spans = line.bidi_x_ranges_for_range(from..to)?;
+                    if row != range.end.row() {
+                        spans.push(line.width..line.width + line_end_overshoot);
+                    }
+                    let origin_x = layout.content_origin.x
+                        + line.alignment_offset(layout.text_align, layout.content_width)
+                        - Pixels::from(layout.position_map.scroll_pixel_position.x);
+                    Some((spans, origin_x))
+                })
+                .collect();
+
+            let bounds = layout.position_map.text_hitbox.bounds;
+            if bidi_rows.iter().all(Option::is_none) {
+                highlighted_range.paint(fill, bounds, window);
+                return;
+            }
+
+            let lines = std::mem::take(&mut highlighted_range.lines);
+            for (ix, (line, bidi)) in lines.into_iter().zip(bidi_rows).enumerate() {
+                let start_y =
+                    highlighted_range.start_y + ix as f32 * highlighted_range.line_height;
+                let spans = match bidi {
+                    Some((spans, origin_x)) => spans
+                        .into_iter()
+                        .map(|span| HighlightedRangeLine {
+                            start_x: origin_x + span.start,
+                            end_x: origin_x + span.end,
+                        })
+                        .collect(),
+                    None => vec![line],
+                };
+                for span in spans {
+                    HighlightedRange {
+                        start_y,
+                        line_height: highlighted_range.line_height,
+                        lines: vec![span],
+                        color,
+                        corner_radius,
+                    }
+                    .paint(fill, bounds, window);
+                }
+            }
         }
     }
 
@@ -8441,6 +8517,116 @@ impl LineWithInvisibles {
         }
 
         fragment_start_x
+    }
+
+    pub fn right_to_left_x_range_for_index(&self, index: usize) -> Option<Range<Pixels>> {
+        let (fragment_start_x, fragment_start_index, shaped_line) =
+            self.text_fragment_for_index(index)?;
+        let range = shaped_line
+            .bidi_x_ranges_for_range(
+                index - fragment_start_index..index - fragment_start_index + 1,
+            )?
+            .into_iter()
+            .next()?;
+        Some(fragment_start_x + range.start..fragment_start_x + range.end)
+    }
+
+    /// Visual spans for a logical byte range, or `None` if no part of it needs bidi handling.
+    pub fn bidi_x_ranges_for_range(&self, range: Range<usize>) -> Option<Vec<Range<Pixels>>> {
+        let mut fragment_start_x = Pixels::ZERO;
+        let mut fragment_start_index = 0;
+        let mut spans = Vec::new();
+        let mut has_rtl = false;
+
+        for fragment in &self.fragments {
+            let (len, width) = match fragment {
+                LineFragment::Text(shaped_line) => (shaped_line.len, shaped_line.width),
+                LineFragment::Element { len, size, .. } => (*len, size.width),
+            };
+            let end_index = fragment_start_index + len;
+            let local = range.start.max(fragment_start_index)..range.end.min(end_index);
+            if local.start < local.end {
+                let local = local.start - fragment_start_index..local.end - fragment_start_index;
+                let ranges = match fragment {
+                    LineFragment::Text(shaped_line) => {
+                        match shaped_line.bidi_x_ranges_for_range(local.clone()) {
+                            Some(ranges) => {
+                                has_rtl = true;
+                                ranges
+                            }
+                            None => vec![
+                                shaped_line.x_for_index(local.start)
+                                    ..shaped_line.x_for_index(local.end),
+                            ],
+                        }
+                    }
+                    LineFragment::Element { .. } => vec![Pixels::ZERO..width],
+                };
+                spans.extend(
+                    ranges
+                        .into_iter()
+                        .map(|r| fragment_start_x + r.start..fragment_start_x + r.end),
+                );
+            }
+            fragment_start_x += width;
+            fragment_start_index = end_index;
+        }
+
+        has_rtl.then_some(spans)
+    }
+
+    pub fn caret_x_for_index(&self, index: usize) -> Pixels {
+        match self.text_fragment_for_index(index) {
+            Some((fragment_start_x, fragment_start_index, shaped_line)) => {
+                fragment_start_x + shaped_line.caret_x_for_index(index - fragment_start_index)
+            }
+            None => self.x_for_index(index),
+        }
+    }
+
+    pub fn right_to_left_cell_for_index(
+        &self,
+        index: usize,
+        color: Hsla,
+        window: &Window,
+    ) -> Option<(Range<Pixels>, ShapedLine)> {
+        let (fragment_start_x, fragment_start_index, shaped_line) =
+            self.text_fragment_for_index(index)?;
+        let (span, cell) = shaped_line.right_to_left_cell_for_index(
+            index - fragment_start_index,
+            color,
+            window,
+        )?;
+        Some((
+            fragment_start_x + span.start..fragment_start_x + span.end,
+            cell,
+        ))
+    }
+
+    /// The text fragment holding `index`, with its starting x and index. The end of the line
+    /// belongs to the last fragment when that fragment is text.
+    fn text_fragment_for_index(&self, index: usize) -> Option<(Pixels, usize, &ShapedLine)> {
+        let mut fragment_start_x = Pixels::ZERO;
+        let mut fragment_start_index = 0;
+
+        for (fragment_index, fragment) in self.fragments.iter().enumerate() {
+            let (fragment_len, fragment_width) = match fragment {
+                LineFragment::Text(shaped_line) => (shaped_line.len, shaped_line.width),
+                LineFragment::Element { len, size, .. } => (*len, size.width),
+            };
+            let fragment_end_index = fragment_start_index + fragment_len;
+            let is_last_fragment = fragment_index + 1 == self.fragments.len();
+            if index < fragment_end_index || (index == fragment_end_index && is_last_fragment) {
+                let LineFragment::Text(shaped_line) = fragment else {
+                    return None;
+                };
+                return Some((fragment_start_x, fragment_start_index, shaped_line));
+            }
+            fragment_start_x += fragment_width;
+            fragment_start_index = fragment_end_index;
+        }
+
+        None
     }
 
     pub fn index_for_x(&self, x: Pixels) -> Option<usize> {
@@ -11211,6 +11397,7 @@ pub struct CursorLayout {
     color: Hsla,
     shape: CursorShape,
     block_text: Option<ShapedLine>,
+    clip_block_text: bool,
     cursor_name: Option<AnyElement>,
     animated_corners: Option<[gpui::Point<Pixels>; 4]>,
 }
@@ -11238,6 +11425,7 @@ impl CursorLayout {
             color,
             shape,
             block_text,
+            clip_block_text: false,
             cursor_name: None,
             animated_corners: None,
         }
@@ -11334,16 +11522,19 @@ impl CursorLayout {
         }
 
         if let Some(block_text) = &self.block_text {
-            block_text
-                .paint(
-                    self.origin + origin,
-                    self.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .log_err();
+            let content_mask = self.clip_block_text.then_some(ContentMask { bounds });
+            window.with_content_mask(content_mask, |window| {
+                block_text
+                    .paint(
+                        self.origin + origin,
+                        self.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .log_err();
+            });
         }
     }
 
