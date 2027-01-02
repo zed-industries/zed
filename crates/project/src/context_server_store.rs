@@ -38,6 +38,7 @@ const MAX_TIMEOUT_SECS: u64 = 600; // 10 minutes
 
 pub fn init(cx: &mut App) {
     extension::init(cx);
+    crate::mcp_registry_store::observe_credentials(cx);
 }
 
 actions!(
@@ -163,6 +164,7 @@ pub enum ContextServerConfiguration {
         command: ContextServerCommand,
         remote: bool,
         launcher: Option<RemoteStdioLauncher>,
+        credential_key: Option<String>,
     },
     Extension {
         command: ContextServerCommand,
@@ -174,6 +176,7 @@ pub enum ContextServerConfiguration {
         headers: HashMap<String, String>,
         timeout: Option<u64>,
         oauth: Option<OAuthClientSettings>,
+        credential_key: Option<String>,
     },
 }
 
@@ -184,6 +187,15 @@ pub struct RemoteStdioLauncher {
 }
 
 impl ContextServerConfiguration {
+    pub fn credential_key(&self) -> Option<&str> {
+        match self {
+            Self::Custom { credential_key, .. } | Self::Http { credential_key, .. } => {
+                credential_key.as_deref()
+            }
+            Self::Extension { .. } => None,
+        }
+    }
+
     pub fn command(&self) -> Option<&ContextServerCommand> {
         match self {
             ContextServerConfiguration::Custom { command, .. } => Some(command),
@@ -194,7 +206,11 @@ impl ContextServerConfiguration {
 
     pub fn has_static_auth_header(&self) -> bool {
         match self {
-            ContextServerConfiguration::Http { headers, .. } => headers
+            Self::Http {
+                credential_key: Some(_),
+                ..
+            } => true,
+            Self::Http { headers, .. } => headers
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("authorization")),
             _ => false,
@@ -217,6 +233,7 @@ impl ContextServerConfiguration {
     ) -> Option<Self> {
         const EXTENSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
+        let credential_key = settings.registry_credentials_key(&id.0);
         match settings {
             ContextServerSettings::Stdio {
                 enabled: _,
@@ -226,9 +243,10 @@ impl ContextServerConfiguration {
                 command,
                 remote,
                 launcher: None,
+                credential_key: None,
             }),
             ContextServerSettings::Npm(server) => {
-                let command = store
+                let mut command = store
                     .read_with(cx, |store, _| match store.npm_servers.get(&id.0) {
                         Some((package, NpmServer::Ready(command))) if package == &server.npm => {
                             Some(command.clone())
@@ -236,10 +254,13 @@ impl ContextServerConfiguration {
                         _ => None,
                     })
                     .ok()??;
+                command.args.extend(server.args);
+                command.env.get_or_insert_default().extend(server.env);
                 Some(Self::Custom {
                     command,
                     remote: false,
                     launcher: None,
+                    credential_key,
                 })
             }
             ContextServerSettings::Extension {
@@ -291,6 +312,7 @@ impl ContextServerConfiguration {
                     headers: auth,
                     timeout,
                     oauth,
+                    credential_key,
                 })
             }
         }
@@ -328,6 +350,7 @@ pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
     npm_servers: HashMap<Arc<str>, (String, NpmServer)>,
+    creation_errors: HashMap<ContextServerId, Arc<str>>,
     servers: HashMap<ContextServerId, ContextServerState>,
     server_ids: Vec<ContextServerId>,
     worktree_store: Entity<WorktreeStore>,
@@ -456,6 +479,7 @@ impl ContextServerStore {
     #[cfg(feature = "test-support")]
     pub fn test_start_server(&mut self, server: Arc<ContextServer>, cx: &mut Context<Self>) {
         let configuration = Arc::new(ContextServerConfiguration::Custom {
+            credential_key: None,
             command: ContextServerCommand {
                 path: "test".into(),
                 args: vec![],
@@ -531,6 +555,7 @@ impl ContextServerStore {
             _subscriptions: subscriptions,
             context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
             npm_servers: HashMap::default(),
+            creation_errors: HashMap::default(),
             worktree_store,
             project: weak_project,
             registry,
@@ -561,6 +586,9 @@ impl ContextServerStore {
     }
 
     pub fn status_for_server(&self, id: &ContextServerId) -> Option<ContextServerStatus> {
+        if let Some(error) = self.creation_errors.get(id) {
+            return Some(ContextServerStatus::Error(error.clone()));
+        }
         match self.npm_servers.get(&id.0) {
             Some((_, NpmServer::Preparing | NpmServer::Installing { .. })) => {
                 Some(ContextServerStatus::Starting)
@@ -991,6 +1019,7 @@ impl ContextServerStore {
             Arc::new(ContextServerConfiguration::Custom {
                 command,
                 remote,
+                credential_key: None,
                 launcher: Some(RemoteStdioLauncher {
                     command: ContextServerCommand {
                         path: launcher_command.program.into(),
@@ -1013,6 +1042,18 @@ impl ContextServerStore {
             return Ok((server, configuration));
         }
 
+        // Only the transport needs these values. In particular, keep them out
+        // of the configuration that can be inspected or forwarded to agents.
+        let secrets: HashMap<String, String> = if let Some(key) = configuration.credential_key() {
+            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+            let (_, bytes) = provider
+                .read_credentials(key, cx)
+                .await?
+                .context("MCP credentials not found. Reinstall this server to enter them again.")?;
+            serde_json::from_slice(&bytes).context("Invalid stored MCP credentials")?
+        } else {
+            HashMap::default()
+        };
         let cached_token_provider: Option<Arc<dyn oauth::OAuthTokenProvider>> =
             if let ContextServerConfiguration::Http { url, .. } = configuration.as_ref() {
                 if configuration.has_static_auth_header() {
@@ -1052,12 +1093,14 @@ impl ContextServerStore {
                     url,
                     headers,
                     timeout,
-                    oauth: _,
+                    ..
                 } => {
+                    let mut headers = headers.clone();
+                    headers.extend(secrets);
                     let transport = HttpTransport::new_with_token_provider(
                         cx.http_client(),
                         url.to_string(),
-                        headers.clone(),
+                        headers,
                         cx.background_executor().clone(),
                         cached_token_provider.clone(),
                     );
@@ -1086,6 +1129,7 @@ impl ContextServerStore {
                             None,
                         ),
                     };
+                    command.env.get_or_insert_default().extend(secrets);
                     command.timeout = Some(
                         command
                             .timeout
@@ -1190,9 +1234,15 @@ impl ContextServerStore {
                 path: RelPath::empty(),
             };
             for (id, settings) in &ProjectSettings::get(Some(location), cx).context_servers {
-                // A checkout cannot grant permission to install or enable a local package.
-                if matches!(settings, ContextServerSettings::Npm(_))
-                    && ProjectSettings::get_global(cx).context_servers.get(id) != Some(settings)
+                // A checkout cannot authorize a local package or access to saved credentials.
+                if matches!(
+                    settings,
+                    ContextServerSettings::Npm(_)
+                        | ContextServerSettings::Http {
+                            registry_credentials: Some(_),
+                            ..
+                        }
+                ) && ProjectSettings::get_global(cx).context_servers.get(id) != Some(settings)
                 {
                     continue;
                 }
@@ -1591,7 +1641,7 @@ impl ContextServerStore {
                 url,
                 headers,
                 timeout,
-                oauth: _,
+                ..
             } => {
                 let transport = HttpTransport::new_with_token_provider(
                     http_client.clone(),
@@ -1917,6 +1967,7 @@ impl ContextServerStore {
         let mut servers_to_stop = HashSet::default();
 
         this.update(cx, |this, cx| {
+            this.creation_errors.clear();
             for server_id in this.servers.keys() {
                 // All servers that are not in desired_servers should be removed from the store.
                 // This can happen if the user removed a server from the context server settings.
@@ -1981,10 +2032,12 @@ impl ContextServerStore {
                 }
                 Err(err) => {
                     log::error!("{id} context server failed to create: {err:#}");
-                    this.update(cx, |_this, cx| {
+                    this.update(cx, |this, cx| {
+                        let error: Arc<str> = format!("{err:#}").into();
+                        this.creation_errors.insert(id.clone(), error.clone());
                         cx.emit(ServerStatusChangedEvent {
                             server_id: id,
-                            status: ContextServerStatus::Error(err.to_string().into()),
+                            status: ContextServerStatus::Error(error),
                         });
                         cx.notify();
                     })?;

@@ -7,11 +7,13 @@ use fs::Fs;
 use gpui::{Entity, EventEmitter, Focusable, PromptLevel, Task};
 use project::{
     context_server_store::{ContextServerStatus, ContextServerStore},
-    mcp_registry_store::{McpRegistryStore, McpServerInstallation, RegistryMcpServer},
+    mcp_registry_store::{
+        McpRegistryStore, McpServerInstallation, RegistryInputValues, RegistryMcpServer,
+    },
     project_settings::ProjectSettings,
 };
 use settings::{
-    ContextServerSettingsContent, NpmContextServerSettings, Settings as _, SettingsContent,
+    ContextServerSettingsContent, Settings as _, SettingsContent,
     update_settings_file_with_completion,
 };
 use ui::{Chip, Tooltip, prelude::*};
@@ -22,6 +24,8 @@ use workspace::{
 };
 
 use crate::ui::registry::{self, RegistryAction, RegistryCard, RegistryPage};
+
+mod inputs;
 
 const TITLE: &str = "MCP Registry";
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -158,94 +162,50 @@ impl McpRegistryPage {
         if store.status_for_server(&id) == Some(ContextServerStatus::Starting) {
             return button.loading(true).disabled(true);
         }
-        let installation = server.installation.clone();
-        let registry_version = server.version.clone();
+        let server = server.clone();
         let context_servers = self.context_servers.clone();
         button.on_click(move |_, window, cx| {
-            Self::install_server(
-                id.clone(),
-                &installation,
-                &registry_version,
-                context_servers.clone(),
-                window,
-                cx,
-            );
+            Self::install_server(&server, context_servers.clone(), window, cx);
         })
     }
 
     fn install_server(
-        id: ContextServerId,
-        installation: &McpServerInstallation,
-        registry_version: &str,
+        server: &RegistryMcpServer,
         context_servers: Entity<ContextServerStore>,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (detail, server) = match installation {
-            McpServerInstallation::StreamableHttp { url } => (
-                format!("Zed will connect to {url}"),
-                ContextServerSettingsContent::Http {
-                    enabled: true,
-                    url: url.to_string(),
-                    registry_version: Some(registry_version.into()),
-                    headers: Default::default(),
-                    timeout: None,
-                    oauth: None,
-                },
-            ),
+        let detail = match &server.installation {
+            McpServerInstallation::StreamableHttp { url } => format!("Zed will connect to {url}"),
             McpServerInstallation::Npm { package, version } => {
-                let npm = format!("{package}@{version}");
-                (
-                    format!(
-                        "Zed will install and run {npm} on this computer with your user permissions"
-                    ),
-                    ContextServerSettingsContent::Npm(NpmContextServerSettings {
-                        enabled: true,
-                        npm,
-                        registry_version: registry_version.into(),
-                    }),
+                format!(
+                    "Zed will install and run {package}@{version} on this computer with your user permissions"
                 )
             }
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Install MCP server “{id}”?"),
-            Some(&format!(
-                "{detail} and make this server’s tools available to agents across projects. Only install servers you trust."
-            )),
-            &["Install", "Cancel"],
-            cx,
+        let title = format!("Install MCP server “{}”?", server.id);
+        let warning = format!(
+            "{detail} and make this server’s tools available to agents across projects. Only install servers you trust."
         );
+        let answer = if server.inputs.is_empty() {
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                &title,
+                Some(&warning),
+                &["Install", "Cancel"],
+                cx,
+            );
+            cx.spawn(async move |_| (answer.await == Ok(0)).then(RegistryInputValues::default))
+        } else {
+            inputs::prompt(title, warning, &server.inputs, window, cx)
+        };
+        let server = server.clone();
         window
             .spawn(cx, async move |cx| {
-                if answer.await != Ok(0) {
+                let Some(values) = answer.await else {
                     return Ok(());
-                }
-                let can_install = |store: &ContextServerStore, id: &ContextServerId, cx: &App| {
-                    McpRegistryStore::is_enabled(cx) && !store.server_ids().contains(id)
                 };
-                if let ContextServerSettingsContent::Npm(package) = &server {
-                    let setup = context_servers.update(cx, |store, cx| {
-                        can_install(store, &id, cx)
-                            .then(|| store.prepare_npm_server(id.clone(), package.npm.clone(), cx))
-                    });
-                    let Some(setup) = setup else { return Ok(()) };
-                    setup.await?;
-                }
-                let install = move |settings: &mut SettingsContent, cx: &App| {
-                    // A server or extension may have been added during approval or installation.
-                    if can_install(context_servers.read(cx), &id, cx) {
-                        settings
-                            .project
-                            .context_servers
-                            .entry(id.0)
-                            .or_insert(server);
-                    }
-                };
-                cx.update(|_, cx| {
-                    update_settings_file_with_completion(<dyn Fs>::global(cx), cx, install)
-                })?
-                .await?
+                server.install(values, context_servers, cx).await
             })
             .detach_and_prompt_err("Failed to install MCP server", window, cx, |_, _, _| None);
     }
@@ -342,18 +302,40 @@ mod tests {
     use zed_actions::McpRegistry;
 
     #[gpui::test]
-    async fn registry_install_checks_approval_and_ownership(cx: &mut TestAppContext) {
+    async fn registry_install_checks_approval_inputs_and_ownership(cx: &mut TestAppContext) {
         const ID: &str = "org.example/tools";
         const URL: &str = "https://example.test/mcp";
         crate::test_support::init_test(cx);
         let fs = project::FakeFs::new(cx.executor());
         let project = project::Project::test(fs.clone(), [], cx).await;
         let servers = project.read_with(cx, |project, _| project.context_server_store());
-        cx.update(|cx| {
+        let id = ContextServerId(ID.into());
+        let catalog = cx.update(|cx| {
             <dyn Fs>::set_global(fs.clone(), cx);
             cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]);
             cx.set_http_client(FakeHttpClient::create(|request| async move {
+                if request.uri().path() == "/v0.1/servers" {
+                    let page = json!({"metadata": {}, "servers": [
+                        {"server": {
+                            "name": "org.example/local", "description": "Local", "version": "2",
+                            "packages": [{"registryType": "npm", "identifier": "@scope/tools",
+                                "version": "1.2.3", "transport": {"type": "stdio"}}]
+                        }},
+                        {"server": {
+                            "name": ID, "description": "Tools", "version": "2",
+                            "remotes": [{"type": "streamable-http", "url": URL, "headers": [
+                                {"name": "X-Region", "isRequired": true},
+                                {"name": "X-Mode", "default": "read"},
+                                {"name": "Authorization", "isSecret": true}
+                            ]}]
+                        }}
+                    ]});
+                    return Ok(Response::new(Json(page).into()));
+                }
                 assert_eq!(request.uri(), URL);
+                assert_eq!(request.headers().get("X-Region").expect("region"), "eu");
+                assert_eq!(request.headers().get("X-Mode").expect("mode"), "read");
+                assert!(!request.headers().contains_key("Authorization"));
                 let body = json!({
                     "jsonrpc": "2.0", "id": 0,
                     "result": {
@@ -365,34 +347,40 @@ mod tests {
                     .header("Content-Type", "application/json")
                     .body(Json(body).into())?)
             }));
+            cx.new(|_| McpRegistryStore::default())
         });
-        let cx = cx.add_empty_window();
-        let id = ContextServerId(ID.into());
-        let install = |cx: &mut gpui::VisualTestContext, installation, source: &str, answer| {
+        catalog.update(cx, |store, cx| store.search("", cx));
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        let entries = catalog.read_with(cx, |store, _| store.servers().to_vec());
+        let [npm, http] = entries.as_slice() else {
+            panic!("expected both registry entries");
+        };
+        let install = |cx: &mut gpui::VisualTestContext, server| {
             cx.update(|window, cx| {
-                McpRegistryPage::install_server(
-                    id.clone(),
-                    installation,
-                    "2",
-                    servers.clone(),
-                    window,
-                    cx,
-                );
+                McpRegistryPage::install_server(server, servers.clone(), window, cx);
             });
-            let (message, detail) = cx.pending_prompt().expect("install prompt");
-            assert!(message.contains(ID));
-            assert!(detail.contains(source));
-            cx.simulate_prompt_answer(answer);
             cx.run_until_parked();
         };
-        let npm = McpServerInstallation::Npm {
-            package: "@scope/tools".into(),
-            version: semver::Version::new(1, 2, 3),
-        };
-        install(cx, &npm, "@scope/tools@1.2.3", "Cancel");
+        install(cx, npm);
+        let (message, detail) = cx.pending_prompt().expect("install prompt");
+        assert!(message.contains("org.example/local"));
+        assert!(detail.contains("@scope/tools@1.2.3"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
         assert!(!fs.is_file(paths::settings_file()).await);
-        let http = McpServerInstallation::StreamableHttp { url: URL.into() };
-        install(cx, &http, URL, "Install");
+
+        cx.simulate_accessibility_activation();
+        install(cx, http);
+        let form = cx.update(|window, _| window.debug_a11y_tree_json().expect("install form"));
+        assert!(form.contains(URL), "{form}");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert!(!fs.is_file(paths::settings_file()).await);
+        cx.simulate_input("eu");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
         let installed: ContextServerSettingsContent = servers.read_with(cx, |servers, _| {
             assert!(servers.get_running_server(&id).is_some());
             let settings = servers.settings_for_server(&id).expect("installed server");
@@ -417,7 +405,10 @@ mod tests {
         let custom = json!({"context_servers": {ID: {"url": URL, "enabled": false}}});
         fs.insert_file(paths::settings_file(), custom.to_string().into_bytes())
             .await;
-        install(cx, &http, URL, "Install");
+        install(cx, http);
+        cx.simulate_input("eu");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
         remove(cx);
         assert_eq!(
             fs.load(paths::settings_file()).await.expect("settings"),

@@ -171,6 +171,7 @@ impl ConfigurationSource {
                                 enabled: true,
                                 url,
                                 registry_version: None,
+                                registry_credentials: None,
                                 headers: auth,
                                 timeout: None,
                                 oauth,

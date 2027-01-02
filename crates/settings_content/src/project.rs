@@ -530,6 +530,9 @@ pub enum ContextServerSettingsContent {
         /// the registry ID; the URL is used directly without consulting the registry.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         registry_version: Option<String>,
+        /// Identifies secret headers in the credential store, not their values.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry_credentials: Option<String>,
         /// Optional headers to send.
         #[serde(skip_serializing_if = "HashMap::is_empty", default)]
         headers: HashMap<String, String>,
@@ -571,6 +574,14 @@ pub struct NpmContextServerSettings {
     pub npm: String,
     /// Version of the registry listing, which may differ from the package version.
     pub registry_version: String,
+    /// Arguments passed to the server, not to Node.js or npm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+    /// Identifies secret environment variables in the credential store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_credentials: Option<String>,
 }
 
 impl ProjectSettingsContent {
@@ -586,12 +597,14 @@ impl ProjectSettingsContent {
             && let Some(ContextServerSettingsContent::Http {
                 url: original_url,
                 registry_version: Some(version),
+                registry_credentials: original_credentials,
                 enabled: original_enabled,
                 ..
             }) = self.context_servers.remove(&original_id)
             && let ContextServerSettingsContent::Http {
                 url,
                 registry_version,
+                registry_credentials,
                 enabled,
                 ..
             } = &mut server
@@ -599,6 +612,7 @@ impl ProjectSettingsContent {
             *enabled = original_enabled;
             if id == original_id && *url == original_url {
                 *registry_version = Some(version);
+                *registry_credentials = original_credentials;
             }
         }
         self.context_servers.insert(id, server);
@@ -1483,7 +1497,7 @@ mod tests {
         ] {
             let mut settings = ProjectSettingsContent::default();
             let original = serde_json::from_value(serde_json::json!({
-                "url": URL, "registry_version": "2", "enabled": false
+                "url": URL, "registry_version": "2", "registry_credentials": "ref", "enabled": false
             }))
             .expect("registry entry");
             settings.context_servers.insert(ID.into(), original);
@@ -1493,8 +1507,9 @@ mod tests {
             assert!(matches!(
                 settings.context_servers.get(id),
                 Some(ContextServerSettingsContent::Http {
-                    registry_version, enabled: false, timeout: Some(120), ..
+                    registry_version, registry_credentials, enabled: false, timeout: Some(120), ..
                 }) if registry_version.as_deref() == expected_version
+                    && registry_credentials.as_deref() == expected_version.map(|_| "ref")
             ));
         }
     }

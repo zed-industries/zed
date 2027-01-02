@@ -1262,6 +1262,7 @@ fn build_settings_from_values(
                 enabled: true,
                 url,
                 registry_version: None,
+                registry_credentials: None,
                 headers,
                 timeout,
                 oauth,
@@ -1493,6 +1494,7 @@ mod tests {
                 enabled: true,
                 url: "https://example.com/mcp".into(),
                 registry_version: None,
+                registry_credentials: None,
                 headers: expected_headers,
                 timeout: None,
                 oauth: Some(OAuthClientSettings {
@@ -1509,6 +1511,7 @@ mod tests {
             enabled: true,
             url: url.into(),
             registry_version: None,
+            registry_credentials: None,
             headers: HashMap::default(),
             timeout: None,
             oauth: None,

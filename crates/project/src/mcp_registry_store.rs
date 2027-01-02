@@ -4,8 +4,10 @@ use anyhow::{Context as _, Result, ensure};
 use collections::{HashMap, HashSet};
 use context_server::{ContextServerCommand, ContextServerId};
 use feature_flags::{FeatureFlagAppExt as _, McpRegistryFeatureFlag};
+use fs::Fs;
 use gpui::{
-    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, SharedString, Task, WeakEntity,
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task,
+    TaskExt, WeakEntity,
 };
 use http_client::HttpClient;
 use managed_resources::{ExecutionBillRoot, ResourceExecutionBill};
@@ -13,14 +15,22 @@ use regex::Regex;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
-use settings::Settings as _;
+use settings::{
+    NpmContextServerSettings, Settings as _, SettingsStore, update_settings_file_with_completion,
+};
 use sha2::{Digest, Sha256};
 use url::Url;
 use util::ResultExt as _;
 
+use crate::context_server_store::ContextServerStore;
+use crate::project_settings::ContextServerSettings;
 use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, fetch_url_body};
 use crate::registry_npm::NpmPackageSpec;
 use crate::{DisableAiSettings, Project};
+
+mod inputs;
+use inputs::InputSpec;
+pub use inputs::{RegistryInput, RegistryInputKind, RegistryInputValues};
 
 const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 
@@ -34,6 +44,7 @@ pub struct RegistryMcpServer {
     pub website: Option<SharedString>,
     pub repository: Option<SharedString>,
     pub installation: McpServerInstallation,
+    pub inputs: Arc<[RegistryInput]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +56,127 @@ pub enum McpServerInstallation {
         package: SharedString,
         version: Version,
     },
+}
+
+impl RegistryMcpServer {
+    pub async fn install(
+        self,
+        inputs: RegistryInputValues,
+        servers: Entity<ContextServerStore>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let id = ContextServerId(self.id.into());
+        let can_install = |store: &ContextServerStore, id: &ContextServerId, cx: &App| {
+            McpRegistryStore::is_enabled(cx) && !store.server_ids().contains(id)
+        };
+        if !servers.read_with(cx, |store, cx| can_install(store, &id, cx)) {
+            return Ok(());
+        }
+        let registry_credentials =
+            (!inputs.secrets.is_empty()).then(|| format!("{:032x}", rand::random::<u128>()));
+        let server = match self.installation {
+            McpServerInstallation::StreamableHttp { url } => ContextServerSettings::Http {
+                enabled: true,
+                url: url.into(),
+                registry_version: Some(self.version.into()),
+                registry_credentials,
+                headers: inputs.values,
+                timeout: None,
+                oauth: None,
+            },
+            McpServerInstallation::Npm { package, version } => {
+                let npm = format!("{package}@{version}");
+                servers
+                    .update(cx, |store, cx| {
+                        store.prepare_npm_server(id.clone(), npm.clone(), cx)
+                    })
+                    .await?;
+                ContextServerSettings::Npm(NpmContextServerSettings {
+                    enabled: true,
+                    npm,
+                    registry_version: self.version.into(),
+                    registry_credentials,
+                    env: inputs.values,
+                    args: inputs.args,
+                })
+            }
+        };
+        let key = server.registry_credentials_key(&id.0);
+        if let Some(key) = &key {
+            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+            let bytes = serde_json::to_vec(&inputs.secrets)?;
+            provider
+                .write_credentials(key, "mcp-registry", &bytes, cx)
+                .await?;
+        }
+        let install = move |settings: &mut settings::SettingsContent, cx: &App| {
+            // A server or extension may have been added during approval or installation.
+            if can_install(servers.read(cx), &id, cx) {
+                settings
+                    .project
+                    .context_servers
+                    .entry(id.0)
+                    .or_insert_with(|| server.into());
+            }
+        };
+        let result = cx
+            .update(|cx| update_settings_file_with_completion(<dyn Fs>::global(cx), cx, install))
+            .await;
+        if let Some(key) = key
+            && !cx.update(|cx| credential_keys(cx).contains(&key))
+        {
+            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+            provider.delete_credentials(&key, cx).await?;
+        }
+        result?
+    }
+}
+
+impl ContextServerSettings {
+    // A settings edit must never redirect saved credentials to a different
+    // endpoint or package. Separate installs also need independent cleanup.
+    pub(crate) fn registry_credentials_key(&self, id: &str) -> Option<String> {
+        let (target, token) = match self {
+            Self::Http {
+                registry_version: Some(_),
+                registry_credentials: Some(token),
+                url,
+                ..
+            } => (url, token),
+            Self::Npm(server) => (&server.npm, server.registry_credentials.as_ref()?),
+            _ => return None,
+        };
+        let hash = Sha256::digest(format!("{id}\0{target}\0{token}"));
+        Some(format!("mcp-registry:{hash:x}"))
+    }
+}
+
+fn credential_keys(cx: &App) -> HashSet<String> {
+    cx.global::<SettingsStore>()
+        .raw_user_settings()
+        .into_iter()
+        .flat_map(|user| &user.content.project.context_servers)
+        .filter_map(|(id, server)| {
+            ContextServerSettings::from(server.clone()).registry_credentials_key(id)
+        })
+        .collect()
+}
+
+pub(crate) fn observe_credentials(cx: &mut App) {
+    // Track the user file, not merged settings: switching profiles, disabling a
+    // server or closing a workspace must not delete its credentials.
+    let mut previous = credential_keys(cx);
+    cx.observe_global::<SettingsStore>(move |cx| {
+        let current = credential_keys(cx);
+        for key in previous.difference(&current) {
+            let key = key.clone();
+            let provider = zed_credentials_provider::global(cx);
+            cx.spawn(async move |cx| provider.delete_credentials(&key, cx).await)
+                .detach_and_log_err(cx);
+        }
+        previous = current;
+    })
+    .detach();
 }
 
 /// Each registry page owns its search and cursor so windows don't affect each other.
@@ -248,11 +380,16 @@ impl RegistryMcpServer {
         }
 
         // Prefer a compatible remote over installing and running local code.
-        let mut remotes = server.remotes.unwrap_or_default().into_iter();
-        let mut packages = server.packages.unwrap_or_default().into_iter();
-        let installation = remotes
-            .find_map(Transport::into_remote)
-            .or_else(|| packages.find_map(Package::into_npm))?;
+        let remotes = server.remotes.unwrap_or_default().into_iter();
+        let packages = server.packages.unwrap_or_default().into_iter();
+        let (installation, inputs) = remotes
+            .filter_map(Transport::into_remote)
+            .min_by_key(|(_, inputs)| !inputs.is_empty())
+            .or_else(|| {
+                packages
+                    .filter_map(Package::into_npm)
+                    .min_by_key(|(_, inputs)| !inputs.is_empty())
+            })?;
 
         Some(Self {
             id: server.name,
@@ -265,6 +402,7 @@ impl RegistryMcpServer {
                 .and_then(|repository| repository.url)
                 .and_then(https_url),
             installation,
+            inputs: inputs.into(),
         })
     }
 }
@@ -281,7 +419,7 @@ enum Transport {
     Stdio,
     StreamableHttp {
         url: Option<String>,
-        headers: Option<Vec<IgnoredAny>>,
+        headers: Option<Vec<InputSpec>>,
         variables: Option<HashMap<String, IgnoredAny>>,
     },
     #[serde(other)]
@@ -289,7 +427,7 @@ enum Transport {
 }
 
 impl Transport {
-    fn into_remote(self) -> Option<McpServerInstallation> {
+    fn into_remote(self) -> Option<(McpServerInstallation, Vec<RegistryInput>)> {
         let Self::StreamableHttp {
             url: Some(url),
             headers,
@@ -298,16 +436,16 @@ impl Transport {
         else {
             return None;
         };
-        // Until configuration inputs are supported, don't silently drop them.
-        if !headers.unwrap_or_default().is_empty()
-            || !variables.unwrap_or_default().is_empty()
-            || url.contains(['{', '}'])
-        {
+        if !variables.unwrap_or_default().is_empty() || url.contains(['{', '}']) {
             return None;
         }
-        Some(McpServerInstallation::StreamableHttp {
-            url: https_url(url)?,
-        })
+        let inputs = inputs::key_values(headers.unwrap_or_default(), RegistryInputKind::Header)?;
+        Some((
+            McpServerInstallation::StreamableHttp {
+                url: https_url(url)?,
+            },
+            inputs,
+        ))
     }
 }
 
@@ -322,12 +460,12 @@ struct Package {
     file_sha256: Option<String>,
     runtime_hint: Option<String>,
     runtime_arguments: Option<Vec<IgnoredAny>>,
-    package_arguments: Option<Vec<IgnoredAny>>,
-    environment_variables: Option<Vec<IgnoredAny>>,
+    package_arguments: Option<Vec<InputSpec>>,
+    environment_variables: Option<Vec<InputSpec>>,
 }
 
 impl Package {
-    fn into_npm(self) -> Option<McpServerInstallation> {
+    fn into_npm(self) -> Option<(McpServerInstallation, Vec<RegistryInput>)> {
         if self.registry_type != "npm"
             || !matches!(self.transport, Transport::Stdio)
             || !matches!(self.runtime_hint.as_deref(), None | Some("npx"))
@@ -337,15 +475,23 @@ impl Package {
             )
             || self.file_sha256.is_some()
             || !self.runtime_arguments.unwrap_or_default().is_empty()
-            || !self.package_arguments.unwrap_or_default().is_empty()
-            || !self.environment_variables.unwrap_or_default().is_empty()
         {
             return None;
         }
-        Some(McpServerInstallation::Npm {
-            version: npm_package_version(&self.identifier, &self.version?)?,
-            package: self.identifier,
-        })
+        let mut inputs = inputs::key_values(
+            self.environment_variables.unwrap_or_default(),
+            RegistryInputKind::Environment,
+        )?;
+        for argument in self.package_arguments.unwrap_or_default() {
+            inputs.push(argument.into_argument()?);
+        }
+        Some((
+            McpServerInstallation::Npm {
+                version: npm_package_version(&self.identifier, &self.version?)?,
+                package: self.identifier,
+            },
+            inputs,
+        ))
     }
 }
 
@@ -506,14 +652,125 @@ mod tests {
             json!({"version": "latest"}),
             json!({"registryBaseUrl": "https://other.example.org"}),
             json!({"transport": {"type": "streamable-http"}}),
-            json!({"environmentVariables": [{"name": "TOKEN", "isRequired": true}]}),
-            json!({"packageArguments": [{"type": "positional", "value": "/"}]}),
+            json!({"environmentVariables": [{"name": "NODE_OPTIONS"}]}),
+            json!({"runtimeArguments": [{"type": "named", "name": "--eval"}]}),
+            json!({"packageArguments": [{"type": "positional", "isSecret": true}]}),
+            json!({"packageArguments": [{"type": "positional", "value": "{path}"}]}),
         ] {
             let mut package = npm_package();
             util::merge_json_value_into(overrides, &mut package);
             let package: Package = serde_json::from_value(package).expect("package fixture");
             assert!(package.into_npm().is_none());
         }
+    }
+
+    #[test]
+    fn resolves_npm_inputs_without_splitting_arguments_or_exposing_secrets() {
+        let mut package = npm_package();
+        package["environmentVariables"] = json!([
+            {"name": "AUTH", "isSecret": true},
+            {"name": "REGION", "choices": ["us", "eu"]},
+        ]);
+        package["packageArguments"] = json!([
+            {"type": "named", "name": "--port", "format": "number"},
+            {"type": "named", "name": "--optional"},
+            {"type": "positional", "valueHint": "folder", "format": "filepath"}
+        ]);
+        let package: Package = serde_json::from_value(package).expect("package");
+        let (_, fields) = package.into_npm().expect("supported package");
+        let [token, region, port, optional, folder] = fields.as_slice() else {
+            panic!("missing inputs");
+        };
+        let mut inputs = RegistryInputValues::default();
+        assert!(inputs.add(region, "invalid".into()).is_err());
+        assert!(inputs.add(port, "invalid".into()).is_err());
+        inputs.add(token, "example".into()).expect("secret");
+        inputs.add(region, "eu".into()).expect("choice");
+        inputs.add(port, "1234".into()).expect("port");
+        inputs.add(optional, String::new()).expect("optional");
+        inputs.add(folder, "my folder".into()).expect("folder");
+        assert_eq!(inputs.args, ["--port", "1234", "my folder"]);
+        assert_eq!(
+            inputs.values,
+            HashMap::from_iter([("REGION".into(), "eu".into())])
+        );
+        assert_eq!(
+            inputs.secrets,
+            HashMap::from_iter([("AUTH".into(), "example".into())])
+        );
+    }
+
+    #[gpui::test]
+    async fn secret_headers_only_reach_the_approved_transport(cx: &mut TestAppContext) {
+        use credentials_provider::test_support::FakeCredentialsProvider;
+        use gpui::UpdateGlobal as _;
+        use zed_credentials_provider::ZedCredentialsProvider;
+
+        let fs = crate::FakeFs::new(cx.executor());
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let client = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.uri(), "https://example.test/mcp");
+            let auth = request.headers().get("authorization").expect("auth");
+            assert_eq!(auth, "Bearer example");
+            assert_eq!(request.headers().get("x-region").expect("region"), "eu");
+            let body = json!({
+                "jsonrpc": "2.0", "id": 0, "result": {
+                    "protocolVersion": "2024-11-05", "capabilities": {},
+                    "serverInfo": {"name": "tools", "version": "2"}
+                }
+            });
+            Ok(Response::builder()
+                .header("Content-Type", "application/json")
+                .body(Json(body).into())?)
+        });
+        init_store(client, cx);
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            cx.set_global(ZedCredentialsProvider(credentials.clone()));
+            observe_credentials(cx);
+        });
+        let project = Project::test(fs.clone(), [], cx).await;
+        let servers = project.read_with(cx, |project, _| project.context_server_store());
+        let id = ContextServerId("org.example/tools".into());
+        let entry = serde_json::value::to_raw_value(&json!({"server": {
+            "name": id.0, "description": "Tools", "version": "2",
+            "remotes": [{"type": "streamable-http", "url": "https://example.test/mcp",
+                "headers": [{"name": "Authorization"}, {"name": "X-Region"}]
+            }]
+        }}))
+        .expect("entry");
+        let server = RegistryMcpServer::from_entry(&entry).expect("supported");
+        let [auth, region] = &*server.inputs else {
+            panic!("missing headers")
+        };
+        let mut values = RegistryInputValues::default();
+        assert!(values.add(auth, "a\r\nb".into()).is_err());
+        values.add(auth, "Bearer example".into()).expect("token");
+        values.add(region, "eu".into()).expect("region");
+        server
+            .install(values, servers.clone(), &mut cx.to_async())
+            .await
+            .expect("install");
+        cx.run_until_parked();
+        let saved = fs.load(paths::settings_file()).await.expect("settings");
+        assert!(!saved.contains("Bearer example"));
+        servers.read_with(cx, |store, _| {
+            assert!(store.get_running_server(&id).is_some());
+            let config = store.configuration_for_server(&id).expect("configuration");
+            assert!(!format!("{config:?}").contains("Bearer example"));
+        });
+        assert_eq!(credentials.state.lock().keys.len(), 1);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(&saved.replace("example.test", "different.test"), cx)
+                    .result()
+                    .expect("changed endpoint");
+            });
+        });
+        cx.run_until_parked();
+        assert!(credentials.state.lock().keys.is_empty());
+        assert!(servers.read_with(cx, |store, _| store.get_running_server(&id).is_none()));
     }
 
     #[gpui::test]
