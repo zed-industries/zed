@@ -2,7 +2,7 @@ use std::{ops::Range, sync::Arc};
 
 use cloud_llm_client::{EditPredictionRejectReason, PredictEditsRequestTrigger};
 use edit_prediction_types::{PredictedCursorPosition, interpolate_edits};
-use gpui::{AsyncApp, Entity, SharedString};
+use gpui::{AsyncApp, Entity, SharedString, WeakEntity};
 use language::{Anchor, Buffer, BufferSnapshot, EditPreview, TextBufferSnapshot};
 use zeta_prompt::{Zeta2PromptInput, Zeta3PromptInput};
 
@@ -31,6 +31,7 @@ pub enum EditPredictionInputs {
 /// A prediction response that was returned from the provider, whether it was ultimately valid or not.
 pub struct EditPredictionResult {
     pub prediction: EditPrediction,
+    pub edited_buffer: Entity<Buffer>,
     pub reject_reason: Option<EditPredictionRejectReason>,
     pub e2e_latency: std::time::Duration,
 }
@@ -96,10 +97,11 @@ impl EditPredictionResult {
                 snapshot,
                 edit_preview,
                 inputs,
-                buffer: edited_buffer.clone(),
+                buffer: edited_buffer.downgrade(),
                 model_version,
                 trigger,
             },
+            edited_buffer: edited_buffer.clone(),
             reject_reason,
             e2e_latency,
         }
@@ -124,10 +126,11 @@ impl EditPredictionResult {
                 snapshot: edited_buffer_snapshot.clone(),
                 edit_preview: EditPreview::unchanged(edited_buffer_snapshot),
                 inputs,
-                buffer: edited_buffer.clone(),
+                buffer: edited_buffer.downgrade(),
                 model_version,
                 trigger,
             },
+            edited_buffer: edited_buffer.clone(),
             reject_reason: Some(reject_reason),
             e2e_latency,
         }
@@ -143,7 +146,7 @@ pub struct EditPrediction {
     pub snapshot: BufferSnapshot,
     pub edit_preview: EditPreview,
     pub inputs: EditPredictionInputs,
-    pub buffer: Entity<Buffer>,
+    pub buffer: WeakEntity<Buffer>,
     pub model_version: Option<String>,
     pub trigger: PredictEditsRequestTrigger,
 }
@@ -196,7 +199,7 @@ mod tests {
             cursor_position: None,
             editable_range: None,
             snapshot: cx.read(|cx| buffer.read(cx).snapshot()),
-            buffer: buffer.clone(),
+            buffer: buffer.downgrade(),
             edit_preview,
             model_version: None,
             trigger: PredictEditsRequestTrigger::Other,
