@@ -1349,6 +1349,7 @@ pub struct Thread {
     end_turn_at_next_boundary: bool,
     pending_message: Option<AgentMessage>,
     pub(crate) tools: BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    is_pair_programming: bool,
     request_token_usage: HashMap<ClientUserMessageId, language_model::TokenUsage>,
     /// Usage reported since the last summary. `request_token_usage` can't tell
     /// this apart from pre-summary usage within a turn.
@@ -1498,6 +1499,7 @@ impl Thread {
             end_turn_at_next_boundary: false,
             pending_message: None,
             tools: BTreeMap::default(),
+            is_pair_programming: false,
             request_token_usage: HashMap::default(),
             context_usage: None,
             cumulative_token_usage: TokenUsage::default(),
@@ -1878,6 +1880,7 @@ impl Thread {
             end_turn_at_next_boundary: false,
             pending_message: None,
             tools: BTreeMap::default(),
+            is_pair_programming: false,
             request_token_usage: db_thread.request_token_usage.clone(),
             context_usage,
             cumulative_token_usage: db_thread.cumulative_token_usage,
@@ -2409,6 +2412,11 @@ impl Thread {
     #[cfg(any(test, feature = "test-support"))]
     pub fn remove_tool(&mut self, name: &str) -> bool {
         self.tools.remove(name).is_some()
+    }
+
+    /// The agent only comments in this mode, so the mode overrides the tools of the active profile.
+    pub fn set_pair_programming(&mut self, enabled: bool) {
+        self.is_pair_programming = enabled;
     }
 
     pub fn profile(&self) -> &AgentProfileId {
@@ -4582,10 +4590,12 @@ impl Thread {
         let is_restricted =
             TrustedWorktrees::has_restricted_worktrees(&self.project.read(cx).worktree_store(), cx);
 
+        let is_pair_programming = self.is_pair_programming;
         let mut tools = self
             .tools
             .iter()
             .filter(|(_, tool)| !is_restricted || tool.allow_in_restricted_mode())
+            .filter(|(_, tool)| !is_pair_programming || tool.is_read_only())
             .filter_map(|(tool_name, tool)| {
                 let terminal_variant = matches!(
                     tool_name.as_ref(),
@@ -4622,7 +4632,9 @@ impl Thread {
         let mut duplicate_tool_names = HashSet::default();
         for (server_id, server_tools) in self.context_server_registry.read(cx).servers() {
             for (tool_name, tool) in server_tools {
-                if profile.is_context_server_tool_enabled(&server_id.0, &tool_name) {
+                if profile.is_context_server_tool_enabled(&server_id.0, &tool_name)
+                    && (!is_pair_programming || tool.is_read_only())
+                {
                     let tool_name: SharedString =
                         provider_compatible_tool_name(tool_name.as_ref()).into();
                     if !seen_tools.insert(tool_name.clone()) {
@@ -5772,6 +5784,15 @@ pub trait AnyAgentTool {
     fn name(&self) -> SharedString;
     fn description(&self) -> SharedString;
     fn kind(&self) -> acp_v2::ToolKind;
+    fn is_read_only(&self) -> bool {
+        matches!(
+            self.kind(),
+            acp_v2::ToolKind::Read
+                | acp_v2::ToolKind::Search
+                | acp_v2::ToolKind::Fetch
+                | acp_v2::ToolKind::Think
+        )
+    }
     fn initial_title(&self, input: serde_json::Value, _cx: &mut App) -> SharedString;
     fn input_schema(&self) -> serde_json::Value;
     fn supports_input_streaming(&self) -> bool {
@@ -8713,6 +8734,53 @@ mod tests {
     fn supports_tools_and_tool_choice(model: &mut LanguageModel) {
         model.supports_tools = true;
         model.tool_choice_support = language_model::LanguageModelToolChoiceSupport::ALL;
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_only_offers_read_only_tools(cx: &mut TestAppContext) {
+        let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
+        let model = fake.update_model("fake", supports_tools_and_tool_choice);
+
+        cx.update(|cx| {
+            let profile_id = thread.read(cx).profile().clone();
+            let mut settings = AgentSettings::get_global(cx).clone();
+            let tools = &mut settings
+                .profiles
+                .get_mut(&profile_id)
+                .expect("thread profile should exist")
+                .tools;
+            for name in [FindPathTool::NAME, DeletePathTool::NAME] {
+                tools.insert(name.into(), true);
+            }
+            AgentSettings::override_global(settings, cx);
+
+            thread.update(cx, |thread, cx| {
+                thread.set_model(model.clone(), cx);
+                let project = thread.project.clone();
+                let action_log = thread.action_log.clone();
+                thread.add_tool(FindPathTool::new(project.clone()));
+                thread.add_tool(DeletePathTool::new(project, action_log));
+                let names = |thread: &Thread, cx: &App| {
+                    thread
+                        .enabled_tools(cx)
+                        .keys()
+                        .map(|name| name.to_string())
+                        .collect::<Vec<_>>()
+                };
+
+                assert_eq!(
+                    names(thread, cx),
+                    [DeletePathTool::NAME, FindPathTool::NAME]
+                );
+                thread.set_pair_programming(true);
+                assert_eq!(names(thread, cx), [FindPathTool::NAME]);
+                thread.set_pair_programming(false);
+                assert_eq!(
+                    names(thread, cx),
+                    [DeletePathTool::NAME, FindPathTool::NAME]
+                );
+            });
+        });
     }
 
     #[gpui::test]

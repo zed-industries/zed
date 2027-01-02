@@ -64,6 +64,7 @@ pub struct EntryViewState {
     auto_expanded_thinking_block: Option<(usize, usize)>,
     user_toggled_thinking_blocks: HashSet<(usize, usize)>,
     expanded_compactions: HashSet<usize>,
+    expanded_edits: HashSet<usize>,
     expanded_tool_calls: HashSet<acp_v2::ToolCallId>,
     /// Subagent cards shown for an ACP parent's outgoing session messages.
     expanded_session_message_cards: HashSet<acp_v2::MessageId>,
@@ -88,6 +89,7 @@ impl EntryViewState {
             auto_expanded_thinking_block: None,
             user_toggled_thinking_blocks: HashSet::default(),
             expanded_compactions: HashSet::default(),
+            expanded_edits: HashSet::default(),
             expanded_tool_calls: HashSet::default(),
             expanded_session_message_cards: HashSet::default(),
         }
@@ -137,6 +139,16 @@ impl EntryViewState {
     pub(crate) fn toggle_compaction_expansion(&mut self, entry_ix: usize) {
         if !self.expanded_compactions.remove(&entry_ix) {
             self.expanded_compactions.insert(entry_ix);
+        }
+    }
+
+    pub(crate) fn is_edits_expanded(&self, entry_ix: usize) -> bool {
+        self.expanded_edits.contains(&entry_ix)
+    }
+
+    pub(crate) fn toggle_edits_expansion(&mut self, entry_ix: usize) {
+        if !self.expanded_edits.remove(&entry_ix) {
+            self.expanded_edits.insert(entry_ix);
         }
     }
 
@@ -609,6 +621,11 @@ impl EntryViewState {
 
         self.expanded_compactions = self
             .expanded_compactions
+            .iter()
+            .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
+            .collect();
+        self.expanded_edits = self
+            .expanded_edits
             .iter()
             .filter_map(|&entry_ix| reindex_after_removal(entry_ix, &range))
             .collect();

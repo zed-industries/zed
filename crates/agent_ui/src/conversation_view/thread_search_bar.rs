@@ -350,6 +350,11 @@ impl ThreadSearchBar {
         let thread = self.thread.read(cx);
         let entry_view_state = self.entry_view_state.read(cx);
         for (entry_ix, entry) in thread.entries().iter().enumerate() {
+            if super::pair_programming::is_edits(thread.entries(), entry_ix)
+                || super::pair_programming::is_hidden_entry(thread.entries(), entry_ix, cx)
+            {
+                continue;
+            }
             match entry {
                 // Past user messages render through `MessageEditor`, not markdown.
                 AgentThreadEntry::UserMessage(_) => {

@@ -1828,10 +1828,11 @@ impl MessageEditor {
 
     pub fn set_source_message(
         &mut self,
-        source_blocks: Vec<acp_v2::ContentBlock>,
+        mut source_blocks: Vec<acp_v2::ContentBlock>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        source_blocks.retain(|block| !acp_thread::content::is_assistant_only_text(block));
         if source_blocks
             .iter()
             .all(acp_thread::content::can_convert_to_v1)

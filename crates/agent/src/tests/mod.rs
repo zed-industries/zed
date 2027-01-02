@@ -2075,6 +2075,88 @@ async fn test_mcp_tool_names_are_sanitized_for_providers(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_pair_programming_only_offers_read_only_mcp_tools(cx: &mut TestAppContext) {
+    let ThreadTest {
+        model,
+        fake,
+        thread,
+        context_server_store,
+        fs,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+
+    fs.insert_file(
+        paths::settings_file(),
+        json!({
+            "agent": {
+                "profiles": {
+                    "test": {
+                        "name": "Test Profile",
+                        "enable_all_context_servers": true,
+                    },
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    )
+    .await;
+    cx.run_until_parked();
+    thread.update(cx, |thread, cx| {
+        thread.set_profile(AgentProfileId("test".into()), cx)
+    });
+
+    let tool = |name: &str, read_only_hint: Option<Option<bool>>| context_server::types::Tool {
+        name: name.into(),
+        title: None,
+        description: None,
+        input_schema: json!({"type": "object", "properties": {}}),
+        output_schema: None,
+        annotations: read_only_hint.map(|read_only_hint| context_server::types::ToolAnnotations {
+            title: None,
+            read_only_hint,
+            destructive_hint: None,
+            idempotent_hint: None,
+            open_world_hint: None,
+        }),
+    };
+    let _mcp_tool_calls = setup_context_server(
+        "issues",
+        vec![
+            tool("find_issue", Some(Some(true))),
+            tool("close_issue", Some(Some(false))),
+            tool("no_hint", Some(None)),
+            tool("no_annotations", None),
+        ],
+        &context_server_store,
+        cx,
+    );
+
+    for (is_pair_programming, expected) in [
+        (true, vec!["find_issue"]),
+        (
+            false,
+            vec!["close_issue", "find_issue", "no_annotations", "no_hint"],
+        ),
+    ] {
+        let events = thread.update(cx, |thread, cx| {
+            thread.set_pair_programming(is_pair_programming);
+            thread
+                .send(ClientUserMessageId::new(), ["Hello"], cx)
+                .expect("message is sent")
+        });
+        cx.run_until_parked();
+        let completion = fake.pending_completions().pop().expect("completion");
+        let mut names = tool_names_for_completion(&completion);
+        names.sort();
+        assert_eq!(names, expected);
+        fake.send_last_text(&model, "Hi");
+        fake.end_last(&model);
+        events.collect::<Vec<_>>().await;
+    }
+}
+
+#[gpui::test]
 async fn test_mcp_tool_multi_content_response(cx: &mut TestAppContext) {
     let ThreadTest {
         model,

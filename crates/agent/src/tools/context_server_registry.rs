@@ -303,6 +303,16 @@ impl AnyAgentTool for ContextServerTool {
         acp::ToolKind::Other
     }
 
+    // MCP tools have no kind, only this hint, which is the server's own claim. Without it, the tool
+    // may make changes.
+    fn is_read_only(&self) -> bool {
+        self.tool
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.read_only_hint)
+            .unwrap_or(false)
+    }
+
     fn initial_title(&self, input: serde_json::Value, _cx: &mut App) -> SharedString {
         format_mcp_initial_title(&self.tool.name, &input).into()
     }

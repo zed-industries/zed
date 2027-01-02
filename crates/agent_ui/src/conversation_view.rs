@@ -100,8 +100,8 @@ use crate::{
     ResetThreadToDefaults, SaveThreadAsDefaults, ScrollOutputLineDown, ScrollOutputLineUp,
     ScrollOutputPageDown, ScrollOutputPageUp, ScrollOutputToBottom, ScrollOutputToNextMessage,
     ScrollOutputToPreviousMessage, ScrollOutputToTop, SendImmediately, SendNextQueuedMessage,
-    ToggleFastMode, ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
-    ToggleThinkingMode, UndoLastReject,
+    ToggleFastMode, TogglePairProgramming, ToggleProfileSelector, ToggleSteerFirstQueuedMessage,
+    ToggleThinkingEffortMenu, ToggleThinkingMode, UndoLastReject,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
@@ -111,6 +111,7 @@ pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis
 
 pub(crate) mod elicitation;
 mod message_queue;
+mod pair_programming;
 mod subagent_card;
 mod thread_search_bar;
 mod thread_view;
@@ -2170,8 +2171,10 @@ impl ConversationView {
                         active.sync_elicitation_state_for_entry(index, window, cx);
                         active.sync_editor_mode(cx);
                         active.sync_generating_indicator(cx);
+                        active.sync_pair_programming_row(cx);
                     });
                 }
+                self.stop_pair_programming_edit(thread, index, true, cx);
             }
             AcpThreadEvent::EntryUpdated(index) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2191,8 +2194,10 @@ impl ConversationView {
                         active.sync_elicitation_state_for_entry(*index, window, cx);
                         active.auto_expand_streaming_thought(cx);
                         active.sync_generating_indicator(cx);
+                        active.sync_pair_programming_row(cx);
                     });
                 }
+                self.stop_pair_programming_edit(thread, *index, false, cx);
             }
             AcpThreadEvent::EntriesRemoved(range) => {
                 if let Some(active) = self.thread_view(&session_id) {
@@ -2217,8 +2222,19 @@ impl ConversationView {
             // The parent's card and permission rows read the association; the notify below
             // redraws them.
             AcpThreadEvent::SubagentAssociationUpdated => {}
-            AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_for_action("Waiting for tool confirmation", window, cx);
+            AcpThreadEvent::ToolAuthorizationRequested(request_id) => {
+                if let Some(active) = self.thread_view(&session_id) {
+                    active.update(cx, |active, cx| active.sync_pair_programming_row(cx));
+                }
+                // Subagents follow the mode of the thread that started them.
+                let refused = self.root_thread_view().is_some_and(|root| {
+                    root.update(cx, |root, cx| {
+                        root.refuse_pair_programming_permission(thread, *request_id, cx)
+                    })
+                });
+                if !refused {
+                    self.notify_for_action("Waiting for tool confirmation", window, cx);
+                }
             }
             AcpThreadEvent::ToolAuthorizationReceived(_) => {
                 self.dismiss_notification_if_resumed(true, cx);
@@ -2353,7 +2369,10 @@ impl ConversationView {
                 // Skip notifying when a queued message was just auto-sent: the agent
                 // is not actually idle and a notification here would fire just before the
                 // next turn starts.
-                if !sent_queued_message {
+                let is_quiet = self
+                    .thread_view(&session_id)
+                    .is_some_and(|active| active.read(cx).is_quiet_pair_programming_turn(cx));
+                if !sent_queued_message && !is_quiet {
                     let used_tools = thread.read(cx).used_tools_since_last_user_message();
                     self.notify_with_sound(
                         if used_tools {
@@ -3570,6 +3589,21 @@ impl ConversationView {
         #[cfg(feature = "audio")]
         self.play_notification_sound(window, cx);
         self.show_notification(caption, window, cx);
+    }
+
+    fn stop_pair_programming_edit(
+        &self,
+        thread: &Entity<AcpThread>,
+        entry_index: usize,
+        is_new_entry: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Subagents follow the mode of the thread that started them.
+        if let Some(root) = self.root_thread_view() {
+            root.update(cx, |root, cx| {
+                root.stop_pair_programming_edit(thread, entry_index, is_new_entry, cx)
+            });
+        }
     }
 
     fn notify_for_action(
@@ -23751,5 +23785,443 @@ pub(crate) mod tests {
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
         }
+    }
+
+    struct PairProgrammingSetup {
+        connection: StubAgentConnection,
+        conversation_view: Entity<ConversationView>,
+        thread: Entity<AcpThread>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        fs: Arc<FakeFs>,
+        buffer: Entity<Buffer>,
+    }
+
+    impl PairProgrammingSetup {
+        fn prompts(&self, cx: &TestAppContext) -> Vec<String> {
+            self.thread.read_with(cx, |thread, cx| {
+                thread
+                    .entries()
+                    .iter()
+                    .filter(|entry| matches!(entry, AgentThreadEntry::UserMessage(_)))
+                    .map(|entry| entry.to_markdown(cx))
+                    .collect()
+            })
+        }
+
+        fn append(&self, text: &str, cx: &mut VisualTestContext) {
+            self.buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(end..end, text)], None, cx);
+            });
+            cx.run_until_parked();
+        }
+
+        fn wait_for_batch(&self, cx: &mut VisualTestContext) {
+            cx.executor()
+                .advance_clock(pair_programming::PAIR_PROGRAMMING_DEBOUNCE);
+            cx.run_until_parked();
+        }
+    }
+
+    async fn setup_pair_programming(
+        cx: &mut TestAppContext,
+    ) -> (PairProgrammingSetup, &mut VisualTestContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace(conversation_view.clone(), cx);
+
+        let project = conversation_view.read_with(cx, |view, _| view.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            "/project",
+            serde_json::json!({ "main.rs": "one\ntwo\n", ".env": "KEY=1\n" }),
+        )
+        .await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("worktree");
+        cx.run_until_parked();
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/project/main.rs", cx)
+            })
+            .await
+            .expect("buffer");
+
+        let thread_view = active_thread(&conversation_view, cx);
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_pair_programming(window, cx);
+        });
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        (
+            PairProgrammingSetup {
+                connection,
+                conversation_view,
+                thread,
+                session_id,
+                project,
+                fs,
+                buffer,
+            },
+            cx,
+        )
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_sends_batched_unsaved_edits(cx: &mut TestAppContext) {
+        let (setup, cx) = setup_pair_programming(cx).await;
+
+        setup.append("three\n", cx);
+        assert!(setup.prompts(cx).is_empty(), "edits wait for a pause");
+        setup.append("four\n", cx);
+        setup.wait_for_batch(cx);
+
+        assert!(setup.buffer.read_with(cx, |buffer, _| buffer.is_dirty()));
+        let prompts = setup.prompts(cx);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("+three\n+four"), "{}", prompts[0]);
+        assert!(prompts[0].contains("main.rs"), "{}", prompts[0]);
+
+        setup.append("five\n", cx);
+        setup.wait_for_batch(cx);
+        setup.append("six\n", cx);
+        setup.wait_for_batch(cx);
+        assert_eq!(setup.prompts(cx).len(), 1);
+        setup
+            .connection
+            .end_turn(setup.session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        setup.wait_for_batch(cx);
+        let prompts = setup.prompts(cx);
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("+five\n+six"), "{}", prompts[1]);
+        assert!(!prompts[1].contains("+three"), "{}", prompts[1]);
+
+        setup
+            .connection
+            .end_turn(setup.session_id.clone(), acp_v1::StopReason::EndTurn);
+        cx.run_until_parked();
+        setup.append("seven\n", cx);
+        active_thread(&setup.conversation_view, cx).update_in(cx, |view, window, cx| {
+            view.toggle_pair_programming(window, cx);
+        });
+        setup.wait_for_batch(cx);
+        assert_eq!(setup.prompts(cx).len(), 2, "nothing is sent once stopped");
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_only_sends_user_edits(cx: &mut TestAppContext) {
+        let (setup, cx) = setup_pair_programming(cx).await;
+
+        setup.buffer.update(cx, |buffer, cx| {
+            buffer.start_transaction();
+            buffer.edit([(0..0, "agent\n")], None, cx);
+            buffer.end_transaction_with_source(language::BufferEditSource::Agent, cx);
+        });
+        cx.run_until_parked();
+        setup
+            .project
+            .update(cx, |project, cx| {
+                project.save_buffer(setup.buffer.clone(), cx)
+            })
+            .await
+            .expect("save");
+        setup
+            .fs
+            .save(
+                Path::new("/project/main.rs"),
+                &"reloaded\n".into(),
+                Default::default(),
+            )
+            .await
+            .expect("external write");
+        cx.run_until_parked();
+        assert_eq!(
+            setup.buffer.read_with(cx, |buffer, _| buffer.text()),
+            "reloaded\n"
+        );
+        let private_buffer = setup
+            .project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/project/.env", cx)
+            })
+            .await
+            .expect("private buffer");
+        private_buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..0, "SECRET=2\n")], None, cx);
+        });
+        cx.run_until_parked();
+        setup.wait_for_batch(cx);
+        assert!(setup.prompts(cx).is_empty());
+
+        setup.append("mine\n", cx);
+        setup.wait_for_batch(cx);
+        let prompts = setup.prompts(cx);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("+mine"), "{}", prompts[0]);
+        for unexpected in ["+reloaded", "agent\n", "SECRET"] {
+            assert!(!prompts[0].contains(unexpected), "{}", prompts[0]);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_rules_go_with_user_messages(cx: &mut TestAppContext) {
+        let (setup, cx) = setup_pair_programming(cx).await;
+        let thread_view = active_thread(&setup.conversation_view, cx);
+
+        let send = |text: &str, cx: &mut VisualTestContext| {
+            message_editor(&setup.conversation_view, cx).update_in(cx, |editor, window, cx| {
+                editor.set_text(text, window, cx);
+            });
+            thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+            cx.run_until_parked();
+            let blocks = setup.thread.read_with(cx, |thread, _| {
+                thread
+                    .entries()
+                    .iter()
+                    .rev()
+                    .find_map(|entry| match entry {
+                        AgentThreadEntry::UserMessage(message) => {
+                            Some(message.content.source_blocks().to_vec())
+                        }
+                        _ => None,
+                    })
+                    .expect("user message")
+            });
+            setup
+                .connection
+                .end_turn(setup.session_id.clone(), acp_v1::StopReason::EndTurn);
+            cx.run_until_parked();
+            blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    acp_v2::ContentBlock::Text(text) => Some(text.text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let sent = send("I want to add a parser", cx);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], "I want to add a parser");
+        assert!(sent[1].contains("status=\"on\""), "{}", sent[1]);
+
+        assert_eq!(send("It reads JSON", cx).len(), 1);
+        let compact = |status, cx: &mut VisualTestContext| {
+            setup.thread.update(cx, |thread, cx| {
+                thread.upsert_context_compaction_update(
+                    acp_v2::CompactionUpdate::new("compaction").status(status),
+                    cx,
+                );
+            });
+        };
+        compact(acp_v2::CompactionStatus::InProgress, cx);
+        assert_eq!(send("It is fast", cx).len(), 1);
+        compact(acp_v2::CompactionStatus::Completed, cx);
+        let sent = send("It is small", cx);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("status=\"on\""), "{}", sent[1]);
+        assert_eq!(send("It is done", cx).len(), 1);
+
+        let prompts = setup.prompts(cx);
+        assert!(prompts[0].contains("I want to add a parser"));
+        assert!(!prompts[0].contains("pair_programming_mode"));
+        thread_view.read_with(cx, |view, cx| {
+            let editor = view
+                .entry_view_state
+                .read(cx)
+                .entry(0)
+                .and_then(|entry| entry.message_editor())
+                .expect("message editor");
+            assert_eq!(editor.read(cx).text(cx).trim(), "I want to add a parser");
+        });
+
+        thread_view.update_in(cx, |view, window, cx| {
+            view.toggle_pair_programming(window, cx);
+        });
+        let sent = send("Now implement it", cx);
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].contains("status=\"off\""), "{}", sent[1]);
+        assert_eq!(send("Thanks", cx).len(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_transcript_is_quiet(cx: &mut TestAppContext) {
+        let (setup, cx) = setup_pair_programming(cx).await;
+        let thread_view = active_thread(&setup.conversation_view, cx);
+        let update = |update, cx: &mut VisualTestContext| {
+            setup.thread.update(cx, |thread, cx| {
+                thread.handle_session_update(update, cx).expect("update");
+            });
+            cx.run_until_parked();
+        };
+        let say = |text: &str, cx: &mut VisualTestContext| {
+            update(
+                acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(text.into())),
+                cx,
+            );
+        };
+        let end_turn = |cx: &mut VisualTestContext| {
+            setup
+                .connection
+                .end_turn(setup.session_id.clone(), acp_v1::StopReason::EndTurn);
+            cx.run_until_parked();
+        };
+        let heights = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            thread_view.read_with(cx, |view, _| {
+                (0..view.list_state.item_count())
+                    .map(|index| {
+                        view.list_state
+                            .bounds_for_item(index)
+                            .map_or(px(0.), |bounds| bounds.size.height)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let visible = |cx: &mut VisualTestContext| {
+            heights(cx)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, height)| *height > px(0.))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+
+        setup.append("three\n", cx);
+        setup.wait_for_batch(cx);
+        assert_eq!(visible(cx), [0], "one row and no spinner");
+        let quiet_heights = heights(cx);
+        update(
+            acp_v1::SessionUpdate::AgentThoughtChunk(acp_v1::ContentChunk::new("Hm".into())),
+            cx,
+        );
+        update(
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("read", "Read main.rs").kind(acp_v1::ToolKind::Read),
+            ),
+            cx,
+        );
+        say("[sk", cx);
+        assert_eq!(visible(cx), [0], "a partial reply does not flash");
+        say("ip]", cx);
+        end_turn(cx);
+        assert_eq!(visible(cx), [0]);
+
+        setup.append("four\n", cx);
+        setup.wait_for_batch(cx);
+        end_turn(cx);
+        setup.append("five\n", cx);
+        setup.wait_for_batch(cx);
+        assert_eq!(visible(cx), [0]);
+        assert_eq!(heights(cx)[0], quiet_heights[0]);
+        assert_eq!(setup.prompts(cx).len(), 3);
+
+        thread_view.update(cx, |view, cx| {
+            view.toggle_pair_programming_edits(0, cx);
+        });
+        assert!(heights(cx)[0] > quiet_heights[0], "the row shows the diffs");
+        thread_view.update(cx, |view, cx| {
+            view.toggle_pair_programming_edits(0, cx);
+        });
+
+        say("[skip] is not handled here.", cx);
+        let comment_index = setup
+            .thread
+            .read_with(cx, |thread, _| thread.entries().len() - 1);
+        assert!(visible(cx).contains(&comment_index));
+        end_turn(cx);
+        assert_eq!(visible(cx), [0, comment_index]);
+
+        setup.append("six\n", cx);
+        setup.wait_for_batch(cx);
+        assert_eq!(visible(cx), [0, comment_index, comment_index + 1]);
+        update(
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("command", "cargo check").kind(acp_v1::ToolKind::Execute),
+            ),
+            cx,
+        );
+        assert!(visible(cx).contains(&(comment_index + 2)));
+    }
+
+    #[gpui::test]
+    async fn test_pair_programming_stops_changes(cx: &mut TestAppContext) {
+        let (setup, cx) = setup_pair_programming(cx).await;
+        setup.append("three\n", cx);
+        setup.wait_for_batch(cx);
+
+        let request_permission = |id: &'static str, kind, cx: &mut VisualTestContext| {
+            let task = setup.thread.update(cx, |thread, cx| {
+                thread
+                    .request_tool_call_authorization(
+                        acp_v1::ToolCallUpdate::new(
+                            id,
+                            acp_v1::ToolCallUpdateFields::new()
+                                .title(id.to_string())
+                                .kind(kind),
+                        ),
+                        PermissionOptions::Flat(vec![
+                            acp_v2::PermissionOption::new(
+                                "allow",
+                                "Allow",
+                                acp_v2::PermissionOptionKind::AllowOnce,
+                            ),
+                            acp_v2::PermissionOption::new(
+                                "reject",
+                                "Reject",
+                                acp_v2::PermissionOptionKind::RejectOnce,
+                            ),
+                        ]),
+                        acp_thread::AuthorizationKind::PermissionGrant,
+                        cx,
+                    )
+                    .expect("permission request")
+            });
+            cx.run_until_parked();
+            task
+        };
+        let is_generating = |cx: &mut VisualTestContext| {
+            setup
+                .thread
+                .read_with(cx, |thread, _| thread.status() == ThreadStatus::Generating)
+        };
+
+        let outcome = request_permission("command", acp_v1::ToolKind::Execute, cx).await;
+        assert!(matches!(
+            outcome,
+            acp_thread::RequestPermissionOutcome::Selected(outcome)
+                if outcome.option_kind == acp_v2::PermissionOptionKind::RejectOnce
+        ));
+        assert!(is_generating(cx));
+
+        let _read = request_permission("read", acp_v1::ToolKind::Read, cx);
+        setup.thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.pending_permission_requests().count(), 1);
+        });
+
+        setup.thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    acp_v1::SessionUpdate::ToolCall(
+                        acp_v1::ToolCall::new("edit", "Edit main.rs").kind(acp_v1::ToolKind::Edit),
+                    ),
+                    cx,
+                )
+                .expect("edit tool call");
+        });
+        cx.run_until_parked();
+        assert!(!is_generating(cx));
+        setup.thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.notices().len(), 1);
+        });
     }
 }
