@@ -165,7 +165,7 @@ impl LanguageModelClient for XAiSubscribedProvider {
     fn stream_completion(
         &self,
         model: &LanguageModel,
-        request: LanguageModelRequest,
+        mut request: LanguageModelRequest,
         cx: &AsyncApp,
     ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
     {
@@ -174,6 +174,7 @@ impl LanguageModelClient for XAiSubscribedProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
+        request.speed = request.speed.filter(|speed| model.supports_speed(*speed));
         x_ai_subscribed::stream_completion(&config, &self.state, &request_limiter, request, cx)
     }
 }

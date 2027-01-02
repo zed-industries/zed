@@ -4,7 +4,6 @@ use credentials_provider::CredentialsProvider;
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, SharedString, Task};
 use http_client::{CustomHeaders, HttpClient};
-use language_model::chat_completion::{ChatCompletionEventMapper, ResponseStreamEvent};
 use language_model::{
     ApiKeyConfiguration, ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, LanguageModel,
     LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionStream,
@@ -12,6 +11,10 @@ use language_model::{
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoiceSupport, ModelRateLimiters,
     PromptCompactionStrategy, ProviderSettingsView, RateLimiter, env_var, unavailable_error,
+};
+use open_ai::completion::{OpenAiResponseEventMapper, into_open_ai_response};
+use open_ai::responses::{
+    Request as ResponseRequest, StreamEvent as ResponsesStreamEvent, stream_response,
 };
 pub use settings::XaiAvailableModel as AvailableModel;
 use settings::{Settings, SettingsStore};
@@ -146,19 +149,18 @@ impl XAiLanguageModelProvider {
             .ok_or_else(|| unavailable_error(model))
     }
 
-    fn stream_chat_completion(
+    fn stream_response(
         &self,
         request_limiter: &RateLimiter,
-        request: open_ai::Request,
+        request: ResponseRequest,
         cx: &AsyncApp,
     ) -> BoxFuture<
         'static,
         Result<
             futures::stream::BoxStream<
                 'static,
-                Result<ResponseStreamEvent, LanguageModelCompletionError>,
+                Result<ResponsesStreamEvent, open_ai::RequestError>,
             >,
-            LanguageModelCompletionError,
         >,
     > {
         let http_client = self.http_client.clone();
@@ -171,12 +173,12 @@ impl XAiLanguageModelProvider {
             (state.api_key_state.key(&api_url), api_url, extra_headers)
         });
 
+        let provider = PROVIDER_NAME;
         let future = request_limiter.stream(async move {
-            let provider = PROVIDER_NAME;
             let Some(api_key) = api_key else {
                 return Err(LanguageModelCompletionError::NoApiKey { provider });
             };
-            let request = open_ai::stream_completion(
+            let request = stream_response(
                 http_client.as_ref(),
                 provider.0.as_str(),
                 &api_url,
@@ -270,7 +272,7 @@ impl LanguageModelClient for XAiLanguageModelProvider {
     fn stream_completion(
         &self,
         model: &LanguageModel,
-        request: LanguageModelRequest,
+        mut request: LanguageModelRequest,
         cx: &AsyncApp,
     ) -> BoxFuture<'static, Result<LanguageModelCompletionStream, LanguageModelCompletionError>>
     {
@@ -279,24 +281,25 @@ impl LanguageModelClient for XAiLanguageModelProvider {
             Err(error) => return async move { Err(error) }.boxed(),
         };
         let request_limiter = self.request_limiters.for_model(&model.id);
-        let reasoning_effort = reasoning_effort_for_request(&request, &config);
-        let request = match crate::provider::open_ai::into_open_ai(
+        request.speed = request.speed.filter(|speed| model.supports_speed(*speed));
+        normalize_x_ai_response_thinking_effort(&mut request, &config);
+        let request = match into_open_ai_response(
             request,
             config.id(),
             config.supports_parallel_tool_calls(),
             config.supports_prompt_cache_key(),
             config.max_output_tokens(),
-            crate::provider::open_ai::ChatCompletionMaxTokensParameter::MaxCompletionTokens,
-            reasoning_effort,
-            false,
+            default_thinking_reasoning_effort(&config),
+            x_ai_reasoning_efforts(&config).contains(&open_ai::ReasoningEffort::None),
+            &PROVIDER_ID,
         ) {
             Ok(request) => request,
             Err(error) => return async move { Err(error.into()) }.boxed(),
         };
-        let completions = self.stream_chat_completion(&request_limiter, request, cx);
+        let completions = self.stream_response(&request_limiter, request, cx);
         let executor = cx.background_executor().clone();
         async move {
-            let mapper = ChatCompletionEventMapper::new();
+            let mapper = OpenAiResponseEventMapper::new(PROVIDER_ID);
             Ok(language_model::stream_in_background(
                 mapper.map_stream(completions.await?).boxed(),
                 executor,
@@ -339,27 +342,21 @@ fn default_thinking_reasoning_effort(model: &x_ai::Model) -> Option<open_ai::Rea
     }
 }
 
-fn reasoning_effort_for_request(
-    request: &LanguageModelRequest,
+fn normalize_x_ai_response_thinking_effort(
+    request: &mut LanguageModelRequest,
     model: &x_ai::Model,
-) -> Option<open_ai::ReasoningEffort> {
-    let supported_efforts = x_ai_reasoning_efforts(model);
-    if supported_efforts.is_empty() {
-        return None;
-    }
+) {
+    let selected_effort_is_supported = request
+        .thinking_effort
+        .as_deref()
+        .and_then(|effort| effort.parse::<open_ai::ReasoningEffort>().ok())
+        .is_some_and(|effort| {
+            effort != open_ai::ReasoningEffort::None
+                && x_ai_reasoning_efforts(model).contains(&effort)
+        });
 
-    if request.thinking_allowed {
-        request
-            .thinking_effort
-            .as_deref()
-            .and_then(|effort| effort.parse::<open_ai::ReasoningEffort>().ok())
-            .filter(|effort| supported_efforts.contains(effort))
-            .filter(|effort| *effort != open_ai::ReasoningEffort::None)
-            .or_else(|| default_thinking_reasoning_effort(model))
-    } else if supported_efforts.contains(&open_ai::ReasoningEffort::None) {
-        Some(open_ai::ReasoningEffort::None)
-    } else {
-        None
+    if !selected_effort_is_supported {
+        request.thinking_effort = None;
     }
 }
 
@@ -434,29 +431,87 @@ mod tests {
     }
 
     #[test]
-    fn grok_43_request_uses_selected_reasoning_effort() {
-        let request = LanguageModelRequest {
+    fn grok_43_request_keeps_supported_reasoning_effort() {
+        let mut request = LanguageModelRequest {
             thinking_allowed: true,
             thinking_effort: Some("high".to_string()),
             ..Default::default()
         };
 
+        normalize_x_ai_response_thinking_effort(&mut request, &x_ai::Model::Grok43);
+
+        assert_eq!(request.thinking_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn grok_43_request_drops_unsupported_reasoning_effort() {
+        let mut request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("xhigh".to_string()),
+            ..Default::default()
+        };
+
+        normalize_x_ai_response_thinking_effort(&mut request, &x_ai::Model::Grok43);
+
+        assert_eq!(request.thinking_effort, None);
+    }
+
+    #[test]
+    fn grok_43_request_includes_encrypted_content_with_thinking() {
+        let mut request = LanguageModelRequest {
+            thinking_allowed: true,
+            thinking_effort: Some("high".to_string()),
+            ..Default::default()
+        };
+        let config = x_ai::Model::Grok43;
+        normalize_x_ai_response_thinking_effort(&mut request, &config);
+
+        let response = into_open_ai_response(
+            request,
+            config.id(),
+            config.supports_parallel_tool_calls(),
+            config.supports_prompt_cache_key(),
+            config.max_output_tokens(),
+            default_thinking_reasoning_effort(&config),
+            x_ai_reasoning_efforts(&config).contains(&open_ai::ReasoningEffort::None),
+            &PROVIDER_ID,
+        )
+        .expect("request should build");
+
         assert_eq!(
-            reasoning_effort_for_request(&request, &x_ai::Model::Grok43),
+            response.reasoning.map(|reasoning| reasoning.effort),
             Some(open_ai::ReasoningEffort::High)
+        );
+        assert_eq!(
+            response.include,
+            vec![open_ai::responses::ResponseIncludable::ReasoningEncryptedContent]
         );
     }
 
     #[test]
-    fn grok_43_request_uses_none_when_thinking_is_disabled() {
+    fn grok_43_request_without_thinking_omits_encrypted_content() {
         let request = LanguageModelRequest {
             thinking_allowed: false,
             ..Default::default()
         };
+        let config = x_ai::Model::Grok43;
+
+        let response = into_open_ai_response(
+            request,
+            config.id(),
+            config.supports_parallel_tool_calls(),
+            config.supports_prompt_cache_key(),
+            config.max_output_tokens(),
+            default_thinking_reasoning_effort(&config),
+            x_ai_reasoning_efforts(&config).contains(&open_ai::ReasoningEffort::None),
+            &PROVIDER_ID,
+        )
+        .expect("request should build");
 
         assert_eq!(
-            reasoning_effort_for_request(&request, &x_ai::Model::Grok43),
+            response.reasoning.map(|reasoning| reasoning.effort),
             Some(open_ai::ReasoningEffort::None)
         );
+        assert!(response.include.is_empty());
     }
 }
