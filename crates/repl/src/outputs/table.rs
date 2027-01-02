@@ -137,6 +137,19 @@ impl TableView {
         }
     }
 
+    fn escape_markdown_table_cell(text: &str) -> String {
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut escaped = String::new();
+        for (ix, line) in normalized.split('\n').enumerate() {
+            if ix > 0 {
+                escaped.push_str("<br>");
+            }
+            let escaped_line = MarkdownEscaped(line).to_string();
+            escaped.push_str(&escaped_line.replace('|', "\\|"));
+        }
+        escaped
+    }
+
     fn create_clipboard_content(table: &TabularDataResource) -> String {
         let data = match table.data.as_ref() {
             Some(data) => data,
@@ -150,7 +163,7 @@ impl TableView {
                 .schema
                 .fields
                 .iter()
-                .map(|field| field.name.clone())
+                .map(|field| Self::escape_markdown_table_cell(&field.name))
                 .collect::<Vec<_>>()
                 .join(" | ")
         );
@@ -165,7 +178,7 @@ impl TableView {
             let row_content = schema
                 .fields
                 .iter()
-                .map(|field| MarkdownEscaped(&cell_content(record, &field.name)).to_string())
+                .map(|field| Self::escape_markdown_table_cell(&cell_content(record, &field.name)))
                 .collect::<Vec<_>>();
 
             row_content.join(" | ")
@@ -282,5 +295,50 @@ impl OutputContent for TableView {
 
     fn has_clipboard_content(&self, _window: &Window, _cx: &App) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_create_clipboard_content_multiline_and_pipes() {
+        let table: TabularDataResource = serde_json::from_value(json!({
+            "schema": {
+                "fields": [
+                    { "name": "message", "type": "string" },
+                    { "name": "col | 2\nline", "type": "integer" }
+                ]
+            },
+            "data": [
+                {
+                    "message": "first\nsecond",
+                    "col | 2\nline": 42
+                },
+                {
+                    "message": "crlf\r\npipe | <tag>",
+                    "col | 2\nline": 7
+                },
+                {
+                    "message": "trailing\n\nlines",
+                    "col | 2\nline": 0
+                }
+            ]
+        }))
+        .unwrap();
+
+        let markdown = TableView::create_clipboard_content(&table);
+        assert_eq!(
+            markdown,
+            concat!(
+                "| message | col \\| 2<br>line |\n",
+                "|---|---|\n",
+                "| first<br>second | 42 |\n",
+                "| crlf<br>pipe \\| &lt;tag&gt; | 7 |\n",
+                "| trailing<br><br>lines | 0 |\n",
+            )
+        );
     }
 }
