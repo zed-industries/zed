@@ -50,18 +50,20 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{Formatter, Write};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use std::{fmt::Display, mem, path::PathBuf, sync::Arc};
+use std::{fmt::Display, mem, sync::Arc};
 pub use submission::*;
 use task::{Shell, ShellBuilder};
 pub use terminal::*;
 use text::Bias;
 use ui::App;
+use util::ResultExt;
 use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
-use util::{ResultExt, paths::PathStyle};
+use util::paths::{PathStyle, url_path_to_path};
 use uuid::Uuid;
 
 pub(crate) enum MetadataUpdate {
@@ -1221,6 +1223,16 @@ pub struct ToolCallLocation {
     pub meta: Option<acp_v2::Meta>,
 }
 
+impl ToolCallLocation {
+    pub fn path_for_project(&self, path_style: PathStyle) -> &Path {
+        // Some agents send the path component of a file URL, including the slash before a drive.
+        match self.path.to_str() {
+            Some(path) => Path::new(url_path_to_path(path, path_style)),
+            None => &self.path,
+        }
+    }
+}
+
 impl PartialEq for ToolCallLocation {
     fn eq(&self, other: &Self) -> bool {
         // Path equality compares components, hiding changes to the raw spelling.
@@ -1255,6 +1267,7 @@ pub struct ToolCall {
     pub id: acp_v2::ToolCallId,
     pub label: Entity<Markdown>,
     origin: ToolCallOrigin,
+    path_style: PathStyle,
     title: Option<SharedString>,
     pub name: Option<SharedString>,
     pub reported_kind: Option<acp_v2::ToolKind>,
@@ -1491,6 +1504,7 @@ impl ToolCall {
     fn from_acp(
         tool_call: acp_v1::ToolCall,
         status: Option<ToolCallStatus>,
+        path_style: PathStyle,
         language_registry: Arc<LanguageRegistry>,
         terminals: &HashMap<acp_v2::TerminalId, Entity<Terminal>>,
         cx: &mut App,
@@ -1500,6 +1514,7 @@ impl ToolCall {
             acp_v2::ToolCallId::new(update.tool_call_id.0),
             ToolCallPatch::legacy(update.fields, update.meta),
             ToolCallOrigin::AcpV1,
+            path_style,
             language_registry,
             ToolTerminalResolver::registered(terminals),
             cx,
@@ -1514,6 +1529,7 @@ impl ToolCall {
         id: acp_v2::ToolCallId,
         patch: ToolCallPatch,
         origin: ToolCallOrigin,
+        path_style: PathStyle,
         language_registry: Arc<LanguageRegistry>,
         terminals: ToolTerminalResolver<'_>,
         cx: &mut App,
@@ -1548,9 +1564,10 @@ impl ToolCall {
         let sandbox_fallback_authorization_details =
             sandbox_fallback_authorization_details_from_meta(&meta);
         let sandbox_not_applied = sandbox_not_applied_from_meta(&meta);
+        let locations = patch.locations.take().unwrap_or_default();
         let label = Self::new_label(
             origin,
-            title.as_ref().filter(|title| !title.trim().is_empty()),
+            Self::label_title(title.as_ref(), &locations, path_style).as_ref(),
             tool_name.as_ref(),
             kind.as_ref().unwrap_or(&acp_v2::ToolKind::Other),
             language_registry.clone(),
@@ -1561,13 +1578,14 @@ impl ToolCall {
             id,
             label,
             origin,
+            path_style,
             title,
             name,
             reported_kind: kind,
             reported_status: patch.status.take(),
             meta,
             structured_content: content,
-            locations: patch.locations.take().unwrap_or_default(),
+            locations,
             resolved_locations: Vec::default(),
             local_status: None,
             authorization: None,
@@ -1644,6 +1662,23 @@ impl ToolCall {
 
     fn effective_title(&self) -> Option<&SharedString> {
         self.title.as_ref().filter(|title| !title.trim().is_empty())
+    }
+
+    fn label_title(
+        title: Option<&SharedString>,
+        locations: &[ToolCallLocation],
+        path_style: PathStyle,
+    ) -> Option<SharedString> {
+        let title = title.filter(|title| !title.trim().is_empty())?;
+        if let [location] = locations
+            && let Some(reported) = title.strip_prefix("File ")
+            && location.path.to_str() == Some(reported)
+            && let Some(path) = location.path_for_project(path_style).to_str()
+            && path != reported
+        {
+            return Some(format!("File {path}").into());
+        }
+        Some(title.clone())
     }
 
     fn label_text(
@@ -1794,12 +1829,22 @@ impl ToolCall {
                 }
             }
         }
+        if !locations.is_undefined() {
+            let locations = locations.take().unwrap_or_default();
+            if self.locations != locations {
+                self.locations = locations;
+                self.resolved_locations.clear();
+                label_changed = true;
+            }
+        }
+
         if label_changed {
-            let is_plain_text = self.origin.plain_label(self.effective_title(), self.kind());
+            let title = Self::label_title(self.title.as_ref(), &self.locations, self.path_style);
+            let is_plain_text = self.origin.plain_label(title.as_ref(), self.kind());
             if was_plain_text != is_plain_text {
                 self.label = Self::new_label(
                     self.origin,
-                    self.effective_title(),
+                    title.as_ref(),
                     self.tool_name.as_ref(),
                     self.kind(),
                     language_registry.clone(),
@@ -1808,7 +1853,7 @@ impl ToolCall {
             } else {
                 let text = Self::label_text(
                     self.origin,
-                    self.effective_title(),
+                    title.as_ref(),
                     self.tool_name.as_ref(),
                     self.kind(),
                 );
@@ -1833,14 +1878,6 @@ impl ToolCall {
                 ));
             }
             self.structured_content.truncate(new_content_len);
-        }
-
-        if !locations.is_undefined() {
-            let locations = locations.take().unwrap_or_default();
-            if self.locations != locations {
-                self.locations = locations;
-                self.resolved_locations.clear();
-            }
         }
 
         if !raw_input.is_undefined() {
@@ -1988,9 +2025,10 @@ impl ToolCall {
     }
 
     pub fn to_markdown(&self, cx: &App) -> String {
-        let label = self.label.read(cx).source();
-        let label = if self.origin == ToolCallOrigin::AcpV2 || self.effective_title().is_none() {
-            MarkdownEscaped(label).to_string()
+        let title = self.effective_title();
+        let label = Self::label_text(self.origin, title, self.tool_name.as_ref(), self.kind());
+        let label = if self.origin == ToolCallOrigin::AcpV2 || title.is_none() {
+            MarkdownEscaped(&label).to_string()
         } else {
             label.to_string()
         };
@@ -2009,10 +2047,12 @@ impl ToolCall {
     ) -> Option<ResolvedLocation> {
         let buffer = project
             .update(cx, |project, cx| {
-                if let Some(path) = project.project_path_for_absolute_path(&location.path, cx) {
-                    Some(project.open_buffer(path, cx))
-                } else if project.path_style(cx).is_absolute(&location.path) {
-                    Some(project.open_local_buffer(&location.path, cx))
+                let path_style = project.path_style(cx);
+                let path = location.path_for_project(path_style);
+                if let Some(project_path) = project.project_path_for_absolute_path(path, cx) {
+                    Some(project.open_buffer(project_path, cx))
+                } else if path_style.is_absolute(path) {
+                    Some(project.open_local_buffer(path, cx))
                 } else {
                     None
                 }
@@ -6685,6 +6725,7 @@ impl AcpThread {
                 .status(acp_v1::ToolCallStatus::Failed)
                 .content(vec!["Tool call not found".into()]),
             Some(ToolCallStatus::Failed),
+            self.project.read(cx).path_style(cx),
             languages,
             &self.terminals,
             cx,
@@ -6811,6 +6852,7 @@ impl AcpThread {
                 id.clone(),
                 patch,
                 ToolCallOrigin::AcpV1,
+                self.project.read(cx).path_style(cx),
                 language_registry,
                 ToolTerminalResolver::registered(&self.terminals),
                 cx,
@@ -6882,7 +6924,15 @@ impl AcpThread {
             cx.emit(AcpThreadEvent::EntryUpdated(index));
             result?;
         } else {
-            let call = ToolCall::from_patch(id.clone(), patch, origin, languages, terminals, cx)?;
+            let call = ToolCall::from_patch(
+                id.clone(),
+                patch,
+                origin,
+                self.project.read(cx).path_style(cx),
+                languages,
+                terminals,
+                cx,
+            )?;
             self.push_entry(AgentThreadEntry::ToolCall(call), cx);
         }
         if locations_changed {
@@ -6921,6 +6971,7 @@ impl AcpThread {
                 id.clone(),
                 ToolCallPatch::protocol(acp_v2::ToolCallUpdate::new(id)),
                 ToolCallOrigin::AcpV2,
+                self.project.read(cx).path_style(cx),
                 language_registry.clone(),
                 ToolTerminalResolver::registered(&self.terminals),
                 cx,
@@ -18126,6 +18177,7 @@ mod tests {
                 "fallback".into(),
                 ToolCallPatch::legacy(acp_v1::ToolCallUpdateFields::new(), None),
                 ToolCallOrigin::AcpV1,
+                thread.project.read(cx).path_style(cx),
                 languages,
                 ToolTerminalResolver::registered(&thread.terminals),
                 cx,
@@ -18923,6 +18975,64 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_location_windows_drive_paths() {
+        for (reported, expected) in [
+            ("/D:/project/file.tsx", "D:/project/file.tsx"),
+            (r"/c:\project\file.tsx", r"c:\project\file.tsx"),
+            ("D:/project/file.tsx", "D:/project/file.tsx"),
+            (r"\\server\share\file", r"\\server\share\file"),
+            ("/D:relative", "/D:relative"),
+            ("src/file", "src/file"),
+        ] {
+            let location = ToolCallLocation::from(acp_v1::ToolCallLocation::new(reported));
+            assert_eq!(
+                location.path_for_project(PathStyle::Windows).as_os_str(),
+                expected
+            );
+            assert_eq!(
+                location.path_for_project(PathStyle::Unix).as_os_str(),
+                reported
+            );
+            assert_eq!(location.path.as_os_str(), reported);
+        }
+    }
+
+    #[gpui::test]
+    fn test_tool_location_windows_file_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
+            let path = "/D:/project/a file.tsx";
+            let mut call = ToolCall::from_acp(
+                acp_v1::ToolCall::new("edit", format!("File {path}"))
+                    .kind(acp_v1::ToolKind::Edit)
+                    .locations(vec![acp_v1::ToolCallLocation::new(path)]),
+                None,
+                PathStyle::Windows,
+                languages.clone(),
+                &HashMap::default(),
+                cx,
+            )
+            .expect("edit tool call");
+            assert_eq!(call.label.read(cx).source(), "File D:/project/a file.tsx");
+            assert_eq!(call.title.as_deref(), Some("File /D:/project/a file.tsx"));
+            assert!(
+                call.to_markdown(cx)
+                    .starts_with("**Tool Call: File /D:/project/a file.tsx**")
+            );
+
+            call.apply_patch(
+                ToolCallPatch::legacy(acp_v1::ToolCallUpdateFields::new().locations(vec![]), None),
+                languages,
+                ToolTerminalResolver::registered(&HashMap::default()),
+                cx,
+            )
+            .expect("clear location");
+            assert_eq!(call.label.read(cx).source(), "File /D:/project/a file.tsx");
+        });
+    }
+
+    #[test]
     fn test_tool_location_conversions_preserve_raw_paths_and_item_metadata() {
         let meta = acp_v2::Meta::from_iter([("location".into(), json!({"nested": [1, 2]}))]);
         for path in [
@@ -19241,6 +19351,7 @@ mod tests {
                 ToolCall::from_acp(
                     call,
                     Some(ToolCallStatus::Pending),
+                    PathStyle::local(),
                     languages.clone(),
                     &HashMap::default(),
                     cx,
@@ -19317,6 +19428,7 @@ mod tests {
             ToolCall::from_acp(
                 acp_v1::ToolCall::new("tool", ""),
                 Some(ToolCallStatus::Pending),
+                PathStyle::local(),
                 languages.clone(),
                 &HashMap::default(),
                 cx,
@@ -19406,6 +19518,7 @@ mod tests {
             ToolCall::from_acp(
                 acp_v1::ToolCall::new("created", "Tool").raw_output(serde_json::json!("first")),
                 Some(ToolCallStatus::Pending),
+                PathStyle::local(),
                 languages.clone(),
                 &HashMap::default(),
                 cx,
@@ -19416,6 +19529,7 @@ mod tests {
             ToolCall::from_acp(
                 acp_v1::ToolCall::new("updated", "Tool"),
                 Some(ToolCallStatus::Pending),
+                PathStyle::local(),
                 languages.clone(),
                 &HashMap::default(),
                 cx,
@@ -19504,6 +19618,7 @@ mod tests {
                     .content(vec!["structured".into()])
                     .raw_output(serde_json::json!("raw")),
                 Some(ToolCallStatus::Pending),
+                PathStyle::local(),
                 languages.clone(),
                 &HashMap::default(),
                 cx,
@@ -19819,6 +19934,7 @@ mod tests {
                     .raw_input(json!("input"))
                     .raw_output(json!("raw fallback")),
                 Some(ToolCallStatus::InProgress),
+                PathStyle::local(),
                 languages.clone(),
                 &terminals,
                 cx,
