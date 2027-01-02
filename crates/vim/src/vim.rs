@@ -518,7 +518,7 @@ pub(crate) struct Vim {
     operator_stack: Vec<Operator>,
     pub(crate) replacements: Vec<(Range<editor::Anchor>, String)>,
 
-    pub(crate) stored_visual_mode: Option<(Mode, Vec<bool>)>,
+    pub(crate) stored_visual_selection: Option<visual::StoredVisualSelection>,
 
     pub(crate) current_tx: Option<TransactionId>,
     pub(crate) current_anchor: Option<Selection<Anchor>>,
@@ -587,7 +587,7 @@ impl Vim {
             operator_stack: Vec::new(),
             replacements: Vec::new(),
 
-            stored_visual_mode: None,
+            stored_visual_selection: None,
             current_tx: None,
             undo_last_line_tx: None,
             current_anchor: None,

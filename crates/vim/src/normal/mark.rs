@@ -15,6 +15,7 @@ use crate::{
     Vim,
     motion::{self, Motion},
     state::{Mark, Mode, VimGlobals},
+    visual::StoredVisualSelection,
 };
 
 impl Vim {
@@ -70,7 +71,11 @@ impl Vim {
             vim.set_mark(">".to_string(), ends, editor.buffer(), window, cx);
         });
 
-        self.stored_visual_mode.replace((mode, reversed));
+        self.stored_visual_selection = Some(StoredVisualSelection {
+            mode,
+            reversed,
+            pasted_ends: Vec::new(),
+        });
     }
 
     fn open_buffer_mark(

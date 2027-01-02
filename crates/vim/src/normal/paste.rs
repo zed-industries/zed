@@ -15,7 +15,8 @@ use crate::{
     Vim,
     motion::{Motion, MotionKind},
     object::Object,
-    state::{Mode, Register},
+    state::{Mark, Mode, Register},
+    visual::VisualPasteEnd,
 };
 
 /// Pastes text from the specified register at the cursor position.
@@ -204,6 +205,24 @@ impl Vim {
                     .iter()
                     .map(|(range, _)| buffer_snapshot.anchor_before(range.start))
                     .collect();
+                if vim.mode == Mode::Visual
+                    && clipboard_selections.is_none()
+                    && new_selections.iter().all(|(_, line_mode, _)| !line_mode)
+                    && let Some(Mark::Local(end_marks)) = vim.get_mark(">", editor, window, cx)
+                    && let Some(saved_selection) = &mut vim.stored_visual_selection
+                {
+                    saved_selection.pasted_ends = edits
+                        .iter()
+                        .zip(end_marks)
+                        .map(|((range, _), original_mark)| {
+                            (!range.is_empty()).then(|| VisualPasteEnd {
+                                original_mark,
+                                // Keep this anchored to the replaced text so undo restores it.
+                                exclusive_end: buffer_snapshot.anchor_before(range.end),
+                            })
+                        })
+                        .collect();
+                }
                 let paste_text_last_character_offsets: Vec<_> = edits
                     .iter()
                     .map(|(_, text)| {
