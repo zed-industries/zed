@@ -2,7 +2,7 @@ mod native_kernel;
 use std::{fmt::Debug, future::Future, path::PathBuf};
 
 use futures::{channel::mpsc, future::Shared};
-use gpui::{App, Entity, Task, Window};
+use gpui::{App, Entity, Task, WeakEntity, Window};
 use language::LanguageName;
 use log;
 pub use native_kernel::*;
@@ -91,7 +91,7 @@ pub(crate) fn build_python_discovery_shell_script() -> String {
 }
 
 pub fn start_kernel_tasks<S: KernelSession + 'static>(
-    session: Entity<S>,
+    session: WeakEntity<S>,
     iopub_socket: ClientIoPubConnection,
     shell_socket: ClientShellConnection,
     control_socket: ClientControlConnection,
@@ -191,11 +191,21 @@ pub fn start_kernel_tasks<S: KernelSession + 'static>(
             tasks.push(with_name("stdin routing task", stdin_routing_task));
 
             while let Some((name, result)) = tasks.next().await {
-                if let Err(err) = result {
-                    session.update(cx, |session, cx| {
-                        session.kernel_errored(format!("handling failed for {name}: {err}"), cx);
-                        cx.notify();
-                    });
+                match result {
+                    // A task only finishes cleanly once the kernel is gone. Its sockets
+                    // would keep trying to reconnect unless we drop them here.
+                    Ok(()) => break,
+                    Err(err) => {
+                        session
+                            .update(cx, |session, cx| {
+                                session.kernel_errored(
+                                    format!("handling failed for {name}: {err}"),
+                                    cx,
+                                );
+                                cx.notify();
+                            })
+                            .ok();
+                    }
                 }
             }
         }
