@@ -308,7 +308,7 @@ packages = ["cxx", "webrtc-sys"]
 # everything under a directory, and `dir/*` takes only what sits directly in it.
 [extra-inputs]
 agent = ["src/templates/*.hbs"]
-assets = ["../../assets/fonts/**", "../../assets/icons/**", "../../assets/images/**", "../../assets/themes/**", "../../assets/sounds/**", "../../assets/*.md"]
+assets = ["../../assets/fonts/**", "../../assets/icons/**", "../../assets/images/**", "../../assets/themes/**", "../../assets/sounds/**"]
 grammars = ["src/**"]
 # SettingsAssets uses rust-embed globs, where `*` also matches nested keymaps.
 settings = ["../../assets/settings/**", "../../assets/keymaps/**"]

@@ -32,8 +32,7 @@ jobs:
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
-          ref: 8ab7e0f63454980952a8ddc68d85137026598b60
-          fetch-depth: 4
+          fetch-depth: 24
           persist-credentials: false
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
@@ -64,6 +63,7 @@ jobs:
           "$RUNNER_TEMP/corgi" --version
           for revision in 9e085372bd00dcf5013b2961a13a011a132b4cd2 aff4c779aa42db393db9dbc174550c54ba522776 8ab7e0f63454980952a8ddc68d85137026598b60; do
             git checkout --detach "$revision"
+            git restore --source="$GITHUB_SHA" -- corgi.toml
             (
               while true; do
                 df -Pk /cache "$RUNNER_TEMP" | awk 'NR>1 {print $NF, $3, $4}'
