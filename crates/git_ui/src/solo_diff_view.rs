@@ -66,6 +66,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
+    _editor_subscription: Subscription,
     _settings_subscription: Subscription,
 }
 
@@ -238,6 +239,13 @@ impl SoloDiffView {
             editor
         });
 
+        let rhs_editor = editor.read(cx).rhs_editor().clone();
+        let editor_subscription = cx.subscribe(&rhs_editor, |_, _, event: &EditorEvent, cx| {
+            if matches!(event, EditorEvent::DirtyChanged | EditorEvent::Saved) {
+                cx.emit(event.clone());
+            }
+        });
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -263,6 +271,7 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             load_diff_base_task: None,
+            _editor_subscription: editor_subscription,
             _settings_subscription: settings_subscription,
         }
     }
@@ -562,6 +571,7 @@ impl SoloDiffView {
         self.diff_base = diff_base;
         self.loaded_diff_buffer = loaded_diff_buffer;
 
+        cx.emit(EditorEvent::TitleChanged);
         cx.notify();
     }
 
@@ -844,8 +854,12 @@ impl Item for SoloDiffView {
         });
     }
 
+    fn is_dirty(&self, cx: &App) -> bool {
+        self.editor.read(cx).is_dirty(cx)
+    }
+
     fn can_save(&self, cx: &App) -> bool {
-        self.editor.read(cx).rhs_editor().read(cx).can_save(cx)
+        self.editor.read(cx).can_save(cx)
     }
 
     fn save(
@@ -1030,8 +1044,17 @@ struct SoloDiffButtonStates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs::Fs as _;
+    use git::{
+        repository::repo_path,
+        status::{StatusCode, TrackedStatus},
+    };
     use gpui::TestAppContext;
     use multi_buffer::MultiBufferRow;
+    use settings::{AutosaveSetting, DiffViewStyle};
+    use std::{cell::Cell, path::Path, rc::Rc};
+    use util::path;
+    use workspace::{MultiWorkspace, SaveIntent};
 
     #[gpui::test]
     fn test_changes_only_multibuffer_has_one_buffer_and_expand_controls(cx: &mut TestAppContext) {
@@ -1080,15 +1103,9 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    async fn test_solo_diff_view_diff_bases(cx: &mut TestAppContext) {
-        use git::repository::repo_path;
-        use git::status::{StatusCode, TrackedStatus};
-        use std::path::Path;
-        use util::path;
-        use workspace::MultiWorkspace;
-
-        init_test(cx);
+    async fn setup_diff_repository(
+        cx: &mut TestAppContext,
+    ) -> (Arc<project::FakeFs>, Entity<Project>, GitStatusEntry) {
         let fs = project::FakeFs::new(cx.background_executor.clone());
         fs.insert_tree(
             path!("/project"),
@@ -1122,10 +1139,6 @@ mod tests {
         .expect("fake repository should exist");
 
         let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-
         cx.read(|cx| {
             project
                 .read(cx)
@@ -1140,7 +1153,6 @@ mod tests {
         .await;
         cx.run_until_parked();
 
-        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
         let entry = GitStatusEntry {
             repo_path: repo_path("partial.rs"),
             status: TrackedStatus {
@@ -1151,6 +1163,181 @@ mod tests {
             staging: git::status::StageStatus::PartiallyStaged,
             diff_stat: None,
         };
+        (fs, project, entry)
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_close_with_unsaved_edits_split(cx: &mut TestAppContext) {
+        test_close_with_unsaved_edits(DiffViewStyle::Split, cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_close_with_unsaved_edits_unified(cx: &mut TestAppContext) {
+        test_close_with_unsaved_edits(DiffViewStyle::Unified, cx).await;
+    }
+
+    async fn test_close_with_unsaved_edits(style: DiffViewStyle, cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style);
+                    settings.workspace.autosave = Some(AutosaveSetting::Off);
+                });
+            });
+        });
+        let (fs, project, entry) = setup_diff_repository(cx).await;
+        let path = Path::new(path!("/project/partial.rs"));
+        let original = fs.load(path).await.expect("worktree file should exist");
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let repository = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .expect("repository should exist")
+        });
+        let open_diff = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry.clone(),
+                    repository.clone(),
+                    DiffBase::Head,
+                    workspace.downgrade(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let view = open_diff(cx).await.expect("diff tab should open");
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let rhs_editor = view.read_with(cx, |view, cx| {
+            assert_eq!(view.editor.read(cx).diff_view_style(), style);
+            assert!(!view.is_dirty(cx));
+            view.editor.read(cx).rhs_editor().clone()
+        });
+        let buffer = view.read_with(cx, |view, _| view.loaded_diff_buffer.main_buffer.clone());
+        let dirty_event = Rc::new(Cell::new(false));
+        let saved_event = Rc::new(Cell::new(false));
+        let _subscription = cx.update(|window, cx| {
+            let dirty_event = dirty_event.clone();
+            let saved_event = saved_event.clone();
+            window.subscribe(&view, cx, move |_, event, _, _| match event {
+                EditorEvent::DirtyChanged => dirty_event.set(true),
+                EditorEvent::Saved => saved_event.set(true),
+                _ => {}
+            })
+        });
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.insert("edited ", window, cx)
+        });
+        cx.run_until_parked();
+        let edited = buffer.read_with(cx, |buffer, _| buffer.text());
+        assert_ne!(edited, original);
+        assert!(view.read_with(cx, |view, cx| view.is_dirty(cx)));
+        assert!(dirty_event.get());
+
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&view, DiffBase::Staged, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.diff_base, DiffBase::Staged);
+            assert!(!view.is_dirty(cx));
+            assert!(!view.can_save(cx));
+            assert!(buffer.read(cx).is_dirty());
+        });
+        cx.update(|window, cx| {
+            SoloDiffView::switch_diff_base(&view, DiffBase::Head, window, cx);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.diff_base, DiffBase::Head);
+            assert!(view.is_dirty(cx));
+            assert!(view.can_save(cx));
+        });
+
+        let close_diff = |view: &Entity<SoloDiffView>, cx: &mut gpui::VisualTestContext| {
+            pane.update_in(cx, |pane, window, cx| {
+                pane.close_item_by_id(view.entity_id(), SaveIntent::Close, window, cx)
+            })
+        };
+        let close = close_diff(&view, cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        close
+            .await
+            .expect("cancel should complete the close request");
+        assert!(pane.read_with(cx, |pane, _| pane.index_for_item(&view).is_some()));
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), edited);
+        assert_eq!(
+            fs.load(path).await.expect("worktree file should exist"),
+            original
+        );
+        assert!(view.read_with(cx, |view, cx| view.is_dirty(cx)));
+
+        let close = close_diff(&view, cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Save");
+        close
+            .await
+            .expect("saving should complete the close request");
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.index_for_item(&view).is_none()));
+        assert_eq!(
+            fs.load(path).await.expect("worktree file should exist"),
+            edited
+        );
+        assert!(!view.read_with(cx, |view, cx| view.is_dirty(cx)));
+        assert!(saved_event.get());
+
+        let view = open_diff(cx).await.expect("diff tab should reopen");
+        let rhs_editor = view.read_with(cx, |view, cx| view.editor.read(cx).rhs_editor().clone());
+        rhs_editor.update_in(cx, |editor, window, cx| editor.insert("more ", window, cx));
+        cx.run_until_parked();
+        let edited_again = buffer.read_with(cx, |buffer, _| buffer.text());
+        assert_ne!(edited_again, edited);
+        let project_path = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path(path, cx)
+                .expect("file should be in the project")
+        });
+        let normal_editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(project_path, None, true, window, cx)
+            })
+            .await
+            .expect("normal editor should open")
+            .downcast::<Editor>()
+            .expect("item should be a normal editor");
+        assert!(view.read_with(cx, |view, cx| view.is_dirty(cx)));
+
+        let close = close_diff(&view, cx);
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        close.await.expect("closing a shared buffer should succeed");
+        assert!(pane.read_with(cx, |pane, _| pane.index_for_item(&view).is_none()));
+        normal_editor.read_with(cx, |editor, cx| {
+            assert!(editor.is_dirty(cx));
+            assert_eq!(editor.buffer().read(cx).as_singleton(), Some(buffer));
+        });
+        assert_eq!(
+            fs.load(path).await.expect("worktree file should exist"),
+            edited
+        );
+    }
+
+    #[gpui::test]
+    async fn test_solo_diff_view_diff_bases(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, project, entry) = setup_diff_repository(cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let repository = project.read_with(cx, |p, cx| p.active_repository(cx).unwrap());
 
         let workspace_handle = workspace.downgrade();
         let unstaged_view = cx
