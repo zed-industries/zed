@@ -661,7 +661,7 @@ impl Editor {
 
         cx.notify();
 
-        self.scrollbar_marker_state.dirty = true;
+        self.scrollbar_marker_state.mark_buffer_changed();
         self.update_data_on_scroll(false, window, cx);
         self.folds_did_change(cx);
         self.inlay_hint_visibility_changed(cx);
@@ -1155,7 +1155,7 @@ impl Editor {
         }
 
         cx.notify();
-        self.scrollbar_marker_state.dirty = true;
+        self.scrollbar_marker_state.mark_buffer_changed();
         self.active_indent_guides_state.dirty = true;
     }
 }
