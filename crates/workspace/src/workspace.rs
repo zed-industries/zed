@@ -7939,7 +7939,8 @@ impl Workspace {
 
         let window_bounds = window.inner_window_bounds();
         let database_id = self.database_id;
-        let has_paths = !self.root_paths(cx).is_empty();
+        // Quitting saves every window, so only the active one may set the size of new windows.
+        let updates_default_bounds = window.is_window_active();
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         let native_window_state = if database_id.is_some() {
@@ -7949,7 +7950,7 @@ impl Workspace {
         };
 
         cx.background_executor().spawn(async move {
-            if !has_paths {
+            if updates_default_bounds {
                 persistence::write_default_window_bounds(&kvp, window_bounds, display_uuid)
                     .await
                     .log_err();
@@ -7963,10 +7964,6 @@ impl Workspace {
                 )
                 .await
                 .log_err();
-            } else {
-                persistence::write_default_window_bounds(&kvp, window_bounds, display_uuid)
-                    .await
-                    .log_err();
             }
         })
     }
