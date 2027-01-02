@@ -2985,6 +2985,10 @@ impl Terminal {
         })
     }
 
+    pub fn is_remote_terminal(&self) -> bool {
+        self.is_remote_terminal
+    }
+
     pub fn working_directory(&self) -> Option<PathBuf> {
         if self.is_remote_terminal {
             // We can't yet reliably detect the working directory of a shell on the
@@ -3307,12 +3311,17 @@ impl Terminal {
         self.vi_mode_enabled
     }
 
-    pub fn clone_builder(&self, cx: &App, cwd: Option<PathBuf>) -> Task<Result<TerminalBuilder>> {
-        let working_directory = self.working_directory().or_else(|| cwd);
+    pub fn clone_builder(
+        &self,
+        cx: &App,
+        working_directory: Option<PathBuf>,
+        replay_activation: bool,
+    ) -> Task<Result<TerminalBuilder>> {
         self.clone_template().build(
             working_directory,
             self.template.shell.clone(),
             self.template.env.clone(),
+            replay_activation,
             cx,
         )
     }
@@ -3350,6 +3359,7 @@ impl TerminalCloneTemplate {
         working_directory: Option<PathBuf>,
         shell: Shell,
         env: HashMap<String, String>,
+        replay_activation: bool,
         cx: &App,
     ) -> Task<Result<TerminalBuilder>> {
         TerminalBuilder::new(
@@ -3365,7 +3375,11 @@ impl TerminalCloneTemplate {
             self.is_remote_terminal,
             self.window_id,
             cx,
-            self.activation_script,
+            if replay_activation {
+                self.activation_script
+            } else {
+                Vec::new()
+            },
             self.path_style,
         )
     }

@@ -6,6 +6,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, div,
 };
 use language::{Buffer, BufferEvent, LanguageName, Toolchain, ToolchainScope};
+use project::trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent};
 use project::{Project, ProjectPath, Toolchains, WorktreeId, toolchain_store::ToolchainStoreEvent};
 use ui::{Button, ButtonCommon, Clickable, LabelSize, SharedString, Tooltip};
 use util::{maybe, rel_path::RelPath};
@@ -42,6 +43,24 @@ impl ActiveToolchain {
                     }
                 },
             )
+            .detach();
+        }
+        if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
+            let worktree_store = workspace.project().read(cx).worktree_store().downgrade();
+            cx.subscribe_in(&trust, window, move |this, _, event, window, cx| {
+                if let TrustedWorktreesEvent::Trusted(store, paths) = event
+                    && *store == worktree_store
+                    && let Some((worktree_id, _, _)) = this.active_buffer.as_ref()
+                    && let Some(worktree) = store
+                        .upgrade()
+                        .and_then(|store| store.read(cx).worktree_for_id(*worktree_id, cx))
+                    && paths
+                        .iter()
+                        .any(|path| path.covers_worktree(worktree.read(cx)))
+                {
+                    this._update_toolchain_task = Self::spawn_tracker_task(window, cx);
+                }
+            })
             .detach();
         }
         Self {

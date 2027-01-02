@@ -20,13 +20,17 @@ use terminal::{
     terminal_settings::TerminalSettings,
 };
 use util::{
-    command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
+    command::new_std_command, get_default_system_shell, get_system_shell, rel_path::RelPath,
 };
 
-use crate::{Project, ProjectPath};
+use crate::{Project, ProjectPath, WorktreeId, trusted_worktrees::TrustedWorktrees};
 
+use self::activation::ActivationScript;
+
+#[derive(Default)]
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
+    activation_worktrees: HashMap<WeakEntity<Terminal>, WorktreeId>,
 }
 
 impl Project {
@@ -81,15 +85,14 @@ impl Project {
             self.active_project_directory(cx)
         };
 
-        let mut settings_location = None;
-        if let Some(path) = path.as_ref()
-            && let Some((worktree, _)) = self.find_worktree(path, cx)
-        {
-            settings_location = Some(SettingsLocation {
-                worktree_id: worktree.read(cx).id(),
-                path: RelPath::empty(),
-            });
-        }
+        let project_path = path
+            .as_deref()
+            .and_then(|path| self.project_path_for_absolute_path(path, cx));
+        let worktree_id = project_path.as_ref().map(|path| path.worktree_id);
+        let settings_location = worktree_id.map(|worktree_id| SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        });
         let settings = TerminalSettings::get(settings_location, cx).clone();
         let detect_venv = settings.detect_venv.as_option().is_some();
 
@@ -111,135 +114,62 @@ impl Project {
         let env_task =
             self.resolve_directory_environment(&shell, path.clone(), remote_client.clone(), cx);
 
-        // Scope the toolchain lookup to the worktree the terminal is being
-        // spawned in. Previously this iterated the active editor's worktree
-        // and then every visible worktree, so a Python toolchain persisted
-        // for worktree A would leak into a terminal opened in worktree B and
-        // inject (e.g.) `conda activate base` into a shell that has no
-        // business with conda.
-        let project_path_contexts: Vec<ProjectPath> = path
-            .as_ref()
-            .and_then(|p| self.find_worktree(p, cx))
-            .map(|(worktree, relative_path)| ProjectPath {
-                worktree_id: worktree.read(cx).id(),
-                path: relative_path,
-            })
-            .into_iter()
-            .collect();
-        let toolchains = project_path_contexts
-            .into_iter()
-            .filter(|_| detect_venv)
-            .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
-            .collect::<Vec<_>>();
+        let toolchain = self.terminal_python_toolchain(project_path, detect_venv, cx);
         let lang_registry = self.languages.clone();
         cx.spawn(async move |project, cx| {
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
 
-            let activation_script = maybe!(async {
-                for toolchain in toolchains {
-                    let Some(toolchain) = toolchain.await else {
-                        continue;
-                    };
-                    let language = lang_registry
-                        .language_for_name(&toolchain.language_name.0)
-                        .await
-                        .ok();
-                    let lister = language?.toolchain_lister()?;
-                    let future =
-                        cx.update(|cx| lister.activation_script(&toolchain, shell_kind, cx));
-                    return Some(future.await);
-                }
-                None
-            })
-            .await
-            .unwrap_or_default();
+            let activation_script =
+                ActivationScript::resolve(toolchain, &lang_registry, shell_kind, cx).await;
 
             let LaunchShell {
                 shell,
                 env,
                 reservation,
             } = project
-                .update(cx, |_, cx| {
-                    let format_to_run = |spawn_task: &SpawnInTerminal| {
-                        format_task_for_activation(
-                            spawn_task,
+                .update(cx, |project, cx| {
+                    let (program, args) = if let Some((_, commands)) = activation_script
+                        .as_ref()
+                        .and_then(|script| script.trusted_commands(project, cx))
+                    {
+                        let to_run = format_task_for_activation(
+                            &spawn_task,
                             shell_kind,
                             &shell,
                             path_style.is_windows(),
-                        )
+                        );
+                        let separator = shell_kind.sequential_commands_separator();
+                        let commands = commands.join(&format!("{separator} "));
+                        let arg = format!("{commands}{separator} {to_run}");
+                        (Some(shell), shell_kind.args_for_shell(true, arg))
+                    } else {
+                        (spawn_task.command, spawn_task.args)
                     };
-
-                    let to_run =
-                        (!activation_script.is_empty()).then(|| format_to_run(&spawn_task));
                     env.extend(spawn_task.env);
                     match remote_client {
-                        Some(remote_client) => match activation_script.clone() {
-                            activation_script if !activation_script.is_empty() => {
-                                let separator = shell_kind.sequential_commands_separator();
-                                let activation_script =
-                                    activation_script.join(&format!("{separator} "));
-                                let to_run = to_run.expect("activation command was formatted");
-
-                                let arg = format!("{activation_script}{separator} {to_run}");
-                                let args = shell_kind.args_for_shell(true, arg);
-                                create_remote_shell(
-                                    RemoteShellLaunch {
-                                        program: Some(shell),
-                                        args,
-                                        env,
-                                        working_directory: path,
-                                        activation_script: Vec::new(),
-                                    },
-                                    &remote_client,
-                                    cx,
-                                )
-                            }
-                            _ => create_remote_shell(
-                                RemoteShellLaunch {
-                                    program: spawn_task.command,
-                                    args: spawn_task.args,
-                                    env,
-                                    working_directory: path,
-                                    activation_script: Vec::new(),
-                                },
-                                &remote_client,
-                                cx,
-                            ),
-                        },
-                        None => Task::ready(Ok(match activation_script.clone() {
-                            activation_script if !activation_script.is_empty() => {
-                                let separator = shell_kind.sequential_commands_separator();
-                                let activation_script =
-                                    activation_script.join(&format!("{separator} "));
-                                let to_run = to_run.expect("activation command was formatted");
-
-                                let arg = format!("{activation_script}{separator} {to_run}");
-                                let args = shell_kind.args_for_shell(true, arg);
-
-                                LaunchShell {
-                                    shell: Shell::WithArguments {
-                                        program: shell,
-                                        args,
-                                        title_override: None,
-                                    },
-                                    env,
-                                    reservation: None,
-                                }
-                            }
-                            _ => LaunchShell {
-                                shell: if let Some(program) = spawn_task.command {
-                                    Shell::WithArguments {
-                                        program,
-                                        args: spawn_task.args,
-                                        title_override: None,
-                                    }
-                                } else {
-                                    Shell::System
-                                },
+                        Some(remote_client) => create_remote_shell(
+                            RemoteShellLaunch {
+                                program,
+                                args,
                                 env,
-                                reservation: None,
+                                working_directory: path,
                             },
+                            &remote_client,
+                            cx,
+                        ),
+                        None => Task::ready(Ok(LaunchShell {
+                            shell: if let Some(program) = program {
+                                Shell::WithArguments {
+                                    program,
+                                    args,
+                                    title_override: None,
+                                }
+                            } else {
+                                Shell::System
+                            },
+                            env,
+                            reservation: None,
                         })),
                     }
                 })?
@@ -259,7 +189,7 @@ impl Project {
                         is_via_remote,
                         cx.entity_id().as_u64(),
                         cx,
-                        activation_script,
+                        Vec::new(),
                         path_style,
                     )
                 })?
@@ -304,39 +234,22 @@ impl Project {
         force_local: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
-        let path = cwd.map(|p| Arc::from(&*p));
+        let path: Option<Arc<Path>> = cwd.map(Arc::from);
         let is_via_remote = !force_local && self.remote_client.is_some();
 
-        let mut settings_location = None;
-        if let Some(path) = path.as_ref()
-            && let Some((worktree, _)) = self.find_worktree(path, cx)
-        {
-            settings_location = Some(SettingsLocation {
-                worktree_id: worktree.read(cx).id(),
-                path: RelPath::empty(),
-            });
-        }
+        let project_path = path
+            .as_deref()
+            .and_then(|path| self.project_path_for_absolute_path(path, cx));
+        let worktree_id = project_path.as_ref().map(|path| path.worktree_id);
+        let settings_location = worktree_id.map(|worktree_id| SettingsLocation {
+            worktree_id,
+            path: RelPath::empty(),
+        });
         let settings = TerminalSettings::get(settings_location, cx).clone();
         let detect_venv = settings.detect_venv.as_option().is_some();
         let local_path = if is_via_remote { None } else { path.clone() };
 
-        // See create_terminal_task: scope the toolchain lookup to the
-        // worktree the terminal is opened in, not the active editor's
-        // worktree or other visible worktrees.
-        let project_path_contexts: Vec<ProjectPath> = path
-            .as_ref()
-            .and_then(|p| self.find_worktree(p, cx))
-            .map(|(worktree, relative_path)| ProjectPath {
-                worktree_id: worktree.read(cx).id(),
-                path: relative_path,
-            })
-            .into_iter()
-            .collect();
-        let toolchains = project_path_contexts
-            .into_iter()
-            .filter(|_| detect_venv)
-            .map(|p| self.active_toolchain(p, LanguageName::new_static("Python"), cx))
-            .collect::<Vec<_>>();
+        let toolchain = self.terminal_python_toolchain(project_path, detect_venv, cx);
         let remote_client = if force_local {
             None
         } else {
@@ -348,8 +261,7 @@ impl Project {
                 .proto_client()
                 .request(proto::GetTerminalShell {
                     project_id: proto::REMOTE_SERVER_PROJECT_ID,
-                    worktree_id: settings_location
-                        .map(|settings_location| settings_location.worktree_id.to_proto()),
+                    worktree_id: worktree_id.map(|id| id.to_proto()),
                 })
         });
         let shell = match &remote_client {
@@ -393,24 +305,8 @@ impl Project {
             let mut env = env_task.await.unwrap_or_default();
             env.extend(settings.env);
 
-            let activation_script = maybe!(async {
-                for toolchain in toolchains {
-                    let Some(toolchain) = toolchain.await else {
-                        continue;
-                    };
-                    let language = lang_registry
-                        .language_for_name(&toolchain.language_name.0)
-                        .await
-                        .ok();
-                    let lister = language?.toolchain_lister()?;
-                    let future =
-                        cx.update(|cx| lister.activation_script(&toolchain, shell_kind, cx));
-                    return Some(future.await);
-                }
-                None
-            })
-            .await
-            .unwrap_or_default();
+            let activation_script =
+                ActivationScript::resolve(toolchain, &lang_registry, shell_kind, cx).await;
 
             if let Some(remote_client) = remote_client {
                 let (program, args) = match remote_shell {
@@ -423,36 +319,47 @@ impl Project {
                     args,
                     env,
                     working_directory: path,
-                    activation_script,
                 };
                 return project
                     .update(cx, |project, cx| {
-                        project.spawn_remote_terminal(remote_launch, remote_client, cx)
+                        project.spawn_remote_terminal(
+                            remote_launch,
+                            remote_client,
+                            activation_script,
+                            cx,
+                        )
                     })?
                     .await;
             }
-            let builder = project
-                .update(cx, move |_, cx| {
-                    TerminalBuilder::new(
-                        local_path.map(|path| path.to_path_buf()),
-                        TerminalMode::interactive(),
-                        settings.shell,
-                        env,
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        settings.path_hyperlink_regexes,
-                        Duration::from_millis(settings.path_hyperlink_timeout_ms),
-                        false,
-                        cx.entity_id().as_u64(),
-                        cx,
-                        activation_script,
-                        path_style,
-                    )
-                })?
-                .await?;
+            let (builder, activation_worktree) = project.update(cx, move |project, cx| {
+                let (activation_worktree, commands) = activation_script
+                    .as_ref()
+                    .and_then(|script| script.trusted_commands(project, cx))
+                    .map(|(id, commands)| (Some(id), commands.to_vec()))
+                    .unwrap_or_default();
+                let builder = TerminalBuilder::new(
+                    local_path.map(|path| path.to_path_buf()),
+                    TerminalMode::interactive(),
+                    settings.shell,
+                    env,
+                    settings.cursor_shape,
+                    settings.alternate_scroll,
+                    settings.max_scroll_history_lines,
+                    settings.path_hyperlink_regexes,
+                    Duration::from_millis(settings.path_hyperlink_timeout_ms),
+                    false,
+                    cx.entity_id().as_u64(),
+                    cx,
+                    commands,
+                    path_style,
+                );
+                (builder, activation_worktree)
+            })?;
+            let builder = builder.await?;
             project.update(cx, move |project, cx| {
-                project.add_terminal(builder, None, cx)
+                let terminal = project.add_terminal(builder, None, cx);
+                project.record_terminal_activation(&terminal, activation_worktree);
+                terminal
             })
         })
     }
@@ -468,6 +375,31 @@ impl Project {
         if terminal.read(cx).task().is_some() {
             return self.create_terminal_shell(cwd, cx);
         }
+        let source = terminal.read(cx);
+        let is_remote = source.is_remote_terminal();
+        let working_directory = source.working_directory().or_else(|| {
+            if self.is_via_remote_server() {
+                None
+            } else {
+                cwd
+            }
+        });
+        // The shell's current directory can differ from the one that supplied its activation.
+        let activation_worktree = self
+            .terminals
+            .activation_worktrees
+            .get(&terminal.downgrade())
+            .copied()
+            .filter(|&worktree_id| {
+                // The cloned remote command starts in the original remote directory.
+                (is_remote
+                    || working_directory
+                        .as_deref()
+                        .and_then(|path| self.project_path_for_absolute_path(path, cx))
+                        .is_some_and(|path| path.worktree_id == worktree_id))
+                    && TrustedWorktrees::can_trust_worktree(&self.worktree_store, worktree_id, cx)
+            });
+        let replay_activation = activation_worktree.is_some();
         if let Some((remote_client, remote_launch)) = cx
             .try_global::<RemoteTerminalLaunches>()
             .and_then(|launches| launches.0.get(&terminal.entity_id()).cloned())
@@ -485,29 +417,51 @@ impl Project {
                     env,
                     reservation,
                 } = shell.await?;
-                let builder = cx.update(|cx| template.build(None, shell, env, cx)).await?;
+                let (builder, activation_worktree) = project.update(cx, |project, cx| {
+                    let activation_worktree = activation_worktree.filter(|&id| {
+                        TrustedWorktrees::can_trust_worktree(&project.worktree_store, id, cx)
+                    });
+                    let builder =
+                        template.build(None, shell, env, activation_worktree.is_some(), cx);
+                    (builder, activation_worktree)
+                })?;
+                let builder = builder.await?;
                 project.update(cx, |project, cx| {
-                    project.add_remote_terminal(
+                    let terminal = project.add_remote_terminal(
                         builder,
                         remote_launch,
                         &remote_client,
                         reservation,
                         cx,
-                    )
+                    );
+                    project.record_terminal_activation(&terminal, activation_worktree);
+                    terminal
                 })
             });
         }
-        let local_path = if self.is_via_remote_server() {
-            None
-        } else {
-            cwd
-        };
-
-        let builder = terminal.read(cx).clone_builder(cx, local_path);
-        cx.spawn(async |project, cx| {
-            let terminal = builder.await?;
-            project.update(cx, |project, cx| project.add_terminal(terminal, None, cx))
+        let builder = terminal
+            .read(cx)
+            .clone_builder(cx, working_directory, replay_activation);
+        cx.spawn(async move |project, cx| {
+            let builder = builder.await?;
+            project.update(cx, |project, cx| {
+                let terminal = project.add_terminal(builder, None, cx);
+                project.record_terminal_activation(&terminal, activation_worktree);
+                terminal
+            })
         })
+    }
+
+    fn record_terminal_activation(
+        &mut self,
+        terminal: &Entity<Terminal>,
+        activation_worktree: Option<WorktreeId>,
+    ) {
+        if let Some(worktree_id) = activation_worktree {
+            self.terminals
+                .activation_worktrees
+                .insert(terminal.downgrade(), worktree_id);
+        }
     }
 
     pub fn terminal_settings<'a>(
@@ -589,6 +543,25 @@ impl Project {
         })
     }
 
+    fn terminal_python_toolchain(
+        &self,
+        path: Option<ProjectPath>,
+        detect_venv: bool,
+        cx: &mut App,
+    ) -> Option<(WorktreeId, Task<Option<language::Toolchain>>)> {
+        if !detect_venv {
+            return None;
+        }
+        let path = path?;
+        if !TrustedWorktrees::can_trust_worktree(&self.worktree_store, path.worktree_id, cx) {
+            return None;
+        }
+        Some((
+            path.worktree_id,
+            self.active_toolchain(path, LanguageName::new_static("Python"), cx),
+        ))
+    }
+
     fn resolve_directory_environment(
         &self,
         shell: &str,
@@ -620,23 +593,25 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Entity<Terminal> {
         let terminal_handle = cx.new(|cx| builder.subscribe(cx));
+        let weak_terminal = terminal_handle.downgrade();
 
-        self.terminals
-            .local_handles
-            .push(terminal_handle.downgrade());
+        self.terminals.local_handles.push(weak_terminal.clone());
 
         if let Some(reservation) = reservation {
             terminal_handle.update(cx, |terminal, _| {
                 terminal.hold_until_exit(Box::new(reservation))
             });
         }
-        let id = terminal_handle.entity_id();
         cx.observe_release(&terminal_handle, move |project, _terminal, cx| {
+            project
+                .terminals
+                .activation_worktrees
+                .remove(&weak_terminal);
             let handles = &mut project.terminals.local_handles;
 
             if let Some(index) = handles
                 .iter()
-                .position(|terminal| terminal.entity_id() == id)
+                .position(|terminal| *terminal == weak_terminal)
             {
                 handles.remove(index);
                 cx.notify();
@@ -651,8 +626,11 @@ impl Project {
         &mut self,
         remote_launch: RemoteShellLaunch,
         remote_client: Entity<RemoteClient>,
+        activation_script: Option<ActivationScript>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
+        let activation_script =
+            activation_script.filter(|script| script.trusted_commands(self, cx).is_some());
         let shell = create_remote_shell(remote_launch.clone(), &remote_client, cx);
         cx.spawn(async move |project, cx| {
             let LaunchShell {
@@ -660,29 +638,43 @@ impl Project {
                 env,
                 reservation,
             } = shell.await?;
-            let builder = project
-                .update(cx, |project, cx| {
-                    let settings = project.remote_terminal_settings(&remote_launch, cx);
-                    TerminalBuilder::new(
-                        None,
-                        TerminalMode::interactive(),
-                        shell,
-                        env,
-                        settings.cursor_shape,
-                        settings.alternate_scroll,
-                        settings.max_scroll_history_lines,
-                        settings.path_hyperlink_regexes,
-                        Duration::from_millis(settings.path_hyperlink_timeout_ms),
-                        true,
-                        cx.entity_id().as_u64(),
-                        cx,
-                        remote_launch.activation_script.clone(),
-                        project.path_style(cx),
-                    )
-                })?
-                .await?;
+            let (builder, activation_worktree) = project.update(cx, |project, cx| {
+                // Trust can change while the remote command is being staged.
+                let (activation_worktree, commands) = activation_script
+                    .as_ref()
+                    .and_then(|script| script.trusted_commands(project, cx))
+                    .map(|(id, commands)| (Some(id), commands.to_vec()))
+                    .unwrap_or_default();
+                let settings = project.remote_terminal_settings(&remote_launch, cx);
+                let builder = TerminalBuilder::new(
+                    None,
+                    TerminalMode::interactive(),
+                    shell,
+                    env,
+                    settings.cursor_shape,
+                    settings.alternate_scroll,
+                    settings.max_scroll_history_lines,
+                    settings.path_hyperlink_regexes,
+                    Duration::from_millis(settings.path_hyperlink_timeout_ms),
+                    true,
+                    cx.entity_id().as_u64(),
+                    cx,
+                    commands,
+                    project.path_style(cx),
+                );
+                (builder, activation_worktree)
+            })?;
+            let builder = builder.await?;
             project.update(cx, |project, cx| {
-                project.add_remote_terminal(builder, remote_launch, &remote_client, reservation, cx)
+                let terminal = project.add_remote_terminal(
+                    builder,
+                    remote_launch,
+                    &remote_client,
+                    reservation,
+                    cx,
+                );
+                project.record_terminal_activation(&terminal, activation_worktree);
+                terminal
             })
         })
     }
@@ -731,7 +723,50 @@ struct RemoteShellLaunch {
     args: Vec<String>,
     env: HashMap<String, String>,
     working_directory: Option<Arc<Path>>,
-    activation_script: Vec<String>,
+}
+
+mod activation {
+    use super::{Arc, Project, ShellKind, TrustedWorktrees, WorktreeId};
+    use gpui::{App, AsyncApp, Task};
+    use language::{LanguageRegistry, Toolchain};
+
+    pub(super) struct ActivationScript {
+        worktree_id: WorktreeId,
+        commands: Vec<String>,
+    }
+
+    impl ActivationScript {
+        pub(super) async fn resolve(
+            toolchain: Option<(WorktreeId, Task<Option<Toolchain>>)>,
+            languages: &Arc<LanguageRegistry>,
+            shell: ShellKind,
+            cx: &mut AsyncApp,
+        ) -> Option<Self> {
+            let (worktree_id, toolchain) = toolchain?;
+            let toolchain = toolchain.await?;
+            let language = languages
+                .language_for_name(&toolchain.language_name.0)
+                .await
+                .ok()?;
+            let lister = language.toolchain_lister()?;
+            let commands = cx
+                .update(|cx| lister.activation_script(&toolchain, shell, cx))
+                .await;
+            (!commands.is_empty()).then_some(Self {
+                worktree_id,
+                commands,
+            })
+        }
+
+        pub(super) fn trusted_commands(
+            &self,
+            project: &Project,
+            cx: &mut App,
+        ) -> Option<(WorktreeId, &[String])> {
+            TrustedWorktrees::can_trust_worktree(&project.worktree_store, self.worktree_id, cx)
+                .then_some((self.worktree_id, self.commands.as_slice()))
+        }
+    }
 }
 
 struct LaunchShell {
@@ -750,7 +785,6 @@ fn create_remote_shell(
         args,
         mut env,
         working_directory,
-        activation_script: _,
     } = launch;
     insert_zed_terminal_env(&mut env, &release_channel::AppVersion::global(cx));
 
@@ -1443,7 +1477,6 @@ mod tests {
                 String::from("zed-terminal-canary"),
             )]),
             working_directory: Some(Arc::from(Path::new(working_dir))),
-            activation_script: Vec::new(),
         }
     }
 
