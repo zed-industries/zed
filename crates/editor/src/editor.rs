@@ -2829,8 +2829,16 @@ impl Editor {
             key_context.add("showing_signature_help");
         }
 
+        // Debugger hover can include Markdown too; keep its j/k tree navigation exclusive.
         if self.hover_state.keyboard_debugger_hover_active() {
             key_context.add("DebuggerHover");
+        } else if let Some((_, id)) = self.keyboard_hover_documentation() {
+            let state = if self.hover_state.navigated_documentation == Some(id) {
+                "navigating"
+            } else {
+                "visible"
+            };
+            key_context.set("hover_documentation", state);
         }
 
         // Disable vim contexts when a sub-editor (e.g. rename) is focused.
