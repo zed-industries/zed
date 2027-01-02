@@ -7614,7 +7614,9 @@ impl Editor {
                 let start = selection.start;
                 let end = selection.end;
                 let text = buffer.text_for_range(start..end).collect::<String>();
-                edits.push((selection.end..selection.end, text));
+                // Insert the copy before the selection, so that the selection moves along with
+                // the original text and the duplication is visible, as with whole lines.
+                edits.push((start..start, text));
             }
         }
 
