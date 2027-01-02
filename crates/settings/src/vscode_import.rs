@@ -36,10 +36,10 @@ fn vscode_language_id_to_zed_language_name(id: &str) -> Option<&'static str> {
     Some(match id {
         "bash" | "shellscript" => "Shell Script",
         "c" => "C",
-        "cpp" => "C++",
+        "cpp" | "cuda-cpp" => "C++",
         "css" => "CSS",
         "diff" => "Diff",
-        "env" => "Env",
+        "dotenv" | "env" => "Env",
         "git-commit" => "Git Commit",
         "go" => "Go",
         "go.mod" => "Go Mod",
@@ -1316,7 +1316,9 @@ mod tests {
         let map = imported_file_types(serde_json::json!({
             "_bashrc*": "shellscript",
             "_clang-format*": "yaml",
+            "*.cu.in": "cuda-cpp",
             "*.cuh": "cpp",
+            "*.dotenv": "dotenv",
             "main.go": "go",
             "*.component.html": "typescriptreact",
             "notes": "plaintext",
@@ -1324,7 +1326,8 @@ mod tests {
 
         assert_eq!(file_type_globs(&map, "Shell Script"), ["_bashrc*"]);
         assert_eq!(file_type_globs(&map, "YAML"), ["_clang-format*"]);
-        assert_eq!(file_type_globs(&map, "C++"), ["*.cuh"]);
+        assert_eq!(file_type_globs(&map, "C++"), ["*.cu.in", "*.cuh"]);
+        assert_eq!(file_type_globs(&map, "Env"), ["*.dotenv"]);
         assert_eq!(file_type_globs(&map, "Go"), ["main.go"]);
         assert_eq!(file_type_globs(&map, "TSX"), ["*.component.html"]);
         assert_eq!(file_type_globs(&map, "Plain Text"), ["notes"]);
