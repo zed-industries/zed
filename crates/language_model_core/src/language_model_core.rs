@@ -67,7 +67,7 @@ pub enum LanguageModelCompletionEvent {
     UsageUpdate(TokenUsage),
     Compaction(CompactionUpdate),
     /// Transformations the provider applied or flagged while processing the request.
-    InputTransformations(Vec<InputTransformation>),
+    InputTransformations(InputTransformations),
 }
 
 /// Provider-reported refusal metadata, not an inferred content classification.
@@ -96,6 +96,43 @@ pub struct InputTransformation {
     pub path: String,
     /// Provider-specific reason, such as `prefix_binding_mismatch`.
     pub reason: String,
+}
+
+/// Provider reports and the locally resolved effects of those reports.
+#[derive(Debug, PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(from = "RecordedInputTransformations")]
+pub struct InputTransformations {
+    pub reports: Vec<InputTransformation>,
+    /// Signature digests of confirmed prefix-binding drops in the sent request.
+    pub dropped_thinking_digests: Vec<[u8; 32]>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RecordedInputTransformations {
+    Legacy(Vec<InputTransformation>),
+    Resolved {
+        reports: Vec<InputTransformation>,
+        dropped_thinking_digests: Vec<[u8; 32]>,
+    },
+}
+
+impl From<RecordedInputTransformations> for InputTransformations {
+    fn from(recorded: RecordedInputTransformations) -> Self {
+        match recorded {
+            RecordedInputTransformations::Legacy(reports) => Self {
+                reports,
+                dropped_thinking_digests: Vec::new(),
+            },
+            RecordedInputTransformations::Resolved {
+                reports,
+                dropped_thinking_digests,
+            } => Self {
+                reports,
+                dropped_thinking_digests,
+            },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]

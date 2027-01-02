@@ -75,7 +75,7 @@ pub async fn stream_completion(
             )
             .await?;
             Ok(
-                AnthropicEventMapper::new(config.provider_name, config.provider_id)
+                AnthropicEventMapper::new(config.provider_name, config.provider_id, None)
                     .map_stream(stream.boxed())
                     .boxed(),
             )
