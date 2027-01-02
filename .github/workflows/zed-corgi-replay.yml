@@ -8,11 +8,7 @@ env:
   R2_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/zed-corgi-cache
 jobs:
   replay:
-    strategy:
-      fail-fast: false
-      matrix:
-        policy: [limited, no-debug]
-    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=zed-disk-${{ matrix.policy }}
+    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=zed-test-reuse
     timeout-minutes: 75
     env:
       CC: clang
@@ -22,7 +18,7 @@ jobs:
       CORGI_STORE: /cache/corgi
       CORGI_STORE_SNAPSHOT_BUDGET: 75G
       CORGI_STORE_MIN_FREE_SPACE: 10G
-      POLICY: ${{ matrix.policy }}
+      POLICY: reuse
     services:
       postgres:
         image: postgres:15@sha256:1b92e7a80c021647bf70f5d3eb66066a998e4f5cf43c07bb9dc9f729782cf88e
@@ -70,16 +66,13 @@ jobs:
       - name: Replay a Rust change and an asset change
         shell: bash
         run: |
-          args=(test --workspace --locked --no-incremental --force --timeout 300)
+          args=(test --workspace --locked --no-incremental --timeout 300)
           # Corgi prepends its host-only rustc to the test PATH. The nested
           # Cargo invocation in the extension test needs the WASI toolchain.
           RUSTC=$(rustup which rustc)
           export RUSTC
           export CORGI_SCRATCH_DIR="$RUNNER_TEMP"
           args+=(--no-cache-binaries)
-          if [[ $POLICY == no-debug ]]; then
-            export CARGO_PROFILE_DEV_DEBUG=0
-          fi
           "$RUNNER_TEMP/corgi" --version
           parent=9e085372bd00dcf5013b2961a13a011a132b4cd2
           for revision in "$parent" aff4c779aa42db393db9dbc174550c54ba522776 8ab7e0f63454980952a8ddc68d85137026598b60; do
@@ -109,6 +102,8 @@ jobs:
             report=${reports[-1]}
             jq -c '{actions, cache, reads: (.remote_downloads | group_by(.outcome) |
               map({key: .[0].outcome, value: length}) | from_entries)}' "$report"
+            jq -c '{fresh: [.test_harnesses[] | select(.tests | length > 0) | .name],
+              passed_fresh: ([.test_harnesses[] | .tests | length] | add // 0)}' "$report"
             du -sh "$output"
             rm -rf -- "$output"
           done
