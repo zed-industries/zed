@@ -763,6 +763,7 @@ impl JsonSchema for LanguageModelProviderSetting {
                         "openai-subscribed",
                         "opencode",
                         "openrouter",
+                        "respan",
                         "vercel_ai_gateway",
                         "x_ai",
                         "x_ai_subscribed",
