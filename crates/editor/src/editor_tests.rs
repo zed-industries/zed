@@ -32493,6 +32493,39 @@ struct Row10;"#};
 }
 
 #[gpui::test]
+async fn test_restore_ignoring_whitespace(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| cx.set_global(buffer_diff::DiffIgnoreWhitespace(true)));
+
+    let buffer = cx.new(|cx| Buffer::local("one\nTWO\nthree\n", cx));
+    let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    editor.update(cx, |editor, cx| {
+        let diff = cx.new(|cx| {
+            BufferDiff::new_with_base_text(
+                " one\n two\n three\n",
+                &buffer.read(cx).text_snapshot(),
+                cx,
+            )
+        });
+        editor
+            .buffer
+            .update(cx, |buffer, cx| buffer.add_diff(diff, cx));
+    });
+    cx.run_until_parked();
+
+    editor.update_in(cx, |editor, window, cx| {
+        editor.select_all(&SelectAll, window, cx);
+        editor.git_restore(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "one\n two\nthree\n");
+    });
+}
+
+#[gpui::test]
 async fn test_multibuffer_reverts(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

@@ -2269,6 +2269,111 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_toggling_ignore_whitespace_restores_files(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "indented.txt": "one\ntwo\n",
+                "changed.txt": "one\nTWO\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("indented.txt", "    one\ntwo\n".into()),
+                ("changed.txt", "one\ntwo\n".into()),
+            ],
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new(project.clone(), workspace, window, cx)
+        });
+        cx.run_until_parked();
+
+        let set_ignore_whitespace = |ignore_whitespace: bool, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_ignore_whitespace = Some(ignore_whitespace);
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+        let paths = |cx: &mut VisualTestContext| {
+            let mut paths = diff.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx));
+            paths.sort();
+            paths
+        };
+
+        assert_eq!(paths(cx), ["changed.txt", "indented.txt"]);
+
+        set_ignore_whitespace(true, cx);
+        assert_eq!(paths(cx), ["changed.txt"]);
+
+        set_ignore_whitespace(false, cx);
+        assert_eq!(paths(cx), ["changed.txt", "indented.txt"]);
+    }
+
+    #[gpui::test]
+    async fn test_ignore_whitespace_keeps_dirty_buffers(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "indented.txt": " one\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        fs.set_head_and_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("indented.txt", "one\n".into())],
+        );
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new(project.clone(), workspace, window, cx)
+        });
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/indented.txt"), cx)
+            })
+            .await
+            .unwrap();
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_ignore_whitespace = Some(true);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        diff.read_with(cx, |diff, cx| {
+            assert_eq!(diff.excerpt_file_paths(cx), ["indented.txt"]);
+            assert!(diff.is_dirty(cx));
+        });
+    }
+
+    #[gpui::test]
     async fn test_sort_by_name_tie_breaks_on_path(cx: &mut TestAppContext) {
         init_test(cx);
 
