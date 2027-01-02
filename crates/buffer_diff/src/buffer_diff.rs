@@ -1,8 +1,18 @@
+mod diff_projection;
+mod hunk;
+mod index_edits;
+
+pub use hunk::{
+    DiffHunk, DiffHunkSecondaryStatus, DiffHunkStatus, DiffHunkStatusKind, DiffHunkSummary,
+    PendingHunk, PendingSense,
+};
+
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
+use hunk::{HunkSink, InternalDiffHunk, ViewParts};
 use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 use language::{
     Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
-    language_settings::LanguageSettings, word_diff_ranges,
+    language_settings::LanguageSettings,
 };
 use rope::Rope;
 use std::{
@@ -12,9 +22,7 @@ use std::{
     sync::Arc,
 };
 use sum_tree::SumTree;
-use text::{
-    Anchor, Bias, BufferId, Edit, OffsetRangeExt, Patch, Point, ToOffset as _, ToPoint as _,
-};
+use text::{Anchor, Bias, BufferId, OffsetRangeExt, Patch, Point};
 use util::{ResultExt, debug_panic};
 
 pub const MAX_WORD_DIFF_LINE_COUNT: usize = 5;
@@ -123,195 +131,6 @@ impl BufferDiffUpdate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DiffHunkStatus {
-    pub kind: DiffHunkStatusKind,
-    pub secondary: DiffHunkSecondaryStatus,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DiffHunkStatusKind {
-    Added,
-    Modified,
-    Deleted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-/// Diff of Working Copy vs Index
-/// aka 'is this hunk staged or not'
-pub enum DiffHunkSecondaryStatus {
-    /// Unstaged
-    HasSecondaryHunk,
-    /// Partially staged
-    OverlapsWithSecondaryHunk,
-    /// Staged
-    NoSecondaryHunk,
-    /// We are unstaging
-    SecondaryHunkAdditionPending,
-    /// We are stagind
-    SecondaryHunkRemovalPending,
-}
-
-/// A diff hunk resolved to rows in the buffer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffHunk {
-    /// The buffer range as points.
-    pub range: Range<Point>,
-    /// The range in the buffer to which this hunk corresponds.
-    pub buffer_range: Range<Anchor>,
-    /// The range in the buffer's diff base text to which this hunk corresponds.
-    pub diff_base_byte_range: Range<usize>,
-    pub secondary_status: DiffHunkSecondaryStatus,
-    // Anchors representing the word diff locations in the active buffer
-    pub buffer_word_diffs: Vec<Range<Anchor>>,
-    // Offsets relative to the start of the deleted diff that represent word diff locations
-    pub base_word_diffs: Vec<Range<usize>>,
-}
-
-/// We store [`InternalDiffHunk`]s internally so we don't need to store the additional row range.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct InternalDiffHunk {
-    buffer_range: Range<Anchor>,
-    diff_base_byte_range: Range<usize>,
-    diff_base_point_range: Range<Point>,
-    base_word_diffs: Vec<Range<usize>>,
-    buffer_word_diffs: Vec<Range<Anchor>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingHunk {
-    buffer_range: Range<Anchor>,
-    diff_base_byte_range: Range<usize>,
-    buffer_version: clock::Global,
-    sense: PendingSense,
-}
-
-impl PendingHunk {
-    pub fn new(
-        buffer_range: Range<Anchor>,
-        diff_base_byte_range: Range<usize>,
-        buffer_version: clock::Global,
-        sense: PendingSense,
-    ) -> Self {
-        Self {
-            buffer_range,
-            diff_base_byte_range,
-            buffer_version,
-            sense,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingSense {
-    /// Override the secondary status of the matched hunk (used by the
-    /// uncommitted diff to show a hunk as staging/unstaging in place).
-    SetSecondaryStatus { stage: bool },
-    /// Suppress the matched hunk entirely (used by the unstaged/staged diffs so
-    /// that a hunk disappears the moment it is staged/unstaged).
-    Suppress,
-}
-
-#[derive(Debug, Clone)]
-pub struct DiffHunkSummary {
-    buffer_range: Range<Anchor>,
-    diff_base_byte_range: Range<usize>,
-    added_rows: u32,
-    removed_rows: u32,
-}
-
-impl sum_tree::Item for InternalDiffHunk {
-    type Summary = DiffHunkSummary;
-
-    fn summary(&self, buffer: &text::BufferSnapshot) -> Self::Summary {
-        let buffer_start = self.buffer_range.start.to_point(buffer);
-        let buffer_end = self.buffer_range.end.to_point(buffer);
-        DiffHunkSummary {
-            buffer_range: self.buffer_range.clone(),
-            diff_base_byte_range: self.diff_base_byte_range.clone(),
-            added_rows: buffer_end.row.saturating_sub(buffer_start.row),
-            removed_rows: self
-                .diff_base_point_range
-                .end
-                .row
-                .saturating_sub(self.diff_base_point_range.start.row),
-        }
-    }
-}
-
-impl sum_tree::Item for PendingHunk {
-    type Summary = DiffHunkSummary;
-
-    fn summary(&self, _cx: &text::BufferSnapshot) -> Self::Summary {
-        DiffHunkSummary {
-            buffer_range: self.buffer_range.clone(),
-            diff_base_byte_range: self.diff_base_byte_range.clone(),
-            added_rows: 0,
-            removed_rows: 0,
-        }
-    }
-}
-
-impl sum_tree::Summary for DiffHunkSummary {
-    type Context<'a> = &'a text::BufferSnapshot;
-
-    fn zero(buffer: &text::BufferSnapshot) -> Self {
-        DiffHunkSummary {
-            buffer_range: Anchor::min_min_range_for_buffer(buffer.remote_id()),
-            diff_base_byte_range: 0..0,
-            added_rows: 0,
-            removed_rows: 0,
-        }
-    }
-
-    fn add_summary(&mut self, other: &Self, buffer: Self::Context<'_>) {
-        self.buffer_range.start = *self
-            .buffer_range
-            .start
-            .min(&other.buffer_range.start, buffer);
-        self.buffer_range.end = *self.buffer_range.end.max(&other.buffer_range.end, buffer);
-
-        self.diff_base_byte_range.start = self
-            .diff_base_byte_range
-            .start
-            .min(other.diff_base_byte_range.start);
-        self.diff_base_byte_range.end = self
-            .diff_base_byte_range
-            .end
-            .max(other.diff_base_byte_range.end);
-
-        self.added_rows += other.added_rows;
-        self.removed_rows += other.removed_rows;
-    }
-}
-
-impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for Anchor {
-    fn cmp(&self, cursor_location: &DiffHunkSummary, buffer: &text::BufferSnapshot) -> Ordering {
-        if self
-            .cmp(&cursor_location.buffer_range.start, buffer)
-            .is_lt()
-        {
-            Ordering::Less
-        } else if self.cmp(&cursor_location.buffer_range.end, buffer).is_gt() {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    }
-}
-
-impl sum_tree::SeekTarget<'_, DiffHunkSummary, DiffHunkSummary> for usize {
-    fn cmp(&self, cursor_location: &DiffHunkSummary, _cx: &text::BufferSnapshot) -> Ordering {
-        if *self < cursor_location.diff_base_byte_range.start {
-            Ordering::Less
-        } else if *self > cursor_location.diff_base_byte_range.end {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    }
-}
-
 impl BufferDiffSnapshot {
     #[cfg(test)]
     fn new_sync(
@@ -356,8 +175,13 @@ impl BufferDiffSnapshot {
         self.buffer_snapshot.version()
     }
 
-    fn original_buffer_snapshot(&self) -> &text::BufferSnapshot {
-        &self.buffer_snapshot
+    fn parts(&self) -> ViewParts<'_> {
+        ViewParts {
+            base_text: &self.base_text,
+            base_text_exists: self.base_text_exists,
+            diffed_buffer: &self.buffer_snapshot,
+            hunks: &self.hunks,
+        }
     }
 
     #[ztracing::instrument(skip_all)]
@@ -417,14 +241,7 @@ impl BufferDiffSnapshot {
         range: Range<Anchor>,
         buffer: &text::BufferSnapshot,
     ) -> Range<usize> {
-        let point_range = range.to_point(buffer);
-        let patch = self.patch_for_buffer_range(point_range.start..=point_range.end, buffer);
-        let start_point = patch.edit_for_old_position(point_range.start).new.start;
-        let end_point = patch.edit_for_old_position(point_range.end).new.end;
-        let base_text = self.base_text();
-        let start = base_text.point_to_offset(start_point.min(base_text.max_point()));
-        let end = base_text.point_to_offset(end_point.min(base_text.max_point()));
-        start.min(end)..end
+        diff_projection::base_text_range_for_buffer_range(self.parts(), range, buffer)
     }
 
     pub fn hunks_intersecting_range_rev<'a>(
@@ -524,42 +341,6 @@ impl BufferDiffSnapshot {
         (new_id == old_id && new_version == old_version) || (new_empty && old_empty)
     }
 
-    /// Returns the last hunk whose start is less than or equal to the given position.
-    fn hunk_before_base_text_offset<'a>(
-        &self,
-        target: usize,
-        cursor: &mut sum_tree::Cursor<'a, '_, InternalDiffHunk, DiffHunkSummary>,
-    ) -> Option<&'a InternalDiffHunk> {
-        cursor.seek_forward(&target, Bias::Left);
-        if cursor
-            .item()
-            .is_none_or(|hunk| target < hunk.diff_base_byte_range.start)
-        {
-            cursor.prev();
-        }
-        cursor
-            .item()
-            .filter(|hunk| target >= hunk.diff_base_byte_range.start)
-    }
-
-    fn hunk_before_buffer_anchor<'a>(
-        &self,
-        target: Anchor,
-        cursor: &mut sum_tree::Cursor<'a, '_, InternalDiffHunk, DiffHunkSummary>,
-        buffer: &text::BufferSnapshot,
-    ) -> Option<&'a InternalDiffHunk> {
-        cursor.seek_forward(&target, Bias::Left);
-        if cursor
-            .item()
-            .is_none_or(|hunk| target.cmp(&hunk.buffer_range.start, buffer).is_lt())
-        {
-            cursor.prev();
-        }
-        cursor
-            .item()
-            .filter(|hunk| target.cmp(&hunk.buffer_range.start, buffer).is_ge())
-    }
-
     /// Returns a patch mapping the provided main buffer snapshot to the base text of this diff.
     ///
     /// The returned patch is guaranteed to be accurate for all main buffer points in the provided range,
@@ -569,112 +350,15 @@ impl BufferDiffSnapshot {
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
     ) -> Patch<Point> {
-        if !self.base_text_exists {
-            return Patch::new(vec![Edit {
-                old: Point::zero()..buffer.max_point(),
-                new: Point::zero()..Point::zero(),
-            }]);
-        }
-
-        let mut edits_since_diff = Patch::new(
-            buffer
-                .edits_since::<Point>(&self.buffer_snapshot.version)
-                .collect::<Vec<_>>(),
-        );
-        edits_since_diff.invert();
-
-        let mut start_point = edits_since_diff.old_to_new(*range.start());
-        if let Some(first_edit) = edits_since_diff.edits().first() {
-            start_point = start_point.min(first_edit.new.start);
-        }
-
-        let original_snapshot = self.original_buffer_snapshot();
-        let base_text = self.base_text();
-
-        let mut cursor = self.hunks.cursor(original_snapshot);
-        self.hunk_before_buffer_anchor(
-            original_snapshot.anchor_before(start_point),
-            &mut cursor,
-            original_snapshot,
-        );
-        if cursor.item().is_none() {
-            cursor.next();
-        }
-
-        let mut prefix_edit = cursor.prev_item().map(|prev_hunk| Edit {
-            old: Point::zero()..prev_hunk.buffer_range.end.to_point(original_snapshot),
-            new: Point::zero()..prev_hunk.diff_base_byte_range.end.to_point(base_text),
-        });
-
-        let mut range_end = edits_since_diff.old_to_new(*range.end());
-        if let Some(last_edit) = edits_since_diff.edits().last() {
-            range_end = range_end.max(last_edit.new.end);
-        }
-        let range_end = original_snapshot.anchor_before(range_end);
-
-        let hunk_iter = std::iter::from_fn(move || {
-            if let Some(edit) = prefix_edit.take() {
-                return Some(edit);
-            }
-            let hunk = cursor.item()?;
-            if hunk
-                .buffer_range
-                .start
-                .cmp(&range_end, original_snapshot)
-                .is_gt()
-            {
-                return None;
-            }
-            let edit = Edit {
-                old: hunk.buffer_range.to_point(original_snapshot),
-                new: hunk.diff_base_byte_range.to_point(base_text),
-            };
-            cursor.next();
-            Some(edit)
-        });
-
-        edits_since_diff.compose(hunk_iter)
+        diff_projection::patch_for_buffer_range(self.parts(), range, buffer)
     }
 
     #[cfg(test)]
-    pub(crate) fn patch_for_buffer_range_naive<'a>(
-        &'a self,
-        buffer: &'a text::BufferSnapshot,
+    pub(crate) fn patch_for_buffer_range_naive(
+        &self,
+        buffer: &text::BufferSnapshot,
     ) -> Patch<Point> {
-        let original_snapshot = self.original_buffer_snapshot();
-
-        let edits_since: Vec<Edit<Point>> = buffer
-            .edits_since::<Point>(original_snapshot.version())
-            .collect();
-        let mut inverted_edits_since = Patch::new(edits_since);
-        inverted_edits_since.invert();
-
-        inverted_edits_since.compose(
-            self.hunks
-                .iter()
-                .map(|hunk| {
-                    let old_start = hunk.buffer_range.start.to_point(original_snapshot);
-                    let old_end = hunk.buffer_range.end.to_point(original_snapshot);
-                    let new_start = self
-                        .base_text()
-                        .offset_to_point(hunk.diff_base_byte_range.start);
-                    let new_end = self
-                        .base_text()
-                        .offset_to_point(hunk.diff_base_byte_range.end);
-                    Edit {
-                        old: old_start..old_end,
-                        new: new_start..new_end,
-                    }
-                })
-                .chain(if !self.base_text_exists && self.hunks.is_empty() {
-                    Some(Edit {
-                        old: Point::zero()..original_snapshot.max_point(),
-                        new: Point::zero()..Point::zero(),
-                    })
-                } else {
-                    None
-                }),
-        )
+        diff_projection::patch_for_buffer_range_naive(self.parts(), buffer)
     }
 
     /// Returns a patch mapping the base text of this diff to the provided main buffer snapshot.
@@ -686,106 +370,15 @@ impl BufferDiffSnapshot {
         range: RangeInclusive<Point>,
         buffer: &'a text::BufferSnapshot,
     ) -> Patch<Point> {
-        if !self.base_text_exists {
-            return Patch::new(vec![Edit {
-                old: Point::zero()..Point::zero(),
-                new: Point::zero()..buffer.max_point(),
-            }]);
-        }
-
-        let edits_since_diff = buffer
-            .edits_since::<Point>(&self.buffer_snapshot.version)
-            .collect::<Vec<_>>();
-
-        let mut hunk_patch = Vec::new();
-        let mut cursor = self.hunks.cursor(self.original_buffer_snapshot());
-        let hunk_before = self
-            .hunk_before_base_text_offset(range.start().to_offset(self.base_text()), &mut cursor);
-
-        if let Some(hunk) = hunk_before
-            && let Some(first_edit) = edits_since_diff.first()
-            && hunk
-                .buffer_range
-                .start
-                .to_point(self.original_buffer_snapshot())
-                > first_edit.old.start
-        {
-            cursor.reset();
-            self.hunk_before_buffer_anchor(
-                self.original_buffer_snapshot()
-                    .anchor_before(first_edit.old.start),
-                &mut cursor,
-                self.original_buffer_snapshot(),
-            );
-        }
-        if cursor.item().is_none() {
-            cursor.next();
-        }
-        if let Some(prev_hunk) = cursor.prev_item() {
-            hunk_patch.push(Edit {
-                old: Point::zero()
-                    ..prev_hunk
-                        .diff_base_byte_range
-                        .end
-                        .to_point(self.base_text()),
-                new: Point::zero()
-                    ..prev_hunk
-                        .buffer_range
-                        .end
-                        .to_point(self.original_buffer_snapshot()),
-            })
-        }
-        let range_end = range.end().to_offset(self.base_text());
-        while let Some(hunk) = cursor.item()
-            && (hunk.diff_base_byte_range.start <= range_end
-                || edits_since_diff.last().is_some_and(|last_edit| {
-                    hunk.buffer_range
-                        .start
-                        .to_point(self.original_buffer_snapshot())
-                        <= last_edit.old.end
-                }))
-        {
-            hunk_patch.push(Edit {
-                old: hunk.diff_base_byte_range.to_point(self.base_text()),
-                new: hunk.buffer_range.to_point(self.original_buffer_snapshot()),
-            });
-            cursor.next();
-        }
-
-        Patch::new(hunk_patch).compose(edits_since_diff)
+        diff_projection::patch_for_base_text_range(self.parts(), range, buffer)
     }
 
     #[cfg(test)]
-    pub(crate) fn patch_for_base_text_range_naive<'a>(
-        &'a self,
-        buffer: &'a text::BufferSnapshot,
+    pub(crate) fn patch_for_base_text_range_naive(
+        &self,
+        buffer: &text::BufferSnapshot,
     ) -> Patch<Point> {
-        let original_snapshot = self.original_buffer_snapshot();
-
-        let mut hunk_edits: Vec<Edit<Point>> = Vec::new();
-        for hunk in self.hunks.iter() {
-            let old_start = self
-                .base_text()
-                .offset_to_point(hunk.diff_base_byte_range.start);
-            let old_end = self
-                .base_text()
-                .offset_to_point(hunk.diff_base_byte_range.end);
-            let new_start = hunk.buffer_range.start.to_point(original_snapshot);
-            let new_end = hunk.buffer_range.end.to_point(original_snapshot);
-            hunk_edits.push(Edit {
-                old: old_start..old_end,
-                new: new_start..new_end,
-            });
-        }
-        if !self.base_text_exists && hunk_edits.is_empty() {
-            hunk_edits.push(Edit {
-                old: Point::zero()..Point::zero(),
-                new: Point::zero()..original_snapshot.max_point(),
-            })
-        }
-        let hunk_patch = Patch::new(hunk_edits);
-
-        hunk_patch.compose(buffer.edits_since::<Point>(original_snapshot.version()))
+        diff_projection::patch_for_base_text_range_naive(self.parts(), buffer)
     }
 
     pub fn buffer_point_to_base_text_range(
@@ -793,9 +386,7 @@ impl BufferDiffSnapshot {
         point: Point,
         buffer: &text::BufferSnapshot,
     ) -> Range<Point> {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        edit.new
+        diff_projection::buffer_point_to_base_text_range(self.parts(), point, buffer)
     }
 
     pub fn buffer_point_to_base_text_point(
@@ -803,13 +394,7 @@ impl BufferDiffSnapshot {
         point: Point,
         buffer: &text::BufferSnapshot,
     ) -> Point {
-        let patch = self.patch_for_buffer_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        if point == edit.old.end {
-            edit.new.end
-        } else {
-            edit.new.start
-        }
+        diff_projection::buffer_point_to_base_text_point(self.parts(), point, buffer)
     }
 
     pub fn base_text_point_to_buffer_point(
@@ -817,13 +402,7 @@ impl BufferDiffSnapshot {
         point: Point,
         buffer: &text::BufferSnapshot,
     ) -> Point {
-        let patch = self.patch_for_base_text_range(point..=point, buffer);
-        let edit = patch.edit_for_old_position(point);
-        if point == edit.old.end {
-            edit.new.end
-        } else {
-            edit.new.start
-        }
+        diff_projection::base_text_point_to_buffer_point(self.parts(), point, buffer)
     }
 }
 
@@ -838,193 +417,14 @@ impl BufferDiffSnapshot {
         buffer: &text::BufferSnapshot,
         file_exists: bool,
     ) -> (Option<Vec<(Range<usize>, Arc<str>)>>, Vec<PendingHunk>) {
-        let head_text = self
-            .base_text_exists
-            .then(|| self.base_text.as_rope().clone());
-        let index_text = unstaged_diff
-            .base_text_exists
-            .then(|| unstaged_diff.base_text.as_rope().clone());
-        let sense = PendingSense::SetSecondaryStatus { stage };
-        let version = buffer.version().clone();
-
-        // If the file doesn't exist in either HEAD or the index, then the
-        // entire file must be either created or deleted in the index.
-        let (index_text, head_text) = match (index_text, head_text) {
-            (Some(index_text), Some(head_text)) if file_exists || !stage => (index_text, head_text),
-            (index_text, head_text) => {
-                let index_len = index_text.as_ref().map_or(0, |rope| rope.len());
-                let new_index_text: Option<Rope> = if stage {
-                    log::debug!("stage all");
-                    file_exists.then(|| buffer.as_rope().clone())
-                } else {
-                    log::debug!("unstage all");
-                    head_text
-                };
-
-                let pending = vec![PendingHunk::new(
-                    Anchor::min_max_range_for_buffer(buffer.remote_id()),
-                    0..index_len,
-                    version,
-                    sense,
-                )];
-                let edits =
-                    new_index_text.map(|rope| vec![(0..index_len, Arc::from(rope.to_string()))]);
-                return (edits, pending);
-            }
-        };
-
-        let mut unstaged_hunk_cursor = unstaged_diff.hunks.cursor::<DiffHunkSummary>(buffer);
-        unstaged_hunk_cursor.next();
-
-        let mut prev_unstaged_hunk_buffer_end = 0;
-        let mut prev_unstaged_hunk_base_text_end = 0;
-        let mut edits = Vec::<(Range<usize>, Arc<str>)>::new();
-        let mut pending = Vec::<PendingHunk>::new();
-
-        // Process only the hunks the user acted on, skipping any already in the
-        // desired state.
-        let mut hunks_iter = hunks
-            .iter()
-            .filter(|hunk| {
-                !((stage && hunk.secondary_status == DiffHunkSecondaryStatus::NoSecondaryHunk)
-                    || (!stage
-                        && hunk.secondary_status == DiffHunkSecondaryStatus::HasSecondaryHunk))
-            })
-            .peekable();
-
-        while let Some(hunk) = hunks_iter.next() {
-            let buffer_range = hunk.buffer_range.clone();
-            let diff_base_byte_range = hunk.diff_base_byte_range.clone();
-            pending.push(PendingHunk::new(
-                buffer_range.clone(),
-                diff_base_byte_range.clone(),
-                version.clone(),
-                sense,
-            ));
-
-            // Advance unstaged_hunk_cursor to skip unstaged hunks before current hunk
-            let skipped_unstaged = unstaged_hunk_cursor.slice(&buffer_range.start, Bias::Left);
-
-            if let Some(unstaged_hunk) = skipped_unstaged.last() {
-                prev_unstaged_hunk_base_text_end = unstaged_hunk.diff_base_byte_range.end;
-                prev_unstaged_hunk_buffer_end = unstaged_hunk.buffer_range.end.to_offset(buffer);
-            }
-
-            // Find where this hunk is in the index if it doesn't overlap
-            let mut buffer_offset_range = buffer_range.to_offset(buffer);
-            let start_overshoot = buffer_offset_range.start - prev_unstaged_hunk_buffer_end;
-            let mut index_start = prev_unstaged_hunk_base_text_end + start_overshoot;
-
-            loop {
-                // Merge this hunk with any overlapping unstaged hunks.
-                if let Some(unstaged_hunk) = unstaged_hunk_cursor.item() {
-                    let unstaged_hunk_offset_range = unstaged_hunk.buffer_range.to_offset(buffer);
-                    if unstaged_hunk_offset_range.start <= buffer_offset_range.end {
-                        prev_unstaged_hunk_base_text_end = unstaged_hunk.diff_base_byte_range.end;
-                        prev_unstaged_hunk_buffer_end = unstaged_hunk_offset_range.end;
-
-                        index_start = index_start.min(unstaged_hunk.diff_base_byte_range.start);
-                        buffer_offset_range.start = buffer_offset_range
-                            .start
-                            .min(unstaged_hunk_offset_range.start);
-                        buffer_offset_range.end =
-                            buffer_offset_range.end.max(unstaged_hunk_offset_range.end);
-
-                        unstaged_hunk_cursor.next();
-                        continue;
-                    }
-                }
-
-                // If any unstaged hunks were merged, then subsequent acted-on hunks
-                // may now overlap this hunk. Merge them.
-                if let Some(next_hunk) = hunks_iter.peek() {
-                    let next_hunk_offset_range = next_hunk.buffer_range.to_offset(buffer);
-                    if next_hunk_offset_range.start <= buffer_offset_range.end {
-                        buffer_offset_range.end =
-                            buffer_offset_range.end.max(next_hunk_offset_range.end);
-                        let merged_hunk = hunks_iter.next().expect("peeked hunk exists");
-                        pending.push(PendingHunk::new(
-                            merged_hunk.buffer_range.clone(),
-                            merged_hunk.diff_base_byte_range.clone(),
-                            version.clone(),
-                            sense,
-                        ));
-                        continue;
-                    }
-                }
-
-                break;
-            }
-
-            let end_overshoot = buffer_offset_range
-                .end
-                .saturating_sub(prev_unstaged_hunk_buffer_end);
-            let index_end = prev_unstaged_hunk_base_text_end + end_overshoot;
-
-            // Clamp to the index text bounds. The overshoot mapping assumes that
-            // text between unstaged hunks is identical in the buffer and index.
-            // When the buffer has been edited since the diff was computed, anchor
-            // positions shift while diff_base_byte_range values don't, which can
-            // cause index_end to exceed index_text.len().
-            // See `test_stage_all_with_stale_buffer` which would hit an assert
-            // without these min calls
-            let index_end = index_end.min(index_text.len());
-            let index_start = index_start.min(index_end);
-            let index_byte_range = index_start..index_end;
-
-            let replacement_text: Arc<str> = if stage {
-                log::debug!("staging hunk {:?}", buffer_offset_range);
-                Arc::from(
-                    buffer
-                        .text_for_range(buffer_offset_range)
-                        .collect::<String>(),
-                )
-            } else {
-                log::debug!("unstaging hunk {:?}", buffer_offset_range);
-                Arc::from(
-                    head_text
-                        .chunks_in_range(diff_base_byte_range)
-                        .collect::<String>(),
-                )
-            };
-
-            // Distinct worktree hunks can project to touching index ranges
-            // (e.g. a staged deletion ending exactly where the next hunk's
-            // index position starts). Merge them so the edit list stays
-            // strictly disjoint, which the pending-edit eviction logic relies
-            // on to not evict one of these edits when the other is inserted.
-            if let Some((last_range, last_text)) = edits.last_mut()
-                && index_byte_range.start <= last_range.end
-            {
-                debug_assert!(index_byte_range.start == last_range.end);
-                debug_assert!(index_byte_range.end >= last_range.end);
-                last_range.end = index_byte_range.end;
-                let mut merged_text =
-                    String::with_capacity(last_text.len() + replacement_text.len());
-                merged_text.push_str(last_text);
-                merged_text.push_str(&replacement_text);
-                *last_text = Arc::from(merged_text);
-            } else {
-                edits.push((index_byte_range, replacement_text));
-            }
-        }
-
-        #[cfg(debug_assertions)] // invariants: non-overlapping and sorted
-        {
-            for window in edits.windows(2) {
-                let (range_a, range_b) = (&window[0].0, &window[1].0);
-                debug_assert!(
-                    range_a.end < range_b.start,
-                    "index edits out of order or overlapping: {:?}",
-                    edits
-                        .iter()
-                        .map(|(range, text)| (range.clone(), text.len()))
-                        .collect::<Vec<_>>()
-                );
-            }
-        }
-
-        (Some(edits), pending)
+        index_edits::compute_uncommitted_index_edits(
+            self.parts(),
+            unstaged_diff.parts(),
+            stage,
+            hunks,
+            buffer,
+            file_exists,
+        )
     }
 }
 
@@ -1282,114 +682,6 @@ pub fn changed_row_ranges(base_text: &str, buffer_text: &str) -> Vec<(Range<u32>
         .hunks()
         .map(|hunk| (hunk.before, hunk.after))
         .collect()
-}
-
-struct HunkSink<'a> {
-    diff_base_rope: &'a Rope,
-    buffer: &'a text::BufferSnapshot,
-    diff_options: Option<&'a DiffOptions>,
-    old_line_offsets: Vec<usize>,
-    hunks: Vec<InternalDiffHunk>,
-}
-
-impl<'a> HunkSink<'a> {
-    fn new(
-        diff_base: &'a str,
-        diff_base_rope: &'a Rope,
-        buffer: &'a text::BufferSnapshot,
-        diff_options: Option<&'a DiffOptions>,
-    ) -> Self {
-        let old_line_offsets = Self::compute_line_offsets(diff_base);
-        Self {
-            diff_base_rope,
-            buffer,
-            diff_options,
-            old_line_offsets,
-            hunks: Vec::new(),
-        }
-    }
-
-    fn compute_line_offsets(text: &str) -> Vec<usize> {
-        let mut offsets = vec![0];
-        let mut offset = 0;
-        for line in lines(text) {
-            offset += line.len();
-            offsets.push(offset);
-        }
-        offsets
-    }
-}
-
-impl HunkSink<'_> {
-    fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
-        let old_start = before.start as usize;
-        let old_end = before.end as usize;
-        let new_start = after.start as usize;
-        let new_end = after.end as usize;
-
-        let diff_base_byte_range = self.old_line_offsets[old_start]..self.old_line_offsets[old_end];
-
-        let buffer_row_range = (new_start as u32)..(new_end as u32);
-
-        let start = Point::new(buffer_row_range.start, 0);
-        let end = Point::new(buffer_row_range.end, 0);
-        let buffer_range = self.buffer.anchor_before(start)..self.buffer.anchor_before(end);
-
-        let base_line_count = old_end - old_start;
-        let buffer_line_count = new_end - new_start;
-
-        let (base_word_diffs, buffer_word_diffs) = if let Some(diff_options) = self.diff_options
-            && !buffer_row_range.is_empty()
-            && base_line_count == buffer_line_count
-            && diff_options.max_word_diff_line_count >= base_line_count
-        {
-            let base_text: String = self
-                .diff_base_rope
-                .chunks_in_range(diff_base_byte_range.clone())
-                .collect();
-            let buffer_text: String = self.buffer.text_for_range(buffer_range.clone()).collect();
-
-            let (base_word_diffs, buffer_word_diffs_relative) = word_diff_ranges(
-                &base_text,
-                &buffer_text,
-                DiffOptions {
-                    language_scope: diff_options.language_scope.clone(),
-                    ..*diff_options
-                },
-            );
-
-            let buffer_start_offset = buffer_range.start.to_offset(self.buffer);
-            let buffer_word_diffs = buffer_word_diffs_relative
-                .into_iter()
-                .map(|range| {
-                    let start = self.buffer.anchor_after(buffer_start_offset + range.start);
-                    let end = self.buffer.anchor_after(buffer_start_offset + range.end);
-                    start..end
-                })
-                .collect();
-
-            (base_word_diffs, buffer_word_diffs)
-        } else {
-            (Vec::default(), Vec::default())
-        };
-
-        self.hunks.push(InternalDiffHunk {
-            buffer_range,
-            diff_base_byte_range: diff_base_byte_range.clone(),
-            diff_base_point_range: self
-                .diff_base_rope
-                .offset_to_point(diff_base_byte_range.start)
-                ..self
-                    .diff_base_rope
-                    .offset_to_point(diff_base_byte_range.end),
-            base_word_diffs,
-            buffer_word_diffs,
-        });
-    }
-
-    fn finish(self) -> Vec<InternalDiffHunk> {
-        self.hunks
-    }
 }
 
 fn compare_hunks(
@@ -1911,26 +1203,7 @@ impl BufferDiff {
         let Some(diff_snapshot) = self.diff_snapshot.as_ref() else {
             return Some(Vec::new());
         };
-        // With no HEAD, the whole file is one staged addition; unstaging it
-        // removes the file from the index entirely.
-        if !diff_snapshot.base_text_exists {
-            return None;
-        }
-        let head_text = diff_snapshot.base_text.as_rope();
-        let mut edits = hunks
-            .iter()
-            .map(|hunk| {
-                let index_range = hunk.buffer_range.to_offset(index_buffer);
-                let replacement_text: Arc<str> = Arc::from(
-                    head_text
-                        .chunks_in_range(hunk.diff_base_byte_range.clone())
-                        .collect::<String>(),
-                );
-                (index_range, replacement_text)
-            })
-            .collect::<Vec<_>>();
-        edits.sort_by_key(|(range, _)| range.start);
-        Some(edits)
+        index_edits::unstage_staged_hunks(diff_snapshot.parts(), hunks, index_buffer)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2336,97 +1609,6 @@ impl BufferDiff {
     }
 }
 
-impl DiffHunk {
-    pub fn is_created_file(&self) -> bool {
-        self.diff_base_byte_range == (0..0)
-            && self.buffer_range.start.is_min()
-            && self.buffer_range.end.is_max()
-    }
-
-    pub fn status(&self) -> DiffHunkStatus {
-        let kind = if self.buffer_range.start == self.buffer_range.end {
-            DiffHunkStatusKind::Deleted
-        } else if self.diff_base_byte_range.is_empty() {
-            DiffHunkStatusKind::Added
-        } else {
-            DiffHunkStatusKind::Modified
-        };
-        DiffHunkStatus {
-            kind,
-            secondary: self.secondary_status,
-        }
-    }
-}
-
-impl DiffHunkStatus {
-    pub fn has_secondary_hunk(&self) -> bool {
-        matches!(
-            self.secondary,
-            DiffHunkSecondaryStatus::HasSecondaryHunk
-                | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending
-                | DiffHunkSecondaryStatus::OverlapsWithSecondaryHunk
-        )
-    }
-
-    pub fn is_pending(&self) -> bool {
-        matches!(
-            self.secondary,
-            DiffHunkSecondaryStatus::SecondaryHunkAdditionPending
-                | DiffHunkSecondaryStatus::SecondaryHunkRemovalPending
-        )
-    }
-
-    pub fn is_deleted(&self) -> bool {
-        self.kind == DiffHunkStatusKind::Deleted
-    }
-
-    pub fn is_modified(&self) -> bool {
-        self.kind == DiffHunkStatusKind::Modified
-    }
-
-    pub fn added(secondary: DiffHunkSecondaryStatus) -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Added,
-            secondary,
-        }
-    }
-
-    pub fn modified(secondary: DiffHunkSecondaryStatus) -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Modified,
-            secondary,
-        }
-    }
-
-    pub fn deleted(secondary: DiffHunkSecondaryStatus) -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Deleted,
-            secondary,
-        }
-    }
-
-    pub fn deleted_none() -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Deleted,
-            secondary: DiffHunkSecondaryStatus::NoSecondaryHunk,
-        }
-    }
-
-    pub fn added_none() -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Added,
-            secondary: DiffHunkSecondaryStatus::NoSecondaryHunk,
-        }
-    }
-
-    pub fn modified_none() -> Self {
-        Self {
-            kind: DiffHunkStatusKind::Modified,
-            secondary: DiffHunkSecondaryStatus::NoSecondaryHunk,
-        }
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 #[track_caller]
 pub fn assert_hunks<ExpectedText, HunkIter>(
@@ -2475,7 +1657,7 @@ mod tests {
     use gpui::TestAppContext;
     use pretty_assertions::{assert_eq, assert_ne};
     use rand::{Rng as _, rngs::StdRng};
-    use text::{Buffer, BufferId, ReplicaId, Rope};
+    use text::{Buffer, BufferId, ReplicaId, Rope, ToPoint as _};
     use unindent::Unindent as _;
     use util::test::marked_text_ranges;
 
