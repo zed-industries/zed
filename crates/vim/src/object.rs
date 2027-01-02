@@ -32,6 +32,7 @@ pub enum Object {
     MiniQuotes,
     DoubleQuotes,
     VerticalBars,
+    Delimiter(char),
     AnyBrackets,
     MiniBrackets,
     AnyPair,
@@ -85,6 +86,15 @@ pub struct CandidateWithRanges {
     candidate: CandidateRange,
     open_range: Range<MultiBufferOffset>,
     close_range: Range<MultiBufferOffset>,
+}
+
+/// Operates on text within or around a pair of identical delimiter characters,
+/// for example `#` in `#text#`.
+#[derive(Clone, Deserialize, JsonSchema, PartialEq, Action)]
+#[action(namespace = vim)]
+#[serde(deny_unknown_fields)]
+struct Delimiter {
+    delimiter: char,
 }
 
 /// Operates on text within or around parentheses `()`.
@@ -518,6 +528,9 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
     Vim::action(editor, cx, |vim, _: &VerticalBars, window, cx| {
         vim.object(Object::VerticalBars, window, cx)
     });
+    Vim::action(editor, cx, |vim, action: &Delimiter, window, cx| {
+        vim.object(Object::Delimiter(action.delimiter), window, cx)
+    });
     Vim::action(editor, cx, |vim, _: &Argument, window, cx| {
         vim.object(Object::Argument, window, cx)
     });
@@ -583,6 +596,7 @@ impl Object {
             | Object::AnyQuotes
             | Object::MiniQuotes
             | Object::VerticalBars
+            | Object::Delimiter(_)
             | Object::DoubleQuotes => false,
             Object::Sentence
             | Object::Paragraph
@@ -617,6 +631,7 @@ impl Object {
             | Object::MiniQuotes
             | Object::DoubleQuotes
             | Object::VerticalBars
+            | Object::Delimiter(_)
             | Object::AnyBrackets
             | Object::MiniBrackets
             | Object::AnyPair
@@ -656,6 +671,7 @@ impl Object {
             | Object::CurlyBrackets
             | Object::AngleBrackets
             | Object::VerticalBars
+            | Object::Delimiter(_)
             | Object::Tag
             | Object::Comment
             | Object::Argument
@@ -778,6 +794,14 @@ impl Object {
             Object::VerticalBars => {
                 surrounding_markers(map, relative_to, around, self.is_multiline(), '|', '|')
             }
+            Object::Delimiter(delimiter) => surrounding_markers(
+                map,
+                relative_to,
+                around,
+                self.is_multiline(),
+                delimiter,
+                delimiter,
+            ),
             Object::Parentheses => {
                 surrounding_markers(map, relative_to, around, self.is_multiline(), '(', ')')
             }
