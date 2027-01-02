@@ -932,6 +932,7 @@ impl VsCodeSettings {
             auto_open: None,
             diagnostic_badges: None,
             git_status_indicator: None,
+            truncate_names: None,
         };
 
         if let (Some(false), Some(false)) = (
