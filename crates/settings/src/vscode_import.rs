@@ -27,6 +27,42 @@ impl std::fmt::Display for VsCodeSettingsSource {
     }
 }
 
+/// Maps the language identifiers VS Code uses in `files.associations` to the
+/// names of the languages Zed knows about out of the box, either built-in or
+/// provided by Zed's own bundled extensions. Zed's `file_types` is keyed by
+/// language display name, so an unmapped identifier would silently never match.
+/// Identifiers for any other language are imported unchanged.
+fn vscode_language_id_to_zed_language_name(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "bash" | "shellscript" => "Shell Script",
+        "c" => "C",
+        "cpp" | "cuda-cpp" => "C++",
+        "css" => "CSS",
+        "diff" => "Diff",
+        "dotenv" | "env" => "Env",
+        "git-commit" => "Git Commit",
+        "go" => "Go",
+        "go.mod" => "Go Mod",
+        "go.work" => "Go Work",
+        "html" => "HTML",
+        "javascript" => "JavaScript",
+        "javascriptreact" => "JavaScript",
+        "jsdoc" => "JSDoc",
+        "json" => "JSON",
+        "jsonc" => "JSONC",
+        "markdown" => "Markdown",
+        "plaintext" => "Plain Text",
+        "python" => "Python",
+        "regex" => "Regex",
+        "rust" => "Rust",
+        "tsx" => "TSX",
+        "typescript" => "TypeScript",
+        "typescriptreact" => "TSX",
+        "yaml" => "YAML",
+        _ => return None,
+    })
+}
+
 pub struct VsCodeSettings {
     pub source: VsCodeSettingsSource,
     pub path: Arc<Path>,
@@ -678,8 +714,9 @@ impl VsCodeSettings {
         let map = self.read_value("files.associations")?.as_object()?;
         for (k, v) in map {
             let Some(v) = v.as_str() else { continue };
+            let language_name = vscode_language_id_to_zed_language_name(v).unwrap_or(v);
             associations
-                .entry(v.into())
+                .entry(language_name.into())
                 .or_default()
                 .0
                 .insert(k.clone());
@@ -1249,6 +1286,79 @@ mod tests {
             .unwrap()
             .settings_content()
             .reduce_motion
+    }
+
+    fn imported_file_types(associations: serde_json::Value) -> FileTypeMap {
+        VsCodeSettings::from_str(
+            &serde_json::json!({ "files.associations": associations }).to_string(),
+            VsCodeSettingsSource::VsCode,
+        )
+        .unwrap()
+        .settings_content()
+        .project
+        .all_languages
+        .file_types
+        .expect("file types should be imported")
+    }
+
+    fn file_type_globs(map: &FileTypeMap, language: &str) -> Vec<String> {
+        map.0
+            .get(language)
+            .unwrap_or_else(|| panic!("no file types imported for `{language}`"))
+            .0
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn test_import_file_types_maps_vscode_language_ids_to_zed_language_names() {
+        let map = imported_file_types(serde_json::json!({
+            "_bashrc*": "shellscript",
+            "_clang-format*": "yaml",
+            "*.cu.in": "cuda-cpp",
+            "*.cuh": "cpp",
+            "*.dotenv": "dotenv",
+            "main.go": "go",
+            "*.component.html": "typescriptreact",
+            "notes": "plaintext",
+        }));
+
+        assert_eq!(file_type_globs(&map, "Shell Script"), ["_bashrc*"]);
+        assert_eq!(file_type_globs(&map, "YAML"), ["_clang-format*"]);
+        assert_eq!(file_type_globs(&map, "C++"), ["*.cu.in", "*.cuh"]);
+        assert_eq!(file_type_globs(&map, "Env"), ["*.dotenv"]);
+        assert_eq!(file_type_globs(&map, "Go"), ["main.go"]);
+        assert_eq!(file_type_globs(&map, "TSX"), ["*.component.html"]);
+        assert_eq!(file_type_globs(&map, "Plain Text"), ["notes"]);
+    }
+
+    #[test]
+    fn test_import_file_types_merges_globs_for_ids_sharing_a_zed_language() {
+        // `bash` and `shellscript` are both VS Code identifiers for shell
+        // scripts, so their globs must end up under the same Zed language.
+        let map = imported_file_types(serde_json::json!({
+            "*.sh": "shellscript",
+            "*.bash": "bash",
+        }));
+
+        let mut shell = file_type_globs(&map, "Shell Script");
+        shell.sort();
+        assert_eq!(shell, ["*.bash", "*.sh"]);
+    }
+
+    #[test]
+    fn test_import_file_types_keeps_unknown_language_ids_unchanged() {
+        // Languages provided by extensions (e.g. "viml", "ruby") have no
+        // built-in name to map to, so they must be imported as-is rather than
+        // dropped.
+        let map = imported_file_types(serde_json::json!({
+            "_vimrc": "viml",
+            "Gemfile": "ruby",
+        }));
+
+        assert_eq!(file_type_globs(&map, "viml"), ["_vimrc"]);
+        assert_eq!(file_type_globs(&map, "ruby"), ["Gemfile"]);
     }
 
     #[test]
