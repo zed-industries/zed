@@ -30,7 +30,7 @@ pub struct ReplStore {
     sessions: HashMap<EntityId, Entity<Session>>,
     kernel_specifications: Vec<KernelSpecification>,
     kernelspecs_initialized: bool,
-    selected_kernel_for_worktree: HashMap<WorktreeId, KernelSpecification>,
+    selected_kernels_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
     kernel_specifications_for_worktree: HashMap<WorktreeId, Vec<KernelSpecification>>,
     active_python_toolchain_for_worktree: HashMap<WorktreeId, SharedString>,
     remote_worktrees: HashSet<WorktreeId>,
@@ -66,7 +66,7 @@ impl ReplStore {
             kernelspecs_initialized: false,
             _subscriptions: subscriptions,
             kernel_specifications_for_worktree: HashMap::default(),
-            selected_kernel_for_worktree: HashMap::default(),
+            selected_kernels_for_worktree: HashMap::default(),
             active_python_toolchain_for_worktree: HashMap::default(),
             remote_worktrees: HashSet::default(),
             fetching_python_kernelspecs: HashSet::default(),
@@ -297,8 +297,14 @@ impl ReplStore {
         kernelspec: KernelSpecification,
         _cx: &mut Context<Self>,
     ) {
-        self.selected_kernel_for_worktree
-            .insert(worktree_id, kernelspec);
+        let selections = self
+            .selected_kernels_for_worktree
+            .entry(worktree_id)
+            .or_default();
+
+        let language = kernelspec.language();
+        selections.retain(|spec| !spec.language().eq_ignore_ascii_case(language.as_ref()));
+        selections.push(kernelspec);
     }
 
     pub fn active_python_toolchain_path(&self, worktree_id: WorktreeId) -> Option<&SharedString> {
@@ -306,7 +312,7 @@ impl ReplStore {
     }
 
     pub fn selected_kernel(&self, worktree_id: WorktreeId) -> Option<&KernelSpecification> {
-        self.selected_kernel_for_worktree.get(&worktree_id)
+        self.selected_kernels_for_worktree.get(&worktree_id)?.last()
     }
 
     pub fn is_recommended_kernel(
@@ -327,11 +333,21 @@ impl ReplStore {
         language_at_cursor: Option<Arc<Language>>,
         cx: &App,
     ) -> Option<KernelSpecification> {
-        if let Some(selected) = self.selected_kernel_for_worktree.get(&worktree_id).cloned() {
-            return Some(selected);
-        }
+        let Some(language_at_cursor) = language_at_cursor else {
+            return self.selected_kernel(worktree_id).cloned();
+        };
 
-        let language_at_cursor = language_at_cursor?;
+        if let Some(selections) = self.selected_kernels_for_worktree.get(&worktree_id)
+            && let Some(selected) = selections.iter().rev().find_map(|selected| {
+                self.kernel_specifications_for_worktree(worktree_id)
+                    .find(|spec| {
+                        *spec == selected
+                            && language_at_cursor.matches_kernel_language(spec.language().as_ref())
+                    })
+            })
+        {
+            return Some(selected.clone());
+        }
 
         // Prefer the recommended (active toolchain) kernel if it has ipykernel
         if let Some(active_path) = self.active_python_toolchain_path(worktree_id) {
@@ -382,7 +398,9 @@ impl ReplStore {
                 if let (Some(selected), KernelSpecification::Jupyter(runtime_specification)) =
                     (selected_kernel, runtime_specification)
                 {
-                    return runtime_specification.name.to_lowercase() == selected.to_lowercase();
+                    return runtime_specification.name.to_lowercase() == selected.to_lowercase()
+                        && language_at_cursor
+                            .matches_kernel_language(&runtime_specification.kernelspec.language);
                 }
                 false
             })
@@ -437,5 +455,139 @@ impl ReplStore {
     ) {
         self.kernel_specifications = specs;
         cx.notify();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::LocalKernelSpecification;
+    use jupyter_protocol::JupyterKernelspec;
+    use language::LanguageConfig;
+    use std::path::PathBuf;
+
+    fn mock_kernel(name: &str, language: &str) -> KernelSpecification {
+        KernelSpecification::Jupyter(LocalKernelSpecification {
+            name: name.into(),
+            path: PathBuf::from(name),
+            kernelspec: JupyterKernelspec {
+                argv: vec![],
+                display_name: name.into(),
+                language: language.into(),
+                interrupt_mode: None,
+                metadata: None,
+                env: None,
+            },
+        })
+    }
+
+    #[gpui::test]
+    fn test_kernel_selection_is_language_specific(cx: &mut App) {
+        settings::init(cx);
+        editor::init(cx);
+
+        let fs = project::RealFs::new(None, cx.background_executor().clone());
+        ReplStore::init(fs, cx);
+
+        let store = ReplStore::global(cx);
+        let worktree_id = WorktreeId::from_usize(1);
+
+        let python = Arc::new(Language::new(
+            LanguageConfig {
+                name: "Python".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+
+        let r = Arc::new(Language::new(
+            LanguageConfig {
+                name: "R".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+
+        let default_python = mock_kernel("default-python", "python");
+        let selected_python = mock_kernel("selected-python", "python");
+        let default_r = mock_kernel("default-r", "r");
+        let selected_r = mock_kernel("selected-r", "r");
+
+        store.update(cx, |store, cx| {
+            store.set_kernel_specs_for_testing(
+                vec![
+                    default_python,
+                    selected_python.clone(),
+                    default_r.clone(),
+                    selected_r.clone(),
+                ],
+                cx,
+            );
+
+            store.set_active_kernelspec(worktree_id, selected_python.clone(), cx);
+
+            assert_eq!(
+                store.active_kernelspec(worktree_id, Some(r.clone()), cx),
+                Some(default_r)
+            );
+
+            store.set_active_kernelspec(worktree_id, selected_r.clone(), cx);
+
+            assert_eq!(
+                store.active_kernelspec(worktree_id, Some(python), cx),
+                Some(selected_python)
+            );
+
+            assert_eq!(
+                store.active_kernelspec(worktree_id, Some(r), cx),
+                Some(selected_r)
+            );
+        });
+    }
+    #[gpui::test]
+    fn test_configured_kernel_matches_language(cx: &mut App) {
+        settings::init(cx);
+        editor::init(cx);
+
+        let fs = project::RealFs::new(None, cx.background_executor().clone());
+        ReplStore::init(fs, cx);
+
+        JupyterSettings::override_global(
+            JupyterSettings {
+                kernel_selections: [("r".to_string(), "shared".to_string())]
+                    .into_iter()
+                    .collect(),
+            },
+            cx,
+        );
+
+        let store = ReplStore::global(cx);
+        let worktree_id = WorktreeId::from_usize(1);
+
+        let r = Arc::new(Language::new(
+            LanguageConfig {
+                name: "R".into(),
+                ..Default::default()
+            },
+            None,
+        ));
+
+        let python_kernel = mock_kernel("shared", "python");
+        let r_kernel = mock_kernel("shared", "r");
+
+        store.update(cx, |store, cx| {
+            store.set_kernel_specs_for_testing(
+                vec![
+                    python_kernel,
+                    mock_kernel("default-r", "r"),
+                    r_kernel.clone(),
+                ],
+                cx,
+            );
+
+            assert_eq!(
+                store.active_kernelspec(worktree_id, Some(r), cx),
+                Some(r_kernel)
+            );
+        });
     }
 }

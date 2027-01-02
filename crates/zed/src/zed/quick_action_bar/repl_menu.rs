@@ -369,6 +369,7 @@ impl QuickActionBar {
                 ),
             Tooltip::text("Select Kernel"),
         )
+        .with_editor_kernel(current_kernelspec)
         .with_handle(menu_handle)
         .into_any_element()
     }
