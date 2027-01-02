@@ -1550,6 +1550,11 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
+    /// Whether to keep the scroll positions of the markdown preview and its
+    /// source editor in sync, so that scrolling one scrolls the other.
+    ///
+    /// Default: true
+    pub sync_scroll: Option<bool>,
 }
 
 /// The settings for the image viewer.

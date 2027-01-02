@@ -505,6 +505,11 @@ pub struct Markdown {
     autoscroll_request: Option<usize>,
     pending_heading_scroll: Option<SharedString>,
     pending_autoscroll: Option<usize>,
+    scroll_to_source_target_request: Option<SourceScrollTarget>,
+    /// The vertical offset that the last programmatic scroll left a controlled scroll handle at.
+    last_programmatic_scroll_offset: Option<Pixels>,
+    /// The rendered text as of the last layout with a controlled scroll handle.
+    scroll_layout: Option<ScrollLayout>,
     active_root_block: Option<usize>,
     parsed_markdown: Arc<ParsedMarkdown>,
     images_by_source_offset: HashMap<usize, Arc<Image>>,
@@ -726,6 +731,9 @@ impl Markdown {
             autoscroll_request: None,
             pending_heading_scroll: None,
             pending_autoscroll: None,
+            scroll_to_source_target_request: None,
+            last_programmatic_scroll_offset: None,
+            scroll_layout: None,
             active_root_block: None,
             should_reparse: false,
             images_by_source_offset: Default::default(),
@@ -1055,6 +1063,53 @@ impl Markdown {
         cx.refresh_windows();
     }
 
+    /// Scrolls a controlled scroll handle so that `target` is at the top of its viewport. The
+    /// scroll is applied once the source is parsed and laid out.
+    pub fn request_scroll_to_source_target(
+        &mut self,
+        target: SourceScrollTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_source_target_request = Some(target);
+        cx.refresh_windows();
+    }
+
+    /// Releases the rendered text kept for [`Self::rendered_y_for_source_index`] and
+    /// [`Self::source_index_at_rendered_y`], such as while the element isn't being painted. It is
+    /// kept again on the next paint.
+    pub fn clear_scroll_layout(&mut self) {
+        self.scroll_layout = None;
+    }
+
+    /// The vertical offset that the last scroll made by this element, rather than by the user,
+    /// left a controlled scroll handle at.
+    pub fn last_programmatic_scroll_offset(&self) -> Option<Pixels> {
+        self.last_programmatic_scroll_offset
+    }
+
+    /// The distance from the top of the scrolled content to where the source at `source_index`
+    /// is rendered, as of the last layout with a controlled scroll handle. The start of the
+    /// source maps to the top of the content, and a source index past the rendered text maps to
+    /// its bottom.
+    pub fn rendered_y_for_source_index(&self, source_index: usize) -> Option<Pixels> {
+        let layout = self.scroll_layout.as_ref()?;
+        let y = layout
+            .text
+            .y_for_source_index(source_index, layout.content_top)?;
+        Some(y - layout.content_top)
+    }
+
+    /// The source index rendered at the start of the line at a distance `y` from the top of the
+    /// scrolled content, as of the last layout with a controlled scroll handle.
+    pub fn source_index_at_rendered_y(&self, y: Pixels) -> Option<usize> {
+        let layout = self.scroll_layout.as_ref()?;
+        let left = layout.text.lines.first()?.layout.bounds().left();
+        let position = point(left, layout.content_top + y);
+        Some(match layout.text.source_index_for_position(position) {
+            Ok(source_index) | Err(source_index) => source_index,
+        })
+    }
+
     fn footnote_definition_content_start(&self, label: &SharedString) -> Option<usize> {
         self.parsed_markdown
             .footnote_definitions
@@ -1096,6 +1151,8 @@ impl Markdown {
         self.source = source;
         self.selection = Selection::default();
         self.autoscroll_request = None;
+        // The kept layout maps positions in the old source.
+        self.scroll_layout = None;
         self.pending_autoscroll = None;
         self.pending_parse = None;
         self.should_reparse = false;
@@ -1862,6 +1919,24 @@ fn highlight_code_block(block: PendingCodeBlock, code_block_highlights: &mut Cod
             );
         }
     }
+}
+
+/// A vertical position in rendered Markdown, given as a point between the rendered positions of
+/// two source indices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceScrollTarget {
+    /// The source index whose rendered position the target is measured from.
+    pub start: usize,
+    /// The source index whose rendered position the target is measured toward.
+    pub end: usize,
+    /// How far the target is from the position of `start` toward that of `end`, from 0 to 1.
+    pub fraction: f32,
+}
+
+struct ScrollLayout {
+    text: RenderedText,
+    /// Where the top of the scrolled content was in window coordinates during the layout.
+    content_top: Pixels,
 }
 
 pub enum AutoscrollBehavior {
@@ -2699,6 +2774,36 @@ impl MarkdownElement {
         });
     }
 
+    fn scroll_to_source_target(&self, rendered_text: &RenderedText, cx: &mut App) {
+        let AutoscrollBehavior::Controlled(scroll_handle) = &self.autoscroll else {
+            return;
+        };
+        let viewport = scroll_handle.bounds();
+        let current_offset = scroll_handle.offset();
+        let content_top = viewport.top() + current_offset.y;
+        let target = self.markdown.update(cx, |markdown, _| {
+            markdown.scroll_layout = Some(ScrollLayout {
+                text: rendered_text.clone(),
+                content_top,
+            });
+            if markdown.has_pending_render() {
+                return None;
+            }
+            markdown.scroll_to_source_target_request.take()
+        });
+        let Some(target_y) =
+            target.and_then(|target| rendered_text.y_for_scroll_target(target, content_top))
+        else {
+            return;
+        };
+        let new_offset_y = (current_offset.y + (viewport.top() - target_y))
+            .clamp(-scroll_handle.max_offset().y, Pixels::ZERO);
+        scroll_handle.set_offset(point(current_offset.x, new_offset_y));
+        self.markdown.update(cx, |markdown, _| {
+            markdown.last_programmatic_scroll_offset = Some(new_offset_y);
+        });
+    }
+
     fn autoscroll(
         &self,
         rendered_text: &RenderedText,
@@ -2731,10 +2836,11 @@ impl MarkdownElement {
                     current_offset.y
                 };
 
-                scroll_handle.set_offset(point(
-                    current_offset.x,
-                    new_offset_y.clamp(-scroll_handle.max_offset().y, Pixels::ZERO),
-                ));
+                let new_offset_y = new_offset_y.clamp(-scroll_handle.max_offset().y, Pixels::ZERO);
+                scroll_handle.set_offset(point(current_offset.x, new_offset_y));
+                self.markdown.update(cx, |markdown, _| {
+                    markdown.last_programmatic_scroll_offset = Some(new_offset_y);
+                });
             }
             AutoscrollBehavior::Propagate => {
                 let text_style = self.style.base_text_style.clone();
@@ -3644,6 +3750,7 @@ impl Element for MarkdownElement {
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         rendered_markdown.element.prepaint(window, cx);
+        self.scroll_to_source_target(&rendered_markdown.text, cx);
         self.autoscroll(&rendered_markdown.text, window, cx);
         hitbox
     }
@@ -5257,6 +5364,29 @@ impl RenderedText {
                 None
             }
         })
+    }
+
+    /// The top of the rendered line holding `source_index`, or the bottom of the text when
+    /// `source_index` is past it. The start of the source is at `content_top`, so that the
+    /// content's leading padding counts as part of the first line.
+    fn y_for_source_index(&self, source_index: usize, content_top: Pixels) -> Option<Pixels> {
+        if source_index == 0 {
+            return Some(content_top);
+        }
+        match self.position_for_source_index(source_index) {
+            Some((position, _)) => Some(position.y),
+            None => Some(self.lines.last()?.layout.bounds().bottom()),
+        }
+    }
+
+    fn y_for_scroll_target(
+        &self,
+        target: SourceScrollTarget,
+        content_top: Pixels,
+    ) -> Option<Pixels> {
+        let start = self.y_for_source_index(target.start, content_top)?;
+        let end = self.y_for_source_index(target.end, content_top)?.max(start);
+        Some(start + (end - start) * target.fraction.clamp(0., 1.))
     }
 
     fn position_for_source_index(&self, source_index: usize) -> Option<(Point<Pixels>, Pixels)> {
