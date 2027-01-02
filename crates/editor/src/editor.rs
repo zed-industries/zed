@@ -9757,12 +9757,10 @@ impl Editor {
         theme: &Theme,
     ) -> Vec<(Range<DisplayPoint>, Hsla)> {
         let mut results = Vec::new();
+        let buffer_snapshot = display_snapshot.buffer_snapshot();
         for (color_fetcher, ranges) in self.background_highlights.values() {
             let start_ix = match ranges.binary_search_by(|probe| {
-                let cmp = probe
-                    .end
-                    .cmp(&search_range.start, &display_snapshot.buffer_snapshot());
-                if cmp.is_gt() {
+                if probe.end.cmp(&search_range.start, buffer_snapshot).is_gt() {
                     Ordering::Greater
                 } else {
                     Ordering::Less
@@ -9770,19 +9768,58 @@ impl Editor {
             }) {
                 Ok(i) | Err(i) => i,
             };
-            for (index, range) in ranges[start_ix..].iter().enumerate() {
-                if range
-                    .start
-                    .cmp(&search_range.end, &display_snapshot.buffer_snapshot())
-                    .is_ge()
-                {
-                    break;
+
+            let end_ix = ranges[start_ix..]
+                .iter()
+                .position(|range| range.start.cmp(&search_range.end, buffer_snapshot).is_ge())
+                .map_or(ranges.len(), |index| start_ix + index);
+
+            let visible_ranges = &ranges[start_ix..end_ix];
+            results.reserve(visible_ranges.len());
+
+            // Forward traversal requires ordered endpoints both within and between ranges.
+            // Zero-width search matches can have a right-biased start and left-biased end.
+            let mut batch_start = 0;
+            while batch_start < visible_ranges.len() {
+                let first = &visible_ranges[batch_start];
+                if first.start.cmp(&first.end, buffer_snapshot).is_gt() {
+                    let start = first.start.to_display_point(display_snapshot);
+                    let end = first.end.to_display_point(display_snapshot);
+                    results.push((start..end, color_fetcher(&(start_ix + batch_start), theme)));
+                    batch_start += 1;
+                    continue;
                 }
 
-                let color = color_fetcher(&(start_ix + index), theme);
-                let start = range.start.to_display_point(display_snapshot);
-                let end = range.end.to_display_point(display_snapshot);
-                results.push((start..end, color))
+                let mut batch_end = batch_start + 1;
+                while batch_end < visible_ranges.len() {
+                    let previous = &visible_ranges[batch_end - 1];
+                    let next = &visible_ranges[batch_end];
+                    if previous.end.cmp(&next.start, buffer_snapshot).is_gt()
+                        || next.start.cmp(&next.end, buffer_snapshot).is_gt()
+                    {
+                        break;
+                    }
+                    batch_end += 1;
+                }
+
+                let mut index = start_ix + batch_start;
+                let mut start = None;
+                buffer_snapshot.summaries_for_anchors_cb(
+                    visible_ranges[batch_start..batch_end]
+                        .iter()
+                        .flat_map(|range| [&range.start, &range.end]),
+                    |point: Point| {
+                        let point = point.to_display_point(display_snapshot);
+                        if let Some(start) = start.take() {
+                            let color = color_fetcher(&index, theme);
+                            results.push((start..point, color));
+                            index += 1;
+                        } else {
+                            start = Some(point);
+                        }
+                    },
+                );
+                batch_start = batch_end;
             }
         }
         results

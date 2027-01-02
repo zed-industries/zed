@@ -5239,7 +5239,7 @@ impl MultiBufferSnapshot {
                     let position = self.summary_for_excerpt_position_without_hunks(
                         Bias::Left,
                         excerpt_start_position,
-                        &mut diff_transforms_cursor,
+                        &mut diff_transforms_cursor.clone(),
                     );
                     cb(position);
                     anchors.next();
@@ -5280,7 +5280,7 @@ impl MultiBufferSnapshot {
                     cb(self.summary_for_anchor_with_excerpt_position(
                         excerpt_anchor,
                         position,
-                        &mut diff_transforms_cursor,
+                        &mut diff_transforms_cursor.clone(),
                         &buffer_snapshot,
                     ));
                 }
@@ -5289,7 +5289,7 @@ impl MultiBufferSnapshot {
                 let position = self.summary_for_excerpt_position_without_hunks(
                     Bias::Right,
                     excerpt_start_position,
-                    &mut diff_transforms_cursor,
+                    &mut diff_transforms_cursor.clone(),
                 );
                 cb(position);
                 anchors.next();
