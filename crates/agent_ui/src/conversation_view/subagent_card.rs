@@ -1,6 +1,6 @@
 use acp_thread::{
-    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ToolCall,
-    ToolCallStatus,
+    AcpThread, AgentThreadEntry, MessageIdentity, SessionMessage, SessionMessageSide, ThreadStatus,
+    ToolCall, ToolCallStatus,
 };
 use agent_client_protocol::v2::schema as acp_v2;
 use gpui::{App, Entity, SharedString};
@@ -226,7 +226,10 @@ impl SubagentCardState {
     /// Builds the card for a subagent tool call. Once the call has finished, a subagent that
     /// recorded an outcome for the call's run (as native subagents do) shows that outcome.
     /// Calls saved before outcomes were recorded, and subagents of agents that don't report
-    /// state, show the tool call's status.
+    /// state, show the tool call's status. A call that started its subagent in the
+    /// background finishes right away, so its card follows the subagent instead:
+    /// `still_working` says whether the subagent still works for the agent that
+    /// started it, which it can do while idle, waiting for its own background work.
     ///
     /// Retrying the subagent from its own view continues the call's run past the end recorded
     /// when the call finished, up to the next message sent to the subagent, so the card covers
@@ -234,19 +237,47 @@ impl SubagentCardState {
     pub(crate) fn for_subagent_tool_call(
         tool_call: &ToolCall,
         subagent: Option<&AcpThread>,
+        still_working: bool,
         cx: &App,
     ) -> Self {
         let card = Self::from_tool_call(tool_call, cx);
-        let Some(SubagentEntries {
-            start,
-            end: Some(end),
-        }) = card.entries
-        else {
+        let Some(SubagentEntries { start, end }) = card.entries else {
             return card;
         };
+        // A background call returns as soon as the subagent starts, so its status says
+        // nothing about the subagent's work.
+        let returned_early = card.status == SubagentStatus::Completed
+            && tool_call
+                .subagent_session_info
+                .as_ref()
+                .is_some_and(|info| info.run_in_background);
+        if end.is_none() && !returned_early {
+            return card;
+        }
         let Some(subagent) = subagent.filter(|subagent| subagent.subagent_association().is_some())
         else {
             return card;
+        };
+        let Some(end) = end else {
+            let (status, error) = match subagent.subagent_outcome_after(start) {
+                Some(outcome) => SubagentStatus::from_reported_state(Some(outcome)),
+                // The call can return before the subagent has received its message, and
+                // the run has no outcome until all the turns it spans have ended.
+                None if still_working
+                    || subagent.status() == ThreadStatus::Generating
+                    || subagent.entries().len() <= start =>
+                {
+                    (SubagentStatus::Running, None)
+                }
+                // The run left no outcome, as when Zed quit while it was working.
+                None => (SubagentStatus::Unknown, None),
+            };
+            return Self {
+                status,
+                error,
+                can_stop: status == SubagentStatus::Running,
+                ..card
+            };
         };
         let next_run_start = subagent
             .entries()
@@ -321,6 +352,12 @@ impl SubagentCardState {
             | SubagentStatus::Unknown
             | SubagentStatus::Idle => "Spawning Agent…".into(),
         })
+    }
+
+    /// Whether this call sent a message to a subagent that had already worked, rather
+    /// than starting one.
+    pub(crate) fn is_follow_up(&self) -> bool {
+        self.entries.is_some_and(|entries| entries.start > 0)
     }
 
     /// The subagent entry that full screen should open at: the start of this card's part
@@ -402,6 +439,29 @@ mod tests {
         ] {
             assert_eq!(card(None, status, None).title(None).as_ref(), title);
         }
+    }
+
+    #[test]
+    fn a_call_to_a_subagent_that_already_worked_is_a_follow_up() {
+        let first = card(
+            None,
+            SubagentStatus::Completed,
+            Some(SubagentEntries {
+                start: 0,
+                end: Some(3),
+            }),
+        );
+        assert!(!first.is_follow_up());
+        let later = card(
+            None,
+            SubagentStatus::Running,
+            Some(SubagentEntries {
+                start: 4,
+                end: None,
+            }),
+        );
+        assert!(later.is_follow_up());
+        assert!(!card(None, SubagentStatus::Running, None).is_follow_up());
     }
 
     #[test]

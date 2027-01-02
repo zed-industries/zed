@@ -1,11 +1,12 @@
 use crate::{
-    ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
-    DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    WriteFileTool, decide_permission_from_settings,
+    ApplyCodeActionTool, AskUserTool, CodeActionStore, CommandOutputTool, ContextServerRegistry,
+    CopyPathTool, CreateDirectoryTool, CreateThreadTool, DbBackgroundWork, DbLanguageModel,
+    DbThread, DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool,
+    FindReferencesTool, GetCodeActionsTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool,
+    ListDirectoryTool, MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool,
+    SandboxedTerminalTool, SpawnAgentTool, StopAgentTool, StopCommandTool, SystemPromptTemplate,
+    Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool, WriteFileTool,
+    decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -58,7 +59,10 @@ use settings::{
     update_settings_file,
 };
 use std::fmt::Write;
-use std::{cell::RefCell, ops::ControlFlow};
+use std::{
+    cell::{Cell, RefCell},
+    ops::ControlFlow,
+};
 use std::{
     collections::BTreeMap,
     marker::PhantomData,
@@ -772,9 +776,67 @@ pub enum AgentMessageContent {
     ToolUse(LanguageModelToolUse),
 }
 
+/// A command that the terminal tool started with `run_in_background` and that
+/// has not exited yet.
+struct BackgroundCommand {
+    id: acp_v2::TerminalId,
+    command: SharedString,
+    terminal: Rc<dyn TerminalHandle>,
+    /// Whether the agent stopped it, and so already has its output, or the
+    /// user stopped the thread. Either way its result is not delivered.
+    stopped_by_agent: bool,
+}
+
+/// A subagent working for a thread, as listed by [`Thread::active_subagents`].
+#[derive(Clone, Debug)]
+pub struct ActiveSubagent {
+    pub session_id: acp_v2::SessionId,
+    pub title: SharedString,
+    /// Whether it was started with `run_in_background`, rather than within the
+    /// turn that is waiting for it.
+    pub in_background: bool,
+}
+
+/// One run of a subagent for the agent that started it: from a message that
+/// agent sent until the subagent is idle with nothing left to deliver to it.
+/// Messages that work the subagent left in the background delivers meanwhile
+/// belong to the run, so it reports what the subagent did with them too.
+#[derive(Debug, Default)]
+pub(crate) struct SubagentRun {
+    superseded: Cell<bool>,
+    stopped_by_parent: Cell<bool>,
+}
+
+impl SubagentRun {
+    /// Whether the agent that started this run stopped it at once, with
+    /// `stop_agent` or by being stopped itself.
+    pub(crate) fn was_stopped_by_parent(&self) -> bool {
+        self.stopped_by_parent.get()
+    }
+
+    /// Whether a newer message from the same agent arrived while this run was
+    /// still working. The newer run then reports for both.
+    pub(crate) fn was_superseded(&self) -> bool {
+        self.superseded.get()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubagentStopRequest {
+    Immediately,
+    AtNextBoundary,
+    /// A request to stop at the next boundary that has taken effect.
+    StoppedAtBoundary,
+}
+
 pub trait TerminalHandle {
     fn id(&self, cx: &AsyncApp) -> Result<acp_v2::TerminalId>;
     fn current_output(&self, cx: &AsyncApp) -> Result<ProcessOutput>;
+    /// Like `current_output`, but without the terminal's output byte limit,
+    /// which keeps the start of the output. With `max_bytes`, the end is kept
+    /// instead; with `None`, all of it is returned.
+    fn current_output_tail(&self, max_bytes: Option<usize>, cx: &AsyncApp)
+    -> Result<ProcessOutput>;
     fn wait_for_exit(&self, cx: &AsyncApp) -> Result<Shared<Task<acp_v2::TerminalExitStatus>>>;
     fn kill(&self, cx: &AsyncApp) -> Result<()>;
     fn was_stopped_by_user(&self, cx: &AsyncApp) -> Result<bool>;
@@ -788,6 +850,22 @@ pub trait SubagentHandle {
     fn num_entries(&self, cx: &App) -> usize;
     /// Runs a turn for a given message and returns both the response and the index of that output message.
     fn send(&self, message: String, cx: &AsyncApp) -> Task<Result<String>>;
+    /// Like `send`, but the run isn't tied to the parent's current turn:
+    /// cancelling or replacing that turn leaves the subagent running.
+    fn send_in_background(&self, message: String, cx: &AsyncApp) -> Task<Result<String>> {
+        self.send(message, cx)
+    }
+    /// Whether the last run ended early because the agent that started this
+    /// subagent asked it to stop after its current step.
+    fn stopped_after_current_step(&self, _cx: &App) -> bool {
+        false
+    }
+    /// Whether the last run ended while work the subagent started in the
+    /// background was still running. The subagent carries on once that work
+    /// reports back, so the run's result is not its final one.
+    fn left_background_work(&self, _cx: &App) -> bool {
+        false
+    }
 }
 
 pub trait ThreadEnvironment {
@@ -815,6 +893,93 @@ pub trait ThreadEnvironment {
     ) -> Result<Rc<dyn SubagentHandle>> {
         Err(anyhow::anyhow!(
             "Resuming subagent sessions is not supported"
+        ))
+    }
+
+    /// Starts `message` on `subagent` without waiting for it. Its final
+    /// message is delivered to this thread as a new message once it finishes.
+    fn run_subagent_in_background(
+        &self,
+        subagent: Rc<dyn SubagentHandle>,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        let _ = (subagent, message, cx);
+        Err(anyhow::anyhow!(
+            "Background agents are not supported in this environment"
+        ))
+    }
+
+    /// Stops a subagent that this thread started in the background. With
+    /// `immediately`, its turn is cancelled and the task resolves, once it has
+    /// stopped, to what it had produced; nothing more is delivered for that
+    /// run. Otherwise it stops at its next message boundary, the way a steered
+    /// thread does, and reports back like any other background run.
+    fn stop_background_subagent(
+        &self,
+        session_id: acp_v2::SessionId,
+        immediately: bool,
+        cx: &mut App,
+    ) -> Task<Result<String>> {
+        let _ = (session_id, immediately, cx);
+        Task::ready(Err(anyhow::anyhow!(
+            "Background agents are not supported in this environment"
+        )))
+    }
+
+    /// Keeps track of a command that the terminal tool left running in the
+    /// background, so that it can be listed and stopped.
+    fn register_background_command(
+        &self,
+        id: acp_v2::TerminalId,
+        command: String,
+        terminal: Rc<dyn TerminalHandle>,
+        cx: &mut App,
+    ) {
+        let _ = (id, command, terminal, cx);
+    }
+
+    /// Forgets a background command that has finished. Returns whether the
+    /// agent stopped it, in which case it already has the command's output.
+    fn background_command_finished(&self, id: &acp_v2::TerminalId, cx: &mut App) -> bool {
+        let _ = (id, cx);
+        false
+    }
+
+    /// The terminal of a command that this thread left running in the
+    /// background and that is still running, to read what it printed so far.
+    fn background_command_terminal(
+        &self,
+        id: &acp_v2::TerminalId,
+        cx: &mut App,
+    ) -> Result<Rc<dyn TerminalHandle>> {
+        let _ = (id, cx);
+        Err(anyhow::anyhow!(
+            "Background commands are not supported in this environment"
+        ))
+    }
+
+    /// Kills a command that this thread left running in the background. The
+    /// task resolves, once the command has exited, to what it had printed.
+    fn stop_background_command(
+        &self,
+        id: acp_v2::TerminalId,
+        cx: &mut App,
+    ) -> Task<Result<String>> {
+        let _ = (id, cx);
+        Task::ready(Err(anyhow::anyhow!(
+            "Background commands are not supported in this environment"
+        )))
+    }
+
+    /// Delivers `message` to this thread as a new message, on behalf of work
+    /// that finished in the background. An idle thread starts a new turn with
+    /// it; a thread that is mid-turn is steered, ending its turn at the next
+    /// message boundary to take the message.
+    fn deliver_background_message(&self, message: String, cx: &mut App) -> Result<()> {
+        let _ = (message, cx);
+        Err(anyhow::anyhow!(
+            "Background work is not supported in this environment"
         ))
     }
 
@@ -1323,6 +1488,7 @@ pub(crate) struct StreamingSaveKey {
     profile_downgraded_for_restricted_workspace: bool,
     sandboxed_terminal_temp_dir: Option<PathBuf>,
     sandbox_grants: crate::db::DbSandboxGrants,
+    background_work_count: usize,
 }
 
 pub struct Thread {
@@ -1385,6 +1551,32 @@ pub struct Thread {
     ui_scroll_position: Option<gpui::ListOffset>,
     /// Weak references to running subagent threads for cancellation propagation
     running_subagents: Vec<WeakEntity<Thread>>,
+    /// Subagents started with `run_in_background`. Unlike `running_subagents`
+    /// they outlive the turn that started them: cancelling or replacing that
+    /// turn leaves them running.
+    background_subagents: Vec<WeakEntity<Thread>>,
+    /// Messages waiting for this thread to go idle: results of background work,
+    /// and messages from the agent that started this subagent. While there are
+    /// any, the running turn ends at its next message boundary, the way it does
+    /// for a steering message.
+    messages_waiting_for_idle: usize,
+    /// Results of background work being delivered to this thread, from when
+    /// they start waiting for it to go idle until the turn they start ends.
+    background_deliveries: usize,
+    /// How the turn of the latest delivered background result ended, until a
+    /// subagent run takes it.
+    background_delivery_outcome: Option<Result<acp_v2::StopReason>>,
+    /// The run of this subagent under way for the agent that started it, if any.
+    subagent_run: std::rc::Weak<SubagentRun>,
+    /// How the agent that started this subagent asked its current run to stop,
+    /// if it did.
+    stop_request: Option<SubagentStopRequest>,
+    /// Whether this subagent's last run ended while work it started in the
+    /// background was still running, so that it carries on once that work
+    /// reports back.
+    run_left_background_work: bool,
+    /// Commands that the terminal tool left running in the background.
+    background_commands: Vec<BackgroundCommand>,
     inherits_parent_model_settings: bool,
     sandboxed_terminal_temp_dir: Option<PathBuf>,
     /// Sandbox permissions the user approved "for the rest of the thread".
@@ -1528,6 +1720,14 @@ impl Thread {
             draft_prompt: None,
             ui_scroll_position: None,
             running_subagents: Vec::new(),
+            background_subagents: Vec::new(),
+            messages_waiting_for_idle: 0,
+            background_deliveries: 0,
+            background_delivery_outcome: None,
+            subagent_run: std::rc::Weak::new(),
+            stop_request: None,
+            run_left_background_work: false,
+            background_commands: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: None,
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::default())),
@@ -1816,6 +2016,64 @@ impl Thread {
         }
     }
 
+    /// Reports the background work that was running when the thread was saved
+    /// as interrupted: none of it survived Zed quitting. Each item becomes a
+    /// message after the history, in the form a finished item reports back, so
+    /// the model reads it before the user's next message. No turn starts.
+    fn report_interrupted_background_work(&mut self, work: Vec<DbBackgroundWork>) {
+        for item in work {
+            let text = match item {
+                DbBackgroundWork::Agent { session_id, title } => {
+                    crate::interrupted_background_agent_message(&session_id, &title)
+                }
+                DbBackgroundWork::Command {
+                    terminal_id,
+                    command,
+                } => crate::interrupted_background_command_message(&terminal_id, &command),
+            };
+            self.messages.push(Arc::new(Message::User(UserMessage {
+                id: ClientUserMessageId::new(),
+                content: Arc::from([UserMessageContent::Text(text)]),
+            })));
+        }
+    }
+
+    /// The background work that is still running, as saved with the thread.
+    fn background_work_to_db(&self, cx: &App) -> Vec<DbBackgroundWork> {
+        let agents = self
+            .background_subagents
+            .iter()
+            .filter_map(|subagent| subagent.upgrade())
+            .map(|subagent| {
+                let subagent = subagent.read(cx);
+                DbBackgroundWork::Agent {
+                    session_id: subagent.id().clone(),
+                    title: subagent.title().unwrap_or_else(|| "Agent".into()),
+                }
+            });
+        let commands = self
+            .background_commands
+            .iter()
+            .filter(|command| !command.stopped_by_agent)
+            .map(|command| DbBackgroundWork::Command {
+                terminal_id: command.id.clone(),
+                command: command.command.clone(),
+            });
+        agents.chain(commands).collect()
+    }
+
+    fn background_work_count(&self) -> usize {
+        self.background_subagents
+            .iter()
+            .filter(|subagent| subagent.upgrade().is_some())
+            .count()
+            + self
+                .background_commands
+                .iter()
+                .filter(|command| !command.stopped_by_agent)
+                .count()
+    }
+
     pub fn from_db(
         id: acp_v2::SessionId,
         db_thread: DbThread,
@@ -1859,7 +2117,7 @@ impl Thread {
         let context_usage =
             context_usage_from_history(&db_thread.messages, &db_thread.request_token_usage);
 
-        Self {
+        let mut thread = Self {
             id,
             prompt_id: PromptId::new(),
             title: if db_thread.title.is_empty() {
@@ -1908,12 +2166,22 @@ impl Thread {
                 offset_in_item: gpui::px(sp.offset_in_item),
             }),
             running_subagents: Vec::new(),
+            background_subagents: Vec::new(),
+            messages_waiting_for_idle: 0,
+            background_deliveries: 0,
+            background_delivery_outcome: None,
+            subagent_run: std::rc::Weak::new(),
+            stop_request: None,
+            run_left_background_work: false,
+            background_commands: Vec::new(),
             inherits_parent_model_settings: true,
             sandboxed_terminal_temp_dir: db_thread.sandboxed_terminal_temp_dir,
             sandbox_grants: Rc::new(RefCell::new(ThreadSandboxGrants::from_db(
                 &db_thread.sandbox_grants,
             ))),
-        }
+        };
+        thread.report_interrupted_background_work(db_thread.background_work);
+        thread
     }
 
     pub fn sandbox_status(&self, cx: &App) -> Option<(ThreadSandbox, ThreadSandbox)> {
@@ -2008,6 +2276,7 @@ impl Thread {
             }),
             sandboxed_terminal_temp_dir: self.sandboxed_terminal_temp_dir.clone(),
             sandbox_grants: self.sandbox_grants.borrow().to_db(),
+            background_work: self.background_work_to_db(cx),
         };
 
         cx.background_spawn(async move {
@@ -2037,6 +2306,7 @@ impl Thread {
                 .profile_downgraded_for_restricted_workspace,
             sandboxed_terminal_temp_dir: self.sandboxed_terminal_temp_dir.clone(),
             sandbox_grants: self.sandbox_grants.borrow().to_db(),
+            background_work_count: self.background_work_count(),
         }
     }
 
@@ -2365,6 +2635,8 @@ impl Thread {
             self.project.clone(),
             environment.clone(),
         ));
+        self.add_tool(CommandOutputTool::new(environment.clone()));
+        self.add_tool(StopCommandTool::new(environment.clone()));
         self.add_tool(WebSearchTool);
 
         self.add_tool(AskUserTool);
@@ -2386,6 +2658,7 @@ impl Thread {
 
         if self.depth() < MAX_SUBAGENT_DEPTH {
             self.add_tool(SpawnAgentTool::new(environment.clone()));
+            self.add_tool(StopAgentTool::new(environment.clone()));
         }
 
         // Sibling-thread tools are exposed at every depth: a subagent should
@@ -2568,6 +2841,130 @@ impl Thread {
 
     pub fn end_turn_at_next_boundary(&self) -> bool {
         self.end_turn_at_next_boundary
+            || self.messages_waiting_for_idle > 0
+            || self.stop_request == Some(SubagentStopRequest::AtNextBoundary)
+    }
+
+    /// Ends this subagent's run at its next message boundary, on behalf of the
+    /// agent that started it.
+    pub(crate) fn stop_at_next_boundary(&mut self) {
+        self.stop_request = Some(SubagentStopRequest::AtNextBoundary);
+    }
+
+    /// Cancels this subagent's run on behalf of the agent that started it.
+    pub(crate) fn stop_for_parent(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        self.stop_request = Some(SubagentStopRequest::Immediately);
+        if let Some(run) = self.subagent_run.upgrade() {
+            run.stopped_by_parent.set(true);
+        }
+        let turn_cancelled = self.request_cancel(cx);
+        // Work this subagent left in the background would wake it up again and
+        // report to the agent that just stopped it, so it stops too, once the
+        // turn has wound down, as when the user stops a thread.
+        cx.spawn(async move |this, cx| {
+            turn_cancelled.await;
+            if let Ok(stopped) = this.update(cx, |this, cx| this.stop_background_work(cx)) {
+                stopped.await;
+            }
+        })
+    }
+
+    /// Records that the turn ended at a message boundary with work left to do.
+    /// A request to stop there has then taken effect; a run that ends on its
+    /// own before reaching a boundary was not cut short by it.
+    fn turn_ended_at_boundary(&mut self) {
+        if self.stop_request == Some(SubagentStopRequest::AtNextBoundary) {
+            self.stop_request = Some(SubagentStopRequest::StoppedAtBoundary);
+        }
+    }
+
+    /// Whether this subagent's last run ended early, at a message boundary,
+    /// because the agent that started it asked for that.
+    pub(crate) fn was_stopped_at_boundary(&self) -> bool {
+        self.stop_request == Some(SubagentStopRequest::StoppedAtBoundary)
+    }
+
+    /// A stop request applies to the run that was under way when it was made.
+    pub(crate) fn clear_stop_request(&mut self) {
+        self.stop_request = None;
+    }
+
+    /// Records whether the run that just ended left work running in the
+    /// background, which makes its result a progress update, not the final one.
+    pub(crate) fn set_run_left_background_work(&mut self, left_background_work: bool) {
+        self.run_left_background_work = left_background_work;
+    }
+
+    pub(crate) fn run_left_background_work(&self) -> bool {
+        self.run_left_background_work
+    }
+
+    /// Asks the running turn, if any, to end at its next message boundary so
+    /// that a message can be delivered without interrupting it. Holds until the
+    /// matching `finish_waiting_for_idle`.
+    pub(crate) fn begin_waiting_for_idle(&mut self) {
+        self.messages_waiting_for_idle += 1;
+    }
+
+    pub(crate) fn finish_waiting_for_idle(&mut self) {
+        self.messages_waiting_for_idle = self.messages_waiting_for_idle.saturating_sub(1);
+    }
+
+    /// Counts a result of background work from when it starts waiting for this
+    /// thread to go idle, so that a subagent run waits for the turn it starts.
+    pub(crate) fn begin_background_delivery(&mut self) {
+        self.background_deliveries += 1;
+    }
+
+    /// A background result was delivered and its turn ended as `outcome`, or it
+    /// was not delivered here (`None`).
+    pub(crate) fn finish_background_delivery(
+        &mut self,
+        outcome: Option<Result<acp_v2::StopReason>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_deliveries = self.background_deliveries.saturating_sub(1);
+        if let Some(outcome) = outcome {
+            self.background_delivery_outcome = Some(outcome);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn has_background_deliveries(&self) -> bool {
+        self.background_deliveries > 0
+    }
+
+    /// How the turn of the latest background result delivered here ended, if
+    /// one ended since the last call.
+    pub(crate) fn take_background_delivery_outcome(
+        &mut self,
+    ) -> Option<Result<acp_v2::StopReason>> {
+        self.background_delivery_outcome.take()
+    }
+
+    /// Starts a run of this subagent for the agent that started it. A run that
+    /// is still working, because the subagent is `generating` or has background
+    /// results on the way, is superseded: the new run reports for both.
+    pub(crate) fn begin_subagent_run(&mut self, generating: bool) -> Rc<SubagentRun> {
+        if (generating || self.has_background_deliveries())
+            && let Some(previous) = self.subagent_run.upgrade()
+        {
+            previous.superseded.set(true);
+        }
+        let run = Rc::new(SubagentRun::default());
+        self.subagent_run = Rc::downgrade(&run);
+        run
+    }
+
+    /// Whether `run` is the latest run of this subagent.
+    pub(crate) fn is_latest_subagent_run(&self, run: &Rc<SubagentRun>) -> bool {
+        std::ptr::eq(self.subagent_run.as_ptr(), Rc::as_ptr(run))
+    }
+
+    /// Whether a run of this subagent is under way, which then reports what
+    /// the subagent does with the background results delivered to it.
+    pub(crate) fn has_subagent_run(&self) -> bool {
+        self.subagent_run.strong_count() > 0
     }
 
     fn accumulate_token_usage(&mut self, update: language_model::TokenUsage) {
@@ -3480,8 +3877,13 @@ impl Thread {
             } else if end_turn {
                 return Ok(());
             } else {
-                let end_at_boundary =
-                    this.update(cx, |this, _| this.end_turn_at_next_boundary())?;
+                let end_at_boundary = this.update(cx, |this, _| {
+                    let end_at_boundary = this.end_turn_at_next_boundary();
+                    if end_at_boundary {
+                        this.turn_ended_at_boundary();
+                    }
+                    end_at_boundary
+                })?;
                 if end_at_boundary {
                     log::debug!("Steering message queued, ending turn at message boundary");
                     return Ok(());
@@ -4674,8 +5076,17 @@ impl Thread {
         self.tools.contains_key(name)
     }
 
+    /// A subagent appears once, in the list of the latest run that started it.
     pub(crate) fn register_running_subagent(&mut self, subagent: WeakEntity<Thread>) {
-        self.running_subagents.push(subagent);
+        self.background_subagents
+            .retain(|s| s.entity_id() != subagent.entity_id());
+        if !self
+            .running_subagents
+            .iter()
+            .any(|s| s.entity_id() == subagent.entity_id())
+        {
+            self.running_subagents.push(subagent);
+        }
     }
 
     pub(crate) fn unregister_running_subagent(
@@ -4687,6 +5098,236 @@ impl Thread {
             s.upgrade()
                 .map_or(false, |s| s.read(cx).id() != subagent_session_id)
         });
+    }
+
+    pub(crate) fn register_background_subagent(
+        &mut self,
+        subagent: WeakEntity<Thread>,
+        cx: &mut Context<Self>,
+    ) {
+        self.running_subagents
+            .retain(|s| s.entity_id() != subagent.entity_id());
+        if !self
+            .background_subagents
+            .iter()
+            .any(|s| s.entity_id() == subagent.entity_id())
+        {
+            self.background_subagents.push(subagent);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn unregister_background_subagent(
+        &mut self,
+        subagent_session_id: &acp_v2::SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_subagents.retain(|s| {
+            s.upgrade()
+                .map_or(false, |s| s.read(cx).id() != subagent_session_id)
+        });
+        cx.notify();
+    }
+
+    /// The subagent with `session_id`, if this thread started it in the
+    /// background and it is still working.
+    pub(crate) fn background_subagent(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<Entity<Thread>> {
+        self.background_subagents
+            .iter()
+            .filter_map(|subagent| subagent.upgrade())
+            .find(|subagent| subagent.read(cx).id() == session_id)
+    }
+
+    /// Whether the subagent with `session_id` still works for this thread in the
+    /// background, including while it waits for work it started in the
+    /// background itself.
+    pub fn has_background_subagent(&self, session_id: &acp_v2::SessionId, cx: &App) -> bool {
+        self.background_subagent(session_id, cx).is_some()
+    }
+
+    /// Whether subagents or commands started in the background are still
+    /// working for this thread, which can be the case while the thread itself
+    /// is idle. A command that was asked to stop no longer counts, even before
+    /// its process has exited.
+    pub fn has_background_work(&self) -> bool {
+        self.background_commands
+            .iter()
+            .any(|command| !command.stopped_by_agent)
+            || self
+                .background_subagents
+                .iter()
+                .any(|subagent| subagent.upgrade().is_some())
+    }
+
+    pub(crate) fn register_background_command(
+        &mut self,
+        id: acp_v2::TerminalId,
+        command: SharedString,
+        terminal: Rc<dyn TerminalHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_commands.push(BackgroundCommand {
+            id,
+            command,
+            terminal,
+            stopped_by_agent: false,
+        });
+        cx.notify();
+    }
+
+    /// Forgets a background command that has finished. Returns whether the
+    /// agent stopped it.
+    pub(crate) fn background_command_finished(
+        &mut self,
+        id: &acp_v2::TerminalId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self
+            .background_commands
+            .iter()
+            .position(|command| &command.id == id)
+        else {
+            return false;
+        };
+        let command = self.background_commands.remove(ix);
+        cx.notify();
+        command.stopped_by_agent
+    }
+
+    /// Marks a running background command as stopped by the agent and returns
+    /// its terminal, for the caller to kill.
+    pub(crate) fn stop_background_command(
+        &mut self,
+        id: &acp_v2::TerminalId,
+    ) -> Option<Rc<dyn TerminalHandle>> {
+        let command = self
+            .background_commands
+            .iter_mut()
+            .find(|command| &command.id == id)?;
+        command.stopped_by_agent = true;
+        Some(command.terminal.clone())
+    }
+
+    /// Stops the subagents and commands this thread started in the background,
+    /// on behalf of the user stopping the thread. As with `stop_agent` and
+    /// `stop_command`, nothing they produce is delivered back, so no turn
+    /// starts. Instead, each one leaves a message after the history saying the
+    /// user stopped it, which the model reads before the user's next message
+    /// and which is shown in the thread right away.
+    /// The task resolves once the subagents have stopped.
+    pub fn stop_background_work(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let mut notices = Vec::new();
+
+        let subagents = self
+            .background_subagents
+            .iter()
+            .filter_map(|subagent| subagent.upgrade())
+            .collect::<Vec<_>>();
+        let mut stopping = Vec::with_capacity(subagents.len());
+        for subagent in subagents {
+            let (session_id, title) = {
+                let subagent = subagent.read(cx);
+                (
+                    subagent.id().clone(),
+                    subagent.title().unwrap_or_else(|| "Agent".into()),
+                )
+            };
+            notices.push(crate::stopped_background_agent_message(&session_id, &title));
+            stopping.push(subagent.update(cx, |thread, cx| thread.stop_for_parent(cx)));
+        }
+        // A stopped subagent can take a while to wind down its turn. It is no
+        // longer working for this thread, though: it reports nothing back, and
+        // it already has a notice, so it is not saved as interrupted either.
+        self.background_subagents.clear();
+
+        let mut terminals = Vec::new();
+        for command in &mut self.background_commands {
+            if command.stopped_by_agent {
+                continue;
+            }
+            command.stopped_by_agent = true;
+            notices.push(crate::stopped_background_command_message(
+                &command.id,
+                &command.command,
+            ));
+            terminals.push(command.terminal.clone());
+        }
+
+        if notices.is_empty() {
+            return Task::ready(());
+        }
+        let notices = notices
+            .into_iter()
+            .map(|text| UserMessage {
+                id: ClientUserMessageId::new(),
+                content: Arc::from([UserMessageContent::Text(text)]),
+            })
+            .collect::<Vec<_>>();
+        self.messages.extend(
+            notices
+                .iter()
+                .map(|notice| Arc::new(Message::User(notice.clone()))),
+        );
+        cx.emit(BackgroundNoticesAdded(notices));
+        cx.notify();
+
+        cx.spawn(async move |_, cx| {
+            for terminal in terminals {
+                terminal.kill(cx).log_err();
+            }
+            futures::future::join_all(stopping).await;
+        })
+    }
+
+    /// The terminal of a background command that is still running. A command
+    /// the agent stopped counts as no longer running.
+    pub(crate) fn background_command_terminal(
+        &self,
+        id: &acp_v2::TerminalId,
+    ) -> Option<Rc<dyn TerminalHandle>> {
+        self.background_commands
+            .iter()
+            .find(|command| &command.id == id && !command.stopped_by_agent)
+            .map(|command| command.terminal.clone())
+    }
+
+    /// The commands this thread left running in the background, as terminal
+    /// id and command line. A command that was asked to stop is left out.
+    pub fn background_commands(&self) -> Vec<(acp_v2::TerminalId, SharedString)> {
+        self.background_commands
+            .iter()
+            .filter(|command| !command.stopped_by_agent)
+            .map(|command| (command.id.clone(), command.command.clone()))
+            .collect()
+    }
+
+    /// The subagents currently working for this thread, whether within its
+    /// turn or in the background.
+    pub fn active_subagents(&self, cx: &App) -> Vec<ActiveSubagent> {
+        let in_turn = self
+            .running_subagents
+            .iter()
+            .map(|subagent| (subagent, false));
+        let in_background = self
+            .background_subagents
+            .iter()
+            .map(|subagent| (subagent, true));
+        in_turn
+            .chain(in_background)
+            .filter_map(|(subagent, in_background)| Some((subagent.upgrade()?, in_background)))
+            .map(|(subagent, in_background)| {
+                let subagent = subagent.read(cx);
+                ActiveSubagent {
+                    session_id: subagent.id().clone(),
+                    title: subagent.title().unwrap_or_else(|| "Agent".into()),
+                    in_background,
+                }
+            })
+            .collect()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -5525,6 +6166,14 @@ impl EventEmitter<TokenUsageUpdated> for Thread {}
 pub(crate) struct CancellationRequested;
 
 impl EventEmitter<CancellationRequested> for Thread {}
+
+/// Messages added after the history, outside of any turn, to tell the model
+/// about background work the user stopped. A turn's own messages reach the
+/// session through its event stream; these have none, so the session is told
+/// with this event, to show them as a replayed thread would.
+pub(crate) struct BackgroundNoticesAdded(pub Vec<UserMessage>);
+
+impl EventEmitter<BackgroundNoticesAdded> for Thread {}
 
 pub struct TitleUpdated;
 

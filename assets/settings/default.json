@@ -1325,6 +1325,7 @@
         "tools": {
           "apply_code_action": true,
           "ask_user": false,
+          "command_output": true,
           "copy_path": true,
           "create_directory": true,
           "create_thread": true,
@@ -1345,6 +1346,8 @@
           "search_web": true,
           "skill": true,
           "spawn_agent": true,
+          "stop_agent": true,
+          "stop_command": true,
           "terminal": true,
           "write_file": true,
         },
@@ -1369,6 +1372,7 @@
           "search_web": true,
           "skill": true,
           "spawn_agent": true,
+          "stop_agent": true,
         },
       },
       "minimal": {

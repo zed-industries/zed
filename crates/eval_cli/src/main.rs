@@ -682,6 +682,9 @@ async fn run_agent(
                     "grep",
                     "skill",
                     "spawn_agent",
+                    "stop_agent",
+                    "command_output",
+                    "stop_command",
                     "terminal",
                     "search_web",
                 ];

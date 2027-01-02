@@ -14,6 +14,8 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 
 /// Spawn a sub-agent for a well-scoped task.
 ///
+/// By default this call blocks: your turn waits until the agent finishes, and its final message is the result of the call. To keep working, or to end your turn, while the agent runs, set `run_in_background` to true (see "Background agents" below).
+///
 /// ### Designing delegated subtasks
 /// - An agent does not see your conversation history. Include all relevant context (file paths, requirements, constraints) in the message.
 /// - Subtasks must be concrete, well-defined, and self-contained.
@@ -31,6 +33,17 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - Split implementation into disjoint codebase slices and spawn multiple agents for them in parallel when the write scopes do not overlap.
 /// - When a plan has multiple independent steps, prefer delegating those steps in parallel rather than serializing them unnecessarily.
 /// - Reuse the returned session_id when you want to follow up on the same delegated subproblem instead of creating a duplicate session.
+/// - Agents spawned in the same response run at the same time, but without `run_in_background` your turn still waits until all of them finish.
+///
+/// ### Background agents
+/// - Set `run_in_background` to true when the user asks for a background agent, or for work to run in parallel with yours or while you do something else. Also set it for work that takes a while and whose result you do not need before continuing.
+/// - The call returns immediately with the session_id; keep working on other things, or end your turn.
+/// - When a background agent finishes, its final message arrives as a new message wrapped in `<background_agent_result session_id="...">`. That message is generated automatically; it is not written by the user. Do not wait for it, poll it, or spawn another agent to check on it.
+/// - A background agent that needs something from you ends its turn with a question, which arrives the same way. Answer it by calling `spawn_agent` with its session_id: the agent keeps its context and carries on from your answer.
+/// - A follow-up sent to an agent that is still working does not interrupt it: the agent reads it once it finishes the step it is on. A single final message then covers both your earlier message and the follow-up.
+/// - An agent that finished, failed or was stopped keeps its session and its context. You can always resume it later, when its work is needed again, by calling `spawn_agent` with its session_id, in the background or not. Prefer that to starting a new agent for the same work.
+/// - When an agent leaves commands or agents of its own running in the background, their results wake it up, and what it does with them reaches you the same way as its other results. A message it sends while that work still runs has `status="working"`: it is a progress update, and the agent is not done yet.
+/// - To stop a background agent without giving it new work, use `stop_agent`.
 ///
 /// ### Model selection
 /// - When the user requests a particular model or asks you to choose based on cost or capability, call `list_agents_and_models` first, then pass the exact `models[].id` from the native Zed agent entry (`is_native: true`) in `model`.
@@ -39,13 +52,14 @@ use crate::{AgentTool, ThreadEnvironment, ToolCallEventStream, ToolInput};
 /// - A resumed session keeps its existing model, so `model` cannot be combined with `session_id`.
 ///
 /// ### Output
-/// - You will receive only the agent's final message as output.
+/// - Without `run_in_background`, you will receive only the agent's final message as output.
 /// - Successful calls return a session_id that you can use for follow-up messages.
 /// - Error results may also include a session_id if a session was already created.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct SpawnAgentToolInput {
-    /// Short label displayed in the UI while the agent runs (e.g., "Researching alternatives")
+    /// Short label displayed in the UI while the agent runs (e.g., "Researching alternatives"). Required for a new agent. Omit it when continuing a session with session_id, which keeps its name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     /// The prompt for the agent. For new sessions, include full context needed for the task. For follow-ups (with session_id), you can rely on the agent already having the previous message.
     pub message: String,
@@ -57,6 +71,16 @@ pub struct SpawnAgentToolInput {
     /// Omit to preserve default behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Set to true to start the agent without waiting for it. The call returns
+    /// right away, and the agent's final message is delivered to you later as
+    /// a new message. Defaults to false, in which case your turn waits until
+    /// the agent finishes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run_in_background: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn deserialize_session_id<'de, D>(deserializer: D) -> Result<Option<acp_v2::SessionId>, D::Error>
@@ -149,7 +173,11 @@ impl AgentTool for SpawnAgentTool {
         _cx: &mut App,
     ) -> SharedString {
         match input {
-            Ok(i) => i.label.into(),
+            Ok(input) if input.label.is_empty() && input.session_id.is_some() => {
+                "Messaging agent".into()
+            }
+            Ok(input) if input.label.is_empty() => "Spawning agent".into(),
+            Ok(input) => input.label.into(),
             Err(value) => value
                 .get("label")
                 .and_then(|v| v.as_str())
@@ -179,6 +207,7 @@ impl AgentTool for SpawnAgentTool {
                 message,
                 session_id,
                 model,
+                run_in_background,
             } = input;
             let (subagent, mut session_info) = cx.update(|cx| {
                 let subagent = match (session_id, model) {
@@ -186,6 +215,9 @@ impl AgentTool for SpawnAgentTool {
                         "model cannot be changed when resuming a subagent session"
                     )),
                     (Some(session_id), None) => self.environment.resume_subagent(session_id, cx),
+                    (None, _) if label.is_empty() => Err(anyhow::anyhow!(
+                        "label is required when starting a new agent"
+                    )),
                     (None, model) => {
                         self.environment
                             .create_subagent(label, model.map(AgentModelId::from), cx)
@@ -200,6 +232,7 @@ impl AgentTool for SpawnAgentTool {
                     session_id: subagent.id(),
                     message_start_index: subagent.num_entries(cx),
                     message_end_index: None,
+                    run_in_background,
                 };
 
                 event_stream.update_fields(|update| {
@@ -211,6 +244,28 @@ impl AgentTool for SpawnAgentTool {
 
                 Ok((subagent, session_info))
             })?;
+
+            if run_in_background {
+                let session_id = session_info.session_id.clone();
+                cx.update(|cx| {
+                    self.environment
+                        .run_subagent_in_background(subagent, message, cx)
+                })
+                .map_err(|error| SpawnAgentToolOutput::Error {
+                    session_id: Some(session_id.clone()),
+                    error: error.to_string(),
+                    session_info: Some(session_info.clone()),
+                })?;
+                let output = "The agent is running in the background. Its final message will \
+                              be delivered to you as a new message when it finishes."
+                    .to_string();
+                event_stream.update_fields(|update| update.content(vec![output.clone().into()]));
+                return Ok(SpawnAgentToolOutput::Success {
+                    session_id,
+                    output,
+                    session_info,
+                });
+            }
 
             let send_result = subagent.send(message, cx).await;
 
@@ -330,6 +385,43 @@ mod tests {
         });
         let output: SpawnAgentToolOutput = serde_json::from_value(output_json.clone())?;
         assert_eq!(serde_json::to_value(output)?, output_json);
+        Ok(())
+    }
+
+    #[test]
+    fn run_in_background_defaults_to_false_and_is_omitted() -> Result<(), serde_json::Error> {
+        let foreground: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "label",
+            "message": "message",
+        }))?;
+        assert!(!foreground.run_in_background);
+        assert!(
+            serde_json::to_value(foreground)?
+                .get("run_in_background")
+                .is_none()
+        );
+
+        let background: SpawnAgentToolInput = serde_json::from_value(json!({
+            "label": "label",
+            "message": "message",
+            "run_in_background": true,
+        }))?;
+        assert!(background.run_in_background);
+        assert_eq!(
+            serde_json::to_value(background)?.get("run_in_background"),
+            Some(&json!(true))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn label_is_optional_when_continuing_a_session() -> Result<(), serde_json::Error> {
+        let input: SpawnAgentToolInput = serde_json::from_value(json!({
+            "message": "message",
+            "session_id": "session",
+        }))?;
+        assert!(input.label.is_empty());
+        assert!(input.session_id.is_some());
         Ok(())
     }
 

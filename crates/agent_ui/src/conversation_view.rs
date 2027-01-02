@@ -378,6 +378,7 @@ impl Conversation {
                             .entry(session_id.clone())
                             .or_default()
                             .push(id.clone());
+                        cx.notify();
                     }
                     AcpThreadEvent::ElicitationResponded(id) => {
                         if let Some(elicitations) = this.elicitation_requests.get_mut(&session_id) {
@@ -386,6 +387,7 @@ impl Conversation {
                                 this.elicitation_requests.shift_remove(&session_id);
                             }
                         }
+                        cx.notify();
                     }
                     AcpThreadEvent::NewEntry
                     | AcpThreadEvent::ActivityConfirmedIdle
@@ -562,6 +564,39 @@ impl Conversation {
                 }
             })
             .collect()
+    }
+
+    /// Subagent sessions that are blocked on the user, either by a tool call
+    /// awaiting permission or by a pending elicitation (e.g. `ask_user`).
+    /// Background subagents keep running after their parent's turn ends, so
+    /// this is the only place the parent view learns they are waiting.
+    pub fn subagents_awaiting_input(&self, cx: &App) -> Vec<(acp_v2::SessionId, usize)> {
+        let mut awaiting = self.subagents_awaiting_permission(cx);
+        for (session_id, elicitation_ids) in &self.elicitation_requests {
+            let Some(thread) = self.threads.get(session_id) else {
+                continue;
+            };
+            let thread = thread.read(cx);
+            if thread.parent_session_id().is_none() {
+                continue;
+            }
+            let pending = elicitation_ids
+                .iter()
+                .filter(|id| {
+                    thread.elicitation(id).is_some_and(|(_, elicitation)| {
+                        matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    })
+                })
+                .count();
+            if pending == 0 {
+                continue;
+            }
+            match awaiting.iter_mut().find(|(id, _)| id == session_id) {
+                Some((_, count)) => *count += pending,
+                None => awaiting.push((session_id.clone(), pending)),
+            }
+        }
+        awaiting
     }
 
     /// Returns the first pending tool call request for exactly `session_id`.
@@ -993,8 +1028,20 @@ impl ConversationView {
             return;
         };
 
+        let entering = connected.active_id.as_ref() != Some(&session_id);
         connected.navigate_to_thread(session_id);
-        if let Some(view) = self.active_thread() {
+        if let Some(view) = self.active_thread().cloned() {
+            // A subagent's view keeps the scroll position it was left at, which an earlier
+            // visit opening it at one of its entries can leave far from where it is now.
+            // Entering it shows its latest entries; a caller that opens it at an entry
+            // scrolls there afterwards.
+            if entering {
+                view.update(cx, |view, cx| {
+                    if view.parent_session_id.is_some() {
+                        view.scroll_to_end(cx);
+                    }
+                });
+            }
             view.read(cx).activation_focus_handle(cx).focus(window, cx);
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
@@ -2273,7 +2320,18 @@ impl ConversationView {
                         active.sync_generating_indicator(cx);
                     });
                 }
-                if is_subagent && *stop_reason == Some(acp_v2::StopReason::EndTurn) {
+                // A subagent that ends its turn while work it started in the background
+                // still runs carries on once that work reports back. What it said is a
+                // progress update, not its output.
+                let left_background_work = is_subagent
+                    && self
+                        .thread_view(&session_id)
+                        .and_then(|active| active.read(cx).as_native_thread(cx))
+                        .is_some_and(|native| native.read(cx).has_background_work());
+                if is_subagent
+                    && !left_background_work
+                    && *stop_reason == Some(acp_v2::StopReason::EndTurn)
+                {
                     thread.update(cx, |thread, cx| {
                         thread.mark_as_subagent_output(cx);
                     });
@@ -8060,6 +8118,7 @@ pub(crate) mod tests {
                 session_id: acp_v2::SessionId::new("child"),
                 message_start_index: 2,
                 message_end_index: Some(5),
+                run_in_background: false,
             })
             .expect("subagent session info should serialize"),
         )]);
@@ -8173,6 +8232,15 @@ pub(crate) mod tests {
                 cx,
             )
         });
+        let working = cx.update(|cx| {
+            create_test_acp_subagent(
+                parent_session_id.clone(),
+                "working",
+                connection.clone(),
+                project.clone(),
+                cx,
+            )
+        });
         let without_association = cx.update(|cx| {
             create_test_acp_thread(
                 Some(parent_session_id),
@@ -8182,7 +8250,7 @@ pub(crate) mod tests {
                 cx,
             )
         });
-        for subagent in [&reporting, &silent, &without_association] {
+        for subagent in [&reporting, &silent, &working, &without_association] {
             subagent
                 .update(cx, |subagent, cx| {
                     subagent.upsert_assistant_message(
@@ -8202,14 +8270,23 @@ pub(crate) mod tests {
                 )
             })
             .expect("reported outcome");
+        working
+            .update(cx, |subagent, cx| {
+                subagent.update_session_state(
+                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
+                    cx,
+                )
+            })
+            .expect("reported state");
 
-        let spawn = |id: &str, status, end, cx: &mut TestAppContext| {
+        let spawn = |id: &str, status, end, run_in_background, cx: &mut TestAppContext| {
             let session_info = acp_v2::Meta::from_iter([(
                 acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
                 serde_json::to_value(acp_thread::SubagentSessionInfo {
                     session_id: acp_v2::SessionId::new("child"),
                     message_start_index: 0,
                     message_end_index: end,
+                    run_in_background,
                 })
                 .expect("subagent session info should serialize"),
             )]);
@@ -8226,25 +8303,75 @@ pub(crate) mod tests {
                 })
                 .expect("spawn tool call should apply");
         };
-        spawn("finished", acp_v2::ToolCallStatus::Completed, Some(0), cx);
-        spawn("running", acp_v2::ToolCallStatus::InProgress, None, cx);
+        spawn(
+            "finished",
+            acp_v2::ToolCallStatus::Completed,
+            Some(0),
+            false,
+            cx,
+        );
+        spawn(
+            "running",
+            acp_v2::ToolCallStatus::InProgress,
+            None,
+            false,
+            cx,
+        );
+        // A background call completes as soon as the subagent starts.
+        spawn(
+            "background",
+            acp_v2::ToolCallStatus::Completed,
+            None,
+            true,
+            cx,
+        );
 
         for (id, subagent, expected) in [
             ("finished", &reporting, SubagentStatus::Canceled),
             ("finished", &silent, SubagentStatus::Completed),
             ("finished", &without_association, SubagentStatus::Completed),
             ("running", &reporting, SubagentStatus::Running),
+            ("background", &working, SubagentStatus::Running),
+            ("background", &reporting, SubagentStatus::Canceled),
+            ("background", &silent, SubagentStatus::Unknown),
+            (
+                "background",
+                &without_association,
+                SubagentStatus::Completed,
+            ),
         ] {
             let state = cx.update(|cx| {
                 let parent = parent.read(cx);
                 let (_, tool_call) = parent
                     .tool_call(&acp_v2::ToolCallId::new(id))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    Some(subagent.read(cx)),
+                    false,
+                    cx,
+                )
             });
             let subagent_id = subagent.read_with(cx, |subagent, _| subagent.session_id().clone());
             assert_eq!(state.status, expected, "{id} with {subagent_id}");
+            assert_eq!(
+                state.can_stop,
+                expected == SubagentStatus::Running,
+                "{id} with {subagent_id}"
+            );
         }
+
+        // A subagent that ended its turn to wait for work it left in the background has
+        // no outcome yet, and still works for the agent that started it.
+        let state = cx.update(|cx| {
+            let parent = parent.read(cx);
+            let (_, tool_call) = parent
+                .tool_call(&acp_v2::ToolCallId::new("background"))
+                .expect("spawn tool call should exist");
+            SubagentCardState::for_subagent_tool_call(tool_call, Some(silent.read(cx)), true, cx)
+        });
+        assert_eq!(state.status, SubagentStatus::Running);
+        assert!(state.can_stop);
     }
 
     #[gpui::test]
@@ -8319,6 +8446,7 @@ pub(crate) mod tests {
                 session_id: acp_v2::SessionId::new("child"),
                 message_start_index: 0,
                 message_end_index: Some(0),
+                run_in_background: false,
             })
             .expect("subagent session info should serialize"),
         )]);
@@ -8340,7 +8468,12 @@ pub(crate) mod tests {
                     .read(cx)
                     .tool_call(&acp_v2::ToolCallId::new("spawn"))
                     .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
+                SubagentCardState::for_subagent_tool_call(
+                    tool_call,
+                    Some(subagent.read(cx)),
+                    false,
+                    cx,
+                )
             })
         };
         let assert_card = |status, can_stop, end, cx: &mut TestAppContext| {
@@ -19949,6 +20082,7 @@ pub(crate) mod tests {
                     session_id: child_session_id.clone(),
                     message_start_index: 0,
                     message_end_index: None,
+                    run_in_background: false,
                 })
                 .expect("subagent session info should serialize"),
             )]));
@@ -20634,6 +20768,91 @@ pub(crate) mod tests {
             assert!(conversation.subagents_awaiting_permission(cx).is_empty());
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_subagent_tool_call_waiting_on_ask_user_counts_as_awaiting_input(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection: Rc<dyn AgentConnection> = Rc::new(StubAgentConnection::new());
+        let root_session_id = acp_v2::SessionId::new("root");
+        let child_session_id = acp_v2::SessionId::new("child");
+        let (root, child) = cx.update(|cx| {
+            let root =
+                create_test_acp_thread(None, "root", connection.clone(), project.clone(), cx);
+            let child = create_test_acp_thread(
+                Some(root_session_id.clone()),
+                "child",
+                connection,
+                project,
+                cx,
+            );
+            (root, child)
+        });
+        let conversation = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut conversation = Conversation::default();
+                conversation.register_thread(root.clone(), cx);
+                conversation.register_thread(child.clone(), cx);
+                conversation
+            })
+        });
+
+        let request_for = |session_id: &acp_v2::SessionId| {
+            acp_v2::CreateElicitationRequest::new(
+                acp_v2::ElicitationFormMode::new(
+                    acp_v2::ElicitationSessionScope::new(session_id.clone()),
+                    acp_v2::ElicitationSchema::new().string("other", true),
+                ),
+                "Which directory should we explore?",
+            )
+        };
+        let _root_response = root.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(request_for(&root_session_id), cx)
+                .expect("root elicitation should be accepted")
+        });
+        let _child_response = child.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(request_for(&child_session_id), cx)
+                .expect("child elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        conversation.read_with(cx, |conversation, cx| {
+            assert!(conversation.subagents_awaiting_permission(cx).is_empty());
+            assert_eq!(
+                conversation.subagents_awaiting_input(cx),
+                vec![(child_session_id.clone(), 1)],
+                "Only the subagent's pending ask_user should be listed"
+            );
+        });
+
+        let elicitation_id = child.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::Elicitation(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("child elicitation entry should exist")
+        });
+        child.update(cx, |thread, cx| {
+            thread.respond_to_elicitation(
+                &elicitation_id,
+                acp_v2::CreateElicitationResponse::new(acp_v2::ElicitationAction::Cancel),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        conversation.read_with(cx, |conversation, cx| {
+            assert!(conversation.subagents_awaiting_input(cx).is_empty());
+        });
     }
 
     #[gpui::test]
@@ -21673,6 +21892,7 @@ pub(crate) mod tests {
                         session_id: child_session_id.clone(),
                         message_start_index: 0,
                         message_end_index: None,
+                        run_in_background: false,
                     })
                     .expect("subagent session context"),
                 )]));
@@ -21723,6 +21943,122 @@ pub(crate) mod tests {
             root_response.await,
             acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
         );
+    }
+
+    #[gpui::test]
+    async fn test_subagent_card_offers_a_pending_ask_user_to_answer_from_the_parent(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let root_view = active_thread(&conversation_view, cx);
+        let (root, conversation) = root_view.read_with(cx, |view, _| {
+            (view.thread.clone(), view.conversation.clone())
+        });
+        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
+        let child_session_id = acp_v2::SessionId::new("asking-child");
+        let child_view = conversation_view.update_in(cx, |view, window, cx| {
+            let child = create_test_acp_thread(
+                Some(root_session_id.clone()),
+                child_session_id.0.as_ref(),
+                Rc::new(StubAgentConnection::new()),
+                view.project.clone(),
+                cx,
+            );
+            conversation.update(cx, |conversation, cx| {
+                conversation.register_thread(child.clone(), cx);
+            });
+            let child_view =
+                view.new_thread_view(child, conversation.clone(), false, None, window, cx);
+            view.as_connected_mut()
+                .expect("connected")
+                .threads
+                .insert(child_session_id.clone(), child_view.clone());
+            child_view
+        });
+        let child = child_view.read_with(cx, |view, _| view.thread.clone());
+        root.update(cx, |thread, cx| {
+            let spawn = acp_v1::ToolCall::new("spawn-child", "Running child")
+                .name("spawn_agent")
+                .status(acp_v1::ToolCallStatus::InProgress)
+                .meta(acp_v1::Meta::from_iter([(
+                    acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
+                    serde_json::to_value(acp_thread::SubagentSessionInfo {
+                        session_id: child_session_id.clone(),
+                        message_start_index: 0,
+                        message_end_index: None,
+                        run_in_background: true,
+                    })
+                    .expect("subagent session context"),
+                )]));
+            thread.upsert_tool_call(spawn, cx).expect("spawning tool");
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_none()
+        );
+
+        let response = child.update(cx, |thread, cx| {
+            thread
+                .request_elicitation(
+                    acp_v2::CreateElicitationRequest::new(
+                        acp_v2::ElicitationFormMode::new(
+                            acp_v2::ElicitationSessionScope::new(child_session_id.clone()),
+                            acp_v2::ElicitationSchema::new().string("other", true),
+                        ),
+                        "Should I run it?",
+                    ),
+                    cx,
+                )
+                .expect("child elicitation should be accepted")
+        });
+        cx.run_until_parked();
+
+        // The card is collapsed, yet the question shows on it, as a permission
+        // request would.
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_some(),
+            "the subagent's question should show on its card in the parent"
+        );
+        let elicitation_id = child.read_with(cx, |thread, _| {
+            thread
+                .entries()
+                .iter()
+                .find_map(|entry| match entry {
+                    AgentThreadEntry::Elicitation(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("child elicitation entry should exist")
+        });
+        let cancel = cx
+            .debug_bounds(Box::leak(
+                format!("elicitation-cancel-{}", elicitation_id.0).into_boxed_str(),
+            ))
+            .expect("the question's controls should be rendered on the card");
+        cx.simulate_click(cancel.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert!(
+            matches!(response.await.action, acp_v2::ElicitationAction::Cancel),
+            "answering on the parent's card should answer the subagent's question"
+        );
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("subagent-elicitation-asking-child")
+                .is_none()
+        );
+        root.read_with(cx, |thread, _| {
+            assert!(
+                !thread
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, AgentThreadEntry::Elicitation(_)))
+            );
+        });
     }
 
     #[gpui::test]

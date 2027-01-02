@@ -1,5 +1,6 @@
 mod apply_code_action_tool;
 mod ask_user_tool;
+mod command_output_tool;
 mod context_server_registry;
 mod copy_path_tool;
 mod create_directory_tool;
@@ -23,6 +24,8 @@ mod read_file_tool;
 mod rename_tool;
 mod skill_tool;
 mod spawn_agent_tool;
+mod stop_agent_tool;
+mod stop_command_tool;
 mod symbol_locator;
 mod terminal_tool;
 mod tool_permissions;
@@ -72,6 +75,7 @@ where
 
 pub use apply_code_action_tool::*;
 pub use ask_user_tool::*;
+pub use command_output_tool::*;
 pub use context_server_registry::*;
 pub use copy_path_tool::*;
 pub use create_directory_tool::*;
@@ -92,6 +96,8 @@ pub use read_file_tool::*;
 pub use rename_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
+pub use stop_agent_tool::*;
+pub use stop_command_tool::*;
 pub use symbol_locator::*;
 
 pub use terminal_tool::*;
@@ -199,6 +205,7 @@ macro_rules! tools {
 tools! {
     ApplyCodeActionTool,
     AskUserTool,
+    CommandOutputTool,
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
@@ -218,6 +225,8 @@ tools! {
     RenameTool,
     SkillTool,
     SpawnAgentTool,
+    StopAgentTool,
+    StopCommandTool,
     TerminalTool,
     WebSearchTool,
     WriteFileTool,

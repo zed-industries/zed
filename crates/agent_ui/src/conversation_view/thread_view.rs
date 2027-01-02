@@ -1672,9 +1672,18 @@ impl ThreadView {
                 }
             }
             ViewEvent::TerminalMovedToBackground(tool_call_id) => {
-                self.entry_view_state.update(cx, |state, _cx| {
-                    state.collapse_tool_call(tool_call_id);
-                });
+                // A command that the agent left running on purpose is still
+                // of interest, so its output stays visible.
+                let left_running_on_purpose = matches!(
+                    self.thread.read(cx).entries().get(event.entry_index),
+                    Some(AgentThreadEntry::ToolCall(tool_call))
+                        if Self::runs_in_background(tool_call)
+                );
+                if !left_running_on_purpose {
+                    self.entry_view_state.update(cx, |state, _cx| {
+                        state.collapse_tool_call(tool_call_id);
+                    });
+                }
             }
             ViewEvent::MessageEditorEvent(editor, MessageEditorEvent::Focus) => {
                 if !editor.read(cx).editor().read(cx).read_only(cx) {
@@ -2862,6 +2871,26 @@ impl ThreadView {
         self._cancel_task = Some(self.cancel_thread(&self.thread, cx));
         self.sync_generating_indicator(cx);
         cx.notify();
+    }
+
+    /// Cancels the turn like `cancel_generation`, then stops the subagents and
+    /// commands the thread started in the background, which outlive its turn.
+    /// This is what stopping a thread from the sidebar means: the sidebar shows
+    /// a thread with background work as running even while it is idle.
+    pub fn stop_all_work(&mut self, cx: &mut Context<Self>) {
+        self.cancel_generation(cx);
+        let Some(native_thread) = self.as_native_thread(cx) else {
+            return;
+        };
+        let Some(turn_cancelled) = self._cancel_task.take() else {
+            return;
+        };
+        self._cancel_task = Some(cx.spawn(async move |_, cx| {
+            turn_cancelled.await;
+            native_thread
+                .update(cx, |thread, cx| thread.stop_background_work(cx))
+                .await;
+        }));
     }
 
     fn cancel_tool_call(&self, tool_call_id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
@@ -4589,32 +4618,45 @@ impl ThreadView {
             )
     }
 
+    /// The subagents this thread started among `awaiting_session_ids`, with the label to
+    /// show for each. The subagent's own title wins over the label of a call to it: a
+    /// later message to the subagent is a call too, labeled by what it does.
     fn collect_subagent_items_for_sessions(
         entries: &[AgentThreadEntry],
         awaiting_session_ids: &[acp_v2::SessionId],
+        conversation: &super::Conversation,
         cx: &App,
-    ) -> Vec<(SharedString, usize)> {
-        let tool_calls_by_session: HashMap<_, _> = entries
-            .iter()
-            .enumerate()
-            .filter_map(|(entry_ix, entry)| {
-                let AgentThreadEntry::ToolCall(tool_call) = entry else {
-                    return None;
-                };
-                let info = tool_call.subagent_session_info.as_ref()?;
-                let summary_text = tool_call.label.read(cx).source().to_string();
-                let subagent_summary = if summary_text.is_empty() {
-                    SharedString::from("Subagent")
-                } else {
-                    SharedString::from(summary_text)
-                };
-                Some((info.session_id.clone(), (subagent_summary, entry_ix)))
-            })
-            .collect();
+    ) -> Vec<(acp_v2::SessionId, SharedString)> {
+        let mut call_labels: HashMap<acp_v2::SessionId, SharedString> = HashMap::default();
+        for entry in entries {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            let Some(info) = tool_call.subagent_session_info.as_ref() else {
+                continue;
+            };
+            let label = tool_call.label.read(cx).source();
+            call_labels
+                .entry(info.session_id.clone())
+                .or_insert_with(|| {
+                    if label.is_empty() {
+                        SharedString::from("Subagent")
+                    } else {
+                        SharedString::from(label.to_string())
+                    }
+                });
+        }
 
         awaiting_session_ids
             .iter()
-            .filter_map(|session_id| tool_calls_by_session.get(session_id).cloned())
+            .filter_map(|session_id| {
+                let call_label = call_labels.get(session_id)?;
+                let label = conversation.thread(session_id).map_or_else(
+                    || call_label.clone(),
+                    |thread| subagent_label(thread.read(cx)),
+                );
+                Some((session_id.clone(), label))
+            })
             .collect()
     }
 
@@ -4850,7 +4892,7 @@ impl ThreadView {
     }
 
     fn render_subagents_awaiting_permission(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let awaiting = self.conversation.read(cx).subagents_awaiting_permission(cx);
+        let awaiting = self.conversation.read(cx).subagents_awaiting_input(cx);
 
         if awaiting.is_empty() {
             return None;
@@ -4863,8 +4905,12 @@ impl ThreadView {
 
         let thread = self.thread.read(cx);
         let entries = thread.entries();
-        let subagent_items =
-            Self::collect_subagent_items_for_sessions(entries, &awaiting_session_ids, cx);
+        let subagent_items = Self::collect_subagent_items_for_sessions(
+            entries,
+            &awaiting_session_ids,
+            self.conversation.read(cx),
+            cx,
+        );
 
         if subagent_items.is_empty() {
             return None;
@@ -4883,7 +4929,7 @@ impl ThreadView {
                         .border_b_1()
                         .border_color(cx.theme().colors().border)
                         .child(
-                            Label::new("Subagents Awaiting Permission:")
+                            Label::new("Subagents Awaiting Input:")
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                         )
@@ -4891,13 +4937,13 @@ impl ThreadView {
                 )
                 .child(
                     v_flex().children(subagent_items.into_iter().enumerate().map(
-                        |(ix, (label, entry_ix))| {
+                        |(ix, (session_id, label))| {
                             let is_last = ix == item_count - 1;
-                            let group = format!("group-{}", entry_ix);
+                            let group = format!("group-{}", session_id);
 
                             h_flex()
                                 .cursor_pointer()
-                                .id(format!("subagent-permission-{}", entry_ix))
+                                .id(format!("subagent-permission-{}", session_id))
                                 .group(&group)
                                 .p_1()
                                 .pl_2()
@@ -4927,18 +4973,25 @@ impl ThreadView {
                                 )
                                 .child(
                                     div().visible_on_hover(&group).child(
-                                        Label::new("Scroll to Subagent")
+                                        Label::new("Open Subagent")
                                             .size(LabelSize::Small)
                                             .color(Color::Muted)
                                             .truncate(),
                                     ),
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.list_state.scroll_to(ListOffset {
-                                        item_ix: entry_ix,
-                                        offset_in_item: px(0.0),
-                                    });
-                                    cx.notify();
+                                // The subagent asks in its own thread; open it there. In
+                                // this thread, the call to it can be a later message that
+                                // only shows what was sent to it.
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.server_view
+                                        .update(cx, |server_view, cx| {
+                                            server_view.navigate_to_thread(
+                                                session_id.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .ok();
                                 }))
                         },
                     )),
@@ -5944,6 +5997,8 @@ impl ThreadView {
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_1()
+                                    .children(self.render_running_agents(cx))
+                                    .children(self.render_running_commands(cx))
                                     .children(self.render_activity_status_label(cx))
                                     .children(discard_draft_button)
                                     .children(self.render_token_usage(cx))
@@ -6021,6 +6076,211 @@ impl ThreadView {
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Lists the agents working for this thread, both those the current turn
+    /// is waiting for and those started in the background; picking one opens
+    /// its thread, like the "expand" button of a subagent card does.
+    fn render_running_agents(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let agents = self.as_native_thread(cx)?.read(cx).active_subagents(cx);
+        if agents.is_empty() {
+            return None;
+        }
+        let label: SharedString = if agents.len() == 1 {
+            "1 agent running".into()
+        } else {
+            format!("{} agents running", agents.len()).into()
+        };
+        let server_view = self.server_view.clone();
+        Some(
+            PopoverMenu::new("running-agents")
+                .trigger_with_tooltip(
+                    ButtonLike::new("running-agents-trigger")
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                    Tooltip::text("Agents working for this thread"),
+                )
+                .menu(move |window, cx| {
+                    let agents = agents
+                        .iter()
+                        .map(|agent| {
+                            (
+                                (agent.session_id.clone(), agent.title.clone()),
+                                agent.in_background,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let server_view = server_view.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                        Self::running_work_menu(menu, agents, |menu, (session_id, title)| {
+                            let server_view = server_view.clone();
+                            menu.entry(title, None, move |window, cx| {
+                                server_view
+                                    .update(cx, |view, cx| {
+                                        view.navigate_to_thread(session_id.clone(), window, cx)
+                                    })
+                                    .ok();
+                            })
+                        })
+                    }))
+                }),
+        )
+    }
+
+    /// Lists the commands that the thread's terminal tool calls are running,
+    /// both those the current turn is waiting for and those left running in
+    /// the background; picking one scrolls to its terminal.
+    fn render_running_commands(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let commands = self.running_commands(cx);
+        if commands.is_empty() {
+            return None;
+        }
+        let label: SharedString = if commands.len() == 1 {
+            "1 command running".into()
+        } else {
+            format!("{} commands running", commands.len()).into()
+        };
+        let this = cx.weak_entity();
+        Some(
+            PopoverMenu::new("running-commands")
+                .trigger_with_tooltip(
+                    ButtonLike::new("running-commands-trigger")
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
+                    Tooltip::text("Commands running for this thread"),
+                )
+                .menu(move |window, cx| {
+                    let commands = commands
+                        .iter()
+                        .map(|command| {
+                            (
+                                (command.title.clone(), command.entry_ix),
+                                command.in_background,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let this = this.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                        Self::running_work_menu(menu, commands, |menu, (title, entry_ix)| {
+                            let this = this.clone();
+                            menu.entry(title, None, move |_window, cx| {
+                                if let Some(entry_ix) = entry_ix {
+                                    this.update(cx, |this, cx| this.scroll_to_entry(entry_ix, cx))
+                                        .ok();
+                                }
+                            })
+                        })
+                    }))
+                }),
+        )
+    }
+
+    /// Adds `items` to `menu`, the ones the current turn is waiting for apart
+    /// from the ones running in the background.
+    fn running_work_menu<T>(
+        mut menu: ContextMenu,
+        items: Vec<(T, bool)>,
+        mut add_entry: impl FnMut(ContextMenu, T) -> ContextMenu,
+    ) -> ContextMenu {
+        let (in_background, in_turn): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|(_, in_background)| *in_background);
+        let has_in_turn = !in_turn.is_empty();
+        if has_in_turn {
+            menu = menu.header("Waiting for It");
+            for (item, _) in in_turn {
+                menu = add_entry(menu, item);
+            }
+        }
+        if !in_background.is_empty() {
+            if has_in_turn {
+                menu = menu.separator();
+            }
+            menu = menu.header("In the Background");
+            for (item, _) in in_background {
+                menu = add_entry(menu, item);
+            }
+        }
+        menu
+    }
+
+    /// The commands this thread's terminal tool calls started that have not
+    /// exited yet, in the order of the tool calls.
+    fn running_commands(&self, cx: &App) -> Vec<RunningCommand> {
+        let thread = self.thread.read(cx);
+        let mut commands = Vec::new();
+        let mut terminal_ids = Vec::new();
+        for (entry_ix, entry) in thread.entries().iter().enumerate() {
+            let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                continue;
+            };
+            // A command can outlive its tool call, when it was started with
+            // `run_in_background` or left running when the call ended; the
+            // turn no longer waits for it then.
+            let in_background = !matches!(
+                tool_call.status(),
+                ToolCallStatus::Pending
+                    | ToolCallStatus::WaitingForConfirmation
+                    | ToolCallStatus::InProgress
+                    | ToolCallStatus::Paused
+            );
+            for terminal in tool_call.terminals() {
+                let terminal = terminal.read(cx);
+                // Only a terminal that owns a process can be running: one an
+                // external agent reports is only displayed.
+                if !terminal.is_process_backed() || terminal.output().is_some() {
+                    continue;
+                }
+                terminal_ids.push(terminal.id().clone());
+                commands.push(RunningCommand {
+                    title: Self::running_command_title(tool_call, terminal, cx),
+                    entry_ix: Some(entry_ix),
+                    in_background,
+                });
+            }
+        }
+        // A background command outlives its tool call, which may no longer be
+        // in the thread, e.g. after the user edited an earlier message.
+        if let Some(native_thread) = self.as_native_thread(cx) {
+            for (terminal_id, command) in native_thread.read(cx).background_commands() {
+                if !terminal_ids.contains(&terminal_id) {
+                    commands.push(RunningCommand {
+                        title: util::truncate_and_trailoff(
+                            command.lines().next().unwrap_or_default(),
+                            60,
+                        )
+                        .into(),
+                        entry_ix: None,
+                        in_background: true,
+                    });
+                }
+            }
+        }
+        commands
+    }
+
+    fn running_command_title(
+        tool_call: &ToolCall,
+        terminal: &acp_thread::Terminal,
+        cx: &App,
+    ) -> SharedString {
+        let command = tool_call
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get("command"))
+            .and_then(|command| command.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                // The terminal shows its command as a fenced code block.
+                terminal
+                    .command()
+                    .read(cx)
+                    .source()
+                    .trim()
+                    .trim_start_matches("```")
+                    .trim_end_matches("```")
+                    .trim()
+                    .to_owned()
+            });
+        util::truncate_and_trailoff(command.lines().next().unwrap_or_default(), 60).into()
     }
 
     fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -7439,6 +7699,14 @@ impl Render for ResponseSpeedTooltip {
     }
 }
 
+/// A command listed by the "commands running" indicator.
+struct RunningCommand {
+    title: SharedString,
+    /// The entry of its tool call, when that is still in the thread.
+    entry_ix: Option<usize>,
+    in_background: bool,
+}
+
 struct TokenUsageTooltip {
     percentage: String,
     used: String,
@@ -7869,6 +8137,25 @@ impl ThreadView {
             AgentThreadEntry::UserMessage(message) => {
                 if message.content.source_blocks().is_empty() {
                     return Empty.into_any_element();
+                }
+                if let Some(source) = Self::background_result_source(message) {
+                    return self
+                        .render_background_result(entry_ix, &source, message, window, cx)
+                        .into_any_element();
+                }
+                // Nobody types into a subagent's thread: what it receives comes from
+                // the agent that started it.
+                if let Some(parent_session_id) = self.parent_session_id.as_ref() {
+                    return self
+                        .render_message_from_session(
+                            entry_ix,
+                            "Message from",
+                            Some(parent_session_id),
+                            message,
+                            window,
+                            cx,
+                        )
+                        .into_any_element();
                 }
                 let Some(editor) = self
                     .entry_view_state
@@ -8346,14 +8633,55 @@ impl ThreadView {
             elicitation,
             self.agent_display_name.clone(),
             self.elicitation_form_states.get(&elicitation.id),
-            self.elicitation_card_handlers(cx),
+            Self::elicitation_card_handlers(cx.entity().downgrade()),
         )
         .render(cx)
     }
 
-    fn elicitation_card_handlers(&self, cx: &Context<Self>) -> ElicitationCardHandlers {
-        let view = cx.entity().downgrade();
+    /// The question a subagent is waiting for the user to answer, such as an
+    /// `ask_user`, drawn for its card in this thread. The card's controls act on
+    /// the subagent's own view, which holds the question and its form.
+    fn render_pending_subagent_elicitation(
+        subagent_view: &Entity<ThreadView>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let view = subagent_view.read(cx);
+        let thread = view.thread.read(cx);
+        let session_id = thread.session_id().clone();
+        let card = thread
+            .entries()
+            .iter()
+            .enumerate()
+            .find_map(|(entry_ix, entry)| {
+                let AgentThreadEntry::Elicitation(elicitation_id) = entry else {
+                    return None;
+                };
+                let (_, elicitation) = thread.elicitation(elicitation_id)?;
+                if !matches!(elicitation.status, ElicitationStatus::Pending { .. })
+                    || !should_render_elicitation(elicitation)
+                {
+                    return None;
+                }
+                Some(
+                    ElicitationCard::new(
+                        entry_ix,
+                        elicitation,
+                        view.agent_display_name.clone(),
+                        view.elicitation_form_states.get(&elicitation.id),
+                        Self::elicitation_card_handlers(subagent_view.downgrade()),
+                    )
+                    .render(cx),
+                )
+            })?;
+        Some(
+            div()
+                .debug_selector(move || format!("subagent-elicitation-{session_id}"))
+                .child(card)
+                .into_any_element(),
+        )
+    }
 
+    fn elicitation_card_handlers(view: WeakEntity<ThreadView>) -> ElicitationCardHandlers {
         ElicitationCardHandlers::new(
             {
                 let view = view.clone();
@@ -9552,6 +9880,193 @@ impl ThreadView {
         has_running_terminal_call
     }
 
+    /// What this user message reports, when it is one of the automated
+    /// messages that deliver the result of background work.
+    fn background_result_source(
+        message: &acp_thread::UserMessage,
+    ) -> Option<agent::BackgroundResultSource> {
+        match message.content.source_blocks().first()? {
+            acp_v2::ContentBlock::Text(text) => agent::background_result_source(&text.text),
+            _ => None,
+        }
+    }
+
+    /// The result of background work starts a turn as a user message. Show it
+    /// as a message from what produced it, not as something the user typed.
+    fn render_background_result(
+        &self,
+        entry_ix: usize,
+        source: &agent::BackgroundResultSource,
+        message: &acp_thread::UserMessage,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let (heading, sender) = match source {
+            agent::BackgroundResultSource::Command(terminal_id) => {
+                let heading = Self::background_command_heading(message);
+                if let Some(terminal_id) = terminal_id
+                    && let Some(terminal) =
+                        self.render_finished_background_command(terminal_id, heading, window, cx)
+                {
+                    return terminal;
+                }
+                (heading, None)
+            }
+            agent::BackgroundResultSource::Agent(sender) => {
+                (Self::background_agent_heading(message), Some(sender))
+            }
+        };
+        self.render_message_from_session(entry_ix, heading, sender, message, window, cx)
+    }
+
+    fn background_result_status(message: &acp_thread::UserMessage) -> Option<&str> {
+        match message.content.source_blocks().first() {
+            Some(acp_v2::ContentBlock::Text(text)) => agent::background_result_status(&text.text),
+            _ => None,
+        }
+    }
+
+    /// A background agent that ended a turn while work it started in the background
+    /// still runs sent a progress update, not its result.
+    fn background_agent_heading(message: &acp_thread::UserMessage) -> &'static str {
+        match Self::background_result_status(message) {
+            Some("working") => "Update from",
+            _ => "Result from",
+        }
+    }
+
+    /// A background command the user stopped, or that Zed quitting interrupted,
+    /// did not finish on its own; say so.
+    fn background_command_heading(message: &acp_thread::UserMessage) -> &'static str {
+        match Self::background_result_status(message) {
+            Some("stopped") => "Background command stopped",
+            Some("interrupted") => "Background command interrupted",
+            _ => "Background command finished",
+        }
+    }
+
+    /// The model receives a background command's output as text. The user is better
+    /// served by the terminal it came from, so draw that again where the command
+    /// finished. `None` when this thread no longer has that terminal.
+    fn render_finished_background_command(
+        &self,
+        terminal_id: &acp_v2::TerminalId,
+        heading: &'static str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let thread = self.thread.read(cx);
+        let (tool_call_ix, tool_call, terminal) =
+            thread
+                .entries()
+                .iter()
+                .enumerate()
+                .find_map(|(ix, entry)| {
+                    let AgentThreadEntry::ToolCall(tool_call) = entry else {
+                        return None;
+                    };
+                    let terminal = tool_call
+                        .terminals()
+                        .find(|terminal| terminal.read(cx).id() == terminal_id)?;
+                    Some((ix, tool_call, terminal))
+                })?;
+        Some(
+            v_flex()
+                .w_full()
+                .child(
+                    h_flex()
+                        .px_5()
+                        .pt_1p5()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::ToolTerminal)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(
+                            Label::new(heading)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                )
+                // Same layout as the command's own card: the two share one terminal
+                // view, which sizes the terminal to the width it is drawn at.
+                .child(self.render_terminal_tool_call(
+                    thread.session_id(),
+                    tool_call_ix,
+                    terminal,
+                    tool_call,
+                    &self.focus_handle(cx),
+                    ToolCallLayout::Standalone,
+                    window,
+                    cx,
+                )),
+        )
+    }
+
+    /// Draws a user message that another session of this conversation sent, or that Zed
+    /// generated, under a heading that says where it came from.
+    fn render_message_from_session(
+        &self,
+        entry_ix: usize,
+        heading: &'static str,
+        sender: Option<&acp_v2::SessionId>,
+        message: &acp_thread::UserMessage,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let participant = sender.map(|sender| match self.session_participant_label(sender, cx) {
+            Some(label) => Button::new(("message-sender", entry_ix), label)
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text("Open Session"))
+                .on_click({
+                    let server_view = self.server_view.clone();
+                    let sender = sender.clone();
+                    move |_, window, cx| {
+                        server_view
+                            .update(cx, |view, cx| {
+                                view.navigate_to_thread(sender.clone(), window, cx)
+                            })
+                            .ok();
+                    }
+                })
+                .into_any_element(),
+            None => Label::new("Unavailable Session")
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .into_any_element(),
+        });
+
+        v_flex()
+            .px_5()
+            .py_1p5()
+            .w_full()
+            .gap_1p5()
+            .text_ui(cx)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Envelope)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(heading)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .children(participant),
+            )
+            .child(
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(cx.theme().colors().border)
+                    .child(self.render_message_content(entry_ix, 0, &message.content, window, cx)),
+            )
+    }
+
     fn render_session_message(
         &self,
         entry_ix: usize,
@@ -9706,10 +10221,20 @@ impl ThreadView {
         })
     }
 
+    /// Whether this terminal tool call asked for its command to be left running.
+    fn runs_in_background(tool_call: &ToolCall) -> bool {
+        tool_call
+            .raw_input
+            .as_ref()
+            .and_then(|input| input.get("run_in_background"))
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
     fn render_collapsible_command(
         &self,
         group: SharedString,
-        is_preview: bool,
+        preview_label: Option<&'static str>,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -9735,18 +10260,14 @@ impl ThreadView {
         // line (wrapped or not) is padded consistently.
         style.code_block_overflow_x_scroll = false;
 
-        let run_command_label = if is_preview {
-            Some(
-                h_flex().h_6().child(
-                    Label::new("Run Command")
-                        .buffer_font(cx)
-                        .size(LabelSize::XSmall)
-                        .color(Color::Muted),
-                ),
+        let run_command_label = preview_label.map(|label| {
+            h_flex().h_6().child(
+                Label::new(label)
+                    .buffer_font(cx)
+                    .size(LabelSize::XSmall)
+                    .color(Color::Muted),
             )
-        } else {
-            None
-        };
+        });
         // Suppress the code block's built-in copy button so we don't stack two
         // copy buttons on top of each other; the outer button below is the one
         // we want, because it copies the unfenced command text.
@@ -9766,7 +10287,7 @@ impl ThreadView {
             .group(group)
             .relative()
             .p_1p5()
-            .when(is_preview, |this| this.pt_1().children(run_command_label))
+            .when_some(run_command_label, |this, label| this.pt_1().child(label))
             .child(markdown_element)
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
@@ -9836,7 +10357,7 @@ impl ThreadView {
 
         let command_element = self.render_collapsible_command(
             header_group.clone(),
-            false,
+            None,
             tool_call.label.clone(),
             window,
             cx,
@@ -10463,7 +10984,11 @@ impl ThreadView {
                     this.child(
                         self.render_collapsible_command(
                             card_header_id.clone(),
-                            true,
+                            Some(if Self::runs_in_background(tool_call) {
+                                "Run Background Command"
+                            } else {
+                                "Run Command"
+                            }),
                             tool_call.label.clone(),
                             window,
                             cx,
@@ -12633,6 +13158,10 @@ impl ThreadView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        let still_working = subagent_session_id.as_ref().is_some_and(|session_id| {
+            self.as_native_thread(cx)
+                .is_some_and(|thread| thread.read(cx).has_background_subagent(session_id, cx))
+        });
         let subagent_thread_view = subagent_session_id.and_then(|session_id| {
             self.server_view
                 .upgrade()
@@ -12643,8 +13172,20 @@ impl ThreadView {
         let state = SubagentCardState::for_subagent_tool_call(
             tool_call,
             subagent_thread_view.map(|view| view.read(cx).thread.read(cx)),
+            still_working,
             cx,
         );
+        if state.is_follow_up() {
+            return self.render_subagent_follow_up(
+                active_session_id,
+                entry_ix,
+                &state,
+                subagent_thread_view,
+                focus_handle,
+                window,
+                cx,
+            );
+        }
         let content = self.render_subagent_card(
             active_session_id,
             entry_ix,
@@ -12657,6 +13198,177 @@ impl ThreadView {
         );
 
         v_flex().mx_5().my_1p5().gap_3().child(content)
+    }
+
+    /// A later message to a subagent that already has a card in this thread. Another card
+    /// would read as another subagent, so it is drawn as a message to that subagent, the
+    /// way the subagent's results are drawn as messages from it.
+    fn render_subagent_follow_up(
+        &self,
+        active_session_id: &acp_v2::SessionId,
+        entry_ix: usize,
+        state: &SubagentCardState,
+        subagent_view: Option<&Entity<ThreadView>>,
+        focus_handle: &FocusHandle,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        let message_ix = state.entries.map_or(0, |entries| entries.start);
+        let is_running = state.status == SubagentStatus::Running;
+
+        let recipient = match subagent_view {
+            Some(subagent_view) => {
+                let subagent_thread = subagent_view.read(cx).thread.read(cx);
+                let session_id = subagent_thread.session_id().clone();
+                // While the subagent works, its view keeps following its latest entries.
+                let open_at = state.fullscreen_entry();
+                let subagent_view = subagent_view.clone();
+                Button::new(
+                    ("subagent-follow-up-recipient", entry_ix),
+                    subagent_label(subagent_thread),
+                )
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text("Open Session"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.server_view
+                        .update(cx, |server_view, cx| {
+                            server_view.navigate_to_thread(session_id.clone(), window, cx);
+                        })
+                        .ok();
+                    if let Some(open_at) = open_at {
+                        subagent_view.update(cx, |view, cx| view.scroll_to_entry(open_at, cx));
+                    }
+                }))
+                .into_any_element()
+            }
+            None => Label::new(
+                state
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| "Unavailable Session".into()),
+            )
+            .size(LabelSize::Small)
+            .color(Color::Muted)
+            .into_any_element(),
+        };
+
+        let status = match state.status {
+            SubagentStatus::Running => Some(
+                SpinnerLabel::new()
+                    .size(LabelSize::Small)
+                    .into_any_element(),
+            ),
+            SubagentStatus::Failed => Some(
+                Icon::new(IconName::Close)
+                    .size(IconSize::Small)
+                    .color(Color::Error)
+                    .into_any_element(),
+            ),
+            SubagentStatus::Canceled => Some(
+                Label::new("Canceled")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element(),
+            ),
+            SubagentStatus::Completed | SubagentStatus::Idle | SubagentStatus::Unknown => None,
+        };
+
+        let message = subagent_view.and_then(|subagent_view| {
+            let subagent_view = subagent_view.read(cx);
+            match subagent_view.thread.read(cx).entries().get(message_ix)? {
+                AgentThreadEntry::UserMessage(message) => {
+                    Some(subagent_view.render_message_content(
+                        message_ix,
+                        0,
+                        &message.content,
+                        window,
+                        cx,
+                    ))
+                }
+                _ => None,
+            }
+        });
+
+        // The subagent asks for permission, or asks the user a question, in its own
+        // thread; offer the request here too, as its card does.
+        let permission_request = subagent_view
+            .filter(|_| is_running)
+            .and_then(|subagent_view| {
+                let subagent_view = subagent_view.read(cx);
+                let subagent_thread = subagent_view.thread.read(cx);
+                let (_, tool_call_id, _) = self
+                    .conversation
+                    .read(cx)
+                    .pending_tool_call(subagent_thread.session_id(), cx)?;
+                let (tool_call_ix, tool_call) = subagent_thread.tool_call(&tool_call_id)?;
+                Some(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .overflow_hidden()
+                        .child(subagent_view.render_any_tool_call(
+                            active_session_id,
+                            tool_call_ix,
+                            tool_call,
+                            focus_handle,
+                            ToolCallLayout::Embedded,
+                            window,
+                            cx,
+                        )),
+                )
+            })
+            .or_else(|| {
+                let elicitation = Self::render_pending_subagent_elicitation(
+                    subagent_view.filter(|_| is_running)?,
+                    cx,
+                )?;
+                Some(
+                    div()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(self.tool_card_border_color(cx))
+                        .overflow_hidden()
+                        .child(elicitation),
+                )
+            });
+
+        v_flex()
+            .px_5()
+            .py_1p5()
+            .w_full()
+            .gap_1p5()
+            .text_ui(cx)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(
+                        Icon::new(IconName::Send)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new("Message to")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(recipient)
+                    .children(status),
+            )
+            .children(message.map(|message| {
+                div()
+                    .pl_3()
+                    .border_l_2()
+                    .border_color(cx.theme().colors().border)
+                    .child(message)
+            }))
+            .children(permission_request)
+            .children(state.error.clone().map(|error| {
+                Callout::new()
+                    .severity(Severity::Error)
+                    .icon(IconName::XCircle)
+                    .title(error)
+            }))
     }
 
     fn render_subagent_card(
@@ -12938,7 +13650,21 @@ impl ThreadView {
                                             this.on_click(cx.listener(
                                                 move |this, _event, _window, cx| {
                                                     telemetry::event!("Subagent Stopped");
-                                                    this.cancel_thread(&thread, cx).detach();
+                                                    // A subagent waiting for work it left in
+                                                    // the background has no turn to cancel.
+                                                    let session_id =
+                                                        thread.read(cx).session_id().clone();
+                                                    let stopped_waiting = this
+                                                        .as_native_connection(cx)
+                                                        .is_some_and(|connection| {
+                                                            connection.stop_waiting_subagent(
+                                                                &session_id,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    if !stopped_waiting {
+                                                        this.cancel_thread(&thread, cx).detach();
+                                                    }
                                                 },
                                             ))
                                         },
@@ -13017,6 +13743,15 @@ impl ThreadView {
                     } else {
                         this
                     }
+                } else if is_running
+                    && let Some(elicitation) =
+                        Self::render_pending_subagent_elicitation(thread_view, cx)
+                {
+                    // A question the subagent asks the user is answered here, like a
+                    // permission request: the card's preview does not take clicks.
+                    this.child(Divider::horizontal().color(DividerColor::Border))
+                        .child(elicitation)
+                        .child(fullscreen_toggle)
                 } else {
                     this.when(is_expanded, |this| {
                         this.when(has_entries || description.is_none(), |this| {
