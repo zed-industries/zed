@@ -4662,10 +4662,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AgentThread {
-        let resume_session_id = resume_thread_id.and_then(|tid| {
-            ThreadMetadataStore::try_global(cx)
-                .and_then(|store| store.read(cx).entry(tid).and_then(|m| m.session_id.clone()))
+        let metadata = resume_thread_id.and_then(|tid| {
+            ThreadMetadataStore::try_global(cx).and_then(|store| store.read(cx).entry(tid).cloned())
         });
+        // A draft starts a new session, so it uses the project's current
+        // directories instead of the ones saved with it.
+        let work_dirs = if metadata.as_ref().is_some_and(|m| m.is_draft()) {
+            None
+        } else {
+            work_dirs
+        };
+        let resume_session_id = metadata.and_then(|m| m.session_id);
         self.create_agent_thread_inner(
             agent,
             server_override,
@@ -12987,6 +12994,73 @@ mod tests {
             persisted_prompt.is_some_and(|blocks| !blocks.is_empty()),
             "a restored draft should keep the text the user had typed"
         );
+    }
+
+    #[gpui::test]
+    async fn test_restored_draft_uses_current_project_directories(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/private", json!({ "notes.md": "" })).await;
+        fs.insert_tree("/z", json!({ "file.txt": "" })).await;
+        let project = Project::test(
+            fs.clone(),
+            [Path::new("/private/notes.md"), Path::new("/z")],
+            cx,
+        )
+        .await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            cx.new(|cx| AgentPanel::new(workspace, window, cx))
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.selected_agent = Agent::Stub;
+            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        crate::test_support::type_draft_prompt(&panel, "Unsent draft", cx);
+        let draft_thread_id = active_thread_id(&panel, cx);
+
+        // A new panel doesn't have the draft in memory, as after a restart.
+        let restarted_panel = workspace.update_in(cx, |workspace, window, cx| {
+            cx.new(|cx| AgentPanel::new(workspace, window, cx))
+        });
+        restarted_panel.update_in(cx, |panel, window, cx| {
+            panel.load_agent_thread(
+                Agent::Stub,
+                draft_thread_id,
+                Some(PathList::new(&["/private/notes.md", "/z"])),
+                None,
+                true,
+                AgentThreadSource::Sidebar,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        restarted_panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(draft_thread_id));
+            let thread = panel.active_agent_thread(cx).unwrap();
+            let work_dirs = thread.read(cx).work_dirs().cloned().unwrap();
+            assert_eq!(
+                work_dirs.ordered_paths().collect::<Vec<_>>(),
+                vec![&PathBuf::from("/z")],
+                "a restored draft should only get the project's directories"
+            );
+        });
     }
 
     #[gpui::test(iterations = 25)]

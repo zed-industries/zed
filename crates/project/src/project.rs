@@ -35,7 +35,7 @@ pub mod search_history;
 pub mod yarn;
 
 use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
-use itertools::{Either, Itertools};
+use itertools::Either;
 
 use crate::{
     bookmark_store::BookmarkStore,
@@ -2548,23 +2548,24 @@ impl Project {
         worktree_store: &WorktreeStore,
         cx: &App,
     ) -> Vec<PathBuf> {
-        worktree_store
+        let (files, directories): (Vec<_>, Vec<_>) = worktree_store
             .visible_worktrees(cx)
-            .sorted_by(|left, right| {
-                left.read(cx)
-                    .is_single_file()
-                    .cmp(&right.read(cx).is_single_file())
-            })
-            .filter_map(|worktree| {
-                let worktree = worktree.read(cx);
-                let path = worktree.abs_path();
-                if worktree.is_single_file() {
-                    Some(path.parent()?.to_path_buf())
-                } else {
-                    Some(path.to_path_buf())
-                }
-            })
-            .collect()
+            .partition(|worktree| worktree.read(cx).is_single_file());
+
+        if directories.is_empty() {
+            // Agents need a working directory, but opening more files must not
+            // give them access to more directories.
+            files
+                .iter()
+                .find_map(|worktree| Some(worktree.read(cx).abs_path().parent()?.to_path_buf()))
+                .into_iter()
+                .collect()
+        } else {
+            directories
+                .iter()
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .collect()
+        }
     }
 
     pub fn default_path_list(&self, cx: &App) -> PathList {

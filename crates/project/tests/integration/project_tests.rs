@@ -174,11 +174,41 @@ async fn test_default_session_work_dirs_prefers_directory_worktrees_over_single_
 
     assert_eq!(
         ordered_paths,
-        vec![
-            PathBuf::from(path!("/root/dir-project")),
-            PathBuf::from(path!("/root")),
-        ]
+        vec![PathBuf::from(path!("/root/dir-project"))],
+        "opening a file must not expose its parent directory"
     );
+}
+
+#[gpui::test]
+async fn test_default_session_work_dirs_uses_one_parent_for_single_files(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "first": { "one.rs": "" },
+            "second": { "two.rs": "" }
+        }),
+    )
+    .await;
+
+    let project = Project::test(
+        fs,
+        [
+            Path::new(path!("/root/first/one.rs")),
+            Path::new(path!("/root/second/two.rs")),
+        ],
+        cx,
+    )
+    .await;
+
+    let work_dirs = project.read_with(cx, |project, cx| project.default_path_list(cx));
+    let ordered_paths = work_dirs.ordered_paths().cloned().collect::<Vec<_>>();
+
+    assert_eq!(ordered_paths, vec![PathBuf::from(path!("/root/first"))]);
 }
 
 #[gpui::test]
