@@ -2698,6 +2698,65 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_resize_only_affects_dragged_split(cx: &mut gpui::TestAppContext) {
+        let (first, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+
+        let (workspace, buffer) = first.read_with(cx, |editor, _| {
+            (editor.workspace.clone(), editor.rhs_multibuffer.clone())
+        });
+        let second = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let project = workspace.project().clone();
+                let handle = cx.entity();
+                let second = cx.new(|cx| {
+                    SplittableEditor::new(DiffViewStyle::Split, buffer, project, handle, window, cx)
+                });
+                workspace.add_item_to_center(Box::new(first.clone()), window, cx);
+                workspace.split_item(
+                    workspace::SplitDirection::Right,
+                    Box::new(second.clone()),
+                    window,
+                    cx,
+                );
+                second
+            })
+            .expect("workspace should exist");
+        cx.run_until_parked();
+
+        let start = first.read_with(cx, |editor, cx| {
+            let lhs = editor.lhs_editor().expect("first split should be visible");
+            let bounds = lhs.read(cx).last_bounds().expect("LHS should be rendered");
+            gpui::point(bounds.right(), bounds.center().y)
+        });
+        let button = gpui::MouseButton::Left;
+        let modifiers = gpui::Modifiers::default();
+        let end = start + gpui::point(px(40.), px(0.));
+        cx.simulate_mouse_move(start, None, modifiers);
+        cx.simulate_mouse_down(start, button, modifiers);
+        cx.simulate_mouse_move(
+            start + gpui::point(px(10.), px(0.)),
+            Some(button),
+            modifiers,
+        );
+        cx.simulate_mouse_move(end, Some(button), modifiers);
+        cx.simulate_mouse_up(end, button, modifiers);
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert!(first.read(cx).split_state.read(cx).left_ratio() > 0.5);
+            assert!(second.read(cx).lhs_editor().is_some());
+            assert_eq!(second.read(cx).split_state.read(cx).left_ratio(), 0.5);
+        });
+    }
+
+    #[gpui::test]
     async fn test_lhs_mouse_wheel_zoom_respects_rhs_configuration(cx: &mut gpui::TestAppContext) {
         let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
 
