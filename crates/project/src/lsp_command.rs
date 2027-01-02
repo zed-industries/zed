@@ -250,6 +250,7 @@ pub(crate) struct OnTypeFormatting {
     pub trigger: String,
     pub options: lsp::FormattingOptions,
     pub push_to_history: bool,
+    pub version: Global,
 }
 
 #[derive(Clone, Debug)]
@@ -3940,6 +3941,23 @@ impl OnTypeFormatting {
                 .flatten()
                 .any(|chars| chars.contains(trigger))
     }
+
+    /// Returns whether an edit since the request touched or moved the text that `edits` replace.
+    /// Text typed at the cursor doesn't count for `edits` that end there.
+    fn is_stale(&self, edits: &[lsp::TextEdit], buffer: &Buffer) -> bool {
+        buffer
+            .edits_since::<PointUtf16>(&self.version)
+            .any(|change| {
+                edits.iter().any(|edit| {
+                    let range = range_from_lsp(edit.range);
+                    let is_before = range.end.0 < change.old.start
+                        || range.end.0 == change.old.start && range.end.0 == self.position;
+                    let is_on_later_line = range.start.0.row > change.old.end.row
+                        && change.old.end.row == change.new.end.row;
+                    !is_before && !is_on_later_line
+                })
+            })
+    }
 }
 
 #[async_trait(?Send)]
@@ -3978,7 +3996,9 @@ impl LspCommand for OnTypeFormatting {
         server_id: LanguageServerId,
         mut cx: AsyncApp,
     ) -> Result<Option<Transaction>> {
-        if let Some(edits) = message {
+        if let Some(edits) = message
+            && !buffer.read_with(&cx, |buffer, _| self.is_stale(&edits, buffer))
+        {
             let (lsp_adapter, lsp_server) =
                 language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
             LocalLspStore::deserialize_text_edits(
@@ -4034,6 +4054,7 @@ impl LspCommand for OnTypeFormatting {
             trigger: message.trigger.clone(),
             options,
             push_to_history: false,
+            version: buffer.read_with(&cx, |buffer, _| buffer.version()),
         })
     }
 
