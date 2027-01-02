@@ -725,6 +725,7 @@ pub(crate) fn render_buffer_header(
 
     let show_open_file_button =
         can_open_excerpts && relative_path.is_some() && (is_selected || header_hovered);
+    let ui_font_size = theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx);
 
     let header = div()
         .id(("buffer-header", buffer_id.to_proto()))
@@ -942,17 +943,15 @@ pub(crate) fn render_buffer_header(
                             },
                         ))
                         .child(
-                            h_flex()
+                            WithRemSize::new(ui_font_size)
+                                .h_flex()
                                 .gap_2()
                                 .when_some(diff_stat, |this, (added, removed)| {
-                                    let ui_font_size =
-                                        theme_settings::ThemeSettings::get_global(cx)
-                                            .ui_font_size(cx);
-                                    this.child(WithRemSize::new(ui_font_size).child(DiffStat::new(
+                                    this.child(DiffStat::new(
                                         ("buffer-header-diff-stat", buffer_id.to_proto()),
                                         added as usize,
                                         removed as usize,
-                                    )))
+                                    ))
                                 })
                                 .when(show_open_file_button, |this| {
                                     this.child(

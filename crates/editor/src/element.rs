@@ -88,8 +88,8 @@ use std::{
 use sum_tree::Bias;
 use text::{BufferId, ToPoint as _};
 use theme::{ActiveTheme, Appearance, PlayerColor};
-use theme_settings::BufferLineHeight;
-use ui::utils::ensure_minimum_contrast;
+use theme_settings::{BufferLineHeight, ThemeSettings};
+use ui::utils::{WithRemSize, ensure_minimum_contrast};
 use ui::{ButtonLike, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
 use unicode_segmentation::UnicodeSegmentation;
 use util::{ResultExt, debug_panic};
@@ -7496,7 +7496,10 @@ fn render_diff_hunk_controls_container(
             shadow.offset.y = -shadow.offset.y;
         }
     }
-    container.into_any_element()
+    let ui_font_size = ThemeSettings::get_global(cx).ui_font_size(cx);
+    WithRemSize::new(ui_font_size)
+        .child(container)
+        .into_any_element()
 }
 
 /// Picks the display row for the top edge of a hunk's controls. It is fractional when
