@@ -10,6 +10,7 @@ use super::{ContextServerSettings, McpServerInstallation, RegistryMcpServer};
 pub enum RegistryInputKind {
     Header,
     Environment,
+    BundleSetting,
     NamedArgument,
     PositionalArgument,
 }
@@ -25,7 +26,9 @@ pub struct RegistryInput {
     pub secret: bool,
     pub value: Option<String>,
     pub default: Option<String>,
-    format: Option<String>,
+    pub(super) format: Option<String>,
+    pub(super) min: Option<serde_json::Number>,
+    pub(super) max: Option<serde_json::Number>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +71,8 @@ impl InputSpec {
             value: self.value,
             default: self.default,
             format: self.format,
+            min: None,
+            max: None,
         })
     }
 
@@ -113,9 +118,7 @@ pub(super) fn key_values(
                 if !valid_environment_key(&key) {
                     return None;
                 }
-                ["api_key", "token", "password", "secret"]
-                    .iter()
-                    .any(|suffix| key.ends_with(suffix))
+                sensitive_key(&key)
             }
             _ => return None,
         };
@@ -141,6 +144,12 @@ pub(super) fn valid_environment_key(key: &str) -> bool {
             .any(|prefix| key.starts_with(prefix))
 }
 
+pub(super) fn sensitive_key(key: &str) -> bool {
+    ["api_key", "token", "password", "secret"]
+        .iter()
+        .any(|suffix| key.ends_with(suffix))
+}
+
 #[derive(Default)]
 pub struct RegistryInputValues {
     pub(super) values: HashMap<String, String>,
@@ -158,6 +167,7 @@ impl McpServerInstallation {
                 .npm
                 .rsplit_once('@')
                 .is_some_and(|(name, _)| name == package.as_ref()),
+            (Self::Mcpb(package), ContextServerSettings::Mcpb(old)) => package == &old.mcpb,
             _ => false,
         }
     }
@@ -175,6 +185,7 @@ impl RegistryMcpServer {
         let (values, args) = match installed {
             ContextServerSettings::Http { headers, .. } => (headers.clone(), Vec::new()),
             ContextServerSettings::Npm(server) => (server.env.clone(), server.args.clone()),
+            ContextServerSettings::Mcpb(server) => (server.user_config.clone(), Vec::new()),
             _ => unreachable!(),
         };
         let key = installed.registry_credentials_key(&self.id);
@@ -194,7 +205,9 @@ impl RegistryInputValues {
         let mut args = std::mem::take(&mut self.args).into_iter().peekable();
         for input in inputs {
             let saved = match input.kind {
-                RegistryInputKind::Header | RegistryInputKind::Environment => {
+                RegistryInputKind::Header
+                | RegistryInputKind::Environment
+                | RegistryInputKind::BundleSetting => {
                     let matches = |key: &&String| match input.kind {
                         RegistryInputKind::Header => key.eq_ignore_ascii_case(&input.name),
                         _ => **key == input.name,
@@ -244,10 +257,16 @@ impl RegistryInputValues {
             "Choose a listed value"
         );
         match input.format.as_deref() {
-            Some("number") => ensure!(
-                value.parse::<f64>().is_ok_and(f64::is_finite),
-                "Enter a number"
-            ),
+            Some("number") => {
+                let number = value.parse::<f64>().context("Enter a number")?;
+                ensure!(number.is_finite(), "Enter a number");
+                if let Some(min) = input.min.as_ref().and_then(serde_json::Number::as_f64) {
+                    ensure!(number >= min, "Enter a number at least {min}");
+                }
+                if let Some(max) = input.max.as_ref().and_then(serde_json::Number::as_f64) {
+                    ensure!(number <= max, "Enter a number no greater than {max}");
+                }
+            }
             Some("boolean") => ensure!(value.parse::<bool>().is_ok(), "Enter true or false"),
             _ => {}
         }
@@ -257,7 +276,9 @@ impl RegistryInputValues {
         match input.kind {
             RegistryInputKind::NamedArgument => self.args.extend([input.name.clone(), value]),
             RegistryInputKind::PositionalArgument => self.args.push(value),
-            RegistryInputKind::Header | RegistryInputKind::Environment => {
+            RegistryInputKind::Header
+            | RegistryInputKind::Environment
+            | RegistryInputKind::BundleSetting => {
                 let values = if input.secret {
                     &mut self.secrets
                 } else {

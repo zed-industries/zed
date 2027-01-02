@@ -25,6 +25,7 @@ pub(super) fn prompt(
                     let kind = match input.kind {
                         RegistryInputKind::Header => "HTTP header",
                         RegistryInputKind::Environment => "Environment variable",
+                        RegistryInputKind::BundleSetting => "Bundle setting",
                         RegistryInputKind::NamedArgument
                         | RegistryInputKind::PositionalArgument => "Argument",
                     };

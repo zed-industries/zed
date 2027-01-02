@@ -208,7 +208,7 @@ impl McpRegistryPage {
                 )
             }
         };
-        let (action, error_title, warning) = if let Some(old) = &previous {
+        let (action, error_title, mut warning) = if let Some(old) = &previous {
             let (version, source) = match old {
                 ContextServerSettings::Http {
                     registry_version: Some(version),
@@ -243,8 +243,9 @@ impl McpRegistryPage {
         let title = format!("{action} MCP server “{}”?", server.id);
         window
             .spawn(cx, async move |cx| {
-                let mut warning = warning;
-                let bundle = if let McpServerInstallation::Mcpb(package) = &server.installation {
+                // Keep the archive leased through review and installation.
+                let bundle;
+                let mut fields = if let McpServerInstallation::Mcpb(package) = &server.installation {
                     let download = cx.update(|window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
@@ -257,17 +258,17 @@ impl McpRegistryPage {
                     if download.await != Ok(0) || !cx.update(|_, cx| McpRegistryStore::is_enabled(cx))? {
                         return Ok(());
                     }
-                    let bundle = McpbBundle::open(&server.id, &server.version, package, cx).await?;
+                    bundle = McpbBundle::open(&server.id, &server.version, package, cx).await?;
                     warning = format!("{}\n\n{warning}", bundle.description());
-                    Some(bundle)
+                    bundle.inputs
                 } else {
-                    None
+                    server.inputs.to_vec()
                 };
                 let mut values = match &previous {
                     Some(old) => server.saved_inputs(old, cx).await?,
                     None => RegistryInputValues::default(),
                 };
-                if server.inputs.is_empty() {
+                if fields.is_empty() {
                     let answer = cx.update(|window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
@@ -281,7 +282,6 @@ impl McpRegistryPage {
                         return Ok(());
                     }
                 } else {
-                    let mut fields = server.inputs.to_vec();
                     values.prefill(&mut fields);
                     let answer = cx.update(|window, cx| {
                         inputs::prompt(title, warning, action, fields, window, cx)
@@ -291,9 +291,7 @@ impl McpRegistryPage {
                     };
                     values.merge(submitted);
                 }
-                let result = server.install(values, previous, context_servers, cx).await;
-                drop(bundle);
-                result
+                server.install(values, previous, context_servers, cx).await
             })
             .detach_and_prompt_err(error_title, window, cx, |_, _, _| None);
     }

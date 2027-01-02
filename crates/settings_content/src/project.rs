@@ -593,6 +593,12 @@ pub struct McpbContextServerSettings {
     pub mcpb: McpbPackage,
     /// Version of the registry listing, not the bundle's manifest version.
     pub registry_version: String,
+    /// Non-sensitive values for the bundle manifest's `user_config` fields.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub user_config: HashMap<String, String>,
+    /// Identifies secret environment variables in the credential store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_credentials: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema, MergeFrom, Debug)]

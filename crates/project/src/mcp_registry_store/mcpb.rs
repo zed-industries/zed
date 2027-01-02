@@ -2,18 +2,18 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use collections::HashMap;
+use collections::{BTreeMap, HashMap, HashSet};
 use context_server::{ContextServerCommand, ContextServerId};
 use fs::Fs;
 use github_releases::{AssetKind, ServerAsset};
-use gpui::{AsyncApp, BackgroundExecutor, WeakEntity};
-use http_client::HttpClient;
+use gpui::{AsyncApp, WeakEntity};
 use managed_resources::{ExecutionBillRoot, ManagedResourceStore, ResourceExecutionBill};
-use serde::{Deserialize, de::IgnoredAny};
+use serde::Deserialize;
+use serde_json::{Number, Value};
 use settings::{McpbContextServerSettings, McpbPackage};
 use sha2::{Digest, Sha256};
 
-use super::{ResolvedPackage, https_url, inputs};
+use super::{RegistryInput, RegistryInputKind, ResolvedPackage, https_url, inputs};
 use crate::Project;
 use crate::registry_archive::{ArchiveSpec, InstalledArchive};
 
@@ -38,7 +38,22 @@ struct Manifest {
     #[serde(default)]
     compatibility: Compatibility,
     #[serde(default)]
-    user_config: HashMap<String, IgnoredAny>,
+    user_config: BTreeMap<String, UserOption>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UserOption {
+    #[serde(rename = "type")]
+    format: String,
+    title: Option<String>,
+    description: Option<String>,
+    required: bool,
+    multiple: bool,
+    sensitive: bool,
+    default: Option<Value>,
+    min: Option<Number>,
+    max: Option<Number>,
 }
 
 #[derive(Default, Deserialize)]
@@ -73,6 +88,7 @@ struct Launch {
 
 /// Keep the verified installation leased while the user reviews its manifest.
 pub struct McpbBundle {
+    pub inputs: Vec<RegistryInput>,
     archive: Arc<InstalledArchive>,
     name: String,
     version: String,
@@ -92,36 +108,30 @@ impl McpbBundle {
         let base = paths::data_dir()
             .join("mcp_servers/mcpb")
             .join(format!("{:x}", Sha256::digest(id.as_bytes())));
-        let (fs, client) = cx.update(|cx| (<dyn Fs>::global(cx), cx.http_client()));
-        Self::load(
-            &base,
-            version,
-            package,
-            fs.as_ref(),
-            client,
-            cx.background_executor(),
-        )
-        .await
+        Self::open_in(&base, version, package, cx).await
     }
 
-    async fn load(
+    async fn open_in(
         base: &Path,
         version: &str,
         package: &McpbPackage,
-        fs: &dyn Fs,
-        client: Arc<dyn HttpClient>,
-        executor: &BackgroundExecutor,
+        cx: &AsyncApp,
     ) -> Result<Self> {
         // Settings can also supply a pin, independently of registry discovery.
         validate_package(package)?;
+        let (fs, client) = cx.update(|cx| (<dyn Fs>::global(cx), cx.http_client()));
         let archive = ArchiveSpec {
             version,
             url: &package.url,
             sha256: Some(&package.sha256),
             asset: ServerAsset::Archive(AssetKind::Zip),
         }
-        .ensure_installed(base, fs, client, executor, || {})
+        .ensure_installed(base, fs.as_ref(), client, cx.background_executor(), || {})
         .await?;
+        Self::from_archive(archive, fs.as_ref()).await
+    }
+
+    async fn from_archive(archive: InstalledArchive, fs: &dyn Fs) -> Result<Self> {
         let root = fs.canonicalize(&archive.directory).await?;
         let json = fs
             .load(&root.join("manifest.json"))
@@ -137,10 +147,6 @@ impl McpbBundle {
             "Unsupported MCPB manifest version {}",
             manifest.manifest_version
         );
-        ensure!(
-            manifest.user_config.is_empty(),
-            "This MCP bundle requires unsupported configuration"
-        );
         let platform = match std::env::consts::OS {
             "macos" => "darwin",
             "windows" => "win32",
@@ -153,21 +159,14 @@ impl McpbBundle {
             );
         }
 
-        let Server {
-            runtime,
-            entry_point,
-            mut mcp_config,
-        } = manifest.server;
-        let overrides = mcp_config
+        let mut config = manifest.server.mcp_config;
+        let overrides = config
             .platform_overrides
             .remove(platform)
             .unwrap_or_default();
-        let command = overrides.command.or(mcp_config.launch.command);
-        let mut args = overrides
-            .args
-            .or(mcp_config.launch.args)
-            .unwrap_or_default();
-        let mut env = mcp_config.launch.env;
+        let command = overrides.command.or(config.launch.command);
+        let mut args = overrides.args.or(config.launch.args).unwrap_or_default();
+        let mut env = config.launch.env;
         env.extend(overrides.env);
         for key in env.keys() {
             ensure!(
@@ -175,23 +174,24 @@ impl McpbBundle {
                 "Unsupported MCPB environment variable: {key}"
             );
         }
-        let mut entry = entry_path(&entry_point)?;
-        let node = match runtime.as_str() {
+        let entry_point = &manifest.server.entry_point;
+        let (entry, node) = match manifest.server.runtime.as_str() {
             "binary" => {
-                if let Some(command) = command {
-                    entry = entry_path(&command)?;
-                }
+                let entry = entry_path(command.as_deref().unwrap_or(entry_point))?;
                 #[cfg(windows)]
-                if entry.extension().is_none() {
-                    entry.set_extension("exe");
-                }
-                false
+                let entry = match entry.extension() {
+                    None => entry.with_extension("exe"),
+                    Some(ext) if ext.eq_ignore_ascii_case("exe") => entry,
+                    _ => bail!("Expected an MCPB executable"),
+                };
+                (entry, false)
             }
             "node" => {
                 ensure!(
-                    command.as_deref().is_none_or(|cmd| cmd == "node"),
+                    matches!(command.as_deref(), None | Some("node")),
                     "Expected the MCPB Node runtime"
                 );
+                let entry = entry_path(entry_point)?;
                 // Node must run the bundled script, not a flag such as `-e` or an external file.
                 if let Some(script) = args.first() {
                     ensure!(
@@ -200,9 +200,9 @@ impl McpbBundle {
                     );
                     args.remove(0);
                 }
-                true
+                (entry, true)
             }
-            _ => bail!("Unsupported MCPB runtime: {runtime}"),
+            runtime => bail!("Unsupported MCPB runtime: {runtime}"),
         };
         let entry = fs
             .canonicalize(&root.join(entry))
@@ -212,17 +212,9 @@ impl McpbBundle {
             entry.starts_with(&root) && fs.is_file(&entry).await,
             "MCPB entry point must be a file inside the bundle"
         );
-        for value in args.iter_mut().chain(env.values_mut()) {
-            *value = value
-                .replace("${__dirname}", &root.to_string_lossy())
-                .replace("${pathSeparator}", std::path::MAIN_SEPARATOR_STR)
-                .replace("${/}", std::path::MAIN_SEPARATOR_STR);
-            ensure!(
-                !value.contains("${"),
-                "Unsupported variable in MCPB launch configuration"
-            );
-        }
+        let inputs = bundle_inputs(manifest.user_config, &mut env, &root)?;
         Ok(Self {
+            inputs,
             archive: Arc::new(archive),
             name: manifest.name,
             version: manifest.version,
@@ -235,13 +227,132 @@ impl McpbBundle {
 
     pub fn description(&self) -> String {
         let runtime = if self.node { "Node.js" } else { "binary" };
-        format!(
+        let mut description = format!(
             "{} {} ({runtime})\nEntry point: {}",
             self.name,
             self.version,
             self.entry.display()
-        )
+        );
+        if !self.args.is_empty() {
+            description.push_str(&format!("\nArguments: {:?}", self.args));
+        }
+        description
     }
+
+    fn configure(&mut self, settings: &McpbContextServerSettings) -> Result<()> {
+        let mut values = HashMap::default();
+        for field in &self.inputs {
+            if field.secret {
+                ensure!(
+                    !field.required || settings.registry_credentials.is_some(),
+                    "Missing credentials for {}",
+                    field.name
+                );
+                continue;
+            }
+            let value = settings
+                .user_config
+                .get(&field.name)
+                .or(field.default.as_ref())
+                .map_or("", String::as_str);
+            ensure!(
+                !field.required || !value.trim().is_empty(),
+                "Missing bundle setting: {}",
+                field.name
+            );
+            values.insert(field.name.as_str(), value);
+        }
+        for value in self.args.iter_mut().chain(self.env.values_mut()) {
+            *value = expand(value, &self.archive.directory, &values)?;
+        }
+        Ok(())
+    }
+}
+
+fn bundle_inputs(
+    options: BTreeMap<String, UserOption>,
+    env: &mut HashMap<String, String>,
+    root: &Path,
+) -> Result<Vec<RegistryInput>> {
+    let mut fields = Vec::new();
+    let mut names = HashSet::default();
+    for (key, option) in options {
+        ensure!(
+            !option.multiple
+                && matches!(
+                    option.format.as_str(),
+                    "string" | "boolean" | "number" | "file" | "directory"
+                ),
+            "Unsupported MCPB setting: {key}"
+        );
+        let variable = format!("${{user_config.{key}}}");
+        let secret = option.sensitive
+            || inputs::sensitive_key(&key.to_ascii_lowercase())
+            || env.iter().any(|(name, value)| {
+                value.contains(&variable) && inputs::sensitive_key(&name.to_ascii_lowercase())
+            });
+        // A secret must supply an entire environment variable. Store it under
+        // that name so only the transport sees it, never the resolved command.
+        let (kind, name) = if secret {
+            let (name, _) = env
+                .extract_if(|_, value| *value == variable)
+                .next()
+                .with_context(|| {
+                    format!("Secret {key} must map directly to an environment variable")
+                })?;
+            (RegistryInputKind::Environment, name)
+        } else {
+            (RegistryInputKind::BundleSetting, key)
+        };
+        ensure!(names.insert(name.clone()), "Duplicate bundle input: {name}");
+        let default = match option.default {
+            Some(Value::String(value)) => Some(expand(&value, root, &HashMap::default())?),
+            Some(value @ (Value::Bool(_) | Value::Number(_))) => Some(value.to_string()),
+            Some(_) => bail!("Unsupported default for bundle setting: {name}"),
+            None => None,
+        };
+        fields.push(RegistryInput {
+            kind,
+            name,
+            description: option.description.or(option.title),
+            placeholder: None,
+            choices: Vec::new(),
+            required: option.required,
+            secret,
+            value: None,
+            default,
+            format: Some(option.format),
+            min: option.min,
+            max: option.max,
+        });
+    }
+    Ok(fields)
+}
+
+// Expand only manifest tokens. User values stay literal, including whitespace
+// and any `${...}` in a file name.
+fn expand(template: &str, root: &Path, values: &HashMap<&str, &str>) -> Result<String> {
+    let mut result = String::new();
+    let mut rest = template;
+    while let Some((text, variable)) = rest.split_once("${") {
+        result.push_str(text);
+        let (key, after) = variable.split_once('}').context("Unclosed MCPB variable")?;
+        match key {
+            "__dirname" => result.push_str(&root.to_string_lossy()),
+            "HOME" => result.push_str(&paths::home_dir().to_string_lossy()),
+            "/" | "pathSeparator" => result.push(std::path::MAIN_SEPARATOR),
+            _ => {
+                let value = key
+                    .strip_prefix("user_config.")
+                    .and_then(|key| values.get(key))
+                    .with_context(|| format!("Unsupported or sensitive MCPB variable: {key}"))?;
+                result.push_str(value);
+            }
+        }
+        rest = after;
+    }
+    result.push_str(rest);
+    Ok(result)
 }
 
 fn entry_path(value: &str) -> Result<PathBuf> {
@@ -250,10 +361,9 @@ fn entry_path(value: &str) -> Result<PathBuf> {
         .replace("${pathSeparator}", "/")
         .replace("${/}", "/");
     let value = value.strip_prefix("${__dirname}/").unwrap_or(&value);
-    let path = Path::new(value);
+    let path = Path::new(value.strip_prefix("./").unwrap_or(value));
     ensure!(
-        !value.is_empty()
-            && !value.contains([':', '\0'])
+        !value.contains(':')
             && !value.contains("${")
             && path
                 .components()
@@ -269,9 +379,9 @@ pub(super) async fn resolve(
     settings: &McpbContextServerSettings,
     cx: &mut AsyncApp,
 ) -> Result<ResolvedPackage> {
-    let bundle = McpbBundle::open(&id.0, &settings.registry_version, &settings.mcpb, cx).await?;
-    let mut args = bundle.args;
-    let mut env = bundle.env;
+    let mut bundle =
+        McpbBundle::open(&id.0, &settings.registry_version, &settings.mcpb, cx).await?;
+    bundle.configure(settings)?;
     let path = if bundle.node {
         let resources = project
             .read_with(cx, |project, _| project.managed_resources().cloned())?
@@ -290,8 +400,10 @@ pub(super) async fn resolve(
             cx,
         )
         .await??;
-        args.insert(0, bundle.entry.to_string_lossy().into_owned());
-        env.extend(node_runtime::npm_command_env(&node));
+        bundle
+            .args
+            .insert(0, bundle.entry.to_string_lossy().into_owned());
+        bundle.env.extend(node_runtime::npm_command_env(&node));
         node
     } else {
         util::fs::make_file_executable(&bundle.entry).await?;
@@ -300,8 +412,8 @@ pub(super) async fn resolve(
     Ok(ResolvedPackage {
         command: ContextServerCommand {
             path,
-            args,
-            env: Some(env),
+            args: bundle.args,
+            env: Some(bundle.env),
             timeout: None,
         },
         archive: Some(bundle.archive),
@@ -311,21 +423,72 @@ pub(super) async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp_registry_store::RegistryInputValues;
     use async_zip::{Compression, ZipEntryBuilder, base::write::ZipFileWriter};
-    use http_client::{AsyncBody, FakeHttpClient, Response};
+    use gpui::TestAppContext;
+    use http_client::{AsyncBody, BlockedHttpClient, FakeHttpClient, Response};
     use serde_json::json;
 
     #[gpui::test]
+    async fn selects_the_platform_binary_and_rejects_external_runtimes(cx: &mut TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let directory = PathBuf::from(util::path!("/bundle"));
+        let open = async |server: Value| {
+            let manifest = json!({
+                "manifest_version": "0.3", "name": "tools", "version": "2", "server": server
+            });
+            fs.insert_tree(
+                &directory,
+                json!({"manifest.json": manifest.to_string(), "server": {"tools.exe": ""}}),
+            )
+            .await;
+            let archive = InstalledArchive {
+                directory: directory.clone(),
+                lease: None,
+            };
+            McpbBundle::from_archive(archive, fs.as_ref()).await
+        };
+        let launch = json!({"command": "${__dirname}/server/tools.exe", "args": ["--stdio"]});
+        let bundle = open(json!({
+            "type": "binary", "entry_point": "server/tools",
+            "mcp_config": {"platform_overrides": {
+                "darwin": launch, "linux": launch, "win32": launch, "freebsd": launch
+            }}
+        }))
+        .await
+        .expect("binary override");
+        assert!(!bundle.node && bundle.entry.ends_with("server/tools.exe"));
+        assert_eq!(bundle.args, ["--stdio"]);
+
+        for server in [
+            json!({"type": "python", "entry_point": "server/tools.exe"}),
+            json!({"type": "node", "entry_point": "server/tools.exe", "mcp_config": {"command": "node", "args": ["-e", "code"]}}),
+            json!({"type": "binary", "entry_point": "server/tools.exe", "mcp_config": {"command": "/bin/sh"}}),
+        ] {
+            assert!(open(server).await.is_err());
+        }
+    }
+
+    #[gpui::test]
     async fn verifies_before_extraction_and_reopens_a_leased_bundle_offline(
-        executor: BackgroundExecutor,
+        cx: &mut TestAppContext,
     ) {
-        executor.allow_parking();
-        let fs = fs::RealFs::new(None, executor.clone());
+        cx.executor().allow_parking();
+        let fs = fs::RealFs::new(None, cx.executor());
         let base = tempfile::tempdir().expect("cache");
         let manifest = json!({
             "manifest_version": "0.3", "name": "tools", "version": "1.2.3",
             "server": {"type": "node", "entry_point": "server/main.js",
-                "mcp_config": {"command": "node", "args": ["${__dirname}/server/main.js", "two words"]}}
+                "mcp_config": {
+                    "command": "node",
+                    "args": ["${__dirname}/server/main.js", "--limit=${user_config.limit}", "${user_config.path}"],
+                    "env": {"TOOLS_AUTH": "${user_config.auth}"}
+                }},
+            "user_config": {
+                "auth": {"type": "string", "sensitive": true, "required": true},
+                "limit": {"type": "number", "min": 1, "max": 10, "default": 3},
+                "path": {"type": "directory", "required": true}
+            }
         });
         let mut writer = ZipFileWriter::new(Vec::new());
         for (name, data) in [
@@ -346,47 +509,54 @@ mod tests {
             let bytes = bytes.clone();
             async move { Ok(Response::new(AsyncBody::from(bytes))) }
         });
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs, cx);
+            cx.set_http_client(client);
+        });
+        let cx = &cx.to_async();
         let mut package = McpbPackage {
             url: "https://example.test/server.mcpb".into(),
             sha256: "0".repeat(64),
         };
-        let error = McpbBundle::load(
-            base.path(),
-            "1",
-            &package,
-            fs.as_ref(),
-            client.clone(),
-            &executor,
-        )
-        .await
-        .err()
-        .expect("bad digest");
+        let error = McpbBundle::open_in(base.path(), "1", &package, cx)
+            .await
+            .err()
+            .expect("bad digest");
         assert!(format!("{error:#}").contains("SHA-256 mismatch"));
 
         package.sha256 = digest;
-        let bundle = McpbBundle::load(base.path(), "1", &package, fs.as_ref(), client, &executor)
+        let mut bundle = McpbBundle::open_in(base.path(), "1", &package, cx)
             .await
             .expect("verified bundle");
-        assert!(bundle.node && bundle.entry.ends_with("server/main.js"));
-        assert_eq!(bundle.args, ["two words"]);
-        let directory = bundle.archive.directory.clone();
-        assert!(
-            crate::registry_archive::InstallationLease::is_held_for(fs.as_ref(), &directory)
-                .await
-                .expect("lease")
-        );
+        assert!(bundle.archive.lease.is_some());
+        let [auth, limit, path] = bundle.inputs.as_slice() else {
+            panic!("expected manifest fields");
+        };
+        let mut values = RegistryInputValues::default();
+        values.add(auth, "fixture".into()).expect("secret");
+        assert!(values.add(limit, "11".into()).is_err());
+        values.add(path, "two words/${HOME}".into()).expect("path");
+        assert_eq!(values.secrets.get("TOOLS_AUTH").expect("secret"), "fixture");
+        assert!(!values.values.contains_key("TOOLS_AUTH"));
+        let settings = McpbContextServerSettings {
+            enabled: true,
+            mcpb: package,
+            registry_version: "1".into(),
+            user_config: values.values,
+            registry_credentials: Some("ref".into()),
+        };
+        bundle.args.push("--auth=${user_config.auth}".into());
+        assert!(bundle.configure(&settings).is_err());
         drop(bundle);
-        let offline = McpbBundle::load(
-            base.path(),
-            "1",
-            &package,
-            fs.as_ref(),
-            Arc::new(http_client::BlockedHttpClient),
-            &executor,
-        )
-        .await
-        .expect("offline launch");
-        assert_eq!(offline.archive.directory, directory);
+
+        cx.update(|cx| cx.set_http_client(Arc::new(BlockedHttpClient)));
+        let mut offline = McpbBundle::open_in(base.path(), "1", &settings.mcpb, cx)
+            .await
+            .expect("offline launch");
+        assert!(offline.node && offline.entry.ends_with("server/main.js"));
+        offline.configure(&settings).expect("configured offline");
+        assert_eq!(offline.args, ["--limit=3", "two words/${HOME}"]);
+        assert!(!offline.env.contains_key("TOOLS_AUTH"));
     }
 
     #[test]

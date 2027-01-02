@@ -363,7 +363,7 @@ enum PackageState {
 
 struct PreparedUpdate {
     settings: ContextServerSettings,
-    package: Option<ResolvedPackage>,
+    package: Option<(RegistryPackage, ResolvedPackage)>,
     server: Arc<ContextServer>,
     configuration: Arc<ContextServerConfiguration>,
     working_directory: Option<Arc<Path>>,
@@ -1854,12 +1854,12 @@ impl ContextServerStore {
         cx: &mut AsyncApp,
         still_approved: impl FnOnce(&Self, &App) -> bool,
     ) -> Result<()> {
-        let mut resolved_package = None;
-        let configuration = if let Some(package) = settings.registry_package() {
+        let mut package = None;
+        let configuration = if let Some(pin) = settings.registry_package() {
             let project = this.read_with(cx, |this, _| this.project.clone());
-            let resolved = package.resolve(project.as_ref(), id, cx).await?;
+            let resolved = pin.resolve(project.as_ref(), id, cx).await?;
             let command = resolved.command.clone();
-            resolved_package = Some(resolved);
+            package = Some((pin, resolved));
             ContextServerConfiguration::from_package(
                 command,
                 settings.clone(),
@@ -1904,7 +1904,7 @@ impl ContextServerStore {
                 id.clone(),
                 PreparedUpdate {
                     settings: settings.clone(),
-                    package: resolved_package,
+                    package,
                     server,
                     configuration,
                     working_directory,
@@ -1924,11 +1924,9 @@ impl ContextServerStore {
             })
             .collect::<Vec<_>>();
         for (id, update) in ready {
-            if let (Some(package), Some(resolved)) =
-                (update.settings.registry_package(), update.package)
-            {
+            if let Some((pin, resolved)) = update.package {
                 self.packages
-                    .insert(id.0.clone(), (package, PackageState::Ready(resolved)));
+                    .insert(id.0.clone(), (pin, PackageState::Ready(resolved)));
             }
             self.server_working_directories
                 .insert(id, update.working_directory);
