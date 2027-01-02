@@ -14,8 +14,6 @@ use url::Url;
 
 pub const LLAMA_CPP_API_URL: &str = "http://localhost:8080";
 
-const DEFAULT_CONTEXT_LENGTH: u64 = 4096;
-
 /// A model exposed to the rest of Zed, after merging API discovery with
 /// user-configured overrides.
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -27,27 +25,39 @@ pub struct Model {
     pub supports_tools: bool,
     pub supports_images: bool,
     pub supports_thinking: bool,
+    pub reasoning_efforts: Option<ReasoningEfforts>,
+}
+
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReasoningEfforts {
+    /// The efforts a user can choose from, in advertised order.
+    pub levels: Vec<String>,
+    /// Whether reasoning can be turned off. For models that always reason (e.g.
+    /// gpt-oss) the server drops an effort of `none`, and the template falls
+    /// back to its default effort instead of not reasoning. `None` when the
+    /// levels come from settings, which can't tell.
+    pub can_disable: Option<bool>,
+}
+
+impl ReasoningEfforts {
+    /// Keeps the selectable levels, or returns `None` if there are none. Blank
+    /// levels are dropped, as are `none` and `off`, which disable reasoning
+    /// rather than select an effort.
+    pub fn new(levels: &[String], can_disable: Option<bool>) -> Option<Self> {
+        let levels: Vec<String> = levels
+            .iter()
+            .filter(|level| !matches!(level.trim(), "" | "none" | "off"))
+            .cloned()
+            .collect();
+        (!levels.is_empty()).then_some(Self {
+            levels,
+            can_disable,
+        })
+    }
 }
 
 impl Model {
-    pub fn new(
-        name: &str,
-        display_name: Option<&str>,
-        max_tokens: Option<u64>,
-        supports_tools: bool,
-        supports_images: bool,
-        supports_thinking: bool,
-    ) -> Self {
-        Self {
-            name: name.to_owned(),
-            display_name: display_name.map(ToString::to_string),
-            max_tokens: max_tokens.unwrap_or(DEFAULT_CONTEXT_LENGTH),
-            supports_tools,
-            supports_images,
-            supports_thinking,
-        }
-    }
-
     pub fn display_name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(&self.name)
     }
@@ -187,6 +197,8 @@ pub struct ChatCompletionRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Extra variables passed to the model's Jinja chat template.
@@ -231,12 +243,12 @@ impl ModelEntry {
         self.status.is_some()
     }
 
-    /// Whether the model is loaded and can be probed for capabilities without
+    /// Whether the model can be probed for capabilities without
     /// triggering a (potentially expensive) load.
-    pub fn is_loaded(&self) -> bool {
+    pub fn can_probe(&self) -> bool {
         self.status
             .as_ref()
-            .is_some_and(|status| status.value == "loaded")
+            .is_some_and(|status| matches!(status.value.as_str(), "loaded" | "sleeping"))
     }
 
     /// Whether the model is currently loading, so a progress label applies.
@@ -318,11 +330,21 @@ impl Props {
             .chat_template_caps
             .as_ref()
             .is_some_and(|caps| caps.supports_preserve_reasoning);
-        let toggles_thinking = self
-            .chat_template
+        preserves_reasoning || self.supports_thinking_toggle() || self.reasoning_efforts().is_some()
+    }
+
+    fn supports_thinking_toggle(&self) -> bool {
+        self.chat_template
             .as_deref()
-            .is_some_and(|template| template.contains("enable_thinking"));
-        preserves_reasoning || toggles_thinking
+            .is_some_and(|template| template.contains("enable_thinking"))
+    }
+
+    /// The model's effort control, or `None` if the server reports no usable level.
+    pub fn reasoning_efforts(&self) -> Option<ReasoningEfforts> {
+        let levels = &self.chat_template_caps.as_ref()?.reasoning_effort_levels;
+        let can_disable =
+            self.supports_thinking_toggle() || levels.iter().any(|level| level == "none");
+        ReasoningEfforts::new(levels, Some(can_disable))
     }
 }
 
@@ -350,6 +372,8 @@ pub struct ChatTemplateCaps {
     pub supports_tools: bool,
     #[serde(default)]
     pub supports_preserve_reasoning: bool,
+    #[serde(default)]
+    pub reasoning_effort_levels: Vec<String>,
 }
 
 /// An event from the router's `/models/sse` feed, which the provider subscribes
@@ -560,10 +584,15 @@ pub async fn get_props(
     // Router-mode `/props` takes a `model` query parameter selecting which
     // instance to describe. Model ids contain `/` and `:` (e.g.
     // `unsloth/Qwen3.5-2B-GGUF:Q4_1`), so the value is URL-encoded.
+    // `autoload=false` keeps the probe from loading a model that was unloaded
+    // after it was listed.
     let uri = match model {
-        Some(model) => Url::parse_with_params(&format!("{api_url}/props"), [("model", model)])
-            .context("invalid llama.cpp API URL")?
-            .to_string(),
+        Some(model) => Url::parse_with_params(
+            &format!("{api_url}/props"),
+            [("model", model), ("autoload", "false")],
+        )
+        .context("invalid llama.cpp API URL")?
+        .to_string(),
         None => format!("{api_url}/props"),
     };
     let request = HttpRequest::builder()
@@ -695,12 +724,12 @@ mod tests {
 
         let loaded = &response.data[0];
         assert!(loaded.is_router_entry());
-        assert!(loaded.is_loaded());
+        assert!(loaded.can_probe());
         assert!(loaded.supports_images_hint());
 
         let unloaded = &response.data[1];
         assert!(unloaded.is_router_entry());
-        assert!(!unloaded.is_loaded());
+        assert!(!unloaded.can_probe());
         assert!(!unloaded.supports_images_hint());
     }
 
@@ -729,6 +758,65 @@ mod tests {
         assert!(props.supports_images());
         assert!(props.supports_tools());
         assert!(props.supports_thinking());
+    }
+
+    #[test]
+    fn parse_props_reasoning_effort_levels() {
+        let props = |caps: serde_json::Value| -> Props {
+            serde_json::from_value(serde_json::json!({ "chat_template_caps": caps })).unwrap()
+        };
+
+        // Without usable levels there is no effort control, and no evidence of
+        // thinking support either.
+        for caps in [
+            serde_json::json!({}),
+            serde_json::json!({ "reasoning_effort_levels": [] }),
+            serde_json::json!({ "reasoning_effort_levels": ["none", "off", ""] }),
+        ] {
+            let props = props(caps.clone());
+            assert_eq!(props.reasoning_efforts(), None, "{caps}");
+            assert!(!props.supports_thinking(), "{caps}");
+        }
+
+        let props = props(serde_json::json!({
+            "supports_object_arguments": true,
+            "supports_parallel_tool_calls": true,
+            "supports_preserve_reasoning": false,
+            "supports_reasoning_effort": true,
+            "supports_string_content": true,
+            "supports_system_role": true,
+            "supports_tool_calls": true,
+            "supports_tools": true,
+            "supports_typed_content": true,
+            "reasoning_effort_levels": ["none", "high", "Ultra-Deep", "", "off", "low"],
+            "reasoning_effort_rejected": ["minimal", "medium", "max"]
+        }));
+        assert_eq!(
+            props.reasoning_efforts().unwrap().levels,
+            ["high", "Ultra-Deep", "low"]
+        );
+        assert!(props.supports_thinking());
+    }
+
+    #[test]
+    fn reasoning_can_be_disabled_with_a_toggle_or_a_none_level() {
+        let can_disable = |chat_template: &str, levels: &[&str]| {
+            let props: Props = serde_json::from_value(serde_json::json!({
+                "chat_template": chat_template,
+                "chat_template_caps": { "reasoning_effort_levels": levels }
+            }))
+            .unwrap();
+            props.reasoning_efforts().unwrap().can_disable
+        };
+
+        let effort_only = "{{ reasoning_effort }}";
+        let with_toggle = "{{ enable_thinking }}{{ reasoning_effort }}";
+        assert_eq!(can_disable(effort_only, &["low", "high"]), Some(false));
+        assert_eq!(
+            can_disable(effort_only, &["none", "low", "high"]),
+            Some(true)
+        );
+        assert_eq!(can_disable(with_toggle, &["low", "high"]), Some(true));
     }
 
     #[test]

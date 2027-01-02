@@ -357,6 +357,9 @@ pub struct LlamaCppAvailableModel {
     pub supports_images: Option<bool>,
     /// Whether the model emits reasoning/thinking content.
     pub supports_thinking: Option<bool>,
+    /// Reasoning effort levels to offer while the server reports none.
+    /// For example `["low", "medium", "high"]`.
+    pub reasoning_effort_levels: Option<Vec<String>>,
 }
 
 #[with_fallible_options]

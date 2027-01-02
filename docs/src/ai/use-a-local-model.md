@@ -72,6 +72,28 @@ Zed uses the context length the server reports (`/props`). Override it for all m
 
 If your llama.cpp server requires a key, enter it in the provider UI or set `LLAMACPP_API_KEY`. For a remote server, set the API URL to its endpoint and provide the key (set on the server with `--api-key`).
 
+### llama.cpp Thinking Effort {#llama-cpp-thinking-effort}
+
+Zed reads a model's thinking effort levels from the server via (`/props`), which only reports them once the model is loaded. To choose an effort before then, list the levels the model's chat template accepts in `reasoning_effort_levels`:
+
+```json [settings]
+{
+  "language_models": {
+    "llama.cpp": {
+      "available_models": [
+        {
+          "name": "unsloth/Qwen3.8-27B-GGUF:Q4_K_XL",
+          "max_tokens": 131072,
+          "reasoning_effort_levels": ["low", "medium", "xhigh"]
+        }
+      ]
+    }
+  }
+}
+```
+
+Levels reported by the server replace the configured ones.
+
 ## Ollama {#ollama}
 
 Use Ollama for local models with Zed Agent and similar model-backed Zed AI features.
