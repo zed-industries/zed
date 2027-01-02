@@ -22256,6 +22256,111 @@ async fn test_rename_work_directory(cx: &mut gpui::TestAppContext) {
     });
 }
 
+#[gpui::test]
+async fn test_status_updates_in_nested_repo_ignored_by_outer_repo(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let root = TempTree::new(json!({
+        "project": {
+            ".gitignore": "nested/\n",
+            "nested": {
+                ".gitignore": "node_modules/\n",
+                "node_modules": {
+                    "x.js": "x"
+                },
+                "src": {
+                    "a": {
+                        "b.txt": "b"
+                    }
+                }
+            }
+        }
+    }));
+    let project_path = root.path().join("project");
+    let nested_path = project_path.join("nested");
+    let outer_repo = git_init(&project_path);
+    git_add(".gitignore", &outer_repo);
+    git_commit("Initial commit", &outer_repo);
+    let nested_repo = git_init(&nested_path);
+    git_add(".gitignore", &nested_repo);
+    git_add("src/a/b.txt", &nested_repo);
+    git_commit("Initial commit", &nested_repo);
+
+    let project = Project::test(
+        RealFs::new(None, cx.executor()),
+        [project_path.as_path()],
+        cx,
+    )
+    .await;
+    let tree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    let repository = project.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .find(|repository| {
+                repository.read(cx).work_directory_abs_path.as_ref() == nested_path.as_path()
+            })
+            .cloned()
+            .expect("nested repository should be detected")
+    });
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.cached_status().count(), 0);
+    });
+
+    std::fs::write(nested_path.join("src/a/b.txt"), "changed").unwrap();
+    std::fs::write(nested_path.join("src/a/c.txt"), "new").unwrap();
+    std::fs::write(nested_path.join("node_modules/x.js"), "changed").unwrap();
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(
+            repository
+                .cached_status()
+                .map(|entry| (entry.repo_path, entry.status))
+                .collect::<Vec<_>>(),
+            [
+                (repo_path("src/a/b.txt"), StatusCode::Modified.worktree()),
+                (repo_path("src/a/c.txt"), FileStatus::Untracked),
+            ]
+        );
+    });
+    tree.read_with(cx, |tree, _| {
+        assert!(
+            tree.entry_for_path(rel_path("nested/node_modules"))
+                .is_some_and(|entry| entry.kind.is_unloaded())
+        );
+    });
+
+    std::fs::remove_dir_all(nested_path.join(".git")).unwrap();
+    tree.flush_fs_events(cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.executor().run_until_parked();
+
+    project.read_with(cx, |project, cx| {
+        assert_eq!(
+            project
+                .repositories(cx)
+                .values()
+                .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
+                .collect::<Vec<_>>(),
+            [project_path]
+        );
+    });
+}
+
 // NOTE: This test always fails on Windows, because on Windows, unlike on Unix,
 // you can't rename a directory which some program has already open. This is a
 // limitation of the Windows. See:

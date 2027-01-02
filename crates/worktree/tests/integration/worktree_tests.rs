@@ -8216,6 +8216,279 @@ async fn test_file_scan_depth_git_init_above_deferred_dirs(cx: &mut TestAppConte
     });
 }
 
+#[gpui::test]
+async fn test_nested_repo_ignored_by_outer_repo(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "/nested/\n/nested-link\n/dependencies/\n/submodule/\n",
+            "dependencies": {
+                "library": {
+                    "file.txt": ""
+                }
+            },
+            "nested": {
+                ".git": {},
+                ".gitignore": "node_modules/\n/inner/\n",
+                "inner": {
+                    ".git": {},
+                    ".gitignore": "/build/\n",
+                    "build": {
+                        "output.txt": ""
+                    },
+                    "src": {
+                        "c.txt": ""
+                    }
+                },
+                "node_modules": {
+                    "x.js": ""
+                },
+                "src": {
+                    "a": {
+                        "b.txt": ""
+                    },
+                    "node_modules": {
+                        "y.js": ""
+                    }
+                }
+            },
+            "submodule": {
+                ".git": "gitdir: ../.git/modules/submodule",
+                "src": {
+                    "file.txt": ""
+                }
+            }
+        }),
+    )
+    .await;
+    fs.insert_symlink(path!("/root/nested-link"), "nested".into())
+        .await;
+
+    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
+
+    let expected_unloaded_dirs = [
+        "dependencies",
+        "nested/inner/build",
+        "nested/node_modules",
+        "nested/src/node_modules",
+        "nested-link",
+        "submodule",
+    ];
+    assert_eq!(unloaded_dirs(&tree, cx), expected_unloaded_dirs);
+    tree.read_with(cx, |tree, _| {
+        check_worktree_entries(
+            tree,
+            WorktreeExpectations {
+                ignored_paths: &[
+                    "nested",
+                    "nested/src/a/b.txt",
+                    "nested/inner",
+                    "nested/inner/src/c.txt",
+                ],
+                ..Default::default()
+            },
+        );
+    });
+
+    for path in [
+        path!("/root/dependencies/library/new.txt"),
+        path!("/root/nested/inner/build/new.txt"),
+        path!("/root/nested/inner/src/new.txt"),
+        path!("/root/nested/node_modules/new.js"),
+        path!("/root/nested/src/a/new.txt"),
+        path!("/root/nested/src/new_dir/new.txt"),
+        path!("/root/submodule/src/new.txt"),
+    ] {
+        fs.create_dir(Path::new(path).parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(path, Vec::new()).await;
+    }
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+
+    assert_eq!(unloaded_dirs(&tree, cx), expected_unloaded_dirs);
+    tree.read_with(cx, |tree, _| {
+        check_worktree_entries(
+            tree,
+            WorktreeExpectations {
+                excluded_paths: &[
+                    "dependencies/library/new.txt",
+                    "nested/inner/build/new.txt",
+                    "nested/node_modules/new.js",
+                    "submodule/src/new.txt",
+                ],
+                ignored_paths: &[
+                    "nested/inner/src/new.txt",
+                    "nested/src/a/new.txt",
+                    "nested/src/new_dir/new.txt",
+                ],
+                ..Default::default()
+            },
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_nested_repo_ignored_by_outer_repo_respects_exclusions(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_exclusions =
+                    Some(vec!["**/.git".to_string(), "**/excluded".to_string()].into());
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "/nested/\n/excluded/\n",
+            "excluded": {
+                ".git": {},
+                "file.txt": ""
+            },
+            "nested": {
+                ".git": {},
+                "excluded": {
+                    "file.txt": ""
+                },
+                "src": {
+                    "file.txt": ""
+                }
+            }
+        }),
+    )
+    .await;
+
+    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
+    fs.insert_file(path!("/root/nested/excluded/new.txt"), Vec::new())
+        .await;
+    fs.insert_file(path!("/root/nested/src/new.txt"), Vec::new())
+        .await;
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.entries(true, 0)
+                .map(|entry| entry.path.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "",
+                ".gitignore",
+                "nested",
+                "nested/src",
+                "nested/src/file.txt",
+                "nested/src/new.txt",
+            ]
+            .map(rel_path)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_nested_repo_ignored_by_outer_repo_changes(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            ".git": {},
+            ".gitignore": "/nested/\n",
+            "nested": {
+                ".gitignore": "/build/\n",
+                "build": {
+                    "output.txt": ""
+                },
+                "src": {
+                    "file.txt": ""
+                }
+            }
+        }),
+    )
+    .await;
+
+    let tree = build_worktree(fs.clone(), path!("/root"), cx).await;
+    assert_eq!(unloaded_dirs(&tree, cx), ["nested"]);
+
+    // The ignored directory becomes a repository.
+    fs.create_dir(Path::new(path!("/root/nested/.git")))
+        .await
+        .unwrap();
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+    assert_eq!(unloaded_dirs(&tree, cx), ["nested/build"]);
+
+    // The nested repository stops ignoring one of its directories.
+    fs.insert_file(path!("/root/nested/.gitignore"), Vec::new())
+        .await;
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+    assert_eq!(unloaded_dirs(&tree, cx), Vec::<String>::new());
+    tree.read_with(cx, |tree, _| {
+        check_worktree_entries(
+            tree,
+            WorktreeExpectations {
+                ignored_paths: &["nested/build/output.txt", "nested/src/file.txt"],
+                ..Default::default()
+            },
+        );
+    });
+
+    // The outer repository stops ignoring the nested one.
+    fs.insert_file(path!("/root/.gitignore"), Vec::new()).await;
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        check_worktree_entries(
+            tree,
+            WorktreeExpectations {
+                tracked_paths: &["nested/build/output.txt", "nested/src/file.txt"],
+                ..Default::default()
+            },
+        );
+    });
+
+    fs.remove_dir(
+        Path::new(path!("/root/nested")),
+        RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    tree.flush_fs_events(cx).await;
+    cx.run_until_parked();
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("nested")).is_none());
+    });
+}
+
+fn unloaded_dirs(tree: &Entity<Worktree>, cx: &TestAppContext) -> Vec<String> {
+    tree.read_with(cx, |tree, _| {
+        tree.entries(true, 0)
+            .filter(|entry| {
+                entry.kind == EntryKind::UnloadedDir
+                    && !entry
+                        .path
+                        .components()
+                        .any(|component| component == DOT_GIT)
+            })
+            .map(|entry| entry.path.as_unix_str().to_string())
+            .collect()
+    })
+}
+
 async fn build_worktree(fs: Arc<FakeFs>, root: &str, cx: &mut TestAppContext) -> Entity<Worktree> {
     let tree = Worktree::local(
         Path::new(root),
