@@ -24,8 +24,13 @@ files=(
     "package.json"
 )
 for file in "${files[@]}"; do
+    # Bundled schemas are served under zed://schemas/, so relative external $ref
+    # entries cannot be resolved by json-language-server unless rewritten to
+    # absolute schemastore.org URLs.
     curl -sL "https://raw.githubusercontent.com/SchemaStore/schemastore/$HASH/src/schemas/json/$file" |
-        sed 's|https://json\.schemastore\.org|https://www.schemastore.org|g' > "$file"
+        sed -E \
+            -e 's|https://json\.schemastore\.org|https://www.schemastore.org|g' \
+            -e '/"\$ref"[[:space:]]*:[[:space:]]*"(#|\/\/|[A-Za-z][A-Za-z0-9+.-]*:)/!s|("\$ref"[[:space:]]*:[[:space:]]*")(\.?/)?([^"]+)"|\1https://www.schemastore.org/\3"|g' > "$file"
 done
 
 SHORT_HASH="${HASH:0:7}"
