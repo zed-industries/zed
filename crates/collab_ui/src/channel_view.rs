@@ -11,8 +11,8 @@ use editor::{
     display_map::ToDisplayPoint, scroll::Autoscroll,
 };
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, Focusable, Pixels, Point, Render,
-    Subscription, Task, VisualContext as _, WeakEntity, Window, actions,
+    App, ClipboardItem, ClipboardKind, Context, Entity, EventEmitter, Focusable, Pixels, Point,
+    Render, Subscription, Task, WeakEntity, Window, WindowContext as _, actions,
 };
 use project::Project;
 use rpc::proto::ChannelVisibility;
@@ -325,7 +325,7 @@ impl ChannelView {
         };
 
         let link = channel.notes_link(closest_heading.map(|heading| heading.text.to_string()), cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(link));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(link));
         self.workspace
             .update(cx, |workspace, cx| {
                 struct CopyLinkForPositionToast;

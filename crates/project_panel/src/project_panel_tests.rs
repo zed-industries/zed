@@ -7,8 +7,8 @@ use git::{
     repository::{InitialGraphCommitData, LogSource, RepoPath},
 };
 use gpui::{
-    AnyWindowHandle, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke, Size, TestAppContext,
-    VisualTestContext,
+    AnyWindowHandle, ClipboardKind, Empty, Entity, InputEvent as _, KeyDownEvent, Keystroke,
+    Platform as _, Size, TestAppContext, VisualTestContext,
 };
 use itertools::iproduct;
 use language::{
@@ -152,7 +152,7 @@ async fn test_opening_file(cx: &mut gpui::TestAppContext) {
     toggle_expand_dir(&panel, "src/test", cx);
     select_path(&panel, "src/test/first.rs", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -167,7 +167,7 @@ async fn test_opening_file(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src/test/second.rs", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -266,7 +266,7 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
     fs.set_graph_commits(Path::new("/project/.git"), commits);
 
     let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let repository = project.read_with(cx, |project, cx| {
         project
@@ -286,8 +286,9 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
         })
         .expect("editor path should resolve");
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(&*cx, |multi_workspace, _| {
         multi_workspace.workspace().clone()
     });
@@ -299,7 +300,7 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
             project_panel
         })
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let editor_buffer = project
         .update(cx, |project, cx| {
@@ -328,7 +329,7 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
             window.focus(&editor.focus_handle(cx), cx);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     multi_workspace.update_in(cx, |_multi_workspace, window, cx| {
         project_panel.update(cx, |panel, cx| {
@@ -338,12 +339,12 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
             panel.focus_handle(cx).focus(window, cx);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     cx.update(|window, cx| {
         window.dispatch_action(Box::new(git::FileHistory), cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     workspace.read_with(&*cx, |workspace, cx| {
         let graphs = workspace
@@ -420,8 +421,9 @@ async fn test_file_history_action_does_not_fall_back_to_editor_when_focused_proj
         path: rel_path("plain.txt").into(),
     };
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(&*cx, |multi_workspace, _| {
         multi_workspace.workspace().clone()
     });
@@ -503,7 +505,7 @@ async fn test_exclusions_in_visible_list(cx: &mut gpui::TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/root1",
         json!({
@@ -855,7 +857,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
         workspace.add_panel(panel.clone(), window, cx);
         panel
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     select_path(&panel, "root1", cx);
     assert_eq!(
@@ -876,7 +878,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
     // Add a file with the root folder selected. The filename editor is placed
     // before the first file in the root folder.
     panel.update_in(cx, |panel, window, cx| panel.new_file(&NewFile, window, cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -919,7 +921,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
     );
 
     confirm.await.unwrap();
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -938,7 +940,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "root1/b", cx);
     panel.update_in(cx, |panel, window, cx| panel.new_file(&NewFile, window, cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -964,7 +966,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1042,7 +1044,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
     );
 
     confirm.await.unwrap();
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1087,11 +1089,11 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
             });
             panel.cancel(&menu::Cancel, window, cx)
         });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     panel.update_in(cx, |panel, window, cx| {
         panel.new_directory(&NewDirectory, window, cx)
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1134,7 +1136,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
     );
 
     confirm.await.unwrap();
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1154,7 +1156,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.rename(&Default::default(), window, cx)
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1173,6 +1175,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
 
     // Dismiss the rename editor when it loses focus.
     workspace.update_in(cx, |_, window, cx| window.blur(cx));
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1191,7 +1194,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
 
     // Test empty filename and filename with only whitespace
     panel.update_in(cx, |panel, window, cx| panel.new_file(&NewFile, window, cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1251,7 +1254,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
         );
         panel.cancel(&menu::Cancel, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -1649,7 +1652,7 @@ async fn test_copy_paste(cx: &mut gpui::TestAppContext) {
         panel.copy(&Default::default(), window, cx);
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -1692,7 +1695,7 @@ async fn test_copy_paste(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -1762,7 +1765,7 @@ async fn test_cut_paste(cx: &mut gpui::TestAppContext) {
         panel.paste(&Default::default(), window, cx);
         panel.update_visible_entries(None, false, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
@@ -1779,14 +1782,14 @@ async fn test_cut_paste(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.cancel(&menu::Cancel {}, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     select_path(&panel, "root/b", cx);
 
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
@@ -1856,7 +1859,7 @@ async fn test_cut_paste_between_different_worktrees(cx: &mut gpui::TestAppContex
         panel.select_next(&Default::default(), window, cx);
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -1884,7 +1887,7 @@ async fn test_cut_paste_between_different_worktrees(cx: &mut gpui::TestAppContex
         panel.paste(&Default::default(), window, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -1956,7 +1959,7 @@ async fn test_copy_paste_between_different_worktrees(cx: &mut gpui::TestAppConte
         panel.select_next(&Default::default(), window, cx);
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -1985,7 +1988,7 @@ async fn test_copy_paste_between_different_worktrees(cx: &mut gpui::TestAppConte
         panel.paste(&Default::default(), window, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -2008,7 +2011,7 @@ async fn test_copy_paste_between_different_worktrees(cx: &mut gpui::TestAppConte
     panel.update_in(cx, |panel, window, cx| {
         panel.cancel(&menu::Cancel {}, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     select_path(&panel, "root1/a", cx);
     panel.update_in(cx, |panel, window, cx| {
@@ -2020,7 +2023,7 @@ async fn test_copy_paste_between_different_worktrees(cx: &mut gpui::TestAppConte
         panel.paste(&Default::default(), window, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -2081,7 +2084,7 @@ async fn test_copy_paste_directory(cx: &mut gpui::TestAppContext) {
         panel.select_next(&Default::default(), window, cx);
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let pasted_dir = find_project_entry(&panel, "root/b/a", cx);
     assert_ne!(pasted_dir, None, "Pasted directory should have an entry");
@@ -2122,7 +2125,7 @@ async fn test_copy_paste_directory(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -2170,7 +2173,7 @@ async fn test_copy_paste_directory(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -2198,7 +2201,7 @@ async fn test_copy_paste_directory(cx: &mut gpui::TestAppContext) {
         panel.copy(&Default::default(), window, cx);
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
         &[
@@ -2284,7 +2287,7 @@ async fn test_copy_paste_directory_with_sibling_file(cx: &mut gpui::TestAppConte
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     toggle_expand_dir(&panel, "test/dir2/dir1", cx);
 
@@ -2311,7 +2314,7 @@ async fn test_copy_paste_directory_with_sibling_file(cx: &mut gpui::TestAppConte
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..15, cx),
@@ -2394,7 +2397,7 @@ async fn test_copy_paste_nested_and_root_entries(cx: &mut gpui::TestAppContext) 
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     toggle_expand_dir(&panel, "test/dir2/dir1", cx);
 
@@ -2454,17 +2457,20 @@ async fn test_paste_external_paths(cx: &mut gpui::TestAppContext) {
     let panel = workspace.update_in(cx, ProjectPanel::new);
     cx.run_until_parked();
 
-    cx.write_to_clipboard(ClipboardItem {
-        entries: vec![GpuiClipboardEntry::ExternalPaths(ExternalPaths(
-            smallvec::smallvec![PathBuf::from(path!("/external/new_file.rs"))],
-        ))],
-    });
+    cx.platform().write_clipboard(
+        ClipboardKind::Standard,
+        ClipboardItem {
+            entries: vec![GpuiClipboardEntry::ExternalPaths(ExternalPaths(
+                smallvec::smallvec![PathBuf::from(path!("/external/new_file.rs"))],
+            ))],
+        },
+    );
 
     select_path(&panel, "root/subdir", cx);
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..50, cx),
@@ -2505,7 +2511,8 @@ async fn test_copy_and_cut_write_to_system_clipboard(cx: &mut gpui::TestAppConte
     });
 
     let clipboard = cx
-        .read_from_clipboard()
+        .platform()
+        .read_clipboard(ClipboardKind::Standard)
         .expect("clipboard should have content after copy");
     let text = clipboard.text().expect("clipboard should contain text");
     assert!(
@@ -2519,7 +2526,8 @@ async fn test_copy_and_cut_write_to_system_clipboard(cx: &mut gpui::TestAppConte
     });
 
     let clipboard = cx
-        .read_from_clipboard()
+        .platform()
+        .read_clipboard(ClipboardKind::Standard)
         .expect("clipboard should have content after cut");
     let text = clipboard.text().expect("clipboard should contain text");
     assert!(
@@ -2607,7 +2615,8 @@ async fn test_duplicate_preserves_clipboards(cx: &mut gpui::TestAppContext) {
             PathBuf::from(path!("/external/external.txt"))
         ]))],
     };
-    cx.write_to_clipboard(system_clipboard.clone());
+    cx.platform()
+        .write_clipboard(ClipboardKind::Standard, system_clipboard.clone());
 
     select_path(&panel, "root/folder", cx);
     panel.update_in(cx, |panel, window, cx| {
@@ -2616,7 +2625,7 @@ async fn test_duplicate_preserves_clipboards(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
 
     assert_eq!(
-        cx.read_from_clipboard(),
+        cx.platform().read_clipboard(ClipboardKind::Standard),
         Some(system_clipboard),
         "Duplicate should not modify the system clipboard"
     );
@@ -2637,7 +2646,10 @@ async fn test_duplicate_preserves_clipboards(cx: &mut gpui::TestAppContext) {
         assert!(panel.confirm_edit(true, window, cx).is_none());
     });
     // Paste prefers external paths on the system clipboard over the panel's pending cut.
-    cx.write_to_clipboard(ClipboardItem::new_string("unrelated".into()));
+    cx.platform().write_clipboard(
+        ClipboardKind::Standard,
+        ClipboardItem::new_string("unrelated".into()),
+    );
 
     select_path(&panel, "root/destination", cx);
     panel.update_in(cx, |panel, window, cx| {
@@ -2702,11 +2714,14 @@ async fn test_duplicate_with_only_root_selected_does_nothing(cx: &mut gpui::Test
         "Duplicate on a worktree root should not consume a pending cut"
     );
 
-    cx.write_to_clipboard(ClipboardItem {
-        entries: vec![GpuiClipboardEntry::ExternalPaths(ExternalPaths(smallvec![
-            PathBuf::from(path!("/external/external.txt"))
-        ]))],
-    });
+    cx.platform().write_clipboard(
+        ClipboardKind::Standard,
+        ClipboardItem {
+            entries: vec![GpuiClipboardEntry::ExternalPaths(ExternalPaths(smallvec![
+                PathBuf::from(path!("/external/external.txt"))
+            ]))],
+        },
+    );
     panel.update_in(cx, |panel, window, cx| {
         panel.duplicate(&Duplicate, window, cx);
     });
@@ -2747,7 +2762,7 @@ async fn test_remove_opened_file(cx: &mut gpui::TestAppContext) {
     toggle_expand_dir(&panel, "src/test", cx);
     select_path(&panel, "src/test/first.rs", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -2774,7 +2789,7 @@ async fn test_remove_opened_file(cx: &mut gpui::TestAppContext) {
     ensure_no_open_items_and_panes(&workspace, cx);
 
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -2934,7 +2949,7 @@ async fn test_auto_open_on_paste_when_enabled(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     ensure_single_file_is_opened(&workspace, "target/original.rs", cx);
 }
@@ -2983,7 +2998,7 @@ async fn test_auto_open_on_paste_when_disabled(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.paste(&Default::default(), window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     ensure_no_open_items_and_panes(&workspace, cx);
     assert!(
@@ -3025,7 +3040,7 @@ async fn test_auto_open_on_drop_when_enabled(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.drop_external_files(std::slice::from_ref(&external_path), root_entry, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     ensure_single_file_is_opened(&workspace, "dropped.rs", cx);
 }
@@ -3063,7 +3078,7 @@ async fn test_auto_open_on_drop_when_disabled(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.drop_external_files(std::slice::from_ref(&external_path), root_entry, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     ensure_no_open_items_and_panes(&workspace, cx);
     assert!(
@@ -3104,7 +3119,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3120,7 +3135,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3139,7 +3154,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
             "Should not allow to confirm on conflicting new directory name"
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3160,7 +3175,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src/test", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3194,7 +3209,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
             "Should not allow to confirm on conflicting new file name"
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3217,7 +3232,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src/test/first.rs", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3229,7 +3244,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
         ],
     );
     panel.update_in(cx, |panel, window, cx| panel.rename(&Rename, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -3252,7 +3267,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
             "Should not allow to confirm on conflicting file rename"
         )
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3260,7 +3275,7 @@ async fn test_create_duplicate_items(cx: &mut gpui::TestAppContext) {
         );
         panel.cancel(&menu::Cancel, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3310,7 +3325,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
 
     select_path(&panel, "src", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3326,7 +3341,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3345,7 +3360,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
             "Should not allow to confirm on conflicting new directory name"
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3366,7 +3381,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
 
     select_path(&panel, "src/test", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3400,7 +3415,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
             "Should not allow to confirm on conflicting new file name"
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3423,7 +3438,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
 
     select_path(&panel, "src/test/first.txt", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3435,7 +3450,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
         ],
     );
     panel.update_in(cx, |panel, window, cx| panel.rename(&Rename, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -3458,7 +3473,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
             "Should not allow to confirm on conflicting file rename"
         )
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     panel.update_in(cx, |panel, window, cx| {
         assert!(
             panel.state.edit_state.is_some(),
@@ -3466,7 +3481,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
         );
         panel.cancel(&menu::Cancel, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3479,12 +3494,12 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
         "File list should be unchanged after failed rename confirmation"
     );
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     // Try to duplicate and check history
     panel.update_in(cx, |panel, window, cx| {
         panel.duplicate(&Duplicate, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -3505,7 +3520,7 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
         panel.confirm_edit(true, window, cx).unwrap()
     });
     confirm.await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -3523,11 +3538,11 @@ async fn test_create_duplicate_items_and_check_history(cx: &mut gpui::TestAppCon
     panel.update_in(cx, |panel, window, cx| {
         panel.update_visible_entries(None, false, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     select_path(&panel, "src/test/first.txt", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     workspace.read_with(cx, |this, cx| {
         assert!(
@@ -3576,7 +3591,7 @@ async fn test_rename_item_and_check_history(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3588,7 +3603,7 @@ async fn test_rename_item_and_check_history(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src/test", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -3605,10 +3620,10 @@ async fn test_rename_item_and_check_history(cx: &mut gpui::TestAppContext) {
 
     select_path(&panel, "src/test/first.txt", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| panel.rename(&Rename, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -3628,7 +3643,7 @@ async fn test_rename_item_and_check_history(cx: &mut gpui::TestAppContext) {
         panel.confirm_edit(true, window, cx).unwrap()
     });
     confirm.await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -3645,11 +3660,11 @@ async fn test_rename_item_and_check_history(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.update_visible_entries(None, false, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     select_path(&panel, "src/test/second.txt", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     workspace.read_with(cx, |this, cx| {
         assert!(
@@ -3996,9 +4011,9 @@ async fn test_select_directory(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     select_path(&panel, "project_root/dir_1", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -4206,13 +4221,13 @@ async fn test_dir_toggle_collapse(cx: &mut gpui::TestAppContext) {
     cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     select_path(&panel, "project_root/dir_1", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
     select_path(&panel, "project_root/dir_1/nested_dir", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -4276,7 +4291,7 @@ async fn test_collapse_selected_entry_scrolls_into_view(cx: &mut TestAppContext)
         panel.update_in(cx, |panel, window, cx| {
             panel.scroll_cursor_center(&ScrollCursorCenter, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             visible_entries_as_strings(&panel, 0..usize::MAX, cx),
@@ -4315,7 +4330,7 @@ async fn test_collapse_selected_entry_scrolls_into_view(cx: &mut TestAppContext)
         panel.update_in(cx, |panel, window, cx| {
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             visible_entries_as_strings(&panel, 0..usize::MAX, cx),
@@ -4390,7 +4405,7 @@ async fn test_collapse_opened_file_scrolls_to_parent(cx: &mut TestAppContext) {
     toggle_expand_dir(&panel, "root/tests", cx);
     select_path(&panel, "root/src/h.rs", cx);
     panel.update_in(cx, |panel, window, cx| panel.open(&Open, window, cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let workspace = panel.read_with(cx, |panel, _| {
         panel.workspace.upgrade().expect("workspace is open")
@@ -4412,12 +4427,12 @@ async fn test_collapse_opened_file_scrolls_to_parent(cx: &mut TestAppContext) {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
         panel.update_in(cx, |panel, window, cx| {
             panel.scroll_cursor_center(&ScrollCursorCenter, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         panel.read_with(cx, |panel, _| {
             assert_eq!(
                 panel.state.expanded_dir_ids[&opened_entry.worktree_id], expected_expanded_dir_ids,
@@ -4431,7 +4446,7 @@ async fn test_collapse_opened_file_scrolls_to_parent(cx: &mut TestAppContext) {
         panel.update_in(cx, |panel, window, cx| {
             panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             visible_entries_as_strings(&panel, 0..usize::MAX, cx),
@@ -4495,7 +4510,7 @@ async fn test_collapse_selected_entry_does_not_scroll_visible_parent(cx: &mut Te
     panel.update_in(cx, |panel, window, cx| {
         panel.scroll_cursor_bottom(&ScrollCursorBottom, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..usize::MAX, cx),
@@ -4535,7 +4550,7 @@ async fn test_collapse_selected_entry_does_not_scroll_visible_parent(cx: &mut Te
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..usize::MAX, cx),
@@ -4639,7 +4654,7 @@ async fn test_collapse_all_entries(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["v project_root", "    > dir_1", "    > dir_2",]
@@ -4647,7 +4662,7 @@ async fn test_collapse_all_entries(cx: &mut gpui::TestAppContext) {
 
     // Open dir_1 and make sure nested_dir was collapsed when running collapse_all_entries
     toggle_expand_dir(&panel, "project_root/dir_1", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -4697,7 +4712,7 @@ async fn test_collapse_all_entries_multiple_worktrees(cx: &mut gpui::TestAppCont
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root_1", "> project_root_2",]
@@ -4742,7 +4757,7 @@ async fn test_collapse_all_entries_with_collapsed_root(cx: &mut gpui::TestAppCon
 
     // Open project_root/dir_1 to ensure that a nested directory is expanded
     toggle_expand_dir(&panel, "project_root/dir_1", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -4758,7 +4773,7 @@ async fn test_collapse_all_entries_with_collapsed_root(cx: &mut gpui::TestAppCon
 
     // Close root directory
     toggle_expand_dir(&panel, "project_root", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root  <== selected"]
@@ -4768,7 +4783,7 @@ async fn test_collapse_all_entries_with_collapsed_root(cx: &mut gpui::TestAppCon
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root  <== selected"]
@@ -4827,12 +4842,12 @@ async fn test_collapse_all_entries_with_invisible_worktree(cx: &mut gpui::TestAp
     );
 
     toggle_expand_dir(&panel, "project_root/dir_1", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["v project_root", "    > dir_1  <== selected", "    > dir_2",],
@@ -4860,15 +4875,16 @@ async fn test_new_file_move(cx: &mut gpui::TestAppContext) {
         Editor::new_file(workspace, &Default::default(), window, cx)
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // "Save as" the buffer, creating a new backing file for it
     let save_task = workspace.update_in(cx, |workspace, window, cx| {
         workspace.save_active_item(workspace::SaveIntent::Save, window, cx)
     });
 
-    cx.executor().run_until_parked();
-    cx.simulate_new_path_selection(|_| Some(PathBuf::from(path!("/root/new"))));
+    cx.run_until_parked();
+    cx.platform()
+        .simulate_new_path_selection(|_| Some(PathBuf::from(path!("/root/new"))));
     save_task.await.unwrap();
 
     // Rename the file
@@ -4885,7 +4901,7 @@ async fn test_new_file_move(cx: &mut gpui::TestAppContext) {
     });
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["v root", "      newer  <== selected"]
@@ -4898,7 +4914,7 @@ async fn test_new_file_move(cx: &mut gpui::TestAppContext) {
         .await
         .unwrap();
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     // assert that saving the file doesn't restore "new"
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -5633,7 +5649,7 @@ async fn test_multiple_marked_entries(cx: &mut gpui::TestAppContext) {
             this.cancel(&menu::Cancel, window, cx);
         })
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -5832,7 +5848,7 @@ async fn test_dragged_selection_resolve_entry(cx: &mut gpui::TestAppContext) {
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -5862,7 +5878,7 @@ async fn test_dragged_selection_resolve_entry(cx: &mut gpui::TestAppContext) {
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Case 2: Move middle dir 'b' - should move 'b/c/d', leaving only 'a'
     select_path(&panel, "root/a/b", cx);
@@ -5882,7 +5898,7 @@ async fn test_dragged_selection_resolve_entry(cx: &mut gpui::TestAppContext) {
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -5908,7 +5924,7 @@ async fn test_dragged_selection_resolve_entry(cx: &mut gpui::TestAppContext) {
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Case 3: Move first dir 'a' - should move whole 'a/b/c/d'
     select_path(&panel, "root/a", cx);
@@ -5928,7 +5944,7 @@ async fn test_dragged_selection_resolve_entry(cx: &mut gpui::TestAppContext) {
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
@@ -6005,7 +6021,7 @@ async fn test_drag_marked_entries_in_folded_directories(cx: &mut gpui::TestAppCo
             .unwrap();
         panel.drag_onto(&drag, target_entry.id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // After dragging 'b/c' and 'f/g' should be moved to target
     assert_eq!(
@@ -6253,7 +6269,7 @@ async fn test_dragging_same_named_files_preserves_one_source_on_conflict(
 
         panel.drag_onto(&drag, root_entry_id, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let files = fs.files();
     assert!(files.contains(&PathBuf::from(path!("/root/shared.txt"))));
@@ -6621,7 +6637,7 @@ async fn test_autoreveal_and_gitignored_files(cx: &mut gpui::TestAppContext) {
         })
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/project_root",
         json!({
@@ -6679,7 +6695,7 @@ async fn test_autoreveal_and_gitignored_files(cx: &mut gpui::TestAppContext) {
 
     toggle_expand_dir(&panel, "project_root/dir_1", cx);
     toggle_expand_dir(&panel, "project_root/dir_1/gitignored_dir", cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..20, cx),
         &[
@@ -6927,7 +6943,7 @@ async fn test_gitignored_and_always_included(cx: &mut gpui::TestAppContext) {
         })
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/project_root",
         json!({
@@ -7050,7 +7066,7 @@ async fn test_explicit_reveal(cx: &mut gpui::TestAppContext) {
         })
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/project_root",
         json!({
@@ -7333,7 +7349,7 @@ async fn test_autoreveal_follows_multibuffer_selection(cx: &mut gpui::TestAppCon
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/project_root"),
         json!({
@@ -7494,7 +7510,7 @@ async fn test_autoreveal_follows_multibuffer_selection(cx: &mut gpui::TestAppCon
 #[gpui::test]
 async fn test_reveal_in_project_panel_fallback(cx: &mut gpui::TestAppContext) {
     init_test_with_editor(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/workspace",
         json!({
@@ -7873,11 +7889,11 @@ async fn test_selection_restored_when_creation_cancelled(cx: &mut gpui::TestAppC
         workspace.add_panel(panel.clone(), window, cx);
         panel
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     select_path(&panel, "src", cx);
     panel.update_in(cx, |panel, window, cx| panel.confirm(&Confirm, window, cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -7889,7 +7905,7 @@ async fn test_selection_restored_when_creation_cancelled(cx: &mut gpui::TestAppC
     panel.update_in(cx, |panel, window, cx| {
         panel.new_directory(&NewDirectory, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -7906,7 +7922,7 @@ async fn test_selection_restored_when_creation_cancelled(cx: &mut gpui::TestAppC
     panel.update_in(cx, |panel, window, cx| {
         panel.cancel(&menu::Cancel, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -7919,7 +7935,7 @@ async fn test_selection_restored_when_creation_cancelled(cx: &mut gpui::TestAppC
     panel.update_in(cx, |panel, window, cx| {
         panel.new_directory(&NewDirectory, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
@@ -7933,7 +7949,7 @@ async fn test_selection_restored_when_creation_cancelled(cx: &mut gpui::TestAppC
         ]
     );
     workspace.update_in(cx, |_, window, cx| window.blur(cx));
-    cx.executor().run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -8855,7 +8871,7 @@ pub(crate) fn toggle_expand_dir(
         }
         panic!("no worktree for path {:?}", path);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 #[gpui::test]
@@ -9674,7 +9690,7 @@ async fn test_expand_all_entries(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["v project_root", "    > dir_1", "    > dir_2",]
@@ -9683,7 +9699,7 @@ async fn test_expand_all_entries(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.expand_all_entries(&ExpandAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let entries = visible_entries_as_strings(&panel, 0..20, cx);
     assert_eq!(entries.len(), 13, "should show all 13 entries");
@@ -9743,7 +9759,7 @@ async fn test_expand_all_entries_multiple_worktrees(cx: &mut gpui::TestAppContex
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root_1", "> project_root_2",]
@@ -9752,7 +9768,7 @@ async fn test_expand_all_entries_multiple_worktrees(cx: &mut gpui::TestAppContex
     panel.update_in(cx, |panel, window, cx| {
         panel.expand_all_entries(&ExpandAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..20, cx),
         &[
@@ -9819,7 +9835,7 @@ async fn test_expand_all_entries_via_window_dispatch(cx: &mut gpui::TestAppConte
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root_1", "> project_root_2",]
@@ -9829,7 +9845,7 @@ async fn test_expand_all_entries_via_window_dispatch(cx: &mut gpui::TestAppConte
         panel.focus_handle(cx).focus(window, cx);
     });
     cx.dispatch_action(ExpandAllEntries);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..20, cx),
         &[
@@ -9882,7 +9898,7 @@ async fn test_expand_all_for_entry_single_worktree(cx: &mut gpui::TestAppContext
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &["> project_root_1", "> project_root_2",]
@@ -9898,7 +9914,7 @@ async fn test_expand_all_for_entry_single_worktree(cx: &mut gpui::TestAppContext
         panel.expand_all_for_entry(worktree_id, root2_entry, cx);
         panel.update_visible_entries(None, false, false, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..20, cx),
         &[
@@ -9957,12 +9973,12 @@ async fn test_expand_all_entries_with_auto_fold(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| {
         panel.expand_all_entries(&ExpandAllEntries, window, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         visible_entries_as_strings(&panel, 0..20, cx),
@@ -11059,7 +11075,7 @@ async fn test_compare_selected_files(cx: &mut gpui::TestAppContext) {
     panel.update_in(cx, |panel, window, cx| {
         panel.compare_marked_files(&CompareMarkedFiles, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     workspace.update_in(cx, |workspace, _, cx| {
         let active_items = workspace
@@ -11556,7 +11572,7 @@ pub(crate) fn select_path(panel: &Entity<ProjectPanel>, path: &str, cx: &mut Vis
         }
         panic!("no worktree for path {:?}", path);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -11631,7 +11647,7 @@ fn click_project_entry(
     cx: &mut VisualTestContext,
 ) {
     let entry_id = find_project_entry(panel, path, cx).expect("clicked entry should exist");
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx));
     let position = panel.read_with(cx, |panel, cx| {
         let worktree_id = panel
             .project
@@ -11777,7 +11793,7 @@ pub(crate) fn drag_selection_to(
         };
         panel.drag_onto(&drag, target_entry, is_file, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 }
 
 /// Drags the entries at `source_paths` onto `target_path`. Paths are worktree
@@ -11819,7 +11835,7 @@ pub(crate) fn drag_entries_onto(
         };
         panel.drag_onto(&drag, target_entry_id, target_is_file, window, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 }
 
 pub(crate) fn find_project_entry(
@@ -12420,7 +12436,7 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
     panel.update_in(cx, |panel, window, cx| {
         panel.collapse_all_entries(&CollapseAllEntries, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     select_folded_path_with_mark(
         &panel,
@@ -12463,11 +12479,11 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
         );
         panel.new_file(&NewFile, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     panel.update_in(cx, |panel, window, cx| {
         assert!(panel.filename_editor.read(cx).is_focused(window));
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     set_folded_active_ancestor(&panel, "root1/parent/subdir", "root1/parent", cx);
 
@@ -12479,7 +12495,7 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
             cx,
         );
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     panel.update(cx, |panel, _| {
         assert!(
@@ -12503,7 +12519,7 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
     panel.update_in(cx, |panel, window, cx| {
         panel.new_file(&NewFile, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         visible_entries_as_strings(&panel, 0..10, cx),
         &[
@@ -12539,7 +12555,7 @@ async fn test_preserve_temporary_unfolded_active_index_on_blur_from_context_menu
         })
         .await
         .expect("creating file after blur transition should succeed");
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert!(
         fs.is_file(Path::new("/root1/parent/created_after_blur.txt"))
@@ -12700,7 +12716,7 @@ async fn test_context_menu_for_entry_in_lower_half_scrolls_into_view_and_opens_u
     panel.update_in(cx, |panel, window, cx| {
         panel.deploy_context_menu(ContextMenuPlacement::AtEntry, entry_id, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     panel.update_in(cx, |panel, window, _| {
         let context_menu = panel
@@ -12803,7 +12819,7 @@ async fn open_panel_with_files(
         workspace.open_panel::<ProjectPanel>(window, cx);
         panel
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     (panel, cx)
 }
 
@@ -12998,7 +13014,7 @@ async fn test_focus_follows_mouse_into_blank_area(cx: &mut gpui::TestAppContext)
     // Hover over the blank space below the last entry in the project panel,
     // which lives in the right dock by default.
     cx.simulate_mouse_move(point(px(1800.), px(600.)), None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
 
     panel.update_in(cx, |panel, window, cx| {
@@ -13047,7 +13063,7 @@ async fn test_focus_follows_mouse_keeps_rename_and_context_menu_open(
     cx.run_until_parked();
 
     cx.simulate_mouse_move(point(px(1800.), px(600.)), None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
 
     assert_eq!(
@@ -13069,7 +13085,7 @@ async fn test_focus_follows_mouse_keeps_rename_and_context_menu_open(
     cx.run_until_parked();
 
     cx.simulate_mouse_move(point(px(400.), px(400.)), None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
 
     panel.read_with(cx, |panel, _| {
@@ -13187,39 +13203,42 @@ fn ensure_single_file_is_opened(
 
 fn submit_deletion(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) {
     assert!(
-        !cx.has_pending_prompt(),
+        !cx.platform().has_pending_prompt(),
         "Should have no prompts before the deletion"
     );
     panel.update_in(cx, |panel, window, cx| {
         panel.delete(&Delete { skip_prompt: false }, window, cx)
     });
     assert!(
-        cx.has_pending_prompt(),
+        cx.platform().has_pending_prompt(),
         "Should have a prompt after the deletion"
     );
-    cx.simulate_prompt_answer("Delete");
+    cx.platform().simulate_prompt_answer("Delete");
     assert!(
-        !cx.has_pending_prompt(),
+        !cx.platform().has_pending_prompt(),
         "Should have no prompts after prompt was replied to"
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 }
 
 fn submit_deletion_skipping_prompt(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) {
     assert!(
-        !cx.has_pending_prompt(),
+        !cx.platform().has_pending_prompt(),
         "Should have no prompts before the deletion"
     );
     panel.update_in(cx, |panel, window, cx| {
         panel.delete(&Delete { skip_prompt: true }, window, cx)
     });
-    assert!(!cx.has_pending_prompt(), "Should have received no prompts");
-    cx.executor().run_until_parked();
+    assert!(
+        !cx.platform().has_pending_prompt(),
+        "Should have received no prompts"
+    );
+    cx.run_until_parked();
 }
 
 fn ensure_no_open_items_and_panes(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     assert!(
-        !cx.has_pending_prompt(),
+        !cx.platform().has_pending_prompt(),
         "Should have no prompts after deletion operation closes the file"
     );
     workspace.update_in(cx, |workspace, _window, cx| {
@@ -13336,6 +13355,7 @@ async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestApp
         panel.delete(&Delete { skip_prompt: false }, window, cx)
     });
     let (message, _detail) = cx
+        .platform()
         .pending_prompt()
         .expect("delete should show a confirmation prompt");
 
@@ -13377,6 +13397,7 @@ async fn test_restore_file_prompt_escapes_markdown_in_file_name(cx: &mut gpui::T
         panel.restore_file(&git::RestoreFile { skip_prompt: false }, window, cx)
     });
     let (message, _detail) = cx
+        .platform()
         .pending_prompt()
         .expect("restore should show a confirmation prompt");
 
@@ -13521,7 +13542,7 @@ async fn test_diagnostic_mark_decorates_the_row_glyph(cx: &mut gpui::TestAppCont
             .unwrap();
     });
     // The panel debounces diagnostic summary updates before rebuilding its entries.
-    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.advance_clock(Duration::from_millis(50));
     cx.run_until_parked();
 
     toggle_expand_dir(&panel, "root/dir", cx);
@@ -13974,7 +13995,7 @@ async fn test_file_drag_state_clears_before_window_handoff(cx: &mut TestAppConte
                 cx,
             );
             enter_file_drag_over_root(&first_panel, window, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
         })
         .expect("first window is open");
@@ -13986,7 +14007,7 @@ async fn test_file_drag_state_clears_before_window_handoff(cx: &mut TestAppConte
         assert!(cx.has_active_drag());
         assert_drag_state_cleared(first_panel.read(cx));
         cx.update_window(first_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert_drag_state_cleared(first_panel.read(cx));
         })
         .expect("first window is open");
@@ -14013,11 +14034,11 @@ async fn test_file_drag_state_clears_on_render_after_drag_stops(cx: &mut TestApp
 
     cx.update_window(window, |_, window, cx| {
         enter_file_drag_over_root(&panel, window, cx);
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert!(cx.stop_active_drag(window));
         assert!(panel.read(cx).drag_target_entry.is_some());
 
-        window.draw(cx).clear(cx);
+        window.draw(cx);
         assert_drag_state_cleared(panel.read(cx));
     })
     .expect("window is open");
@@ -14075,7 +14096,7 @@ async fn test_drop_external_files_on_folded_directory_components(cx: &mut TestAp
         });
         cx.simulate_event(FileDropEvent::Submit { position });
         cx.run_until_parked();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
 
         panel.read_with(cx, |panel, _| assert_drag_state_cleared(panel));
     }
@@ -14120,7 +14141,7 @@ fn create_drag_test_panel(
         })
         .expect("window is open");
     cx.run_until_parked();
-    cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+    cx.update_window(window, |_, window, cx| window.draw(cx))
         .expect("window is open");
     (window, panel)
 }
@@ -14209,7 +14230,7 @@ async fn open_panel_with_tree(
         workspace.open_panel::<ProjectPanel>(window, cx);
         panel
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     (panel, cx)
 }
 

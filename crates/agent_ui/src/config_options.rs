@@ -1457,7 +1457,7 @@ mod tests {
         let config_options = Rc::new(TestSessionConfigOptions::new(Vec::new()));
         let agent_server = Rc::new(TestAgentServer::default());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let (composer, cx) = cx.add_window_view({
+        let (composer, mut cx) = cx.add_window_view({
             let config_options = config_options.clone();
             move |window, cx| {
                 let options = cx
@@ -1466,7 +1466,8 @@ mod tests {
                 TestConfigComposer { options }
             }
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("ICON-FastForwardOff").is_none());
 
         config_options.replace_options(vec![
@@ -1484,7 +1485,7 @@ mod tests {
             .category(acp::SessionConfigOptionCategory::ThoughtLevel),
             acp::SessionConfigOption::boolean("tools", "Tools", false),
         ]);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let response = cx
             .debug_bounds("ICON-FastForwardOff")
@@ -1500,6 +1501,7 @@ mod tests {
         );
 
         let options = composer.read_with(cx, |composer, _| composer.options.clone());
+        cx.run_until_parked_with_frame();
         let effort_picker_deployed = options.update_in(cx, |options, window, cx| {
             options.toggle_category_picker(
                 acp::SessionConfigOptionCategory::ThoughtLevel,
@@ -1513,7 +1515,7 @@ mod tests {
         });
         assert!(effort_picker_deployed);
         cx.dispatch_action(menu::Cancel);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         config_options.replace_options(vec![
             acp::SessionConfigOption::select(
@@ -1527,14 +1529,14 @@ mod tests {
             )
             .category(acp::SessionConfigOptionCategory::Speed),
         ]);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("ICON-Filter").is_none());
         let speed = cx.debug_bounds("model-controls").expect("speed selector");
         cx.simulate_click(speed.center(), Modifiers::default());
         draw_menu_frames(cx);
         cx.dispatch_action(menu::SelectLast);
         cx.dispatch_action(menu::Confirm);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             config_options.set_values.borrow().last(),
             Some(&("speed".into(), acp::SessionConfigOptionValue::id("quick"))),
@@ -1549,12 +1551,13 @@ mod tests {
         let config_options = Rc::new(TestSessionConfigOptions::new(vec![fast_mode.clone()]));
         let agent_server = Rc::new(TestAgentServer::default());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let (view, cx) = cx.add_window_view({
+        let (view, mut cx) = cx.add_window_view({
             let config_options = config_options.clone();
             let agent_server = agent_server.clone();
             move |window, cx| ConfigOptionsView::new(config_options, agent_server, fs, window, cx)
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("ICON-Filter").is_none());
         assert!(cx.debug_bounds("ICON-FastForwardOff").is_none());
         let initial_config_owners = Rc::strong_count(&config_options);
@@ -1577,7 +1580,7 @@ mod tests {
             )
             .description("| Scope |\n| --- |\n| Folders the agent can see |"),
         ]);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let overflow = cx
             .debug_bounds("ICON-Filter")
@@ -1588,7 +1591,7 @@ mod tests {
             .debug_bounds("MENU_ITEM-Web Search")
             .expect("overflow boolean row");
         cx.simulate_click(boolean.center(), Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_click(overflow.center(), Modifiers::default());
         draw_menu_frames(cx);
@@ -1596,7 +1599,7 @@ mod tests {
         cx.dispatch_action(menu::SelectLast);
         cx.dispatch_action(menu::Confirm);
         draw_menu_frames(cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("config-option-description").is_some());
         assert!(
             cx.debug_bounds("markdown_table").is_some(),
@@ -1604,7 +1607,7 @@ mod tests {
         );
         cx.simulate_input("Choice 4");
         cx.dispatch_action(menu::Confirm);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             config_options.set_values.borrow().as_slice(),
@@ -1644,7 +1647,7 @@ mod tests {
             menu.is_deployed() && !menu.is_focused(window, cx) && window.focused(cx).is_some()
         }));
         config_options.replace_options(vec![fast_mode]);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         draw_menu_frames(cx);
         assert!(cx.debug_bounds("ICON-Filter").is_none());
         assert_eq!(
@@ -1769,7 +1772,7 @@ mod tests {
 
     #[gpui::test]
     fn config_defaults_wait_for_authoritative_response(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         for boolean in [false, true] {
             let agent_server = Rc::new(TestAgentServer::default());
             let offered = if boolean {
@@ -1885,7 +1888,7 @@ mod tests {
             .category(acp::SessionConfigOptionCategory::Mode),
         ]));
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
@@ -1927,7 +1930,7 @@ mod tests {
                 .category(acp::SessionConfigOptionCategory::ThoughtLevel),
         ]));
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
@@ -1978,7 +1981,7 @@ mod tests {
                 .category(acp::SessionConfigOptionCategory::Speed),
         ]));
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         cx.update(|window, cx| {
             let view = cx.new(|cx| {
@@ -2012,7 +2015,7 @@ mod tests {
                 .category(acp::SessionConfigOptionCategory::Model),
         ]));
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let view = cx.update({
             move |window, cx| {
                 let config_options: Rc<dyn AgentSessionConfigOptions> = config_options;
@@ -2049,7 +2052,7 @@ mod tests {
         let config_options = Rc::new(TestSessionConfigOptions::new(vec![unknown.clone()]));
         let agent_server = Rc::new(TestAgentServer::default());
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let view = cx.update(|window, cx| {
             let config_options: Rc<dyn AgentSessionConfigOptions> = config_options.clone();
             let agent_server: Rc<dyn AgentServer> = agent_server.clone();
@@ -2137,7 +2140,7 @@ mod tests {
             ])
         });
         let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let view = cx.update(|window, cx| {
             cx.new(|cx| {
                 ConfigOptionsView::new(
@@ -2209,8 +2212,8 @@ mod tests {
     fn draw_menu_frames(cx: &mut VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-                window.draw(cx).clear(cx);
+                window.run_next_frame_callbacks(cx);
+                window.draw(cx);
             });
         }
     }

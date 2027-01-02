@@ -17948,7 +17948,7 @@ mod tests {
         hints.insert_new_hints(chunk, server_id, vec![(old_id, old_hint)]);
         hints.insert_new_hints(chunk, other_server_id, vec![(other_id, other_hint.clone())]);
         let cancelled = Arc::new(AtomicUsize::new(0));
-        let resolve = cx.background_executor.spawn({
+        let resolve = cx.background_executor().spawn({
             let cancelled = cancelled.clone();
             async move {
                 let _cancelled = defer(move || {

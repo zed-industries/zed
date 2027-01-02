@@ -383,7 +383,7 @@ mod tests {
             editor::init(cx);
         });
 
-        let fs = project::FakeFs::new(cx.background_executor.clone());
+        let fs = project::FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             serde_json::json!({

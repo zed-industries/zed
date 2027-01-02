@@ -3466,7 +3466,7 @@ mod test {
             cx.bind_keys([KeyBinding::new("b", MiniBrackets, None)]);
         });
 
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             let multi_buffer = MultiBuffer::build_multi(
                 [
                     ("111\n222\n333\n444\n", vec![Point::row_range(0..2)]),
@@ -3495,6 +3495,7 @@ mod test {
 
             editor
         });
+        let cx = &mut cx;
 
         let mut cx = EditorTestContext::for_editor_in(editor.clone(), cx).await;
 

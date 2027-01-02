@@ -1396,7 +1396,8 @@ impl SplittableEditor {
         let font_size = style.text.font_size.to_pixels(window.rem_size());
         let em_advance = window
             .text_system()
-            .em_advance(font_id, font_size)
+            .advance(font_id, font_size, 'm')
+            .map(|advance| advance.width)
             .unwrap_or(font_size);
         let min_width = em_advance * min_ems;
         let is_split = self.lhs.is_some();
@@ -2330,7 +2331,7 @@ mod tests {
     use collections::{HashMap, HashSet};
     use fs::FakeFs;
     use gpui::{AppContext as _, Entity, Pixels, VisualTestContext};
-    use gpui::{BorrowAppContext as _, Element as _};
+    use gpui::{Element as _, GlobalContext as _};
     use language::language_settings::SoftWrap;
     use language::{Buffer, Capability};
     use multi_buffer::{MultiBuffer, PathKey};
@@ -2338,7 +2339,7 @@ mod tests {
     use project::Project;
     use rand::rngs::StdRng;
     use settings::{DiffViewStyle, Settings as _, SettingsStore};
-    use ui::{VisualContext as _, div, px};
+    use ui::{WindowContext as _, div, px};
     use util::rel_path::rel_path;
     use workspace::{Item, MultiWorkspace};
 
@@ -2354,7 +2355,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
         soft_wrap: SoftWrap,
         style: DiffViewStyle,
-    ) -> (Entity<SplittableEditor>, &mut VisualTestContext) {
+    ) -> (Entity<SplittableEditor>, VisualTestContext) {
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
@@ -2368,9 +2369,9 @@ mod tests {
         });
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs as Arc<dyn fs::Fs>, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
         let rhs_multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
             multibuffer.set_all_diff_hunks_expanded(cx);
@@ -2459,7 +2460,8 @@ mod tests {
         use rand::prelude::*;
         use util::RandomCharIter;
 
-        let (editor, cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
+        let (editor, mut cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
+        let cx = &mut cx;
         let operations = std::env::var("OPERATIONS")
             .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
             .unwrap_or(10);
@@ -2699,7 +2701,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_lhs_mouse_wheel_zoom_respects_rhs_configuration(cx: &mut gpui::TestAppContext) {
-        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let cx = &mut cx;
 
         cx.update(|_, cx| {
             cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -2752,7 +2755,7 @@ mod tests {
                 workspace.add_item_to_center(Box::new(editor.clone()), window, cx);
             })
             .expect("workspace should exist");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         set_mouse_wheel_zoom(true, cx);
         let position = lhs_position(cx);
         let initial_font_size = buffer_font_size(cx);
@@ -2777,7 +2780,7 @@ mod tests {
             editor.split(window, cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let position = lhs_position(cx);
         let initial_font_size = buffer_font_size(cx);
         zoom_scroll(position, 1., cx);
@@ -2788,7 +2791,8 @@ mod tests {
     async fn test_expand_excerpt_with_hunk_before_excerpt_start(cx: &mut gpui::TestAppContext) {
         use rope::Point;
 
-        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let cx = &mut cx;
 
         let base_text = "aaaaaaa rest_of_line\nsecond_line\nthird_line\nfourth_line";
         let current_text = "aaaaaaa rest_of_line\nsecond_line\nMODIFIED\nfourth_line";
@@ -2863,7 +2867,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -2902,7 +2906,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(3, 0)..Point::new(3, 3), "FFF")], None, cx);
         });
 
@@ -2933,8 +2937,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -2992,7 +2996,7 @@ mod tests {
         let (buffer1, diff1) = buffer_with_diff(&base_text1, &base_text1, &mut cx);
         let (buffer2, diff2) = buffer_with_diff(&base_text2, &base_text2, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path1 = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path1,
@@ -3015,7 +3019,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        buffer1.update(cx, |buffer, cx| {
+        buffer1.update(&mut cx, |buffer, cx| {
             buffer.edit(
                 [
                     (Point::new(0, 0)..Point::new(1, 0), ""),
@@ -3025,7 +3029,7 @@ mod tests {
                 cx,
             );
         });
-        buffer2.update(cx, |buffer, cx| {
+        buffer2.update(&mut cx, |buffer, cx| {
             buffer.edit(
                 [
                     (Point::new(0, 0)..Point::new(1, 0), ""),
@@ -3075,12 +3079,12 @@ mod tests {
             &mut cx,
         );
 
-        let buffer1_snapshot = buffer1.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff1.update(cx, |diff, cx| {
+        let buffer1_snapshot = buffer1.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff1.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer1_snapshot, cx);
         });
-        let buffer2_snapshot = buffer2.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff2.update(cx, |diff, cx| {
+        let buffer2_snapshot = buffer2.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff2.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer2_snapshot, cx);
         });
 
@@ -3150,7 +3154,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3187,7 +3191,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(2, 0)..Point::new(3, 0), "")], None, cx);
         });
 
@@ -3214,8 +3218,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -3277,7 +3281,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3291,7 +3295,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(1, 3)..Point::new(1, 3), "\n")], None, cx);
         });
 
@@ -3330,8 +3334,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -3396,7 +3400,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3433,7 +3437,7 @@ mod tests {
             &mut cx,
         );
 
-        let rhs_editor = editor.update(cx, |editor, _cx| editor.rhs_editor.clone());
+        let rhs_editor = editor.update(&mut cx, |editor, _cx| editor.rhs_editor.clone());
         cx.update_window_entity(&rhs_editor, |editor, window, cx| {
             editor.change_selections(crate::SelectionEffects::no_scroll(), window, cx, |s| {
                 s.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
@@ -3466,8 +3470,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -3526,7 +3530,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3540,7 +3544,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit(
                 [
                     (Point::new(2, 0)..Point::new(3, 0), ""),
@@ -3577,8 +3581,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -3622,7 +3626,7 @@ mod tests {
         let (buffer1, diff1) = buffer_with_diff(text, text, &mut cx);
         let (buffer2, diff2) = buffer_with_diff(text, text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let end = Point::new(0, text.len() as u32);
             let path1 = PathKey::sorted(0);
             editor.update_excerpts_for_path(
@@ -3700,7 +3704,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3763,7 +3767,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3824,7 +3828,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&text, &text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -3861,7 +3865,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(1, 0)..Point::new(1, 5), "modified")], None, cx);
         });
 
@@ -3890,8 +3894,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -3940,7 +3944,7 @@ mod tests {
         let buffer2 = cx.new(|cx| Buffer::local(current_text.to_string(), cx));
         let diff2 = cx.new(|cx| BufferDiff::new(&buffer2.read(cx).text_snapshot(), None, None, cx));
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path1 = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path1,
@@ -3991,7 +3995,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer1.update(cx, |buffer, cx| {
+        buffer1.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(0, 3)..Point::new(0, 3), "z")], None, cx);
         });
 
@@ -4048,7 +4052,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4081,7 +4085,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(1, 3)..Point::new(1, 4), "")], None, cx);
         });
 
@@ -4124,7 +4128,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4211,7 +4215,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4248,7 +4252,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(1, 3)..Point::new(2, 0), "")], None, cx);
         });
 
@@ -4277,8 +4281,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -4325,7 +4329,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4409,7 +4413,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4446,7 +4450,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(3, 3)..Point::new(3, 3), "\nzzz")], None, cx);
         });
 
@@ -4493,7 +4497,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&content, &content, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4507,19 +4511,21 @@ mod tests {
 
         cx.run_until_parked();
 
-        let (rhs_editor, lhs_editor) = editor.update(cx, |editor, _cx| {
+        let (rhs_editor, lhs_editor) = editor.update(&mut cx, |editor, _cx| {
             let lhs = editor.lhs.as_ref().expect("should have lhs editor");
             (editor.rhs_editor.clone(), lhs.editor.clone())
         });
 
-        rhs_editor.update_in(cx, |e, window, cx| {
+        rhs_editor.update_in(&mut cx, |e, window, cx| {
             e.set_scroll_position(gpui::Point::new(0., 10.), window, cx);
         });
 
-        let rhs_pos =
-            rhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
-        let lhs_pos =
-            lhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
+        let rhs_pos = rhs_editor.update_in(&mut cx, |e, window, cx| {
+            e.snapshot(window, cx).scroll_position()
+        });
+        let lhs_pos = lhs_editor.update_in(&mut cx, |e, window, cx| {
+            e.snapshot(window, cx).scroll_position()
+        });
         assert_eq!(rhs_pos.y, 10., "RHS should be scrolled to row 10");
         assert_eq!(
             lhs_pos.y, rhs_pos.y,
@@ -4528,7 +4534,7 @@ mod tests {
 
         let draw_size = size(px(300.), px(300.));
 
-        rhs_editor.update_in(cx, |e, window, cx| {
+        rhs_editor.update_in(&mut cx, |e, window, cx| {
             e.change_selections(Some(crate::Autoscroll::fit()).into(), window, cx, |s| {
                 s.select_ranges([Point::new(25, 150)..Point::new(25, 150)]);
             });
@@ -4539,10 +4545,12 @@ mod tests {
         let _ = editor_content_with_blocks_and_size(&lhs_editor, draw_size, &mut cx);
         cx.run_until_parked();
 
-        let rhs_pos =
-            rhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
-        let lhs_pos =
-            lhs_editor.update_in(cx, |e, window, cx| e.snapshot(window, cx).scroll_position());
+        let rhs_pos = rhs_editor.update_in(&mut cx, |e, window, cx| {
+            e.snapshot(window, cx).scroll_position()
+        });
+        let lhs_pos = lhs_editor.update_in(&mut cx, |e, window, cx| {
+            e.snapshot(window, cx).scroll_position()
+        });
 
         assert!(
             rhs_pos.y > 0.,
@@ -4567,7 +4575,8 @@ mod tests {
         use multi_buffer::ToPoint as _;
         use rope::Point;
 
-        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let cx = &mut cx;
 
         let content = (0..50)
             .map(|row| format!("line {row}"))
@@ -4651,7 +4660,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4690,7 +4699,7 @@ mod tests {
             &mut cx,
         );
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit(
                 [(Point::new(0, 0)..Point::new(0, 10), "edited first")],
                 None,
@@ -4725,8 +4734,8 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
-        diff.update(cx, |diff, cx| {
+        let buffer_snapshot = buffer.read_with(&cx, |buffer, _| buffer.text_snapshot());
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -4779,7 +4788,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4812,7 +4821,7 @@ mod tests {
             &mut cx,
         );
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor = snapshot.anchor_before(Point::new(2, 0));
@@ -4830,9 +4839,9 @@ mod tests {
             })
         });
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
         cx.update(|_, cx| {
             set_block_content_for_tests(&rhs_editor, block_ids[0], cx, |_| {
@@ -4840,7 +4849,7 @@ mod tests {
             });
         });
 
-        let lhs_block_id = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -4877,7 +4886,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter(block_ids), None, cx);
             });
@@ -4926,7 +4935,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -4959,7 +4968,7 @@ mod tests {
             &mut cx,
         );
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor1 = snapshot.anchor_before(Point::new(2, 0));
@@ -4987,9 +4996,9 @@ mod tests {
             })
         });
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
         cx.update(|_, cx| {
             set_block_content_for_tests(&rhs_editor, block_ids[0], cx, |_| {
@@ -5000,7 +5009,7 @@ mod tests {
             });
         });
 
-        let (lhs_block_id_1, lhs_block_id_2) = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let (lhs_block_id_1, lhs_block_id_2) = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5045,7 +5054,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter([block_ids[0]]), None, cx);
             });
@@ -5074,22 +5083,22 @@ mod tests {
             &mut cx,
         );
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.unsplit(window, cx);
         });
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.split(window, cx);
         });
 
         cx.run_until_parked();
 
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
-        let lhs_block_id_2 = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id_2 = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5148,7 +5157,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -5162,15 +5171,15 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.unsplit(window, cx);
         });
 
         cx.run_until_parked();
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor1 = snapshot.anchor_before(Point::new(2, 0));
@@ -5224,16 +5233,16 @@ mod tests {
             "rhs content before split"
         );
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.split(window, cx);
         });
 
         cx.run_until_parked();
 
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
-        let (lhs_block_id_1, lhs_block_id_2) = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let (lhs_block_id_1, lhs_block_id_2) = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5278,7 +5287,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter([block_ids[0]]), None, cx);
             });
@@ -5307,22 +5316,22 @@ mod tests {
             &mut cx,
         );
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.unsplit(window, cx);
         });
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.split(window, cx);
         });
 
         cx.run_until_parked();
 
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
-        let lhs_block_id_2 = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id_2 = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5359,7 +5368,7 @@ mod tests {
             &mut cx,
         );
 
-        let new_block_ids = editor.update(cx, |splittable_editor, cx| {
+        let new_block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor = snapshot.anchor_before(Point::new(2, 0));
@@ -5383,7 +5392,7 @@ mod tests {
             });
         });
 
-        let lhs_block_id_3 = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id_3 = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5422,7 +5431,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter([new_block_ids[0]]), None, cx);
             });
@@ -5484,10 +5493,10 @@ mod tests {
         let (buffer1, diff1) = buffer_with_diff(&base_text1, &current_text1, &mut cx);
         let (buffer2, diff2) = buffer_with_diff(&base_text2, &current_text2, &mut cx);
 
-        let buffer1_id = buffer1.read_with(cx, |buffer, _| buffer.remote_id());
-        let buffer2_id = buffer2.read_with(cx, |buffer, _| buffer.remote_id());
+        let buffer1_id = buffer1.read_with(&cx, |buffer, _| buffer.remote_id());
+        let buffer2_id = buffer2.read_with(&cx, |buffer, _| buffer.remote_id());
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.update_excerpts_for_path(
                 PathKey::sorted(0),
                 buffer1.clone(),
@@ -5508,7 +5517,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.fold_buffer(buffer1_id, cx);
             });
@@ -5516,7 +5525,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        let rhs_buffer1_folded = editor.read_with(cx, |editor, cx| {
+        let rhs_buffer1_folded = editor.read_with(&cx, |editor, cx| {
             editor.rhs_editor.read(cx).is_buffer_folded(buffer1_id, cx)
         });
         assert!(
@@ -5524,13 +5533,13 @@ mod tests {
             "buffer1 should be folded in rhs before split"
         );
 
-        editor.update_in(cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, window, cx| {
             editor.split(window, cx);
         });
 
         cx.run_until_parked();
 
-        let (rhs_editor, lhs_editor) = editor.read_with(cx, |editor, _cx| {
+        let (rhs_editor, lhs_editor) = editor.read_with(&cx, |editor, _cx| {
             (
                 editor.rhs_editor.clone(),
                 editor.lhs.as_ref().unwrap().editor.clone(),
@@ -5538,14 +5547,14 @@ mod tests {
         });
 
         let rhs_buffer1_folded =
-            rhs_editor.read_with(cx, |editor, cx| editor.is_buffer_folded(buffer1_id, cx));
+            rhs_editor.read_with(&cx, |editor, cx| editor.is_buffer_folded(buffer1_id, cx));
         assert!(
             rhs_buffer1_folded,
             "buffer1 should be folded in rhs after split"
         );
 
-        let base_buffer1_id = diff1.read_with(cx, |diff, cx| diff.base_text(cx).remote_id());
-        let lhs_buffer1_folded = lhs_editor.read_with(cx, |editor, cx| {
+        let base_buffer1_id = diff1.read_with(&cx, |diff, cx| diff.base_text(cx).remote_id());
+        let lhs_buffer1_folded = lhs_editor.read_with(&cx, |editor, cx| {
             editor.is_buffer_folded(base_buffer1_id, cx)
         });
         assert!(
@@ -5576,7 +5585,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.fold_buffer(buffer2_id, cx);
             });
@@ -5585,23 +5594,23 @@ mod tests {
         cx.run_until_parked();
 
         let rhs_buffer2_folded =
-            rhs_editor.read_with(cx, |editor, cx| editor.is_buffer_folded(buffer2_id, cx));
+            rhs_editor.read_with(&cx, |editor, cx| editor.is_buffer_folded(buffer2_id, cx));
         assert!(rhs_buffer2_folded, "buffer2 should be folded in rhs");
 
-        let base_buffer2_id = diff2.read_with(cx, |diff, cx| diff.base_text(cx).remote_id());
-        let lhs_buffer2_folded = lhs_editor.read_with(cx, |editor, cx| {
+        let base_buffer2_id = diff2.read_with(&cx, |diff, cx| diff.base_text(cx).remote_id());
+        let lhs_buffer2_folded = lhs_editor.read_with(&cx, |editor, cx| {
             editor.is_buffer_folded(base_buffer2_id, cx)
         });
         assert!(lhs_buffer2_folded, "buffer2 should be folded in lhs");
 
         let rhs_buffer1_still_folded =
-            rhs_editor.read_with(cx, |editor, cx| editor.is_buffer_folded(buffer1_id, cx));
+            rhs_editor.read_with(&cx, |editor, cx| editor.is_buffer_folded(buffer1_id, cx));
         assert!(
             rhs_buffer1_still_folded,
             "buffer1 should still be folded in rhs"
         );
 
-        let lhs_buffer1_still_folded = lhs_editor.read_with(cx, |editor, cx| {
+        let lhs_buffer1_still_folded = lhs_editor.read_with(&cx, |editor, cx| {
             editor.is_buffer_folded(base_buffer1_id, cx)
         });
         assert!(
@@ -5650,7 +5659,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -5687,7 +5696,7 @@ mod tests {
             &mut cx,
         );
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor = snapshot.anchor_before(Point::new(2, 0));
@@ -5705,9 +5714,9 @@ mod tests {
             })
         });
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
         cx.update(|_, cx| {
             set_block_content_for_tests(&rhs_editor, block_ids[0], cx, |_| {
@@ -5715,7 +5724,7 @@ mod tests {
             });
         });
 
-        let lhs_block_id = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5756,7 +5765,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter(block_ids), None, cx);
             });
@@ -5811,7 +5820,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -5848,7 +5857,7 @@ mod tests {
             &mut cx,
         );
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor = snapshot.anchor_after(Point::new(1, 3));
@@ -5866,9 +5875,9 @@ mod tests {
             })
         });
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
         cx.update(|_, cx| {
             set_block_content_for_tests(&rhs_editor, block_ids[0], cx, |_| {
@@ -5876,7 +5885,7 @@ mod tests {
             });
         });
 
-        let lhs_block_id = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -5917,7 +5926,7 @@ mod tests {
             &mut cx,
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.remove_blocks(HashSet::from_iter(block_ids), None, cx);
             });
@@ -5970,7 +5979,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -5984,7 +5993,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        let block_ids = editor.update(cx, |splittable_editor, cx| {
+        let block_ids = editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
                 let anchor = snapshot.anchor_before(Point::new(2, 0));
@@ -6002,11 +6011,11 @@ mod tests {
             })
         });
 
-        let rhs_editor = editor.read_with(cx, |editor, _| editor.rhs_editor.clone());
+        let rhs_editor = editor.read_with(&cx, |editor, _| editor.rhs_editor.clone());
         let lhs_editor =
-            editor.read_with(cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
+            editor.read_with(&cx, |editor, _| editor.lhs.as_ref().unwrap().editor.clone());
 
-        let lhs_block_id = lhs_editor.read_with(cx, |lhs_editor, cx| {
+        let lhs_block_id = lhs_editor.read_with(&cx, |lhs_editor, cx| {
             let display_map = lhs_editor.display_map.read(cx);
             let companion = display_map.companion().unwrap().read(cx);
             let mapping = companion
@@ -6036,7 +6045,7 @@ mod tests {
             Some(1)
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let mut heights = HashMap::default();
                 heights.insert(block_ids[0], 3);
@@ -6055,7 +6064,7 @@ mod tests {
             Some(3)
         );
 
-        editor.update(cx, |splittable_editor, cx| {
+        editor.update(&mut cx, |splittable_editor, cx| {
             splittable_editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 let mut heights = HashMap::default();
                 heights.insert(block_ids[0], 5);
@@ -6101,7 +6110,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -6119,19 +6128,19 @@ mod tests {
 
         cx.run_until_parked();
 
-        buffer.update(cx, |buffer, cx| {
+        buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(1, 0)..Point::new(10, 0), "")], None, cx);
         });
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.unsplit(window, cx);
         });
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |splittable_editor, window, cx| {
+        editor.update_in(&mut cx, |splittable_editor, window, cx| {
             splittable_editor.split(window, cx);
         });
 
@@ -6162,7 +6171,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -6176,7 +6185,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, window, cx| {
             editor.rhs_editor.update(cx, |rhs_editor, cx| {
                 rhs_editor.fold_creases(
                     vec![Crease::simple(
@@ -6192,20 +6201,20 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update_in(cx, |editor, window, cx| {
+        editor.update_in(&mut cx, |editor, window, cx| {
             editor.split(window, cx);
         });
 
         cx.run_until_parked();
 
-        let (rhs_editor, lhs_editor) = editor.read_with(cx, |editor, _cx| {
+        let (rhs_editor, lhs_editor) = editor.read_with(&cx, |editor, _cx| {
             (
                 editor.rhs_editor.clone(),
                 editor.lhs.as_ref().unwrap().editor.clone(),
             )
         });
 
-        let rhs_has_folds_after_split = rhs_editor.update(cx, |editor, cx| {
+        let rhs_has_folds_after_split = rhs_editor.update(&mut cx, |editor, cx| {
             let snapshot = editor.display_snapshot(cx);
             snapshot
                 .folds_in_range(MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
@@ -6217,7 +6226,7 @@ mod tests {
             "rhs should not have range folds after split"
         );
 
-        let lhs_has_folds = lhs_editor.update(cx, |editor, cx| {
+        let lhs_has_folds = lhs_editor.update(&mut cx, |editor, cx| {
             let snapshot = editor.display_snapshot(cx);
             snapshot
                 .folds_in_range(MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
@@ -6245,7 +6254,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -6259,8 +6268,8 @@ mod tests {
 
         cx.run_until_parked();
 
-        let rhs_editor = editor.read_with(cx, |e, _| e.rhs_editor.clone());
-        rhs_editor.update(cx, |rhs_editor, cx| {
+        let rhs_editor = editor.read_with(&cx, |e, _| e.rhs_editor.clone());
+        rhs_editor.update(&mut cx, |rhs_editor, cx| {
             let snapshot = rhs_editor.buffer().read(cx).snapshot(cx);
             rhs_editor.splice_inlays(
                 &[],
@@ -6358,7 +6367,7 @@ mod tests {
         let path_a = PathKey::sorted(0);
         let path_b = PathKey::sorted(1);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.update_excerpts_for_path(
                 path_a.clone(),
                 buffer_a.clone(),
@@ -6379,8 +6388,8 @@ mod tests {
 
         cx.run_until_parked();
 
-        let buffer_a_id = buffer_a.read_with(cx, |buffer, _| buffer.remote_id());
-        editor.update(cx, |editor, cx| {
+        let buffer_a_id = buffer_a.read_with(&cx, |buffer, _| buffer.remote_id());
+        editor.update(&mut cx, |editor, cx| {
             editor.rhs_editor().update(cx, |right_editor, cx| {
                 right_editor.fold_buffer(buffer_a_id, cx)
             });
@@ -6388,15 +6397,15 @@ mod tests {
 
         cx.run_until_parked();
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.remove_excerpts_for_path(path_a.clone(), cx);
         });
         cx.run_until_parked();
 
-        editor.update_in(cx, |editor, window, cx| editor.split(window, cx));
+        editor.update_in(&mut cx, |editor, window, cx| editor.split(window, cx));
         cx.run_until_parked();
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.update_excerpts_for_path(
                 path_a.clone(),
                 buffer_a.clone(),
@@ -6453,7 +6462,7 @@ mod tests {
             path: rel_path("file1.txt").into(),
         };
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             editor.update_excerpts_for_path(
                 path_key_1.clone(),
                 buffer.clone(),
@@ -6496,7 +6505,7 @@ mod tests {
 
         let (buffer, diff) = buffer_with_diff(&base_text, &current_text, &mut cx);
 
-        editor.update(cx, |editor, cx| {
+        editor.update(&mut cx, |editor, cx| {
             let path = PathKey::sorted(0);
             editor.update_excerpts_for_path(
                 path,
@@ -6529,11 +6538,11 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.update(cx, |buffer, cx| {
+        let buffer_snapshot = buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(0, 3)..Point::new(0, 3), "\n")], None, cx);
             buffer.text_snapshot()
         });
-        diff.update(cx, |diff, cx| {
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -6560,11 +6569,11 @@ mod tests {
             &mut cx,
         );
 
-        let buffer_snapshot = buffer.update(cx, |buffer, cx| {
+        let buffer_snapshot = buffer.update(&mut cx, |buffer, cx| {
             buffer.edit([(Point::new(0, 3)..Point::new(1, 0), "")], None, cx);
             buffer.text_snapshot()
         });
-        diff.update(cx, |diff, cx| {
+        diff.update(&mut cx, |diff, cx| {
             diff.recalculate_diff_sync(&buffer_snapshot, cx);
         });
 
@@ -6592,7 +6601,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_act_as_type(cx: &mut gpui::TestAppContext) {
-        let (splittable_editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let (splittable_editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let cx = &mut cx;
         let editor = splittable_editor.read_with(cx, |editor, cx| {
             editor.act_as_type(TypeId::of::<Editor>(), &splittable_editor, cx)
         });

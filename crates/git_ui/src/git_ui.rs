@@ -13,8 +13,8 @@ use git::{
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use gpui::{
-    App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
+    App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, SharedString, Subscription, Task, WeakEntity, Window,
 };
 use menu::{Cancel, Confirm};
 use notifications::status_toast::StatusToast;
@@ -736,7 +736,7 @@ fn copy_branch_name(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         repo.branch.as_ref().map(|branch| branch.name().to_string())
     });
     if let Some(name) = branch_name {
-        cx.write_to_clipboard(ClipboardItem::new_string(name));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(name));
     }
 }
 
@@ -1523,7 +1523,7 @@ mod view_commit_tests {
     }
 
     async fn setup_git_repo(cx: &mut TestAppContext) -> Arc<FakeFs> {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -1628,7 +1628,7 @@ mod view_commit_tests {
         fs.set_head_for_repo(Path::new("/root/project/.git"), &[], commit.to_string());
         let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
         let cx = &mut VisualTestContext::from_window(*workspace, cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         workspace
             .update(cx, |workspace, window, cx| {
@@ -1672,7 +1672,7 @@ mod view_commit_tests {
         fs.set_head_for_repo(Path::new("/root/project/.git"), &[], head.to_string());
         let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
         let cx = &mut VisualTestContext::from_window(*workspace, cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let (repository, focus_handle, workspace_handle) = workspace
             .update(cx, |workspace, _, cx| {

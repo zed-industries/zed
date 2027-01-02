@@ -630,7 +630,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let found = find_existing_workspace(
             &[PathBuf::from("/C:/project/src/lib.rs")],
@@ -706,7 +706,7 @@ mod tests {
             });
             MultiWorkspace::new(workspace, window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             stale_project.read_with(cx, |project, cx| project.path_style(cx)),
             PathStyle::Windows
@@ -725,7 +725,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             *requested_paths.lock().unwrap(),
@@ -753,7 +753,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // As parsed from `ssh://host/C:/project/src/lib.rs`.
         open_remote_project(
@@ -765,7 +765,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             cx.update(|cx| cx.windows().len()),
@@ -791,7 +791,6 @@ mod tests {
         server_cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let executor = cx.executor();
 
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -847,7 +846,7 @@ mod tests {
         let mut async_cx = cx.to_async();
         let result = open_remote_project(opts, paths, app_state, open_options, &mut async_cx).await;
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         assert!(result.is_ok(), "open_remote_project should succeed");
 
@@ -930,7 +929,6 @@ mod tests {
         server_cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let executor = cx.executor();
         let (opts, _headless) = init_remote_server(cx, server_cx).await;
 
         // First open: create a new window for the remote project.
@@ -946,7 +944,7 @@ mod tests {
         .await
         .expect("first open_remote_project should succeed");
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             cx.update(|cx| cx.windows().len()),
@@ -1035,7 +1033,7 @@ mod tests {
         .await
         .expect("second open_remote_project should succeed via reuse");
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             cx.update(|cx| cx.windows().len()),
@@ -1116,7 +1114,6 @@ mod tests {
         server_cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let executor = cx.executor();
 
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -1179,7 +1176,7 @@ mod tests {
         .await
         .expect("initial open_remote_project should succeed");
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         let open_results = window
             .update(cx, |multi_workspace, window, cx| {
@@ -1213,7 +1210,6 @@ mod tests {
         server_cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let executor = cx.executor();
 
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -1275,7 +1271,7 @@ mod tests {
         .await
         .expect("initial open should succeed");
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
         let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
@@ -1298,7 +1294,7 @@ mod tests {
             })
             .unwrap();
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         // Register a new mock server under the same options so the reconnect
         // path can establish a fresh connection.
@@ -1340,7 +1336,7 @@ mod tests {
         )
         .await;
 
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         assert!(
             result.is_ok(),
@@ -1494,8 +1490,7 @@ mod tests {
         )
         .await
         .unwrap();
-        cx.executor()
-            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         (opts, paths, app_state, window, headless)
     }

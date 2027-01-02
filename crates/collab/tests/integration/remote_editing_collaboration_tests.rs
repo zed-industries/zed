@@ -9,7 +9,7 @@ use extension::ExtensionHostProxy;
 use fs::{FakeFs, Fs as _, RemoveOptions};
 use futures::StreamExt as _;
 use gpui::{
-    AppContext as _, BackgroundExecutor, TestAppContext, UpdateGlobal as _, VisualContext as _,
+    AppContext as _, BackgroundExecutor, TestAppContext, UpdateGlobal as _, WindowContext as _,
 };
 use http_client::BlockedHttpClient;
 use language::{
@@ -53,14 +53,13 @@ async fn test_sharing_an_ssh_remote_project(
     cx_b: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    let executor = cx_a.executor();
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
     server_cx.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -134,7 +133,7 @@ async fn test_sharing_an_ssh_remote_project(
         .update(cx_a, |project, cx| project.worktree_for_id(worktree_id, cx))
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     worktree_a.update(cx_a, |worktree, _cx| {
         assert_eq!(
@@ -175,7 +174,7 @@ async fn test_sharing_an_ssh_remote_project(
         buffer.edit([(ix..ix + 1, "100")], None, cx);
     });
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_b.read(|cx| {
         assert_eq!(
@@ -215,14 +214,13 @@ async fn test_sharing_an_ssh_remote_project(
 
 #[gpui::test]
 async fn test_ssh_collaboration_git_branches(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    cx_a.set_name("a");
-    cx_b.set_name("b");
-    server_cx.set_name("server");
+    cx_a.update(|cx| cx.set_name("a"));
+    cx_b.update(|cx| cx.set_name("b"));
+    server_cx.update(|cx| cx.set_name("server"));
 
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -231,7 +229,7 @@ async fn test_ssh_collaboration_git_branches(
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
 
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -289,7 +287,7 @@ async fn test_ssh_collaboration_git_branches(
 
     // Give client A sometime to see that B has joined, and that the headless server
     // has some git repositories
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
@@ -318,7 +316,7 @@ async fn test_ssh_collaboration_git_branches(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let server_branch = server_cx.update(|cx| {
         headless_project.update(cx, |headless_project, cx| {
@@ -358,7 +356,7 @@ async fn test_ssh_collaboration_git_branches(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let server_branch = server_cx.update(|cx| {
         headless_project.update(cx, |headless_project, cx| {
@@ -384,7 +382,7 @@ async fn test_ssh_collaboration_git_branches(
         .remove_dir("/project/.git".as_ref(), RemoveOptions::default())
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.update(cx_a, |project, cx| {
         pretty_assertions::assert_eq!(
@@ -402,14 +400,13 @@ async fn test_ssh_collaboration_git_branches(
 
 #[gpui::test]
 async fn test_ssh_collaboration_git_worktrees(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    cx_a.set_name("a");
-    cx_b.set_name("b");
-    server_cx.set_name("server");
+    cx_a.update(|cx| cx.set_name("a"));
+    cx_b.update(|cx| cx.set_name("b"));
+    server_cx.update(|cx| cx.set_name("server"));
 
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -418,7 +415,7 @@ async fn test_ssh_collaboration_git_worktrees(
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
 
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -461,7 +458,7 @@ async fn test_ssh_collaboration_git_worktrees(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
@@ -488,7 +485,7 @@ async fn test_ssh_collaboration_git_worktrees(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let worktrees = cx_b
         .update(|cx| repo_b.update(cx, |repo, _| repo.worktrees()))
@@ -550,7 +547,7 @@ async fn test_ssh_collaboration_git_worktrees(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_worktrees = cx_a
         .update(|cx| repo_a.update(cx, |repository, _| repository.worktrees()))
@@ -606,7 +603,7 @@ async fn test_ssh_collaboration_git_worktrees(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_worktrees = cx_a
         .update(|cx| repo_a.update(cx, |repository, _| repository.worktrees()))
@@ -647,14 +644,13 @@ async fn test_ssh_collaboration_git_worktrees(
 
 #[gpui::test]
 async fn test_ssh_collaboration_formatting_with_prettier(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    cx_a.set_name("a");
-    cx_b.set_name("b");
-    server_cx.set_name("server");
+    cx_a.update(|cx| cx.set_name("a"));
+    cx_b.update(|cx| cx.set_name("b"));
+    server_cx.update(|cx| cx.set_name("server"));
 
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -663,7 +659,7 @@ async fn test_ssh_collaboration_formatting_with_prettier(
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
 
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -733,7 +729,7 @@ async fn test_ssh_collaboration_formatting_with_prettier(
 
     // User B joins the project.
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Opens the buffer and formats it
     let (buffer_b, _handle) = project_b
@@ -791,7 +787,7 @@ async fn test_ssh_collaboration_formatting_with_prettier(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
         buffer_text.to_string() + "\n" + prettier_format_suffix,
@@ -830,7 +826,7 @@ async fn test_ssh_collaboration_formatting_with_prettier(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(
         buffer_b.read_with(cx_b, |buffer, _| buffer.text()),
         buffer_text.to_string() + "\n" + prettier_format_suffix + "\n" + prettier_format_suffix,
@@ -840,12 +836,11 @@ async fn test_ssh_collaboration_formatting_with_prettier(
 
 #[gpui::test(iterations = 10)]
 async fn test_ssh_restarting_language_server_replaces_remote_status(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
-    cx_a.set_name("a");
-    server_cx.set_name("server");
+    cx_a.update(|cx| cx.set_name("a"));
+    server_cx.update(|cx| cx.set_name("server"));
 
     cx_a.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
@@ -854,7 +849,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
 
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let log_store = cx_a.update(|cx| log_store::init(false, cx));
 
@@ -907,7 +902,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
 
     let first_server = fake_language_servers.next().await.unwrap();
     let first_server_id = first_server.server.server_id();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, cx| {
         let statuses = project.language_server_statuses(cx).collect::<Vec<_>>();
@@ -938,7 +933,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
     let restarted_server = fake_language_servers.next().await.unwrap();
     let restarted_server_id = restarted_server.server.server_id();
     assert_ne!(restarted_server_id, first_server_id);
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     project_a.read_with(cx_a, |project, cx| {
         let statuses = project.language_server_statuses(cx).collect::<Vec<_>>();
@@ -977,7 +972,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
     lsp_store.update(cx_a, |lsp_store, cx| {
         lsp_store.stop_all_language_servers(cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     lsp_store.read_with(cx_a, |lsp_store, _| {
         assert_eq!(lsp_store.language_server_statuses().count(), 0);
     });
@@ -987,7 +982,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
             settings.project.all_languages.defaults.semantic_tokens = Some(SemanticTokens::Full);
         });
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.read(|cx| {
         assert_eq!(
             all_language_settings(None, cx).defaults.semantic_tokens,
@@ -1001,7 +996,7 @@ async fn test_ssh_restarting_language_server_replaces_remote_status(
     project_a.update(cx_a, |project, cx| {
         project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     lsp_store.read_with(cx_a, |lsp_store, _| {
         assert_eq!(lsp_store.language_server_statuses().count(), 1);
     });
@@ -1069,7 +1064,7 @@ async fn test_remote_server_debugger(
     });
 
     let client_ssh = RemoteClient::connect_mock(opts, cx_a).await;
-    let mut server = TestServer::start(server_cx.executor()).await;
+    let mut server = TestServer::start(server_cx).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     cx_a.update(|cx| {
         debugger_ui::init(cx);
@@ -1079,7 +1074,8 @@ async fn test_remote_server_debugger(
         .build_ssh_project(path!("/code"), client_ssh.clone(), false, cx_a)
         .await;
 
-    let (workspace, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     let debugger_panel = workspace
         .update_in(cx_a, |_workspace, window, cx| {
@@ -1209,7 +1205,7 @@ async fn test_remote_debug_session(
     });
 
     let client_ssh = RemoteClient::connect_mock(opts, cx_a).await;
-    let mut server = TestServer::start(server_cx.executor()).await;
+    let mut server = TestServer::start(server_cx).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     cx_a.update(|cx| {
         debugger_ui::init(cx);
@@ -1238,7 +1234,8 @@ async fn test_remote_debug_session(
     }
 
     let mut async_cx = cx_a.to_async();
-    let (workspace, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
 
     let debugger_panel = workspace
         .update_in(cx_a, |_workspace, window, cx| {
@@ -1396,7 +1393,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
         project::trusted_worktrees::init(HashMap::default(), cx);
     });
 
-    let mut server = TestServer::start(cx_a.executor().clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
 
     let server_name = "override-rust-analyzer";
@@ -1546,7 +1543,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
         .await
         .unwrap();
 
-    let (editor, cx_a) = cx_a.add_window_view(|window, cx| {
+    let (editor, mut cx_a) = cx_a.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             cx.new(|cx| MultiBuffer::singleton(buffer_before_approval.clone(), cx)),
@@ -1555,6 +1552,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
             cx,
         )
     });
+    let cx_a = &mut cx_a;
     cx_a.run_until_parked();
     let fake_language_server = fake_language_servers.next();
 
@@ -1570,7 +1568,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
         editor.handle_input("1", window, cx);
     });
     cx_a.run_until_parked();
-    cx_a.executor().advance_clock(Duration::from_secs(1));
+    cx_a.advance_clock(Duration::from_secs(1));
     assert_eq!(
         lsp_inlay_hint_request_count.load(Ordering::Acquire),
         0,
@@ -1598,7 +1596,7 @@ async fn test_ssh_remote_worktree_trust(cx_a: &mut TestAppContext, server_cx: &m
         editor.handle_input("1", window, cx);
     });
     cx_a.run_until_parked();
-    cx_a.executor().advance_clock(Duration::from_secs(1));
+    cx_a.advance_clock(Duration::from_secs(1));
     assert!(
         lsp_inlay_hint_request_count.load(Ordering::Acquire) > 0,
         "inlay hints should be queried after trust approval"
@@ -1653,7 +1651,7 @@ async fn test_ssh_document_links_resolve(
         project::trusted_worktrees::init(HashMap::default(), cx);
     });
 
-    let mut server = TestServer::start(cx_a.executor()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
 
     let document_link_count = Arc::new(AtomicUsize::new(0));
@@ -1803,7 +1801,7 @@ async fn test_ssh_document_links_resolve(
     let _fake_language_server = fake_language_servers.next().await.unwrap();
     cx_a.run_until_parked();
 
-    let (editor, cx_a) = cx_a.add_window_view(|window, cx| {
+    let (editor, mut cx_a) = cx_a.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx)),
@@ -1812,8 +1810,8 @@ async fn test_ssh_document_links_resolve(
             cx,
         )
     });
-    cx_a.executor()
-        .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
+    let cx_a = &mut cx_a;
+    cx_a.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT + Duration::from_millis(100));
     cx_a.run_until_parked();
 
     let fetched = project_a.read_with(cx_a, |project, cx| {

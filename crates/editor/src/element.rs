@@ -43,15 +43,15 @@ use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage};
 use gpui::{
     Action, Along, AnyElement, App, AppContext, AvailableSpace, Axis as ScrollbarAxis, BorderStyle,
-    Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, DispatchPhase, Edges,
-    Element, ElementInputHandler, Entity, EntityId, Focusable as _, Font, FontId, FontWeight,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement, IsZero,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine, SharedString, Size,
-    StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign, TextRun,
-    TextStyleRefinement, UnderlineStyle, WeakEntity, Window, WindowBackgroundAppearance, div, fill,
-    outline, pattern_slash, point, px, quad, relative, size, solid_background, transparent_black,
-    underline_y_offset,
+    Bounds, ClipboardItem, ClipboardKind, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, Edges, Element, ElementInputHandler, Entity, EntityId, Focusable as _, Font,
+    FontId, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
+    IntoElement, IsZero, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, ParentElement, Pixels, ScaledPixels, ScrollHandle, ShapedLine,
+    SharedString, Size, StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign,
+    TextRun, TextStyleRefinement, UnderlineStyle, WeakEntity, Window, WindowBackgroundAppearance,
+    div, fill, outline, pattern_slash, point, px, quad, relative, size, solid_background,
+    transparent_black, underline_y_offset,
 };
 use itertools::Itertools;
 use language::{
@@ -672,6 +672,7 @@ impl EditorElement {
         register_action(editor, window, Editor::go_to_next_symbol);
         register_action(editor, window, Editor::restart_language_server);
         register_action(editor, window, Editor::stop_language_server);
+        #[cfg(target_os = "macos")]
         register_action(editor, window, Editor::show_character_palette);
         register_action(editor, window, |editor, action, window, cx| {
             if let Some(task) = editor.compose_completion(action, window, cx) {
@@ -7301,9 +7302,10 @@ pub fn render_breadcrumb_text(
                                         })
                                     }) {
                                         if let Some(path_str) = abs_path.to_str() {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                path_str.to_string(),
-                                            ));
+                                            cx.write_clipboard(
+                                                ClipboardKind::Standard,
+                                                ClipboardItem::new_string(path_str.to_string()),
+                                            );
                                         }
                                     }
                                 }
@@ -8528,6 +8530,22 @@ enum Invisible {
 }
 
 impl EditorElement {
+    fn max_scroll_top(
+        max_row: f64,
+        height_in_lines: f64,
+        scroll_beyond_last_line: ScrollBeyondLastLine,
+        cx: &App,
+    ) -> ScrollOffset {
+        match scroll_beyond_last_line {
+            ScrollBeyondLastLine::OnePage => max_row,
+            ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
+            ScrollBeyondLastLine::VerticalScrollMargin => {
+                let settings = EditorSettings::get_global(cx);
+                (max_row - height_in_lines + 1. + settings.vertical_scroll_margin).max(0.)
+            }
+        }
+    }
+
     /// Returns the rem size to use when rendering the [`EditorElement`].
     ///
     /// This allows UI elements to scale based on the `buffer_font_size`.
@@ -8757,12 +8775,14 @@ impl Element for EditorElement {
                     let point_diagnostic_underline_offset =
                         underline_y_offset(line_height, ascent, descent);
                     let text_system = window.text_system();
-                    let em_layout_width = text_system.em_layout_width(font_id, font_size);
+                    let em_layout_width = text_system.layout_width(font_id, font_size, 'm');
                     let em_advance = text_system
-                        .em_advance(font_id, font_size)
+                        .advance(font_id, font_size, 'm')
+                        .map(|advance| advance.width)
                         .unwrap_or(em_layout_width);
                     let em_width = text_system
-                        .em_width(font_id, font_size)
+                        .typographic_bounds(font_id, font_size, 'm')
+                        .map(|bounds| bounds.size.width)
                         .unwrap_or(em_advance);
                     let glyph_grid_cell = size(em_advance, line_height);
 
@@ -8863,15 +8883,8 @@ impl Element for EditorElement {
 
                     // The max scroll position for the top of the window
                     let scroll_beyond_last_line = self.editor.read(cx).scroll_beyond_last_line(cx);
-                    let max_scroll_top = match scroll_beyond_last_line {
-                        ScrollBeyondLastLine::OnePage => max_row,
-                        ScrollBeyondLastLine::Off => (max_row - height_in_lines + 1.).max(0.),
-                        ScrollBeyondLastLine::VerticalScrollMargin => {
-                            let settings = EditorSettings::get_global(cx);
-                            (max_row - height_in_lines + 1. + settings.vertical_scroll_margin)
-                                .max(0.)
-                        }
-                    };
+                    let max_scroll_top =
+                        Self::max_scroll_top(max_row, height_in_lines, scroll_beyond_last_line, cx);
 
                     let (
                         autoscroll_request,
@@ -11611,8 +11624,9 @@ fn compute_auto_height_layout(
     let line_height = style.text.line_height_in_pixels(window.rem_size());
     let text_system = window.text_system();
     let em_width = text_system
-        .em_width(font_id, font_size)
-        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+        .typographic_bounds(font_id, font_size, 'm')
+        .map(|bounds| bounds.size.width)
+        .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
 
     let mut snapshot = editor.snapshot(window, cx);
     let gutter_dimensions = snapshot.gutter_dimensions(font_id, font_size, style, window, cx);
@@ -12498,7 +12512,10 @@ mod tests {
                         (2., 16, 47, 62, (7, 23), [0, 0, 1, 2, 6]),
                         (3., 23, 70, 94, (11, 34), [0, 1, 1, 2, 10]),
                     ] {
-                        cx.simulate_window_scale_factor_change(window.into(), scale);
+                        cx.platform()
+                            .window(window.into())
+                            .expect("window should be open")
+                            .simulate_scale_factor_change(scale);
                         for (offset, root_start) in
                             [0., 0.2, 0.5, 0.8, 3.25].into_iter().zip(root_origins)
                         {
@@ -12796,7 +12813,10 @@ mod tests {
 
         let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
         let (window, editor) = point_diagnostic_editor(multi_buffer, cx);
-        cx.simulate_window_resize(window.into(), size(px(500.), px(50.)));
+        cx.platform()
+            .window(window.into())
+            .expect("window should be open")
+            .simulate_resize(size(px(500.), px(50.)));
         let cx = &mut VisualTestContext::from_window(*window, cx);
         cx.cx.run_until_parked();
         editor.update_in(cx, |editor, window, cx| {
@@ -12980,7 +13000,7 @@ mod tests {
                 .clone()
                 .update(cx, |blame, cx| blame.focus(cx))
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Ensure the blame entry actually loaded, so a broken setup can't let this
         // test pass vacuously with a zero-width blame reservation on both draws.
@@ -13399,6 +13419,7 @@ mod tests {
                 style.text.line_height_in_pixels(window.rem_size())
             })
             .unwrap();
+        cx.run_until_parked_with_frame();
         let element = EditorElement::new(&editor, style);
         let snapshot = window
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
@@ -13509,7 +13530,7 @@ mod tests {
                 });
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window
             .update(cx, |editor, _window, cx| {
@@ -13589,7 +13610,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.scroll_manager.show_scrollbars(window, cx)
         });
-        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
 
         let layout_scrollbars = |cursor_row: u32, cx: &mut VisualTestContext| {
@@ -14644,10 +14665,13 @@ mod tests {
                 let window = cx.open_window(size(px(32.), px(16.)), |_, _| {
                     PointDiagnosticPaintTestView(inputs)
                 });
-                cx.simulate_window_scale_factor_change(window.into(), 2.);
+                cx.platform()
+                    .window(window.into())
+                    .expect("window should be open")
+                    .simulate_scale_factor_change(2.);
                 let mut painted = cx
                     .update_window(window.into(), |_, window, cx| {
-                        window.draw(cx).clear(cx);
+                        window.draw(cx);
                         window.painted_underlines()
                     })
                     .expect("completed diagnostic canvas");
@@ -14794,7 +14818,7 @@ mod tests {
             .expect("diagnostic colors");
         let (underlines, scale) = cx
             .update_window(window.into(), |_, window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 (window.painted_underlines(), window.scale_factor())
             })
             .expect("completed diagnostic scene");

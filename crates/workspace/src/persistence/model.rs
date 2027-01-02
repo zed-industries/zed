@@ -456,7 +456,9 @@ impl SerializedPane {
 
         for item_handle in items.iter().flatten() {
             pane.update_in(cx, |pane, window, cx| {
-                pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                // The pane isn't part of the workspace's layout yet. Activating it would make
+                // the workspace forget which tab was in use while it was being restored.
+                pane.add_item(item_handle.clone(), false, true, None, window, cx);
             })?;
         }
 

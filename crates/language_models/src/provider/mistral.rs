@@ -861,7 +861,7 @@ mod tests {
 
     #[gpui::test]
     fn hosted_codestral_remains_resolvable_but_unavailable(cx: &mut App) {
-        use gpui::BorrowAppContext as _;
+        use gpui::GlobalContext as _;
 
         let store = SettingsStore::test(cx);
         cx.set_global(store);

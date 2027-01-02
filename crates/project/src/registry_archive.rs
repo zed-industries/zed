@@ -353,7 +353,7 @@ async fn stale_archive_cache_entries(
 mod tests {
     use super::*;
     use github_releases::AssetKind;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use http_client::{AsyncBody, FakeHttpClient, Response};
 
     #[gpui::test]

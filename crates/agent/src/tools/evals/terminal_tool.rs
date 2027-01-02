@@ -3,7 +3,7 @@ use Role::*;
 use anyhow::{Context as _, Result};
 use client::{Client, RefreshLlmTokenListener, UserStore};
 use futures::{FutureExt as _, StreamExt};
-use gpui::{AppContext as _, AsyncApp, TestAppContext};
+use gpui::{AppContext as _, AsyncApp, TestAppContext, TestBackgroundExecutorExt as _};
 use language_model::{
     LanguageModel, LanguageModelCompletionEvent, LanguageModelRegistry, LanguageModelRequest,
     LanguageModelRequestMessage, MessageContent, Role, SelectedModel,

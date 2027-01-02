@@ -655,7 +655,7 @@ mod tests {
 
         for (panel, background, expected) in [
             (0x58585a00, 0xdcdcddff, 0xdcdcddff),
-            (0x00000080, 0xdcdcddff, 0x6d6d6eff),
+            (0x00000080, 0xdcdcddff, 0x6e6e6eff),
             (0xebebecff, 0x24252900, 0xebebecff),
             (0xebebec00, 0x24252900, 0xff0000ff),
             (0xebebec00, 0x24252980, 0xff0000ff),

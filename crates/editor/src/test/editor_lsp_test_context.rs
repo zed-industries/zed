@@ -153,7 +153,7 @@ impl EditorLspTestContext {
         let lsp = fake_servers.next().await.unwrap();
 
         // Ensure the language server is fully registered with the buffer
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let workspace = cx.read(|cx| workspace.read(cx).workspace().clone());
 

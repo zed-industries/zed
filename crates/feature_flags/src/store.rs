@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use collections::HashMap;
 use fs::Fs;
-use gpui::{App, BorrowAppContext, Subscription};
+use gpui::{App, GlobalContext, Subscription};
 use settings::{Settings, SettingsStore, update_settings_file};
 
 use crate::{FeatureFlag, FeatureFlagValue, FeatureFlagsSettings, ZED_DISABLE_STAFF};

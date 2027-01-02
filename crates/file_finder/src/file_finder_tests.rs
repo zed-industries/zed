@@ -198,7 +198,8 @@ async fn test_matching_paths(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "bna");
     picker.update(cx, |picker, _| {
@@ -278,7 +279,8 @@ async fn test_matching_paths_with_colon(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     // 'foo:' matches both files
     simulate_input(cx, "foo:");
@@ -324,7 +326,8 @@ async fn test_unicode_paths(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "g");
     picker.update(cx, |picker, _| {
@@ -359,7 +362,8 @@ async fn test_absolute_paths(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let matching_abs_path = path!("/root/a/b/file2.txt").to_string();
     picker
@@ -429,7 +433,8 @@ async fn test_exact_excluded_paths(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+    let (picker, workspace, mut cx) = build_find_picker(project.clone(), cx);
+    let cx = &mut cx;
 
     for query in [
         "spec.json",
@@ -516,7 +521,8 @@ async fn test_windows_local_absolute_path_outside_project(cx: &mut TestAppContex
         )
         .await;
     let project = Project::test(app_state.fs.clone(), [Path::new(r"C:\project")], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
     assert_eq!(
         search_file_paths(&picker, r"C:\outside\external.log:2:3", cx).await,
         vec![Some(PathBuf::from(r"C:\outside\external.log"))]
@@ -590,13 +596,14 @@ async fn test_remote_unix_absolute_path_outside_project(
             cx,
         )
     });
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         window.activate_window();
         let workspace =
             cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
         window.focus(&workspace.read(cx).focus_handle(cx), cx);
         MultiWorkspace::new(workspace, window, cx)
     });
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
     let picker = open_file_picker(&workspace, cx);
     assert_eq!(
@@ -629,7 +636,8 @@ async fn test_absolute_paths_outside_project(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), [path!("/root/project").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+    let (picker, workspace, mut cx) = build_find_picker(project.clone(), cx);
+    let cx = &mut cx;
 
     for query in [path!("/root/outside/missing.txt"), path!("/root/outside")] {
         assert_eq!(search_file_paths(&picker, query, cx).await, Vec::new());
@@ -756,7 +764,8 @@ async fn test_binary_absolute_path_history(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), [path!("/root/project").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project.clone(), cx);
+    let (picker, workspace, mut cx) = build_find_picker(project.clone(), cx);
+    let cx = &mut cx;
     let project_file = path!("/root/project/main.rs");
     assert_eq!(
         search_file_paths(&picker, "main.rs", cx).await,
@@ -815,7 +824,7 @@ async fn test_binary_absolute_path_history(cx: &mut TestAppContext) {
         })
         .await
         .unwrap();
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.read(|cx| {
         assert!(item.upgrade().is_none());
         assert!(
@@ -837,7 +846,7 @@ async fn test_binary_absolute_path_history(cx: &mut TestAppContext) {
         picker.set_selected_index(1, None, false, window, cx);
     });
     cx.dispatch_action(pane::SplitRight::default());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.read(|cx| {
         let workspace = workspace.read(cx);
         assert_eq!(workspace.panes().len(), 2);
@@ -913,7 +922,8 @@ async fn test_complex_path(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "t");
     picker.update(cx, |picker, _| {
@@ -955,7 +965,8 @@ async fn test_tail_proximity_bonus_prefers_later_match(cx: &mut TestAppContext) 
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -998,7 +1009,8 @@ async fn test_row_column_numbers_query_inside_file(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let file_query = &first_file_name[..3];
     let file_row = 1;
@@ -1034,7 +1046,7 @@ async fn test_row_column_numbers_query_inside_file(cx: &mut TestAppContext) {
     cx.dispatch_action(Confirm);
 
     let editor = cx.update(|_, cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
 
     editor.update(cx, |editor, cx| {
             let all_selections = editor.selections.all_adjusted(&editor.display_snapshot(cx));
@@ -1075,7 +1087,8 @@ async fn test_row_column_numbers_query_inside_unicode_file(cx: &mut TestAppConte
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let file_query = &first_file_name[..3];
     let file_row = 1;
@@ -1107,7 +1120,7 @@ async fn test_row_column_numbers_query_inside_unicode_file(cx: &mut TestAppConte
     cx.dispatch_action(Confirm);
 
     let editor = cx.update(|_, cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
 
     let expected_column = first_file_contents
         .chars()
@@ -1162,7 +1175,8 @@ async fn test_row_column_numbers_query_outside_file(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let file_query = &first_file_name[..3];
     let file_row = 200;
@@ -1198,7 +1212,7 @@ async fn test_row_column_numbers_query_outside_file(cx: &mut TestAppContext) {
     cx.dispatch_action(Confirm);
 
     let editor = cx.update(|_, cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
 
     editor.update(cx, |editor, cx| {
             let all_selections = editor.selections.all_adjusted(&editor.display_snapshot(cx));
@@ -1311,7 +1325,8 @@ async fn test_line_range_query_selects_lines(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let query = "test/first.rs:2-4";
     picker
@@ -1343,7 +1358,7 @@ async fn test_line_range_query_selects_lines(cx: &mut TestAppContext) {
     cx.dispatch_action(Confirm);
 
     let editor = cx.update(|_, cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
 
     editor.update(cx, |editor, cx| {
         let all_selections = editor.selections.all_adjusted(&editor.display_snapshot(cx));
@@ -1380,7 +1395,8 @@ async fn test_line_range_query_outside_file_clamps_to_eof(cx: &mut TestAppContex
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let query = "test/first.rs:200-300";
     picker
@@ -1394,7 +1410,7 @@ async fn test_line_range_query_outside_file_clamps_to_eof(cx: &mut TestAppContex
     cx.dispatch_action(Confirm);
 
     let editor = cx.update(|_, cx| workspace.read(cx).active_item_as::<Editor>(cx).unwrap());
-    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.advance_clock(Duration::from_secs(2));
 
     editor.update(cx, |editor, cx| {
         let all_selections = editor.selections.all_adjusted(&editor.display_snapshot(cx));
@@ -1430,7 +1446,8 @@ async fn test_path_with_position_when_target_file_is_open(cx: &mut TestAppContex
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (_, workspace, cx) = build_find_picker(project, cx);
+    let (_, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
     open_queried_buffer("default", 2, "default.json", &workspace, cx).await;
 
     // Type the query character by character. Appending `:3` keeps
@@ -1474,7 +1491,8 @@ async fn test_matching_cancellation(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), ["/dir".as_ref()], cx).await;
 
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let query = test_path_position("hi");
     picker
@@ -1593,7 +1611,8 @@ async fn test_ignored_root_with_file_inclusions(cx: &mut TestAppContext) {
         cx,
     )
     .await;
-    let (picker, _workspace, cx) = build_find_picker(project, cx);
+    let (picker, _workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -1651,7 +1670,8 @@ async fn test_ignored_root_with_file_inclusions_repro(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [Path::new(path!("/src"))], cx).await;
-    let (picker, _workspace, cx) = build_find_picker(project, cx);
+    let (picker, _workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -1675,8 +1695,9 @@ async fn test_ignored_root_with_file_inclusions_repro(cx: &mut TestAppContext) {
 async fn test_toggle_action_include_ignored_param(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     let project = Project::test(app_state.fs.clone(), [], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let cases = [
@@ -1753,7 +1774,8 @@ async fn test_ignored_root(cx: &mut TestAppContext) {
         cx,
     )
     .await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -1947,7 +1969,8 @@ async fn test_single_file_worktrees(cx: &mut TestAppContext) {
     )
     .await;
 
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     // Even though there is only one worktree, that worktree's filename
     // is included in the matching, because the worktree is a single file.
@@ -2022,8 +2045,9 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let (worktree_id1, worktree_id2) = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -2122,8 +2146,9 @@ async fn test_create_file_for_multiple_worktrees(cx: &mut TestAppContext) {
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let (_worktree_id1, worktree_id2) = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -2195,8 +2220,9 @@ async fn test_create_file_focused_file_does_not_belong_to_available_worktrees(
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let (worktree_id_a, worktree_id_b) = cx.read(|cx| {
@@ -2286,8 +2312,9 @@ async fn test_create_file_no_focused_with_multiple_worktrees(cx: &mut TestAppCon
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let (_worktree_id1, worktree_id2) = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -2349,8 +2376,9 @@ async fn test_path_distance_ordering(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let worktree_id = cx.read(|cx| {
@@ -2405,7 +2433,8 @@ async fn test_search_worktree_without_files(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/root".as_ref()], cx).await;
-    let (picker, _workspace, cx) = build_find_picker(project, cx);
+    let (picker, _workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |f, window, cx| {
@@ -2440,8 +2469,9 @@ async fn test_query_history(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let worktree_id = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -2592,8 +2622,9 @@ async fn test_history_match_positions(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     workspace.update_in(cx, |_workspace, window, cx| window.focused(cx));
@@ -2657,8 +2688,9 @@ async fn test_history_labels_do_not_include_worktree_root_name(cx: &mut gpui::Te
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/my_project").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("fir", 1, "first.rs", &workspace, cx).await;
@@ -2754,8 +2786,9 @@ async fn test_history_labels_include_worktree_root_name_when_hide_root_false(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/my_project").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("fir", 1, "first.rs", &workspace, cx).await;
@@ -2826,8 +2859,9 @@ async fn test_history_labels_include_worktree_root_name_when_hide_root_true_and_
         cx,
     )
     .await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("fir", 1, "first.rs", &workspace, cx).await;
@@ -2923,10 +2957,11 @@ async fn test_external_files_history(cx: &mut gpui::TestAppContext) {
         })
     })
     .detach();
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let worktree_id = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -2947,7 +2982,7 @@ async fn test_external_files_history(cx: &mut gpui::TestAppContext) {
             )
         })
         .detach();
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
     let external_worktree_id = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
         assert_eq!(
@@ -3030,8 +3065,9 @@ async fn test_non_project_file_open_with_filter(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // Open the external file so it gets a single-file worktree and enters history.
@@ -3136,8 +3172,9 @@ async fn test_non_project_file_matches_history_with_hidden_root(cx: &mut gpui::T
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/project").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     workspace
@@ -3201,8 +3238,9 @@ async fn test_single_file_search_result_split_open(cx: &mut gpui::TestAppContext
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let worktree_id = cx.read(|cx| {
         workspace
@@ -3269,8 +3307,9 @@ async fn test_toggle_panel_new_selections(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // generate some history to select from
@@ -3335,8 +3374,9 @@ async fn test_search_preserves_history_items(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let worktree_id = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -3451,8 +3491,9 @@ async fn test_search_sorts_history_items(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     // generate some history to select from
     open_close_queried_buffer("1", 1, "1_qw", &workspace, cx).await;
@@ -3507,8 +3548,9 @@ async fn test_select_current_open_file_when_no_history(cx: &mut gpui::TestAppCon
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     // Open new buffer
     open_queried_buffer("1", 1, "1_qw", &workspace, cx).await;
@@ -3543,8 +3585,9 @@ async fn test_keep_opened_file_on_top_of_search_results_and_select_next_one(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("bar", 1, "bar.rs", &workspace, cx).await;
@@ -3639,8 +3682,9 @@ async fn test_skip_active_file_matched_by_directory(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("first", 1, "first.txt", &workspace, cx).await;
@@ -3686,8 +3730,9 @@ async fn test_setting_auto_select_first_and_select_active_file(cx: &mut TestAppC
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("bar", 1, "bar.rs", &workspace, cx).await;
@@ -3744,8 +3789,9 @@ async fn test_non_separate_history_items(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("bar", 1, "bar.rs", &workspace, cx).await;
@@ -3841,8 +3887,9 @@ async fn test_history_items_shown_in_order_of_open(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -3901,8 +3948,9 @@ async fn test_selected_history_item_stays_selected_on_worktree_updated(cx: &mut 
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -3972,8 +4020,9 @@ async fn test_history_items_vs_very_good_external_match(cx: &mut gpui::TestAppCo
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     // generate some history to select from
     open_close_queried_buffer("fir", 1, "first.rs", &workspace, cx).await;
@@ -4027,8 +4076,9 @@ async fn test_nonexistent_history_items_not_shown(cx: &mut gpui::TestAppContext)
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
-        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx)); // generate some history to select from
+    let (multi_workspace, mut cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx; // generate some history to select from
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     open_close_queried_buffer("fir", 1, "first.rs", &workspace, cx).await;
     open_close_queried_buffer("non", 1, "nonexistent.rs", &workspace, cx).await;
@@ -4123,13 +4173,14 @@ async fn test_remote_diff_prefix_avoids_unnecessary_metadata(
         })
         .await
         .unwrap();
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         window.activate_window();
         let workspace =
             cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
         window.focus(&workspace.read(cx).focus_handle(cx), cx);
         MultiWorkspace::new(workspace, window, cx)
     });
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
     let picker = open_file_picker(&workspace, cx);
     cx.run_until_parked();
@@ -4172,7 +4223,7 @@ async fn test_remote_diff_prefix_avoids_unnecessary_metadata(
     picker.update_in(cx, |picker, window, cx| {
         picker.update_matches("x".to_string(), window, cx)
     });
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
     metadata_calls.push((
         "search cancellation",
@@ -4311,13 +4362,14 @@ async fn test_deleted_remote_history_items_not_shown(
         .await
         .unwrap();
 
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         window.activate_window();
         let workspace =
             cx.new(|cx| Workspace::new(None, project.clone(), app_state.clone(), window, cx));
         window.focus(&workspace.read(cx).focus_handle(cx), cx);
         MultiWorkspace::new(workspace, window, cx)
     });
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
     workspace
         .update_in(cx, |workspace, window, cx| {
@@ -4434,8 +4486,9 @@ async fn test_deleted_history_items_removed_while_picker_is_open(cx: &mut TestAp
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
     open_close_queried_buffer("retained", 1, "retained.rs", &workspace, cx).await;
     open_close_queried_buffer("deleted", 1, "deleted.rs", &workspace, cx).await;
@@ -4533,8 +4586,9 @@ async fn test_history_refresh_preserves_other_worktrees_and_excluded_files(
         cx,
     )
     .await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
     for path in [
         path!("/root/one/nested/file.rs"),
@@ -4615,8 +4669,9 @@ async fn test_search_results_refreshed_on_worktree_updates(cx: &mut gpui::TestAp
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // Initial state
@@ -4676,7 +4731,8 @@ async fn test_worktree_entry_updates_are_coalesced(cx: &mut gpui::TestAppContext
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "rs");
     let initial_search_count = picker.read_with(cx, |picker, _| picker.delegate.search_count);
@@ -4687,12 +4743,11 @@ async fn test_worktree_entry_updates_are_coalesced(cx: &mut gpui::TestAppContext
             .create_file(Path::new(&format!("/src/{filename}")), Default::default())
             .await
             .expect("unable to create file");
-        cx.executor().advance_clock(FS_WATCH_LATENCY);
+        cx.advance_clock(FS_WATCH_LATENCY);
         cx.run_until_parked();
     }
 
-    cx.executor()
-        .advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
     cx.run_until_parked();
 
     picker.update(cx, |picker, _| {
@@ -4737,7 +4792,7 @@ async fn test_search_results_refreshed_on_standalone_file_creation(cx: &mut gpui
         let project = project.clone();
         |window, cx| MultiWorkspace::test_new(project, window, cx)
     });
-    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
     let workspace = window
         .read_with(cx, |mw, _| mw.workspace().clone())
         .unwrap();
@@ -4824,8 +4879,9 @@ async fn test_search_results_refreshed_on_adding_and_removing_worktrees(
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/test/project_1".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let worktree_1_id = project.update(cx, |project, cx| {
         let worktree = project.worktrees(cx).last().expect("worktree not found");
@@ -4866,7 +4922,7 @@ async fn test_search_results_refreshed_on_adding_and_removing_worktrees(
     project.update(cx, |project, cx| {
         project.remove_worktree(worktree_1_id, cx);
     });
-    cx.executor().advance_clock(FS_WATCH_LATENCY);
+    cx.advance_clock(FS_WATCH_LATENCY);
 
     // Files from the first worktree are not in the search results anymore
     picker.update(cx, |finder, _| {
@@ -4916,8 +4972,9 @@ async fn test_history_items_uniqueness_for_multiple_worktree_open_all_files(
     )
     .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let (worktree_id1, worktree_id2) = cx.read(|cx| {
         let worktrees = workspace.read(cx).worktrees(cx).collect::<Vec<_>>();
@@ -5050,8 +5107,9 @@ async fn test_selected_match_stays_selected_after_matches_refreshed(cx: &mut gpu
     }
 
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // Initial state
@@ -5079,12 +5137,11 @@ async fn test_selected_match_stays_selected_after_matches_refreshed(cx: &mut gpu
             .await
             .expect("unable to create file");
         // Wait for each file system event to be observed before adding the next.
-        cx.executor().advance_clock(FS_WATCH_LATENCY);
+        cx.advance_clock(FS_WATCH_LATENCY);
         cx.run_until_parked();
     }
 
-    cx.executor()
-        .advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.advance_clock(WORKTREE_UPDATE_REFRESH_DEBOUNCE);
     cx.run_until_parked();
 
     // file_13.txt is still selected
@@ -5114,8 +5171,9 @@ async fn test_first_match_selected_if_previous_one_is_not_in_the_match_list(
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     // Initial state
@@ -5154,8 +5212,9 @@ async fn test_keeps_file_finder_open_after_modifier_keys_release(cx: &mut gpui::
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -5184,8 +5243,9 @@ async fn test_opens_file_on_modifier_keys_release(cx: &mut gpui::TestAppContext)
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -5226,8 +5286,9 @@ async fn test_switches_between_release_norelease_modes_on_forward_nav(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -5284,8 +5345,9 @@ async fn test_switches_between_release_norelease_modes_on_backward_nav(
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -5341,8 +5403,9 @@ async fn test_extending_modifiers_does_not_confirm_selection(cx: &mut gpui::Test
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("1", 1, "1.txt", &workspace, cx).await;
@@ -5374,8 +5437,9 @@ async fn test_repeat_toggle_action(cx: &mut gpui::TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), ["/test".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     cx.dispatch_action(ToggleFileFinder::default());
@@ -5385,7 +5449,7 @@ async fn test_repeat_toggle_action(cx: &mut gpui::TestAppContext) {
         picker.update_matches(".txt".to_string(), window, cx)
     });
 
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
 
     picker.update(cx, |picker, _| {
@@ -5425,7 +5489,8 @@ async fn test_open_without_dismiss_keeps_finder_open(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "file");
     picker.update(cx, |picker, _| {
@@ -5481,7 +5546,8 @@ async fn test_open_without_dismiss_opens_multiple_files(cx: &mut TestAppContext)
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (_picker, workspace, cx) = build_find_picker(project, cx);
+    let (_picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "a");
 
@@ -5546,7 +5612,8 @@ async fn test_open_without_dismiss_then_confirm_closes_finder(cx: &mut TestAppCo
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "t");
     picker.update(cx, |picker, _| {
@@ -5595,7 +5662,8 @@ async fn test_reopen_with_preview_keeps_results_width(cx: &mut TestAppContext) {
         .insert_tree(path!("/root"), json!({ "a.txt": "", "b.txt": "" }))
         .await;
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     cx.dispatch_action(picker::SetPreviewRight);
     cx.run_until_parked();
@@ -5668,7 +5736,7 @@ async fn open_queried_buffer(
     cx.dispatch_action(Confirm);
     // Opening the buffer can trigger worktree updates that schedule a debounced
     // refresh; advance past it so a deferred confirm (confirm_on_update) runs.
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
 
     cx.read(|cx| {
@@ -5703,12 +5771,12 @@ fn build_find_picker(
 ) -> (
     Entity<Picker<FileFinderDelegate>>,
     Entity<Workspace>,
-    &mut VisualTestContext,
+    VisualTestContext,
 ) {
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-    let picker = open_file_picker(&workspace, cx);
+    let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
+    let picker = open_file_picker(&workspace, &mut cx);
     (picker, workspace, cx)
 }
 
@@ -5731,7 +5799,7 @@ pub(crate) fn open_file_picker(
 /// must move time forward for the search to execute.
 fn simulate_input(cx: &mut VisualTestContext, input: &str) {
     cx.simulate_input(input);
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
 }
 
@@ -5755,7 +5823,7 @@ async fn search_file_paths(
     cx: &mut VisualTestContext,
 ) -> Vec<Option<PathBuf>> {
     picker.update_in(cx, |picker, window, cx| picker.set_query(query, window, cx));
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.condition(picker, |picker, _| {
         !picker
             .delegate
@@ -5763,7 +5831,7 @@ async fn search_file_paths(
             .load(atomic::Ordering::Relaxed)
     })
     .await;
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     picker.read_with(cx, |picker, cx| {
         picker
             .delegate
@@ -5776,9 +5844,8 @@ async fn search_file_paths(
 }
 
 fn advance_worktree_update_refresh(cx: &mut VisualTestContext) {
-    cx.executor()
-        .advance_clock(FS_WATCH_LATENCY + WORKTREE_UPDATE_REFRESH_DEBOUNCE);
-    cx.run_until_parked();
+    cx.advance_clock(FS_WATCH_LATENCY + WORKTREE_UPDATE_REFRESH_DEBOUNCE);
+    cx.run_until_parked_with_frame();
 }
 
 #[track_caller]
@@ -5906,8 +5973,9 @@ async fn test_seed_query_from_editor_selection(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
@@ -5921,7 +5989,7 @@ async fn test_seed_query_from_editor_selection(cx: &mut TestAppContext) {
     let picker = active_file_picker(&workspace, cx);
     assert_eq!(picker.read_with(cx, |picker, cx| picker.query(cx)), "quick");
 
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
     picker.update(cx, |finder, _| {
         assert_match_at_position(finder, 0, "the_quick.rs");
@@ -5955,8 +6023,9 @@ async fn test_no_seed_query_without_selection(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
@@ -6001,8 +6070,9 @@ async fn test_seed_query_flattens_multiline_selection(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("words", 1, "words.rs", &workspace, cx).await;
@@ -6018,7 +6088,7 @@ async fn test_seed_query_flattens_multiline_selection(cx: &mut TestAppContext) {
         "alpha beta gamma delta"
     );
 
-    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    cx.advance_clock(SEARCH_DEBOUNCE);
     cx.run_until_parked();
 }
 
@@ -6049,8 +6119,9 @@ async fn test_no_seed_query_when_setting_disabled(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_queried_buffer("the_quick", 1, "the_quick.rs", &workspace, cx).await;
@@ -6154,7 +6225,8 @@ async fn test_filename_precedence(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     simulate_input(cx, "layout");
 
@@ -6205,7 +6277,8 @@ async fn test_paths_with_starting_slash(cx: &mut TestAppContext) {
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
 
-    let (picker, workspace, cx) = build_find_picker(project, cx);
+    let (picker, workspace, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     let matching_abs_path = "/file1.txt".to_string();
     picker
@@ -6249,8 +6322,9 @@ async fn test_clear_navigation_history(cx: &mut TestAppContext) {
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/src").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     workspace.update_in(cx, |_workspace, window, cx| window.focused(cx));
@@ -6346,7 +6420,8 @@ async fn test_order_independent_search(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     // forward order
     picker
@@ -6405,7 +6480,8 @@ async fn test_filename_preferred_over_directory_match(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -6451,7 +6527,8 @@ async fn test_start_of_word_preferred_over_scattered_match(cx: &mut TestAppConte
         )
         .await;
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -6498,7 +6575,8 @@ async fn test_exact_filename_stem_preferred(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -6539,7 +6617,8 @@ async fn test_exact_filename_with_directory_token(cx: &mut TestAppContext) {
         )
         .await;
     let project = Project::test(app_state.fs.clone(), ["/src".as_ref()], cx).await;
-    let (picker, _, cx) = build_find_picker(project, cx);
+    let (picker, _, mut cx) = build_find_picker(project, cx);
+    let cx = &mut cx;
 
     picker
         .update_in(cx, |picker, window, cx| {
@@ -6575,8 +6654,9 @@ async fn test_hover_does_not_set_has_changed_selected_index(cx: &mut TestAppCont
         .await;
 
     let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     open_close_queried_buffer("a", 1, "a.rs", &workspace, cx).await;

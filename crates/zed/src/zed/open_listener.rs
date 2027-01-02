@@ -1174,7 +1174,9 @@ mod tests {
     use cli::CliResponse;
     use editor::Editor;
     use futures::poll;
-    use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
+    use gpui::{
+        AppContext as _, TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal as _,
+    };
     use language::LineEnding;
     use remote::SshConnectionOptions;
     use rope::Rope;
@@ -2059,14 +2061,14 @@ mod tests {
         })
         .detach();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
         assert!(matches!(poll!(&mut done_rx), Poll::Pending));
 
         let window = cx.windows()[0];
         cx.update_window(window, |_, window, _| window.remove_window())
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         let errored = done_rx.await.unwrap();
         assert!(!errored);

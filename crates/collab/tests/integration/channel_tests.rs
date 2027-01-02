@@ -7,7 +7,7 @@ use collab::{
     rpc::RECONNECT_TIMEOUT,
 };
 use futures::future::try_join_all;
-use gpui::{BackgroundExecutor, Entity, SharedString, TestAppContext};
+use gpui::{Entity, SharedString, TestAppContext};
 use rpc::{
     RECEIVE_TIMEOUT,
     proto::{self, ChannelRole},
@@ -15,19 +15,15 @@ use rpc::{
 use std::sync::Arc;
 
 #[gpui::test]
-async fn test_core_channels(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_core_channels(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
     // Subscribe to channels (simulates opening the collab panel)
     client_a.initialize_channel_store(cx_a);
     client_b.initialize_channel_store(cx_b);
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let channel_a_id = client_a
         .channel_store()
@@ -44,7 +40,7 @@ async fn test_core_channels(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_channels(
         client_a.channel_store(),
         cx_a,
@@ -89,7 +85,7 @@ async fn test_core_channels(
         .unwrap();
 
     // Client A sees that B has been invited.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_channel_invitations(
         client_b.channel_store(),
         cx_b,
@@ -132,7 +128,7 @@ async fn test_core_channels(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B now sees that they are a member of channel A and its existing subchannels.
     assert_channel_invitations(client_b.channel_store(), cx_b, &[]);
@@ -161,7 +157,7 @@ async fn test_core_channels(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_channels(
         client_b.channel_store(),
         cx_b,
@@ -197,7 +193,7 @@ async fn test_core_channels(
         })
         .await
         .unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Observe that client B is now an admin of channel A, and that
     // their admin privileges extend to subchannels of channel A.
@@ -233,7 +229,7 @@ async fn test_core_channels(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_channels(
         client_a.channel_store(),
         cx_a,
@@ -262,7 +258,7 @@ async fn test_core_channels(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client A still has their channel
     assert_channels(
@@ -280,7 +276,7 @@ async fn test_core_channels(
 
     server.forbid_connections();
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     server
         .app_state
@@ -294,11 +290,11 @@ async fn test_core_channels(
         .unwrap();
 
     server.allow_connections();
-    executor.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+    cx_a.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
 
     // Re-subscribe to channels after reconnection (simulates collab panel re-rendering)
     client_a.initialize_channel_store(cx_a);
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_channels(
         client_a.channel_store(),
@@ -335,11 +331,10 @@ fn assert_members_eq(
 
 #[gpui::test]
 async fn test_joining_channel_ancestor_member(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
 
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
@@ -368,12 +363,11 @@ async fn test_joining_channel_ancestor_member(
 
 #[gpui::test]
 async fn test_channel_room(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -396,7 +390,7 @@ async fn test_channel_room(
         .unwrap();
 
     // Give everyone a chance to observe user A joining
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let room_a =
         cx_a.read(|cx| active_call_a.read_with(cx, |call, _| call.room().unwrap().clone()));
     cx_a.read(|cx| room_a.read_with(cx, |room, cx| assert!(room.is_connected(cx))));
@@ -442,7 +436,7 @@ async fn test_channel_room(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_a.read(|cx| {
         client_a.channel_store().read_with(cx, |channels, _| {
@@ -500,7 +494,7 @@ async fn test_channel_room(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_a.read(|cx| {
         client_a.channel_store().read_with(cx, |channels, _| {
@@ -534,7 +528,7 @@ async fn test_channel_room(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_a.read(|cx| {
         client_a.channel_store().read_with(cx, |channels, _| {
@@ -564,7 +558,7 @@ async fn test_channel_room(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let room_a =
         cx_a.read(|cx| active_call_a.read_with(cx, |call, _| call.room().unwrap().clone()));
@@ -591,12 +585,11 @@ async fn test_channel_room(
 
 #[gpui::test]
 async fn test_rejoining_channel_after_stale_connection_cleanup_connects_livekit(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_a2: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -620,14 +613,14 @@ async fn test_rejoining_channel_after_stale_connection_cleanup_connects_livekit(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let old_room_a =
         cx_a.read(|cx| active_call_a.read_with(cx, |call, _| call.room().unwrap().clone()));
     cx_a.read(|cx| old_room_a.read_with(cx, |room, cx| assert!(room.is_connected(cx))));
 
     server.disconnect_client(client_a.peer_id().unwrap());
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server.advance_livekit_timestamp();
 
     let client_a2 = server.create_client(cx_a2, "user_a").await;
@@ -639,7 +632,7 @@ async fn test_rejoining_channel_after_stale_connection_cleanup_connects_livekit(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let room_a2 =
         cx_a2.read(|cx| active_call_a2.read_with(cx, |call, _| call.room().unwrap().clone()));
@@ -679,8 +672,8 @@ async fn test_rejoining_channel_after_stale_connection_cleanup_connects_livekit(
 }
 
 #[gpui::test]
-async fn test_channel_jumping(executor: BackgroundExecutor, cx_a: &mut TestAppContext) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_channel_jumping(cx_a: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
 
     let zed_id = server
@@ -698,7 +691,7 @@ async fn test_channel_jumping(executor: BackgroundExecutor, cx_a: &mut TestAppCo
         .unwrap();
 
     // Give everything a chance to observe user A joining
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_a.read(|cx| {
         client_a.channel_store().read_with(cx, |channels, _| {
@@ -717,7 +710,7 @@ async fn test_channel_jumping(executor: BackgroundExecutor, cx_a: &mut TestAppCo
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     cx_a.read(|cx| {
         client_a.channel_store().read_with(cx, |channels, _| {
@@ -732,11 +725,10 @@ async fn test_channel_jumping(executor: BackgroundExecutor, cx_a: &mut TestAppCo
 
 #[gpui::test]
 async fn test_permissions_update_while_invited(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -757,7 +749,7 @@ async fn test_permissions_update_while_invited(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_channel_invitations(
         client_b.channel_store(),
@@ -784,7 +776,7 @@ async fn test_permissions_update_while_invited(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_channel_invitations(
         client_b.channel_store(),
@@ -799,12 +791,8 @@ async fn test_permissions_update_while_invited(
 }
 
 #[gpui::test]
-async fn test_channel_rename(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_channel_rename(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -821,7 +809,7 @@ async fn test_channel_rename(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client A sees the channel with its new name.
     assert_channels(
@@ -848,12 +836,11 @@ async fn test_channel_rename(
 
 #[gpui::test]
 async fn test_call_from_channel(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -887,14 +874,14 @@ async fn test_call_from_channel(
         .unwrap();
 
     // Client B accepts the call.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     active_call_b
         .update(cx_b, |call, cx| call.accept_incoming(cx))
         .await
         .unwrap();
 
     // Client B sees that they are now in the channel
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     cx_b.read(|cx| {
         active_call_b.read_with(cx, |call, cx| {
             assert_eq!(call.channel_id(cx), Some(channel_id));
@@ -929,12 +916,8 @@ async fn test_call_from_channel(
 }
 
 #[gpui::test]
-async fn test_lost_channel_creation(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_lost_channel_creation(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -960,7 +943,7 @@ async fn test_lost_channel_creation(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Sanity check, B has the invitation
     assert_channel_invitations(
@@ -982,7 +965,7 @@ async fn test_lost_channel_creation(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Make sure A sees their new channel
     assert_channels(
@@ -1011,7 +994,7 @@ async fn test_lost_channel_creation(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B should now see the channel
     assert_channels(
@@ -1034,12 +1017,11 @@ async fn test_lost_channel_creation(
 
 #[gpui::test]
 async fn test_channel_link_notifications(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -1062,7 +1044,7 @@ async fn test_channel_link_notifications(
     .await
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     client_b
         .channel_store()
@@ -1080,7 +1062,7 @@ async fn test_channel_link_notifications(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // we have an admin (a), member (b) and guest (c) all part of the zed channel.
 
@@ -1093,7 +1075,7 @@ async fn test_channel_link_notifications(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // the new channel shows for b and not c
     assert_channels_list_shape(
@@ -1124,7 +1106,7 @@ async fn test_channel_link_notifications(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // the new channel shows for b and c
     assert_channels_list_shape(
@@ -1192,11 +1174,10 @@ async fn test_channel_link_notifications(
 
 #[gpui::test]
 async fn test_channel_membership_notifications(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_c").await;
 
@@ -1223,7 +1204,7 @@ async fn test_channel_membership_notifications(
     .await
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     client_b
         .channel_store()
@@ -1233,7 +1214,7 @@ async fn test_channel_membership_notifications(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // we have an admin (a), and a guest (b) with access to all of zed, and membership in vim.
     assert_channels(
@@ -1283,12 +1264,8 @@ async fn test_channel_membership_notifications(
 }
 
 #[gpui::test]
-async fn test_guest_access(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_guest_access(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -1333,7 +1310,7 @@ async fn test_guest_access(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_channels_list_shape(
         client_a.channel_store(),
         cx_a,
@@ -1353,12 +1330,8 @@ async fn test_guest_access(
 }
 
 #[gpui::test]
-async fn test_invite_access(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_invite_access(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -1399,7 +1372,7 @@ async fn test_invite_access(
         .await
         .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     client_b.channel_store().update(cx_b, |channel_store, _| {
         assert!(channel_store.channel_for_id(channel_b_id).is_some());
@@ -1437,12 +1410,11 @@ async fn test_leave_channel(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext
 
 #[gpui::test]
 async fn test_channel_moving(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     _cx_b: &mut TestAppContext,
     _cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
 
     let channels = server

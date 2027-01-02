@@ -694,9 +694,10 @@ mod test {
             source.update(cx, edit_source);
             (multi_buffer, source)
         });
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             Editor::new(EditorMode::full(), multi_buffer, None, window, cx)
         });
+        let cx = &mut cx;
         (EditorTestContext::for_editor_in(editor, cx).await, source)
     }
 }

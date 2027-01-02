@@ -312,7 +312,9 @@ mod hover {
     };
     use fs::FakeFs;
     use futures::StreamExt as _;
-    use gpui::{AppContext as _, BackgroundExecutor, Entity, TestAppContext};
+    use gpui::{
+        AppContext as _, BackgroundExecutor, Entity, TestAppContext, TestBackgroundExecutorExt as _,
+    };
     use language::{Buffer, FakeLspAdapter, ToPointUtf16, rust_lang};
     use parking_lot::Mutex;
     use project::{

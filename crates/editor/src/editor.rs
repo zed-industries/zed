@@ -168,8 +168,8 @@ use fuzzy::{StringMatch, StringMatchCandidate};
 use git::blame::GlobalBlameRenderer;
 use gpui::{
     Action, Animation, AnimationExt, AnyElement, App, AppContext, AsyncWindowContext,
-    AvailableSpace, Background, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context,
-    DispatchPhase, Edges, Entity, EntityId, EntityInputHandler, EventEmitter, FocusHandle,
+    AvailableSpace, Background, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, ClipboardKind,
+    Context, DispatchPhase, Edges, Entity, EntityId, EntityInputHandler, EventEmitter, FocusHandle,
     FocusOutEvent, Focusable, FontId, FontStyle, FontWeight, Global, HighlightStyle, Hsla, IsZero,
     KeyContext, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, ParentElement,
     Pixels, PressureStage, Render, ScrollHandle, SharedString, SharedUri, Size, Stateful, Styled,
@@ -8761,6 +8761,7 @@ impl Editor {
         });
     }
 
+    #[cfg(target_os = "macos")]
     fn show_character_palette(
         &mut self,
         _: &ShowCharacterPalette,
@@ -9103,7 +9104,10 @@ impl Editor {
         if let Some(path) = self.target_file_abs_path(cx)
             && let Some(path) = path.to_str()
         {
-            cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(path.to_string()),
+            );
         } else {
             cx.propagate();
         }
@@ -9121,7 +9125,10 @@ impl Editor {
             let path = path.display(project.path_style(cx));
             Some(path)
         }) {
-            cx.write_to_clipboard(ClipboardItem::new_string(path.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(path.to_string()),
+            );
         } else {
             cx.propagate();
         }
@@ -9137,7 +9144,10 @@ impl Editor {
             let file = buffer.read(cx).file()?;
             Path::new(file.file_name(cx)).file_stem()?.to_str()
         }) {
-            cx.write_to_clipboard(ClipboardItem::new_string(file_stem.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(file_stem.to_string()),
+            );
         }
     }
 
@@ -9146,7 +9156,10 @@ impl Editor {
             let file = buffer.read(cx).file()?;
             Some(file.file_name(cx))
         }) {
-            cx.write_to_clipboard(ClipboardItem::new_string(file_name.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(file_name.to_string()),
+            );
         }
     }
 
@@ -9191,7 +9204,10 @@ impl Editor {
             };
             Some(location)
         }) {
-            cx.write_to_clipboard(ClipboardItem::new_string(file_location));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(file_location),
+            );
         }
     }
 
@@ -10964,7 +10980,7 @@ impl Editor {
         let Some(lines) = serde_json::to_string_pretty(&lines).log_err() else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(lines));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(lines));
     }
 
     pub fn open_context_menu(
@@ -11230,10 +11246,12 @@ impl Editor {
         let line_height = style.text.line_height_in_pixels(window.rem_size());
         let text_system = window.text_system();
         let em_advance = text_system
-            .em_advance(font_id, font_size)
-            .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+            .advance(font_id, font_size, 'm')
+            .map(|advance| advance.width)
+            .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
         let em_width = text_system
-            .em_width(font_id, font_size)
+            .typographic_bounds(font_id, font_size, 'm')
+            .map(|bounds| bounds.size.width)
             .unwrap_or(em_advance);
 
         CharacterDimensions {
@@ -12509,7 +12527,11 @@ impl EditorSnapshot {
         cx: &App,
     ) -> GutterDimensions {
         if self.show_gutter
-            && let Some(ch_width) = cx.text_system().ch_width(font_id, font_size).log_err()
+            && let Some(ch_width) = cx
+                .text_system()
+                .typographic_bounds(font_id, font_size, '0')
+                .map(|bounds| bounds.size.width)
+                .log_err()
             && let Some(ch_advance) = cx.text_system().ch_advance(font_id, font_size).log_err()
         {
             let show_git_gutter = self.show_git_diff_gutter.unwrap_or_else(|| {

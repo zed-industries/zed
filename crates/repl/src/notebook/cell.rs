@@ -1438,7 +1438,7 @@ mod tests {
 
         let metadata: CellMetadata = serde_json::from_str("{}").unwrap();
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cell = cx.update(|window, cx| {
             cx.new(|cx| {
                 MarkdownCell::new(
@@ -1497,7 +1497,7 @@ mod tests {
 
         let metadata: CellMetadata = serde_json::from_str("{}").unwrap();
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cell = cx.update(|window, cx| {
             cx.new(|cx| {
                 MarkdownCell::new(
@@ -1530,7 +1530,7 @@ mod tests {
         let notebook_language = Task::ready(Some(languages::markdown_lang())).shared();
         let metadata: CellMetadata = serde_json::from_str("{}").unwrap();
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let cell = cx.update(|window, cx| {
             cx.new(|cx| {
                 CodeCell::new(

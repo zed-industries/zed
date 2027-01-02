@@ -4,7 +4,7 @@ use crate::lsp_log_view::LogMenuItem;
 
 use super::*;
 use futures::StreamExt;
-use gpui::{AppContext as _, TestAppContext, VisualContext as _, VisualTestContext};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, WindowContext as _};
 use language::{
     FakeLspAdapter, Language, LanguageConfig, LanguageMatcher, LanguageServerId, tree_sitter_rust,
 };
@@ -22,7 +22,7 @@ use util::path;
 async fn test_lsp_log_view_filters_servers_from_other_projects(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/current-project"), json!({ "test.rs": "" }))
         .await;
     fs.insert_tree(path!("/other-project"), json!({ "test.rs": "" }))
@@ -132,7 +132,7 @@ async fn test_lsp_log_view_filters_servers_from_other_projects(cx: &mut TestAppC
 async fn test_lsp_log_view_labels_registered_supplementary_servers(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/the-root"), json!({ "test.rs": "" }))
         .await;
     let project = Project::test(fs, [path!("/the-root").as_ref()], cx).await;
@@ -195,7 +195,7 @@ async fn test_lsp_log_view_labels_registered_supplementary_servers(cx: &mut Test
 async fn test_lsp_log_view_rpc_checkbox_tracks_view_ownership(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/rpc-ownership"), json!({ "test.rs": "" }))
         .await;
     let project = Project::test(fs, [path!("/rpc-ownership").as_ref()], cx).await;
@@ -263,7 +263,7 @@ async fn rpc_registration_fixture(
     LanguageServerLogKey,
     VisualTestContext,
 ) {
-    let project = Project::test(FakeFs::new(cx.background_executor.clone()), [], cx).await;
+    let project = Project::test(FakeFs::new(cx.background_executor().clone()), [], cx).await;
     let log_store = cx.new(|cx| LogStore::new(false, cx));
     let key = LanguageServerLogKey::new(
         LanguageServerKind::Local {
@@ -419,7 +419,7 @@ async fn test_lsp_log_view_release_before_observer_preserves_replacement_rpc(
 async fn test_log_store_does_not_retain_language_servers(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/the-root"), json!({ "test.rs": "" }))
         .await;
     let project = Project::test(fs, [path!("/the-root").as_ref()], cx).await;
@@ -509,7 +509,7 @@ async fn test_log_store_does_not_retain_language_servers(cx: &mut TestAppContext
 async fn test_log_store_removes_unavailable_copilot_server(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/the-root"), json!({ "test.rs": "" }))
         .await;
     let project = Project::test(fs, [path!("/the-root").as_ref()], cx).await;
@@ -553,7 +553,7 @@ async fn test_local_views_and_downstream_peers_own_rpc_streams_independently(
 ) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/stream-ownership"), json!({ "test.rs": "" }))
         .await;
     let project = Project::test(fs, [path!("/stream-ownership").as_ref()], cx).await;
@@ -728,7 +728,7 @@ async fn test_local_views_and_downstream_peers_own_rpc_streams_independently(
 async fn test_unsharing_releases_only_project_downstream_rpc_streams(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     let project = Project::test(fs.clone(), [], cx).await;
     let other_project = Project::test(fs, [], cx).await;
     let server_keys = [
@@ -798,7 +798,7 @@ fn init_logger() {
 async fn test_lsp_log_view(cx: &mut TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/the-root"),
         json!({
@@ -867,7 +867,7 @@ async fn test_lsp_log_view(cx: &mut TestAppContext) {
         message: "hello from the server".into(),
         typ: lsp::MessageType::INFO,
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     log_view.update(&mut cx, |view, cx| {
         assert_eq!(

@@ -1,7 +1,7 @@
 use std::ops::{Deref, DerefMut};
 
 use editor::test::editor_lsp_test_context::EditorLspTestContext;
-use gpui::{Context, Entity, UpdateGlobal};
+use gpui::{ClipboardKind, Context, Entity, Platform as _, UpdateGlobal};
 use search::{BufferSearchBar, project_search::ProjectSearchBar};
 use semver::Version;
 
@@ -268,7 +268,8 @@ impl VimTestContext {
     pub fn shared_clipboard(&mut self) -> VimClipboard {
         VimClipboard {
             editor: self
-                .read_from_clipboard()
+                .platform()
+                .read_clipboard(ClipboardKind::Standard)
                 .map(|item| item.text().unwrap())
                 .unwrap_or_default(),
         }

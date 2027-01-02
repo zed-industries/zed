@@ -542,7 +542,7 @@ mod tests {
     #[gpui::test]
     fn form_text_fields_submit_on_enter(cx: &mut TestAppContext) {
         init_keyboard_test(cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             TestElicitationView::new(
                 acp::ElicitationSchema::new()
                     .string("other", true)
@@ -552,6 +552,7 @@ mod tests {
                 cx,
             )
         });
+        let cx = &mut cx;
         let events = view.read_with(cx, |view, _| view.events.clone());
 
         for (field_name, value) in [
@@ -578,7 +579,7 @@ mod tests {
     #[gpui::test]
     fn form_tab_navigation_reaches_fields_and_actions(cx: &mut TestAppContext) {
         init_keyboard_test(cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             TestElicitationView::new(
                 acp::ElicitationSchema::new()
                     .string("first", false)
@@ -587,6 +588,7 @@ mod tests {
                 cx,
             )
         });
+        let cx = &mut cx;
         let (first, other, events) = view.read_with(cx, |view, _| {
             (
                 view.editor("first"),
@@ -641,7 +643,7 @@ mod tests {
     #[gpui::test]
     fn form_choices_are_keyboard_accessible(cx: &mut TestAppContext) {
         init_keyboard_test(cx);
-        let (view, cx) = cx.add_window_view(|window, cx| {
+        let (view, mut cx) = cx.add_window_view(|window, cx| {
             TestElicitationView::new(
                 acp::ElicitationSchema::new()
                     .string("answer", false)
@@ -661,6 +663,7 @@ mod tests {
                 cx,
             )
         });
+        let cx = &mut cx;
         let (editor, events) =
             view.read_with(cx, |view, _| (view.editor("answer"), view.events.clone()));
         cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
@@ -699,7 +702,7 @@ mod tests {
         }
 
         init_keyboard_test(cx);
-        let (cards, cx) = cx.add_window_view(|window, cx| Cards {
+        let (cards, mut cx) = cx.add_window_view(|window, cx| Cards {
             form: cx.new(|cx| {
                 TestElicitationView::new(
                     acp::ElicitationSchema::new().string("other", false),
@@ -721,6 +724,7 @@ mod tests {
                 view
             }),
         });
+        let cx = &mut cx;
         let (form, url) = cards.read_with(cx, |cards, _| (cards.form.clone(), cards.url.clone()));
         let (editor, form_events) =
             form.read_with(cx, |form, _| (form.editor("other"), form.events.clone()));

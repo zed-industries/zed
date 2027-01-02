@@ -34,7 +34,7 @@
 //! interpreting and displaying various types of Jupyter output.
 
 use editor::{Editor, MultiBuffer};
-use gpui::{AnyElement, ClipboardItem, Entity, EventEmitter, Render, WeakEntity};
+use gpui::{AnyElement, ClipboardItem, ClipboardKind, Entity, EventEmitter, Render, WeakEntity};
 use jupyter_protocol::{ExecutionState, JupyterMessage, JupyterMessageContent, Media, MediaType};
 use language::Buffer;
 use ui::{CommonAnimationExt, CopyButton, IconButton, Tooltip, prelude::*};
@@ -201,7 +201,7 @@ impl Output {
                             .tooltip_label("Copy Output")
                             .custom_on_click(move |window, cx| {
                                 if let Some(clipboard_item) = v.clipboard_content(window, cx) {
-                                    cx.write_to_clipboard(clipboard_item);
+                                    cx.write_clipboard(ClipboardKind::Standard, clipboard_item);
                                 }
                             }),
                     )
@@ -894,7 +894,7 @@ mod tests {
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let fs = project::FakeFs::new(cx.background_executor.clone());
+        let fs = project::FakeFs::new(cx.background_executor().clone());
         let project = project::Project::test(fs, [] as [&Path; 0], cx).await;
         let window =
             cx.add_window(|window, cx| workspace::MultiWorkspace::test_new(project, window, cx));

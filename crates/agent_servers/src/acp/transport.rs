@@ -171,7 +171,7 @@ mod tests {
     use crate::acp::AcpDebugMessageContent;
     use collections::HashMap;
     use futures::SinkExt as _;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 
     #[gpui::test]
     async fn installation_lease_is_released_when_the_agent_exits(cx: &mut TestAppContext) {
@@ -245,7 +245,7 @@ mod tests {
                 debug_log,
             } = spawn_stdio(&project, command.clone(), &cx.to_async())
                 .expect("spawn fresh transport");
-            let stderr_task = cx.background_executor.spawn(stderr);
+            let stderr_task = cx.background_executor().spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });
             let request = serde_json::json!({
                 "jsonrpc": "2.0",
@@ -275,7 +275,7 @@ mod tests {
             }
             .fuse();
             let timeout = cx
-                .background_executor
+                .background_executor()
                 .timer(std::time::Duration::from_secs(5))
                 .fuse();
             futures::pin_mut!(exchange, timeout);

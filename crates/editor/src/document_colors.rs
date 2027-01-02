@@ -466,8 +466,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
@@ -567,9 +568,9 @@ mod tests {
             .set_request_handler::<lsp::request::DocumentColor, _, _>(move |_, _| async move {
                 panic!("Should not be called");
             });
-        cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
         color_request_handle.next().await.unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             1,
             requests_made.load(atomic::Ordering::Acquire),
@@ -601,7 +602,7 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.update_in(cx, |workspace, _, cx| {
             let panes = workspace.panes();
             assert_eq!(panes.len(), 2, "Should have two panes after splitting");
@@ -629,7 +630,7 @@ mod tests {
             }
         });
 
-        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.advance_clock(Duration::from_millis(500));
         let save = editor.update_in(cx, |editor, window, cx| {
             editor.move_to_end(&MoveToEnd, window, cx);
             editor.handle_input("dirty", window, cx);
@@ -647,7 +648,7 @@ mod tests {
         save.await.unwrap();
 
         color_request_handle.next().await.unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             2,
             requests_made.load(atomic::Ordering::Acquire),
@@ -684,8 +685,9 @@ mod tests {
                 pane.navigate_backward(&workspace::GoBack, window, cx);
             })
         });
-        cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.run_until_parked_with_frame();
         let editor = workspace.update_in(cx, |workspace, _, cx| {
             workspace
                 .active_item(cx)
@@ -737,9 +739,9 @@ mod tests {
         });
         save.await.unwrap();
 
-        cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
         empty_color_request_handle.next().await.unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             3,
             requests_made.load(atomic::Ordering::Acquire),
@@ -773,8 +775,8 @@ mod tests {
                 update_test_editor_settings(cx, &|settings| {
                     settings.lsp_document_colors = Some(render_mode);
                 });
-                cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
-                cx.run_until_parked();
+                cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+                cx.run_until_parked_with_frame();
                 editor.update_in(cx, |editor, window, cx| {
                     let expected_inlays = if render_mode == DocumentColorsRenderMode::Inlay {
                         expected_colors

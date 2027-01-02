@@ -7,7 +7,7 @@ use futures::{
     future::LocalBoxFuture,
 };
 use gpui::{
-    App, AppContext, AsyncApp, BorrowAppContext, Entity, Global, SharedString, Task, UpdateGlobal,
+    App, AppContext, AsyncApp, Entity, Global, GlobalContext, SharedString, Task, UpdateGlobal,
 };
 
 use paths::{local_settings_file_relative_path, task_file_name};
@@ -346,7 +346,7 @@ impl SettingsStore {
 
     pub fn update<C, R>(cx: &mut C, f: impl FnOnce(&mut Self, &mut C) -> R) -> R
     where
-        C: BorrowAppContext,
+        C: GlobalContext,
     {
         cx.update_global(f)
     }
@@ -1818,7 +1818,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_update_settings_file_updates_store_before_watcher(cx: &mut gpui::TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.create_dir(paths::settings_file().parent().unwrap())
             .await
             .unwrap();

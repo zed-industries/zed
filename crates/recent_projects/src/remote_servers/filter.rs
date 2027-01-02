@@ -484,7 +484,7 @@ mod tests {
     async fn test_run_async_returns_none_when_cancelled(cx: &mut gpui::TestAppContext) {
         let data = FilterData::build(&build_entries(&[mock("alpha", &[])]));
         let cancel = AtomicBool::new(true);
-        let executor = cx.background_executor.clone();
+        let executor = cx.background_executor().clone();
         let result = run_async(&data, "alpha", Arc::new(cancel), executor).await;
         assert!(
             result.is_none(),
@@ -496,7 +496,7 @@ mod tests {
     async fn test_run_async_returns_results_when_not_cancelled(cx: &mut gpui::TestAppContext) {
         let data = FilterData::build(&build_entries(&[mock("alpha", &["/home/project"])]));
         let cancel = AtomicBool::new(false);
-        let executor = cx.background_executor.clone();
+        let executor = cx.background_executor().clone();
         let results = run_async(&data, "alpha", Arc::new(cancel), executor)
             .await
             .expect("uncancelled run should return results");

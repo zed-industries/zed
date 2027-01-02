@@ -43,7 +43,7 @@ async fn test_dynamic_semantic_tokens_registration(cx: &mut gpui::TestAppContext
 
     let fake_server = fake_servers.next().await.unwrap();
     let server_id = fake_server.server.server_id();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let semantic_tokens_provider = |cx: &mut gpui::TestAppContext| {
         project.read_with(cx, |project, cx| {
@@ -94,7 +94,7 @@ async fn test_dynamic_semantic_tokens_registration(cx: &mut gpui::TestAppContext
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let provider = semantic_tokens_provider(cx)
         .expect("semantic tokens provider should be set after dynamic registration");
@@ -125,7 +125,7 @@ async fn test_dynamic_semantic_tokens_registration(cx: &mut gpui::TestAppContext
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert!(
         semantic_tokens_provider(cx).is_none(),
@@ -201,7 +201,7 @@ async fn test_local_semantic_tokens_request_uses_matching_dynamic_registration(
         serde_json::to_value(nonmatching_options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let aggregate_options = match server_capabilities(&project, server_id, cx)
         .semantic_tokens_provider
@@ -288,7 +288,7 @@ async fn test_local_semantic_tokens_request_uses_matching_dynamic_registration(
         serde_json::to_value(updated_matching_options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         stylizer_token_type(cx).as_deref(),
@@ -364,7 +364,7 @@ async fn test_semantic_tokens_refresh_when_duplicate_removal_changes_provider_or
         registration_options("untitled", "comment"),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     refresh_events.lock().clear();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
@@ -383,7 +383,7 @@ async fn test_semantic_tokens_refresh_when_duplicate_removal_changes_provider_or
     );
 
     unregister_capabilities(&fake_server, method, &["file-keyword-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         refresh_events.lock().as_slice(),
@@ -430,7 +430,7 @@ async fn test_completion_resolve_uses_matching_dynamic_registration(cx: &mut gpu
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server.set_request_handler::<lsp::request::Completion, _, _>(|_, _| async move {
         Ok(Some(lsp::CompletionResponse::Array(vec![
@@ -522,7 +522,7 @@ async fn test_code_lens_resolve_uses_matching_dynamic_registration(cx: &mut gpui
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server.set_request_handler::<lsp::request::CodeLensRequest, _, _>(|_, _| async move {
         Ok(Some(vec![lsp::CodeLens {
@@ -588,7 +588,7 @@ async fn test_inlay_hint_resolve_state_uses_matching_dynamic_registration(
     buffer.update(cx, |buffer, cx| {
         buffer.edit([(0..0, "fn main() {}")], None, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     register_capability(
         &fake_server,
@@ -610,7 +610,7 @@ async fn test_inlay_hint_resolve_state_uses_matching_dynamic_registration(
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server.set_request_handler::<lsp::request::InlayHintRequest, _, _>(|_, _| async move {
         Ok(Some(vec![lsp::InlayHint {
@@ -681,7 +681,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
         Some(registration_options("python")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_highlight_provider,
         registered_provider,
@@ -699,7 +699,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
         Some(registration_options("rust")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_highlight_provider,
         registered_provider,
@@ -717,7 +717,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
         Some(registration_options("rust")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().as_slice(),
         &[] as &[String],
@@ -725,7 +725,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
     );
 
     unregister_capabilities(&fake_server, method, &["rust-document-highlight-duplicate"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().as_slice(),
         &[] as &[String],
@@ -733,7 +733,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
     );
 
     unregister_capabilities(&fake_server, method, &["rust-document-highlight"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_highlight_provider,
         registered_provider,
@@ -745,7 +745,7 @@ async fn test_dynamic_document_highlight_registration(cx: &mut gpui::TestAppCont
     );
 
     unregister_capabilities(&fake_server, method, &["python-document-highlight"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_highlight_provider,
         None,
@@ -770,7 +770,7 @@ async fn test_dynamic_registration_sends_metadata_downstream_before_refresh(
             lsp_store.shared(1, rpc::AnyProtoClient::new(downstream.clone()), cx);
         });
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     downstream.sent.lock().clear();
 
     register_capability(
@@ -782,7 +782,7 @@ async fn test_dynamic_registration_sends_metadata_downstream_before_refresh(
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         downstream.sent.lock().drain(..).collect::<Vec<_>>(),
         vec!["UpdateLanguageServer", "RefreshDocumentHighlights"],
@@ -795,7 +795,7 @@ async fn test_dynamic_registration_sends_metadata_downstream_before_refresh(
         &["rust-document-highlight"],
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         downstream.sent.lock().drain(..).collect::<Vec<_>>(),
         vec!["UpdateLanguageServer", "RefreshDocumentHighlights"],
@@ -832,7 +832,7 @@ async fn test_multi_registration_inlay_hint(cx: &mut gpui::TestAppContext) {
         serde_json::to_value(&options_a).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -848,7 +848,7 @@ async fn test_multi_registration_inlay_hint(cx: &mut gpui::TestAppContext) {
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -858,7 +858,7 @@ async fn test_multi_registration_inlay_hint(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["inlay-hint-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -868,7 +868,7 @@ async fn test_multi_registration_inlay_hint(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["inlay-hint-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         None,
@@ -911,7 +911,7 @@ async fn test_multi_registration_code_lens(cx: &mut gpui::TestAppContext) {
         serde_json::to_value(options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         Some(options_b),
@@ -919,7 +919,7 @@ async fn test_multi_registration_code_lens(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["code-lens-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         Some(options_a),
@@ -927,7 +927,7 @@ async fn test_multi_registration_code_lens(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["code-lens-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         None,
@@ -962,7 +962,7 @@ async fn test_multi_registration_document_symbol(cx: &mut gpui::TestAppContext) 
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_symbol_provider,
         Some(lsp::OneOf::Right(options_b)),
@@ -970,7 +970,7 @@ async fn test_multi_registration_document_symbol(cx: &mut gpui::TestAppContext) 
     );
 
     unregister_capabilities(&fake_server, method, &["document-symbol-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_symbol_provider,
         Some(lsp::OneOf::Left(true)),
@@ -978,7 +978,7 @@ async fn test_multi_registration_document_symbol(cx: &mut gpui::TestAppContext) 
     );
 
     unregister_capabilities(&fake_server, method, &["document-symbol-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).document_symbol_provider,
         None,
@@ -1017,7 +1017,7 @@ async fn test_multi_registration_restores_static_capability(cx: &mut gpui::TestA
         serde_json::to_value(&dynamic_options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -1027,7 +1027,7 @@ async fn test_multi_registration_restores_static_capability(cx: &mut gpui::TestA
     );
 
     unregister_capabilities(&fake_server, method, &["unknown-id", "inlay-hint-dynamic"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Left(true)),
@@ -1068,7 +1068,7 @@ async fn test_multi_registration_duplicate_id_keeps_order(cx: &mut gpui::TestApp
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![
@@ -1085,7 +1085,7 @@ async fn test_multi_registration_duplicate_id_keeps_order(cx: &mut gpui::TestApp
         serde_json::to_value(&options_a_replacement).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -1100,7 +1100,7 @@ async fn test_multi_registration_duplicate_id_keeps_order(cx: &mut gpui::TestApp
     );
 
     unregister_capabilities(&fake_server, method, &["inlay-hint-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -1110,7 +1110,7 @@ async fn test_multi_registration_duplicate_id_keeps_order(cx: &mut gpui::TestApp
     );
 
     unregister_capabilities(&fake_server, method, &["inlay-hint-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         None,
@@ -1138,7 +1138,7 @@ async fn test_registration_with_unchanged_options_does_not_refresh(cx: &mut gpui
         serde_json::to_value(options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![format!("code_lens({server_id})")],
@@ -1152,7 +1152,7 @@ async fn test_registration_with_unchanged_options_does_not_refresh(cx: &mut gpui
         serde_json::to_value(options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().as_slice(),
         &[] as &[String],
@@ -1160,7 +1160,7 @@ async fn test_registration_with_unchanged_options_does_not_refresh(cx: &mut gpui
     );
 
     unregister_capabilities(&fake_server, method, &["lens-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![format!("code_lens({server_id})")],
@@ -1197,7 +1197,7 @@ async fn test_selector_only_registration_change_refreshes_cached_lsp_data(
         Some(registration_options("file")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![format!("code_lens({server_id})")],
@@ -1210,7 +1210,7 @@ async fn test_selector_only_registration_change_refreshes_cached_lsp_data(
         Some(registration_options("untitled")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![format!("code_lens({server_id})")],
@@ -1250,7 +1250,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
         Some(registration_options("untitled")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().drain(..).collect::<Vec<_>>(),
         vec![
@@ -1267,7 +1267,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
         Some(registration_options("untitled")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         Some(expected_options),
@@ -1280,7 +1280,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
     );
 
     unregister_capabilities(&fake_server, method, &["lens-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         Some(expected_options),
@@ -1299,7 +1299,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
         Some(registration_options("untitled")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         refresh_events.lock().as_slice(),
         &[] as &[String],
@@ -1307,7 +1307,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
     );
 
     unregister_capabilities(&fake_server, method, &["lens-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         Some(expected_options),
@@ -1320,7 +1320,7 @@ async fn test_duplicate_content_registration_changes_do_not_refresh(cx: &mut gpu
     );
 
     unregister_capabilities(&fake_server, method, &["lens-c"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).code_lens_provider,
         None,
@@ -1370,7 +1370,7 @@ async fn test_selector_aware_routing_with_duplicate_content_registrations(
         Some(registration_options("file", ".")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from([".".to_string()]),
@@ -1384,7 +1384,7 @@ async fn test_selector_aware_routing_with_duplicate_content_registrations(
         Some(registration_options("untitled", ":")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from([".".to_string()]),
@@ -1403,7 +1403,7 @@ async fn test_selector_aware_routing_with_duplicate_content_registrations(
         Some(registration_options("untitled", ":")),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::new(),
@@ -1416,7 +1416,7 @@ async fn test_selector_aware_routing_with_duplicate_content_registrations(
     );
 
     unregister_capabilities(&fake_server, method, &["completion-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::new(),
@@ -1429,7 +1429,7 @@ async fn test_selector_aware_routing_with_duplicate_content_registrations(
     );
 
     unregister_capabilities(&fake_server, method, &["completion-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::new(),
@@ -1475,7 +1475,7 @@ async fn test_multi_registration_completion_triggers(cx: &mut gpui::TestAppConte
         serde_json::to_value(&options_a).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from([".".to_string()]),
@@ -1489,7 +1489,7 @@ async fn test_multi_registration_completion_triggers(cx: &mut gpui::TestAppConte
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from([".".to_string(), ":".to_string()]),
@@ -1507,7 +1507,7 @@ async fn test_multi_registration_completion_triggers(cx: &mut gpui::TestAppConte
         serde_json::to_value(&options_a_replacement).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from(["!".to_string(), ":".to_string()]),
@@ -1515,7 +1515,7 @@ async fn test_multi_registration_completion_triggers(cx: &mut gpui::TestAppConte
     );
 
     unregister_capabilities(&fake_server, method, &["completion-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from(["!".to_string()]),
@@ -1523,7 +1523,7 @@ async fn test_multi_registration_completion_triggers(cx: &mut gpui::TestAppConte
     );
 
     unregister_capabilities(&fake_server, method, &["completion-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::new(),
@@ -1562,11 +1562,11 @@ async fn test_multi_registration_middle_removal(cx: &mut gpui::TestAppContext) {
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (refresh_events, _refresh_events_subscription) = observe_refresh_events(&project, cx);
     unregister_capabilities(&fake_server, method, &["inlay-hint-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Right(
@@ -1581,7 +1581,7 @@ async fn test_multi_registration_middle_removal(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["inlay-hint-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         None,
@@ -1641,13 +1641,13 @@ async fn test_refresh_during_code_lens_fetch_does_not_resurrect_stale_data(
         .ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let first_fetch =
         lsp_store.update(cx, |lsp_store, cx| lsp_store.code_lens_actions(&buffer, cx));
-    cx.executor().advance_clock(Duration::from_millis(50));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_millis(50));
+    cx.run_until_parked();
     assert_eq!(
         lens_requests.load(atomic::Ordering::Acquire),
         1,
@@ -1655,11 +1655,11 @@ async fn test_refresh_during_code_lens_fetch_does_not_resurrect_stale_data(
     );
 
     unregister_capabilities(&fake_server, method, &["lens"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     gate_tx.send(()).unwrap();
     first_fetch.await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let actions = lsp_store
         .update(cx, |lsp_store, cx| lsp_store.code_lens_actions(&buffer, cx))
@@ -1691,7 +1691,7 @@ async fn test_multi_registration_unregister_with_static_only(cx: &mut gpui::Test
     let server_id = fake_server.server.server_id();
 
     unregister_capabilities(&fake_server, "textDocument/inlayHint", &["unknown-id"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).inlay_hint_provider,
         Some(lsp::OneOf::Left(true)),
@@ -1743,7 +1743,7 @@ async fn test_multi_registration_completion_static_restore(cx: &mut gpui::TestAp
         serde_json::to_value(&dynamic_options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(cx),
         BTreeSet::from([".".to_string(), ":".to_string()]),
@@ -1751,7 +1751,7 @@ async fn test_multi_registration_completion_static_restore(cx: &mut gpui::TestAp
     );
 
     unregister_capabilities(&fake_server, method, &["completion-dynamic"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).completion_provider,
         Some(static_options),
@@ -1782,10 +1782,10 @@ async fn test_multi_registration_same_id_different_methods(cx: &mut gpui::TestAp
         serde_json::to_value(code_lens_options).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     unregister_capabilities(&fake_server, "textDocument/codeLens", &["shared-id"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let capabilities = server_capabilities(&project, server_id, cx);
     assert_eq!(
         capabilities.code_lens_provider, None,
@@ -1838,7 +1838,7 @@ async fn test_multi_registration_diagnostics(cx: &mut gpui::TestAppContext) {
         serde_json::to_value(&options_b).ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).diagnostic_provider,
         Some(options_b),
@@ -1846,7 +1846,7 @@ async fn test_multi_registration_diagnostics(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["diag-b"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).diagnostic_provider,
         Some(options_a.clone()),
@@ -1854,7 +1854,7 @@ async fn test_multi_registration_diagnostics(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["unknown-id"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).diagnostic_provider,
         Some(options_a),
@@ -1862,7 +1862,7 @@ async fn test_multi_registration_diagnostics(cx: &mut gpui::TestAppContext) {
     );
 
     unregister_capabilities(&fake_server, method, &["diag-a"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).diagnostic_provider,
         None,
@@ -1912,7 +1912,7 @@ async fn test_per_server_refreshes_keep_other_servers_data(cx: &mut gpui::TestAp
             ..FakeLspAdapter::default()
         },
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (rust_buffer, _rust_lsp_handle) = project
         .update(cx, |project, cx| {
@@ -1936,7 +1936,7 @@ async fn test_per_server_refreshes_keep_other_servers_data(cx: &mut gpui::TestAp
     let dynamic_counts = serve_lsp_data(&dynamic_server, 2);
     let markdown_counts = serve_lsp_data(&markdown_server, 3);
     let (refresh_events, _refresh_events_subscription) = observe_refresh_events(&project, cx);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let only_static = lsp_data_labels(&[(static_server_id, 1)]);
     let both_rust_servers = lsp_data_labels(&[(static_server_id, 1), (dynamic_server_id, 2)]);
@@ -1967,7 +1967,7 @@ async fn test_per_server_refreshes_keep_other_servers_data(cx: &mut gpui::TestAp
     assert_eq!(refresh_events.lock().as_slice(), &[] as &[String]);
 
     register_all_lsp_data_capabilities(&dynamic_server).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         sorted(refresh_events.lock().drain(..)),
         all_dynamic_refresh_events,
@@ -1999,7 +1999,7 @@ async fn test_per_server_refreshes_keep_other_servers_data(cx: &mut gpui::TestAp
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         sorted(refresh_events.lock().drain(..)),
         vec![
@@ -2021,7 +2021,7 @@ async fn test_per_server_refreshes_keep_other_servers_data(cx: &mut gpui::TestAp
     );
 
     unregister_all_lsp_data_capabilities(&dynamic_server).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         sorted(refresh_events.lock().drain(..)),
         all_dynamic_refresh_events,
@@ -2115,7 +2115,7 @@ async fn test_dynamic_registration_refreshes_lsp_data(cx: &mut gpui::TestAppCont
             ..FakeLspAdapter::default()
         },
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (buffer, _lsp_handle) = project
         .update(cx, |project, cx| {
@@ -2132,7 +2132,7 @@ async fn test_dynamic_registration_refreshes_lsp_data(cx: &mut gpui::TestAppCont
     let buffer_triggers = |cx: &mut gpui::TestAppContext| {
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone())
     };
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let all_kinds_queried_once = BTreeMap::from_iter([
         ("code_lens", 1),
@@ -2179,7 +2179,7 @@ async fn test_dynamic_registration_refreshes_lsp_data(cx: &mut gpui::TestAppCont
         .ok(),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         sorted(refresh_events.lock().drain(..)),
@@ -2214,7 +2214,7 @@ async fn test_dynamic_registration_refreshes_lsp_data(cx: &mut gpui::TestAppCont
 
     unregister_all_lsp_data_capabilities(&dynamic_server).await;
     unregister_capabilities(&dynamic_server, "textDocument/completion", &["completions"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         sorted(refresh_events.lock().drain(..)),
@@ -2295,7 +2295,7 @@ async fn test_semantic_tokens_server_set_shrink_invalidates_completed_task(
             )))
         },
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let initial_tokens = lsp_store
@@ -2313,7 +2313,7 @@ async fn test_semantic_tokens_server_set_shrink_invalidates_completed_task(
     );
 
     unregister_capabilities(&fake_server, method, &["semantic-tokens"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let tokens_after_unregistration = lsp_store
         .update(cx, |lsp_store, cx| {
@@ -2369,7 +2369,7 @@ async fn test_semantic_tokens_refresh_invalidates_only_the_refreshed_server(
             ..FakeLspAdapter::default()
         },
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (buffer, _lsp_handle) = project
         .update(cx, |project, cx| {
@@ -2391,7 +2391,7 @@ async fn test_semantic_tokens_refresh_invalidates_only_the_refreshed_server(
     }
     let server_a_id = server_a.server.server_id();
     let server_b_id = server_b.server.server_id();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let cached_token_servers = |cx: &mut gpui::TestAppContext| {
@@ -2473,7 +2473,7 @@ async fn test_semantic_tokens_refresh_during_fetch_does_not_resurrect_stale_data
         .await
         .unwrap();
     let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let stale_data = vec![0, 0, 2, 0, 0];
     let fresh_data = vec![0, 0, 2, 0, 0, 0, 3, 4, 0, 0];
@@ -2511,7 +2511,7 @@ async fn test_semantic_tokens_refresh_during_fetch_does_not_resurrect_stale_data
     let stale_fetch = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.semantic_tokens(buffer.clone(), cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         token_requests.load(atomic::Ordering::Acquire),
         1,
@@ -2523,7 +2523,7 @@ async fn test_semantic_tokens_refresh_during_fetch_does_not_resurrect_stale_data
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let fresh_fetch = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.semantic_tokens(buffer.clone(), cx)
@@ -2532,7 +2532,7 @@ async fn test_semantic_tokens_refresh_during_fetch_does_not_resurrect_stale_data
 
     gate_tx.send(()).unwrap();
     stale_fetch.await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         lsp_store.read_with(cx, |lsp_store, _| lsp_store.semantic_token_data(buffer_id)),
@@ -2566,7 +2566,7 @@ async fn test_code_lens_concurrent_fetches_are_deduplicated(cx: &mut gpui::TestA
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lens_requests = Arc::new(atomic::AtomicUsize::new(0));
     fake_server.set_request_handler::<lsp::request::CodeLensRequest, _, _>({
@@ -2582,7 +2582,7 @@ async fn test_code_lens_concurrent_fetches_are_deduplicated(cx: &mut gpui::TestA
         lsp_store.update(cx, |lsp_store, cx| lsp_store.code_lens_actions(&buffer, cx));
     let second_fetch =
         lsp_store.update(cx, |lsp_store, cx| lsp_store.code_lens_actions(&buffer, cx));
-    cx.executor().advance_clock(Duration::from_millis(50));
+    cx.advance_clock(Duration::from_millis(50));
     first_fetch.await.unwrap();
     second_fetch.await.unwrap();
     assert_eq!(
@@ -2632,7 +2632,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
         },
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project
         .update(cx, |project, cx| {
@@ -2642,7 +2642,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let file_changes = Arc::new(Mutex::new(Vec::new()));
 
@@ -2684,7 +2684,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
         }
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Both registrations should match their respective patterns.
     fs.create_file(
@@ -2699,7 +2699,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         &*file_changes.lock(),
@@ -2718,7 +2718,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
 
     // Unregister the first registration.
     unregister_capabilities(&fake_server, "workspace/didChangeWatchedFiles", &["reg-1"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Only the second registration should still match.
     fs.create_file(
@@ -2733,7 +2733,7 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         &*file_changes.lock(),
@@ -2768,7 +2768,7 @@ async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let uri = lsp::Uri::from_file_path(path!("/the-root/a.rs")).unwrap();
     let sync_options = |sync_kind: lsp::TextDocumentSyncKind| {
         Some(lsp::TextDocumentSyncCapability::Options(
@@ -2789,7 +2789,7 @@ async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).text_document_sync,
         sync_options(lsp::TextDocumentSyncKind::INCREMENTAL),
@@ -2811,7 +2811,7 @@ async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         edit_and_receive_change(&buffer, &mut fake_server, cx).await,
         (uri.clone(), true),
@@ -2819,7 +2819,7 @@ async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::
     );
 
     unregister_capabilities(&fake_server, method, &["change-python", "change-rust"]).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx).text_document_sync,
         sync_options(lsp::TextDocumentSyncKind::FULL),
@@ -2845,14 +2845,14 @@ async fn test_did_save_registration_respects_document_selector(cx: &mut gpui::Te
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let uri = lsp::Uri::from_file_path(path!("/the-root/a.rs")).unwrap();
     let save = async |cx: &mut gpui::TestAppContext| {
         project
             .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
     };
 
     // A save notified through this registration would carry the buffer's text.
@@ -2866,7 +2866,7 @@ async fn test_did_save_registration_respects_document_selector(cx: &mut gpui::Te
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(cx).await;
 
     register_capability(
@@ -2879,7 +2879,7 @@ async fn test_did_save_registration_respects_document_selector(cx: &mut gpui::Te
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(cx).await;
     let params = fake_server
         .receive_notification::<lsp::notification::DidSaveTextDocument>()
@@ -2892,7 +2892,7 @@ async fn test_did_save_registration_respects_document_selector(cx: &mut gpui::Te
 
     unregister_capabilities(&fake_server, method, &["save-python", "save-rust"]).await;
     register_capability(&fake_server, method, "save-all", None).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(cx).await;
     let params = fake_server
         .receive_notification::<lsp::notification::DidSaveTextDocument>()
@@ -2939,7 +2939,7 @@ async fn test_did_save_registration_selects_documents_not_opened_in_server(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let rust_uri = lsp::Uri::from_file_path(path!("/the-root/a.rs")).unwrap();
     let manifest_uri = lsp::Uri::from_file_path(path!("/the-root/Cargo.toml")).unwrap();
@@ -2948,7 +2948,7 @@ async fn test_did_save_registration_selects_documents_not_opened_in_server(
             .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
     };
 
     // The static save capability does not cover the manifest, so the next notification is
@@ -2973,7 +2973,7 @@ async fn test_did_save_registration_selects_documents_not_opened_in_server(
         Some(json!({ "documentSelector": [{ "language": "rust" }] })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(&manifest_buffer, cx).await;
     save(&rust_buffer, cx).await;
     assert_eq!(
@@ -2988,7 +2988,7 @@ async fn test_did_save_registration_selects_documents_not_opened_in_server(
 
     // A registration without a selector stands for the documents the server was opened with.
     register_capability(&fake_server, method, "save-opened", None).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(&manifest_buffer, cx).await;
     save(&rust_buffer, cx).await;
     assert_eq!(
@@ -3012,7 +3012,7 @@ async fn test_did_save_registration_selects_documents_not_opened_in_server(
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     save(&manifest_buffer, cx).await;
     let params = fake_server
         .receive_notification::<lsp::notification::DidSaveTextDocument>()
@@ -3086,7 +3086,7 @@ async fn test_registration_pattern_scopes_capability_to_matching_documents(
             .to_string()
             .contains("invalid document filter pattern")
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, fake_server.server.server_id(), cx).completion_provider,
         None,
@@ -3103,7 +3103,7 @@ async fn test_registration_pattern_scopes_capability_to_matching_documents(
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         buffer_triggers(&buffer_a, cx),
         BTreeSet::from([".".to_string()]),
@@ -3179,7 +3179,7 @@ async fn test_registration_batch_applies_valid_siblings_and_reports_errors(
             "expected the failed registration's pattern in {error}",
         );
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let capabilities = server_capabilities(&project, server_id, cx);
     assert_eq!(
@@ -3208,7 +3208,7 @@ async fn test_registration_batch_applies_valid_siblings_and_reports_errors(
     register_capabilities(&fake_server, registrations)
         .await
         .expect("an all-valid registration batch should produce a success response");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let capabilities = server_capabilities(&project, server_id, cx);
     assert_eq!(
@@ -3259,7 +3259,7 @@ async fn test_invalid_registration_pattern_preserves_previous_registration(
         })),
     )
     .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let previous_capabilities = server_capabilities(&project, server_id, cx);
 
     let error = register_capabilities(
@@ -3280,7 +3280,7 @@ async fn test_invalid_registration_pattern_preserves_previous_registration(
             .to_string()
             .contains("invalid document filter pattern")
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         server_capabilities(&project, server_id, cx),
         previous_capabilities,
@@ -3375,7 +3375,7 @@ async fn test_invalid_sync_registration_pattern_preserves_previous_registration(
             "unexpected error for an invalid {method} replacement: {error:#}",
         );
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         edit_and_receive_change(&buffer, &mut fake_server, cx).await,
@@ -3449,7 +3449,7 @@ async fn test_registration_patterns_respect_globstar_and_character_class_separat
             })),
         )
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         expected_flat_triggers.insert(trigger.to_string());
         assert_eq!(
@@ -3485,7 +3485,7 @@ async fn setup_dynamic_registration_test(
         },
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project
         .update(cx, |project, cx| {
@@ -3495,7 +3495,7 @@ async fn setup_dynamic_registration_test(
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     (project, fake_server)
 }
 

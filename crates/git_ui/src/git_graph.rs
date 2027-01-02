@@ -20,11 +20,11 @@ use git::{
 };
 use gpui::{
     Action, Anchor, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
-    DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
-    Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
-    TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
-    container_query, deferred, point, prelude::*, px, uniform_list,
+    ClipboardKind, DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId,
+    Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent,
+    PathBuilder, Pixels, Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful,
+    Subscription, Task, TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions,
+    anchored, container_query, deferred, point, prelude::*, px, uniform_list,
 };
 use language::line_diff;
 use markdown::{Markdown, MarkdownElement};
@@ -229,7 +229,10 @@ impl PickerDelegate for CommitTagPickerDelegate {
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         if let Some(tag_name) = self.tag_names.get(self.selected_index) {
-            cx.write_to_clipboard(ClipboardItem::new_string(tag_name.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(tag_name.to_string()),
+            );
         }
         self.dismissed(window, cx);
     }
@@ -1451,7 +1454,10 @@ impl RefMenuEntry {
     ) -> ContextMenu {
         if let Some(ref_name) = self.ref_name {
             menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(ref_name.to_string()),
+                );
             });
         }
 
@@ -2790,7 +2796,10 @@ impl GitGraph {
         let Some(commit) = self.graph_data.commits.get(entry_index) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(commit.data.sha.to_string()));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(commit.data.sha.to_string()),
+        );
     }
 
     fn copy_selected_commit_sha(
@@ -2819,7 +2828,10 @@ impl GitGraph {
 
         match tag_names.as_slice() {
             [] => {}
-            [tag_name] => cx.write_to_clipboard(ClipboardItem::new_string(tag_name.to_string())),
+            [tag_name] => cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(tag_name.to_string()),
+            ),
             _ => {
                 self.workspace
                     .update(cx, |workspace, cx| {
@@ -3495,9 +3507,12 @@ impl GitGraph {
                                                 copied_state.update(cx, |state, _cx| {
                                                     state.mark_copied();
                                                 });
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_email.to_string(),
-                                                ));
+                                                cx.write_clipboard(
+                                                    ClipboardKind::Standard,
+                                                    ClipboardItem::new_string(
+                                                        copy_email.to_string(),
+                                                    ),
+                                                );
                                                 let state_id = copied_state.entity_id();
                                                 cx.spawn(async move |cx| {
                                                     cx.background_executor()
@@ -3545,9 +3560,10 @@ impl GitGraph {
                                             copied_state.update(cx, |state, _cx| {
                                                 state.mark_copied();
                                             });
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_sha.to_string(),
-                                            ));
+                                            cx.write_clipboard(
+                                                ClipboardKind::Standard,
+                                                ClipboardItem::new_string(copy_sha.to_string()),
+                                            );
                                             let state_id = copied_state.entity_id();
                                             cx.spawn(async move |cx| {
                                                 cx.background_executor()
@@ -4344,12 +4360,13 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) {
         let line_height = window.line_height();
-        let delta = event.delta.pixel_delta(line_height);
 
         let table_state = self.table_interaction_state.read(cx);
         let current_offset = table_state.scroll_offset();
 
-        let viewport_height = table_state.scroll_handle.viewport().size.height;
+        let viewport_size = table_state.scroll_handle.viewport().size;
+        let viewport_height = viewport_size.height;
+        let delta = event.delta.pixel_delta(line_height, viewport_size);
 
         let commit_count = match self.graph_data.max_commit_count {
             AllCommitCount::Loading(count) => count,
@@ -5570,7 +5587,7 @@ mod tests {
     use fs::FakeFs;
     use git::Oid;
     use git::repository::{CommitData, InitialGraphCommitData};
-    use gpui::{TestAppContext, UpdateGlobal};
+    use gpui::{ClipboardKind, Platform as _, TestAppContext, UpdateGlobal};
     use project::git_store::{GitStoreEvent, RepositoryEvent};
     use project::{
         GIT_COMMAND_TASK_TAG, Project, TaskSourceKind, task_store::TaskSettingsLocation,
@@ -5707,9 +5724,10 @@ mod tests {
         cx.run_until_parked();
         let repository =
             project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let graph = cx.new_window_entity(|window, cx| {
@@ -5785,7 +5803,7 @@ mod tests {
                     labels.width = width;
                     cx.notify();
                 });
-                cx.update(|window, cx| window.draw(cx).clear(cx));
+                cx.update(|window, cx| window.draw(cx));
             };
 
             draw_at_width(all_width, cx);
@@ -6506,9 +6524,10 @@ mod tests {
                 .expect("should have an active repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
@@ -6658,15 +6677,11 @@ mod tests {
         }
     }
 
-    async fn open_git_graph_with_history<'a>(
+    async fn open_git_graph_with_history(
         fs: &Arc<FakeFs>,
         newest_first: &[Oid],
-        cx: &'a mut TestAppContext,
-    ) -> (
-        Entity<Project>,
-        Entity<GitGraph>,
-        &'a mut gpui::VisualTestContext,
-    ) {
+        cx: &mut TestAppContext,
+    ) -> (Entity<Project>, Entity<GitGraph>, gpui::VisualTestContext) {
         fs.insert_tree(
             Path::new("/project"),
             json!({
@@ -6685,7 +6700,7 @@ mod tests {
                 .active_repository(cx)
                 .expect("should have an active repository")
         });
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
@@ -6731,8 +6746,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
-        let (project, git_graph, cx) =
+        let (project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -6762,8 +6778,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
-        let (project, git_graph, cx) =
+        let (project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -6806,8 +6823,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third, rewritten] = [1, 2, 3, 4].map(test_oid);
-        let (project, git_graph, cx) =
+        let (project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -6831,8 +6849,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third] = [1, 2, 3].map(test_oid);
-        let (project, git_graph, cx) =
+        let (project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -6864,8 +6883,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third, fourth] = [1, 2, 3, 4].map(test_oid);
-        let (project, git_graph, cx) =
+        let (project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -6888,8 +6908,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let [first, second, third] = [1, 2, 3].map(test_oid);
-        let (_project, git_graph, cx) =
+        let (_project, git_graph, mut cx) =
             open_git_graph_with_history(&fs, &[third, second, first], cx).await;
+        let cx = &mut cx;
 
         git_graph.update(cx, |graph, cx| {
             graph.select_entry(1, ScrollStrategy::Nearest, cx);
@@ -7011,9 +7032,10 @@ mod tests {
         first_repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
         cx.run_until_parked();
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
 
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
@@ -7101,7 +7123,7 @@ mod tests {
         fs.set_graph_commits(Path::new(util::path!("/project/.git")), commits);
 
         let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let repository = project.read_with(cx, |project, cx| {
             project
@@ -7133,16 +7155,15 @@ mod tests {
                 (multi.workspace().downgrade(), window.to_async(cx))
             })
             .expect("window should be available");
-        cx.background_executor.allow_parking();
+        cx.background_executor().allow_parking();
         let git_panel = cx
-            .foreground_executor()
-            .clone()
-            .block_test(crate::git_panel::GitPanel::load(
+            .driver()
+            .block_on(crate::git_panel::GitPanel::load(
                 weak_workspace,
                 async_window_cx,
             ))
             .expect("git panel should load");
-        cx.background_executor.forbid_parking();
+        cx.background_executor().forbid_parking();
 
         workspace_window
             .update(cx, |multi, window, cx| {
@@ -7152,8 +7173,8 @@ mod tests {
                 });
             })
             .expect("workspace window should be available");
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         workspace_window
             .update(cx, |_, window, cx| {
@@ -7165,13 +7186,13 @@ mod tests {
                 });
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace_window
             .update(cx, |_, window, cx| {
                 window.dispatch_action(Box::new(git::FileHistory), cx);
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
@@ -7192,13 +7213,13 @@ mod tests {
                 });
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace_window
             .update(cx, |_, window, cx| {
                 window.dispatch_action(Box::new(git::FileHistory), cx);
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
@@ -7267,14 +7288,14 @@ mod tests {
                 });
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace_window
             .update(cx, |_, window, cx| {
                 window.dispatch_action(Box::new(git::FileHistory), cx);
             })
             .expect("workspace window should be available");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
@@ -7309,14 +7330,16 @@ mod tests {
         );
 
         let project = Project::test(fs.clone(), [Path::new(util::path!("/project"))], cx).await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tracked_repo_path = RepoPath::new(&"file.txt").unwrap();
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.run_until_parked_with_frame();
 
         // A project diff is a `ProjectDiff` item wrapping a `SplittableEditor`, not
         // an `Editor` itself, so resolving the file-history target must go through
@@ -7324,7 +7347,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(crate::project_diff::Diff), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             workspace
@@ -7335,7 +7358,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(Box::new(git::FileHistory), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             let graphs = workspace.items_of_type::<GitGraph>(cx).collect::<Vec<_>>();
@@ -7498,9 +7521,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
 
@@ -7717,9 +7741,10 @@ mod tests {
                 .active_repository(cx)
                 .expect("should have a repository")
         });
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
@@ -7815,9 +7840,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
@@ -7927,9 +7953,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
@@ -8019,9 +8046,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
 
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
@@ -8105,9 +8133,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
 
@@ -8152,12 +8181,13 @@ mod tests {
             .read_with(cx, |project, cx| project.active_repository(cx))
             .expect("should have a repository");
 
-        let (git_graph, cx) = cx.add_window_view(|window, cx| {
+        let (git_graph, mut cx) = cx.add_window_view(|window, cx| {
             let repository_id = repository.read(cx).id;
             let git_store = project.read(cx).git_store().clone();
             let workspace = WeakEntity::new_invalid();
             GitGraph::new(repository_id, git_store, workspace, None, window, cx)
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         let (table_handle, graph_handle, search_handle) = git_graph.update(cx, |graph, cx| {
@@ -8178,7 +8208,7 @@ mod tests {
         ] {
             cx.update(|window, cx| {
                 window.focus(&handle, cx);
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 let quads = window.painted_quads();
                 let count = |color| {
                     quads
@@ -8230,9 +8260,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
 
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
@@ -8309,9 +8340,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
 
@@ -8407,9 +8439,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -8432,7 +8465,9 @@ mod tests {
         });
 
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some("v1.0.0".to_string())
         );
     }
@@ -8475,9 +8510,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let workspace_weak = workspace.downgrade();
 
@@ -8500,7 +8536,12 @@ mod tests {
         });
 
         // Ensure that nothing has been copied at this point
-        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+        assert_eq!(
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
+            None
+        );
 
         let picker = workspace.update(cx, |workspace, cx| {
             workspace
@@ -8523,7 +8564,9 @@ mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some("v1.0.0".to_string())
         );
     }
@@ -8582,9 +8625,10 @@ mod tests {
                 .active_repository(cx)
                 .expect("should have a repository")
         });
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let git_graph = cx.new_window_entity(|window, cx| {
             GitGraph::new(
@@ -8673,9 +8717,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
 
         // Open a file first, so there's something in nav history before the Git Graph tab.
@@ -8779,9 +8824,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
 
         let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
         let workspace_weak = workspace.downgrade();
@@ -9004,9 +9050,10 @@ mod tests {
                 .expect("tasks should parse");
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi_workspace, _| {
             multi_workspace.workspace().clone()
         });
@@ -9140,9 +9187,10 @@ mod tests {
                 .expect("tasks should parse");
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(&*cx, |multi_workspace, _| {
             multi_workspace.workspace().clone()
         });
@@ -9268,9 +9316,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
 
@@ -9356,9 +9405,10 @@ mod tests {
                 .active_repository(cx)
                 .expect("should have a repository")
         });
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
         let git_graph = cx.new_window_entity(|window, cx| {
@@ -9479,9 +9529,10 @@ mod tests {
                 .expect("should have a repository")
         });
 
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
         });
+        let cx = &mut cx;
         let workspace_weak =
             multi_workspace.read_with(&*cx, |multi, _| multi.workspace().downgrade());
 

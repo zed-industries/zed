@@ -468,7 +468,7 @@ impl Render for TextDiffView {
 mod tests {
     use super::*;
     use editor::{MultiBufferOffset, PathKey, test::editor_test_context::assert_state_with_diff};
-    use gpui::{BorrowAppContext, TestAppContext, VisualContext};
+    use gpui::{GlobalContext, TestAppContext, WindowContext};
     use language::Point;
     use project::{FakeFs, Project};
     use serde_json::json;
@@ -706,8 +706,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let editor = cx.new_window_entity(|window, cx| {
@@ -755,7 +756,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         diff_view.read_with(cx, |diff_view, _cx| {
             assert!(
@@ -795,8 +796,9 @@ mod tests {
             .await
             .unwrap();
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let editor = cx.new_window_entity(|window, cx| {
@@ -844,7 +846,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Empty selection should diff the full underlying buffer
         diff_view.read_with(cx, |diff_view, _cx| {
@@ -861,8 +863,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
 
         for (edit_range, replacement, expected_range) in [
@@ -917,8 +920,9 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let buffer = cx.new(|cx| Buffer::local("TARGET\n", cx));
         let editor =
@@ -964,7 +968,7 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        cx.executor().advance_clock(RECALCULATE_DIFF_DEBOUNCE);
+        cx.advance_clock(RECALCULATE_DIFF_DEBOUNCE);
         cx.run_until_parked();
         diff_buffer.read_with(cx, |diff, cx| {
             assert_eq!(diff.changed_row_counts(), (1, 1));
@@ -1004,8 +1008,9 @@ mod tests {
 
         let project = Project::test(fs, [project_root.as_ref()], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let buffer = project
@@ -1044,7 +1049,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_state_with_diff(
             &diff_view.read_with(cx, |diff_view, cx| {

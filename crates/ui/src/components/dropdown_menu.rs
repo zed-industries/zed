@@ -475,10 +475,10 @@ mod tests {
         });
         cx.run_until_parked();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.update(|window, cx| handle.show(window, cx));
         for _ in 0..3 {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
         }
         let trigger = cx.debug_bounds("TRIGGER").expect("trigger bounds");
         let menu_row = cx.debug_bounds("MENU_ROW").expect("menu row bounds");

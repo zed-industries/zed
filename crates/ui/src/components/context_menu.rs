@@ -2631,7 +2631,7 @@ mod tests {
             .update(cx, |view, _, _| view.menu.clone())
             .expect("menu");
         let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| window.draw(cx));
         (menu, visual)
     }
 
@@ -2642,7 +2642,7 @@ mod tests {
         menu.update_in(cx, |menu, window, cx| {
             menu.select_submenu_child(&SelectChild, window, cx);
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         menu.read_with(cx, |menu, _| match &menu.submenu_state {
             SubmenuState::Open(open) => open.entity.clone(),
             SubmenuState::Closed => panic!("submenu should be open"),
@@ -2686,7 +2686,7 @@ mod tests {
             assert_eq!(menu.selected_index(), Some(1))
         });
         visual.dispatch_action(menu::Confirm);
-        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| window.draw(cx));
         visual.update(|window, _| {
             assert!(
                 window
@@ -2765,7 +2765,7 @@ mod tests {
         });
         visual.update(|window, cx| {
             assert!(menu.focus_handle(cx).is_focused(window));
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         let bounds = visual
@@ -2875,7 +2875,7 @@ mod tests {
             }
             visual.run_until_parked();
             visual.update(|window, cx| {
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 assert!(focus.is_focused(window));
             });
             assert_eq!(changes.get(), count);
@@ -3026,7 +3026,7 @@ mod tests {
             .expect("filter bounds");
         visual.simulate_click(bounds.center(), Modifiers::default());
         visual.run_until_parked();
-        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| window.draw(cx));
         assert!(visual.debug_bounds("one-filter").is_some());
         assert!(visual.debug_bounds("two-filters").is_none());
         menu.read_with(&visual, |menu, _| {
@@ -3048,7 +3048,7 @@ mod tests {
         });
         visual.update(|window, cx| assert!(menu.focus_handle(cx).is_focused(window)));
         assert_eq!(dismissals.get(), 0);
-        visual.update(|window, cx| window.draw(cx).clear(cx));
+        visual.update(|window, cx| window.draw(cx));
         assert!(visual.debug_bounds("no-filters").is_some());
         assert!(visual.debug_bounds("one-filter").is_none());
         let trigger_bounds = menu.read_with(&visual, |menu, _| {
@@ -3108,7 +3108,7 @@ mod tests {
         visual.dispatch_action(menu::Confirm);
         visual.run_until_parked();
         visual.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             assert!(submenu.focus_handle(cx).is_focused(window));
         });
         menu.read_with(&visual, |menu, _| {
@@ -3199,7 +3199,7 @@ mod tests {
                 .expect("submenu window");
             let mut visual = VisualTestContext::from_window(window.into(), cx);
 
-            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| window.draw(cx));
             let trigger = menu.read_with(&visual, |menu, _| {
                 menu.submenu_trigger_bounds
                     .borrow()
@@ -3208,7 +3208,7 @@ mod tests {
                     .expect("trigger bounds")
             });
             visual.simulate_mouse_move(trigger.center(), None, Modifiers::default());
-            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| window.draw(cx));
 
             menu.read_with(&visual, |menu, _| {
                 let trigger = menu
@@ -3249,7 +3249,7 @@ mod tests {
                 menu.submenu_bounds.get().expect("submenu bounds").center()
             });
             visual.simulate_mouse_move(submenu_center, None, Modifiers::default());
-            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| window.draw(cx));
 
             let child = menu.read_with(&visual, |menu, _| match &menu.submenu_state {
                 SubmenuState::Open(open_submenu) => open_submenu.entity.clone(),
@@ -3259,7 +3259,7 @@ mod tests {
                 child.select_first(&SelectFirst, window, cx);
                 child.select_submenu_child(&SelectChild, window, cx);
             });
-            visual.update(|window, cx| window.draw(cx).clear(cx));
+            visual.update(|window, cx| window.draw(cx));
             child.read_with(&visual, |child, _| {
                 let trigger = child
                     .submenu_trigger_bounds
@@ -3409,7 +3409,7 @@ mod tests {
 
     fn draw_frames(cx: &mut VisualTestContext) {
         for _ in 0..3 {
-            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(|window, cx| window.draw(cx));
         }
     }
 
@@ -3598,14 +3598,14 @@ mod tests {
 
     fn focus_menu(menu: &Entity<ContextMenu>, cx: &mut VisualTestContext) {
         cx.update(|window, cx| window.blur(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| window.focus(&menu.focus_handle(cx), cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     fn assert_focus_selection(cx: &mut TestAppContext, persistent: bool, a11y_enabled: bool) {
         if !a11y_enabled {
-            cx.disable_accessibility();
+            cx.update(|cx| cx.disable_accessibility());
         }
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
@@ -3632,7 +3632,7 @@ mod tests {
                 }
             })
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let window = gpui::block_on(open_window).expect("open menu window");
         let menu = window.root(cx).expect("menu root");
         let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -3648,7 +3648,7 @@ mod tests {
                 .detach();
             window.activate_window();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         menu.read_with(&cx, |menu, _| {
             assert_eq!(menu.selected_index, None);
@@ -3720,7 +3720,7 @@ mod tests {
 
     #[gpui::test]
     fn confirm_without_selection_dismisses(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let entry_handler_calls = Rc::new(Cell::new(0));
         let context_menu = cx.update(|window, cx| {
             ContextMenu::build(window, cx, {
@@ -3761,7 +3761,7 @@ mod tests {
 
     #[gpui::test]
     fn can_navigate_back_over_headers(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let context_menu = cx.update(|window, cx| {
             ContextMenu::build(window, cx, |menu, _, _| {
                 menu.header("First header")

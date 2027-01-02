@@ -1284,6 +1284,7 @@ mod tests {
             struct A;
             let vˇariable = A;
         "});
+        cx.run_until_parked_with_frame();
         let screen_coord = cx.editor(|editor, _, cx| editor.pixel_position_of_cursor(cx));
 
         // Basic hold cmd+shift, expect highlight in region if response contains type definition
@@ -1296,7 +1297,7 @@ mod tests {
             let variable = A;
         "});
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let mut requests =
             cx.set_request_handler::<GotoTypeDefinition, _, _>(move |url, _, _| async move {
@@ -1319,7 +1320,7 @@ mod tests {
         cx.simulate_mouse_move(screen_coord.unwrap(), None, modifiers);
 
         requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
@@ -1330,7 +1331,7 @@ mod tests {
 
         let secondary_modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_modifiers_change(secondary_modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         // Assert no link highlights
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
@@ -1465,14 +1466,14 @@ mod tests {
             }
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let screen_coord = cx.pixel_position(indoc! {"struct fiˇle;"});
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(screen_coord, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_click(screen_coord, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             references_count.load(Ordering::SeqCst),
             1,
@@ -1522,15 +1523,15 @@ mod tests {
             }
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"// see fileˇ2.rs"});
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(screen_coord, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_click(screen_coord, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_workspace(|workspace, _, cx| {
             let path = workspace
                 .active_item(cx)
@@ -1602,13 +1603,13 @@ mod tests {
 
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(symbol_start, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_mouse_move(symbol_end, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_mouse_move(other_symbol, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             request_count.load(Ordering::SeqCst),
@@ -1660,16 +1661,16 @@ mod tests {
 
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(first_point, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_mouse_move(second_point, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Jiggle within the same character should not produce a new request,
         // even though the previous response was empty and produced no link to
         // highlight.
         cx.simulate_mouse_move(second_point, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             request_count.load(Ordering::SeqCst),
@@ -1726,7 +1727,7 @@ mod tests {
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(hover_point, None, modifiers);
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
@@ -1759,7 +1760,7 @@ mod tests {
 
         cx.simulate_mouse_move(hover_point, None, modifiers);
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
@@ -1782,7 +1783,7 @@ mod tests {
         cx.simulate_mouse_move(hover_point, None, modifiers);
 
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Assert no link highlights
         cx.assert_editor_text_highlights(
@@ -1833,7 +1834,7 @@ mod tests {
         cx.simulate_modifiers_change(modifiers);
 
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
@@ -1853,7 +1854,7 @@ mod tests {
         );
 
         cx.simulate_mouse_move(hover_point, None, modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
@@ -1868,7 +1869,7 @@ mod tests {
                 fn do_work() { tesˇt(); }
             "});
         cx.simulate_mouse_move(hover_point, None, modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
             indoc! {"
@@ -1885,7 +1886,7 @@ mod tests {
                 // the cached location instead
                 Ok(Some(lsp::GotoDefinitionResponse::Link(vec![])))
             });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(indoc! {"
                 fn «testˇ»() { do_work(); }
                 fn do_work() { test(); }
@@ -1923,7 +1924,7 @@ mod tests {
             });
         cx.simulate_click(hover_point, modifiers);
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(indoc! {"
                 fn test() { do_work(); }
                 fn «do_workˇ»() { test(); }
@@ -1966,7 +1967,7 @@ mod tests {
             });
         });
         cx.simulate_mouse_move(hover_point, None, modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(requests.try_recv().is_err());
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
@@ -1975,7 +1976,7 @@ mod tests {
                 fn do_work() { test(); }
             "},
         );
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
@@ -2082,18 +2083,18 @@ mod tests {
         ] {
             *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
             cx.set_state(selection);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.dispatch_action(AcceptInlayHint);
             assert_eq!(cx.buffer_text(), accepted, "{selection}");
         }
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state("fn main() { «lˇ»et value = 1; }\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, _| {
             editor.selections.set_line_mode(true);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(window.is_action_available(&AcceptInlayHint, cx));
         });
@@ -2101,7 +2102,7 @@ mod tests {
             editor.selections.set_line_mode(false);
             window.dispatch_action(Box::new(AcceptInlayHint), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             cx.buffer_text(),
             "fn main() { let value = 1; }\n",
@@ -2117,7 +2118,7 @@ mod tests {
         cx.update_editor(|editor, _, _| {
             editor.selections.set_line_mode(true);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 window.is_action_available(&AcceptInlayHint, cx),
@@ -2132,7 +2133,7 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, window, cx| {
             editor.with_selection_effects_deferred(window, cx, |editor, window, cx| {
                 editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
@@ -2154,7 +2155,7 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state("«fn main() { let value = 1; }ˇ»\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(window.is_action_available(&AcceptInlayHint, cx));
         });
@@ -2166,12 +2167,12 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), "fn main() { let value = 1; }\n");
         cx.update_editor(|editor, window, cx| editor.unfold_all(&crate::UnfoldAll, window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), accepted, "after unfolding");
 
@@ -2181,11 +2182,11 @@ mod tests {
         ] {
             *hints.lock() = Some(vec![parameter_hint(2, "value")]);
             cx.set_state("«f(1)ˇ»\n");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.update_editor(|editor, window, cx| {
                 editor.fold_ranges(vec![fold_range.clone()], false, window, cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.dispatch_action(AcceptInlayHint);
             assert_eq!(cx.buffer_text(), expected_text, "fold {fold_range:?}");
             cx.update_editor(|editor, window, cx| editor.unfold_all(&crate::UnfoldAll, window, cx));
@@ -2193,7 +2194,7 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state("«fn main() { let value = 1; }ˇ»\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let block_ids = cx.update_editor(|editor, _, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             editor.insert_blocks(
@@ -2211,14 +2212,14 @@ mod tests {
                 cx,
             )
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), "fn main() { let value = 1; }\n");
         cx.update_editor(|editor, _, cx| {
             editor.remove_blocks(block_ids.into_iter().collect(), None, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(
             cx.buffer_text(),
@@ -2228,14 +2229,14 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_buffer(|buffer, cx| buffer.set_capability(Capability::ReadOnly, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(!window.is_action_available(&AcceptInlayHint, cx));
         });
         cx.update_buffer(|buffer, cx| buffer.set_capability(Capability::ReadWrite, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 window.is_action_available(&AcceptInlayHint, cx),
@@ -2262,7 +2263,7 @@ mod tests {
                 type_hint(28, "u64", second_hint_edits),
             ]);
             cx.set_state("fn main() { «let a = 1; let b = 2;ˇ» }\n");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             *hints.lock() = Some(vec![
                 type_hint_at(1, 25, "display only", HintEdits::None),
                 type_hint_at(1, 33, "u16", second_hint_edits),
@@ -2288,7 +2289,7 @@ mod tests {
                 previous_resolve_count
             );
             release_hints.send(()).expect("replacement hints gate");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 cx.buffer_text(),
                 "use std::primitive::u16;\nuse std::primitive::u32;\nfn main() { let a: u32 = 1; let b: u16 = 2; }\nfn helper() {}\n",
@@ -2312,7 +2313,7 @@ mod tests {
         ]);
         let uneditable_selection = "fn main() { «let a = 1; let b = 2;ˇ» }\n";
         cx.set_state(uneditable_selection);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let expected_resolve_count = resolve_count.load(Ordering::Acquire) + 2;
         for _ in 0..2 {
             cx.dispatch_action(AcceptInlayHint);
@@ -2329,20 +2330,20 @@ mod tests {
         }
         *hints.lock() = Some(vec![crlf_hint]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), accepted, "line endings are normalized");
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         for (read_only, lsp_enabled) in [(true, true), (false, false)] {
             cx.update_editor(|editor, _, cx| {
                 editor.set_read_only(read_only);
                 editor.enable_lsp_data = lsp_enabled;
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.update(|window, cx| {
                 assert!(!window.is_action_available(&AcceptInlayHint, cx));
             });
@@ -2356,7 +2357,7 @@ mod tests {
         });
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let hint_start = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 21));
         let glyph_width = cx
             .pixel_position_for(DisplayPoint::new(DisplayRow(0), 22))
@@ -2386,7 +2387,7 @@ mod tests {
         ] {
             *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::InResponse)]);
             cx.set_state(source);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let point = gpui::point(hint_start.x + x_offset, hint_start.y);
             cx.simulate_mouse_move(point, None, Modifiers::none());
             cx.simulate_click(point, Modifiers::none());
@@ -2397,7 +2398,7 @@ mod tests {
         for read_only_while_resolving in [true, false] {
             *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::OnResolve)]);
             cx.set_state(source);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let (release_resolve, gate) = oneshot::channel();
             *resolve_gate.lock() = Some(gate);
             let previous_resolve_count = resolve_count.load(Ordering::Acquire);
@@ -2409,11 +2410,11 @@ mod tests {
             cx.assert_editor_state(source);
             cx.update_editor(|editor, _, _| editor.set_read_only(read_only_while_resolving));
             release_resolve.send(()).expect("pending resolve gate");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             if read_only_while_resolving {
                 cx.assert_editor_state(source);
                 cx.update_editor(|editor, _, _| editor.set_read_only(false));
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 cx.dispatch_action(AcceptInlayHint);
                 assert_eq!(cx.buffer_text(), accepted, "accept after read-only");
             } else {
@@ -2423,7 +2424,7 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::OnResolve)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         fail_next_resolve.store(true, Ordering::Release);
         let previous_resolve_count = resolve_count.load(Ordering::Acquire);
         cx.dispatch_action(AcceptInlayHint);
@@ -2461,7 +2462,7 @@ mod tests {
                 type_hint(28, "u64", second_hint_edits),
             ]);
             cx.set_state("fn main() { let aˇ = 1; let b = 2; }\n");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             if hover_second_first {
                 let second_hint_point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 34));
                 cx.simulate_mouse_move(second_hint_point, None, Modifiers::none());
@@ -2489,7 +2490,7 @@ mod tests {
                     selections.select_ranges([Point::new(0, 28)..Point::new(0, 28)]);
                 });
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.dispatch_action(AcceptInlayHint);
             assert_eq!(
                 cx.buffer_text(),
@@ -2497,7 +2498,7 @@ mod tests {
                 "{second_hint_edits:?}, hovered first: {hover_second_first}"
             );
             release_resolve.send(()).ok();
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 cx.buffer_text(),
                 expected_text,
@@ -2507,26 +2508,26 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(17, "u32", HintEdits::OnResolve)]);
         cx.set_state("fn main() { let aˇ = 1; let b = 2; }\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.dispatch_action(AcceptInlayHint);
         *hints.lock() = Some(vec![type_hint(32, "u64", HintEdits::InResponse)]);
         cx.update_buffer(|buffer, cx| buffer.edit([(0..0, "pub ")], None, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, window, cx| {
             editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
                 selections.select_ranges([Point::new(0, 32)..Point::new(0, 32)]);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(
             cx.buffer_text(),
             "use std::primitive::u64;\npub fn main() { let a = 1; let b: u64 = 2; }\n"
         );
         drop(release_resolve);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             cx.buffer_text(),
             "use std::primitive::u64;\npub fn main() { let a = 1; let b: u64 = 2; }\n"
@@ -2534,7 +2535,7 @@ mod tests {
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::None)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         cx.assert_editor_state(source);
         let point = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 23));
@@ -2552,7 +2553,7 @@ mod tests {
         ] {
             *hints.lock() = Some(vec![type_hint(21, "u32", edits)]);
             cx.set_state(source);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let (release_resolve, gate) = oneshot::channel();
             *resolve_gate.lock() = Some(gate);
             cx.simulate_mouse_move(point, None, Modifiers::none());
@@ -2560,13 +2561,13 @@ mod tests {
             simulate_double_click(&mut cx, point);
             cx.assert_editor_state(word_selected);
             release_resolve.send(()).expect("pending resolve gate");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.assert_editor_state(expected_state);
         }
 
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::OnResolve)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         let word_start = cx.pixel_position_for(DisplayPoint::new(DisplayRow(0), 18));
@@ -2607,7 +2608,7 @@ mod tests {
             command_hint.data = Some(serde_json::Value::String("command".into()));
             *hints.lock() = Some(vec![command_hint]);
             cx.set_state(source);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let (release_resolve, gate) = oneshot::channel();
             *resolve_gate.lock() = Some(gate);
             fail_next_resolve.store(resolve_fails, Ordering::Release);
@@ -2616,7 +2617,7 @@ mod tests {
             simulate_double_click(&mut cx, point);
             cx.assert_editor_state(word_selected);
             release_resolve.send(()).expect("pending resolve gate");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.assert_editor_state(word_selected);
             if !resolve_fails {
                 cx.dispatch_action(AcceptInlayHint);
@@ -2628,7 +2629,7 @@ mod tests {
         command_hint.data = Some(serde_json::Value::String("command".into()));
         *hints.lock() = Some(vec![command_hint]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.simulate_mouse_move(point, None, Modifiers::none());
@@ -2642,7 +2643,7 @@ mod tests {
             "an explicit accept overrides the pending click's command check"
         );
         release_resolve.send(()).ok();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.buffer_text(), accepted);
 
         for (fragments, expected) in [
@@ -2678,7 +2679,7 @@ mod tests {
             );
             *hints.lock() = Some(vec![hint]);
             cx.set_state(source);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.dispatch_action(AcceptInlayHint);
             assert_eq!(cx.buffer_text(), expected);
         }
@@ -2693,7 +2694,7 @@ mod tests {
         });
         *hints.lock() = Some(vec![type_hint(21, "u32", HintEdits::OnResolve)]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.dispatch_action(AcceptInlayHint);
@@ -2702,12 +2703,11 @@ mod tests {
             .await
             .into_response()
             .expect("inlay hint refresh request");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(source);
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_millis(700));
+        cx.advance_clock(std::time::Duration::from_millis(700));
         cx.assert_editor_state(source);
         update_test_language_settings(&mut cx, &|settings| {
             settings.defaults.inlay_hints = Some(InlayHintSettingsContent {
@@ -2723,7 +2723,7 @@ mod tests {
             parameter_hint(27, "b"),
         ]);
         cx.set_state("fn main() { let aˇ = 1; foo(2); }\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.dispatch_action(AcceptInlayHint);
@@ -2741,7 +2741,7 @@ mod tests {
                 ..InlayHintSettingsContent::default()
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), "fn main() { let a = 1; foo(b: 2); }\n");
         drop(release_resolve);
@@ -2759,7 +2759,7 @@ mod tests {
             type_hint(28, "u64", HintEdits::InResponse),
         ]);
         cx.set_state("fn main() { «let a = 1; let b = 2;ˇ» }\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.dispatch_action(AcceptInlayHint);
@@ -2772,9 +2772,9 @@ mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             cx.buffer_text(),
             "fn main() { let a = 1; let b = 2; }\n",
@@ -2791,7 +2791,7 @@ mod tests {
         command_hint.data = Some(serde_json::Value::String("command".into()));
         *hints.lock() = Some(vec![command_hint]);
         cx.set_state(source);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         cx.simulate_mouse_move(point, None, Modifiers::none());
@@ -2807,7 +2807,7 @@ mod tests {
             assert!(editor.hovered_inlay_hint_command().is_none());
         });
         release_resolve.send(()).expect("pending resolve gate");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, _| {
             assert!(editor.hovered_inlay_hint_command().is_some());
         });
@@ -2845,7 +2845,7 @@ mod tests {
             });
             window.dispatch_action(Box::new(AcceptInlayHint), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             cx.buffer_text(),
             "use std::primitive::u32;\naa\n: u32bb\ncc",
@@ -2854,7 +2854,7 @@ mod tests {
 
         drop(cloned_editor);
         cx.set_state("ˇ");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         update_test_language_settings(&mut cx, &|settings| {
             settings.defaults.inlay_hints = Some(InlayHintSettingsContent {
                 enabled: Some(true),
@@ -2887,10 +2887,9 @@ mod tests {
             }ˇ»
         "};
         cx.set_state(initial);
-        cx.run_until_parked();
-        cx.background_executor
-            .advance_clock(Duration::from_millis(700));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), Vec::<String>::new());
         });
@@ -2901,7 +2900,7 @@ mod tests {
         release_initial_hints
             .send(())
             .expect("initial hint response");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(after_first);
         assert_eq!(
             resolve_count.load(Ordering::Acquire),
@@ -2915,14 +2914,12 @@ mod tests {
         cx.dispatch_action(AcceptInlayHint);
         cx.assert_editor_state(after_first);
         assert_inlay_hint_acceptance_available(&mut cx);
-        cx.background_executor
-            .advance_clock(Duration::from_millis(699));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(699));
+        cx.run_until_parked_with_frame();
         assert!(hints_gate.lock().is_some());
         cx.assert_editor_state(after_first);
-        cx.background_executor
-            .advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(1));
+        cx.run_until_parked_with_frame();
         assert!(hints_gate.lock().is_none());
         *hints.lock() = Some(repeated_hints[1..].to_vec());
         cx.lsp
@@ -2930,15 +2927,14 @@ mod tests {
             .await
             .into_response()
             .expect("overlapping workspace inlay hint refresh");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_inlay_hint_acceptance_available(&mut cx);
-        cx.background_executor
-            .advance_clock(Duration::from_millis(700));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked_with_frame();
         assert_eq!(hints.lock().as_ref().map(Vec::len), Some(2));
         cx.assert_editor_state(after_first);
         release_hints.send(()).expect("pending hint response");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(indoc! {"
             «fn main() {
                 let one: i32 = 1;
@@ -2968,9 +2964,8 @@ mod tests {
             }
         "}
         );
-        cx.background_executor
-            .advance_clock(Duration::from_millis(700));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked_with_frame();
         let accepted_text = indoc! {"
             fn main() {
                 let one: i32 = 1;
@@ -2984,9 +2979,8 @@ mod tests {
             resolve_count.load(Ordering::Acquire),
             expected_resolve_count
         );
-        cx.background_executor
-            .advance_clock(Duration::from_millis(700));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), Vec::<String>::new());
         });
@@ -3002,9 +2996,8 @@ mod tests {
             let (release_hints, gate) = oneshot::channel();
             *hints_gate.lock() = Some(gate);
             cx.set_state("«fn main() { let one = 1; }ˇ»\n");
-            cx.background_executor
-                .advance_clock(Duration::from_millis(700));
-            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(700));
+            cx.run_until_parked_with_frame();
             assert!(hints_gate.lock().is_none());
             assert_inlay_hint_acceptance_available(&mut cx);
             cx.dispatch_action(AcceptInlayHint);
@@ -3025,10 +3018,9 @@ mod tests {
             release_hints
                 .send(())
                 .expect("cancelled acceptance hint response");
-            cx.run_until_parked();
-            cx.background_executor
-                .advance_clock(Duration::from_millis(700));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
+            cx.advance_clock(Duration::from_millis(700));
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 cx.buffer_text(),
                 if edit_buffer {
@@ -3099,7 +3091,8 @@ mod tests {
 
         let expected_uri = cx.buffer_lsp_url.clone();
         let hint_label = ": TestStruct";
-        cx.lsp
+        let mut inlay_hint_requests = cx
+            .lsp
             .set_request_handler::<lsp::request::InlayHintRequest, _, _>(move |params, _| {
                 let expected_uri = expected_uri.clone();
                 async move {
@@ -3130,10 +3123,10 @@ mod tests {
                         data: None,
                     }]))
                 }
-            })
-            .next()
-            .await;
-        cx.background_executor.run_until_parked();
+            });
+        cx.run_until_parked_with_frame();
+        inlay_hint_requests.next().await;
+        cx.run_until_parked_with_frame();
         let mut command_requests = cx
             .lsp
             .set_request_handler::<lsp::request::ExecuteCommand, _, _>(|params, _| async move {
@@ -3173,7 +3166,7 @@ mod tests {
         let hover_point = cx.pixel_position_for(midpoint);
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(hover_point, None, modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, window, cx| {
             let snapshot = editor.snapshot(window, cx);
             let actual_highlights = snapshot
@@ -3225,20 +3218,20 @@ mod tests {
                 .insert(hovered_inlay_id, Some(InlayHintKind::Type));
         });
         cx.simulate_click(hover_point, Modifiers::none());
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             command_requests.try_recv().is_err(),
             "clicking without moving after hint replacement should not run the stale command"
         );
 
         cx.simulate_mouse_move(hover_point, None, Modifiers::none());
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_click(hover_point, Modifiers::none());
         command_requests
             .next()
             .await
             .expect("execute command request");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(indoc! {"
                 struct TestStruct;
 
@@ -3248,7 +3241,7 @@ mod tests {
             "});
 
         simulate_double_click(&mut cx, hover_point);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             command_requests.try_recv().is_err(),
             "Second click of a double click should not re-run the inlay hint command"
@@ -3262,9 +3255,9 @@ mod tests {
             "});
 
         cx.simulate_modifiers_change(modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.simulate_click(hover_point, modifiers);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         let destination = indoc! {"
                 struct «TestStructˇ»;
 
@@ -3288,8 +3281,8 @@ mod tests {
             });
         let editor = cx.editor.clone();
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            window.simulate_mouse_move(hover_point, cx);
+            window.draw(cx);
+            window.dispatch_mouse_move(hover_point, cx);
             let state = editor.read(cx).hovered_link_state.as_ref().expect("hover");
             assert!(matches!(
                 state.last_trigger_point,
@@ -3313,7 +3306,7 @@ mod tests {
             window.dispatch_event(PlatformInput::MouseDown(down), cx);
             window.dispatch_event(PlatformInput::MouseUp(up), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(definitions.try_recv().ok(), Some(()));
         cx.assert_editor_state(destination);
     }
@@ -3342,7 +3335,7 @@ mod tests {
 
         cx.simulate_click(screen_coord, modifiers);
         assert_eq!(
-            cx.opened_url(),
+            cx.platform().opened_url(),
             Some("https://zed.dev/channel/had-(oops)".into())
         );
     }
@@ -3444,7 +3437,7 @@ mod tests {
             fs.as_fake()
                 .insert_file(path!("/root/dir/file2.rs"), b"target".to_vec())
                 .await;
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let source = format!("{marked}\nfirst\nsecond\n");
             cx.set_state(&source);
             let mut symbols =
@@ -3463,7 +3456,7 @@ mod tests {
             let modifiers = cx.read(Modifiers::secondary_key);
             cx.simulate_mouse_move(position, None, modifiers);
             assert_eq!(symbols.next().await, Some(()));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.editor(|editor, _, _| {
                 let state = editor.hovered_link_state.as_ref().expect("cached link");
                 assert_eq!(state.preferred_kind, GotoDefinitionKind::Symbol);
@@ -3475,11 +3468,11 @@ mod tests {
             cx.simulate_click(position, modifiers);
             assert!(types.try_recv().is_err());
             cx.update_editor(|editor, _, _| editor.disable_lsp_data());
-            cx.executor().advance_clock(delay);
+            cx.advance_clock(delay);
             assert_eq!(types.next().await, Some(()));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.assert_editor_state(&source);
-            let url = cx.opened_url();
+            let url = cx.platform().opened_url();
             opened.push(cx.update_workspace(|workspace, window, cx| {
                 assert!(!workspace.has_active_modal(window, cx));
                 if marked.starts_with("h") {
@@ -3493,7 +3486,7 @@ mod tests {
                 Some(path.to_string_lossy().into_owned())
             }));
             cx.update(|window, _| window.remove_window());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
         assert_eq!(
             opened,
@@ -3567,7 +3560,10 @@ mod tests {
         );
 
         cx.simulate_click(screen_coord, modifiers);
-        assert_eq!(cx.opened_url(), Some("https://zed.dev/releases".into()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("https://zed.dev/releases".into())
+        );
     }
 
     #[gpui::test]
@@ -3588,7 +3584,10 @@ mod tests {
         );
 
         cx.simulate_click(screen_coord, modifiers);
-        assert_eq!(cx.opened_url(), Some("https://zed.dev/releases".into()));
+        assert_eq!(
+            cx.platform().opened_url(),
+            Some("https://zed.dev/releases".into())
+        );
     }
 
     #[test]
@@ -3778,7 +3777,7 @@ mod tests {
                 "This is file2.rs".as_bytes().to_vec(),
             )
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Base document with {ABS} placeholder for absolute path prefix.
         // Each test case replaces a specific line to add cursor (ˇ) or highlight («»ˇ) markers.
@@ -3944,7 +3943,7 @@ Sentence ending file2.rs.
                     .to_vec(),
             )
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // file2.rs:5:3 should be highlighted and clickable
         cx.set_state(indoc! {"
@@ -4016,7 +4015,7 @@ Sentence ending file2.rs.
                     .to_vec(),
             )
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // file2.rs:3 should be highlighted and clickable
         cx.set_state(indoc! {"
@@ -4069,7 +4068,7 @@ Sentence ending file2.rs.
                 "line 1\nline 2\nline 3\n".as_bytes().to_vec(),
             )
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // file2.rs:2:in should resolve to file2.rs line 2 (like Ruby backtraces)
         cx.set_state(indoc! {"
@@ -4123,7 +4122,7 @@ Sentence ending file2.rs.
                     .to_vec(),
             )
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Markdown link [text](file2.rs:3:2) should highlight only the inner link,
         // not the surrounding markdown syntax.
@@ -4307,7 +4306,7 @@ Sentence ending file2.rs.
             position: hover_point,
             modifiers: Modifiers::none(),
         });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Now simulate Force pressure to trigger the force click and go-to definition
         cx.simulate_event(MousePressureEvent {
@@ -4317,7 +4316,7 @@ Sentence ending file2.rs.
             modifiers: Modifiers::none(),
         });
         requests.next().await;
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Assert that we navigated to the definition
         cx.assert_editor_state(indoc! {"
@@ -4372,9 +4371,9 @@ Sentence ending file2.rs.
             );
 
         // Trigger document link fetch via LSP data refresh
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Cmd-hover over "LICENSE" should highlight it as a link
         let screen_coord = cx.pixel_position(indoc! {"
@@ -4386,7 +4385,7 @@ Sentence ending file2.rs.
 
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(screen_coord, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.assert_editor_text_highlights(
             HighlightKey::HoveredLinkState,
@@ -4401,7 +4400,7 @@ Sentence ending file2.rs.
         // Clicking opens the URL
         cx.simulate_click(screen_coord, modifiers);
         assert_eq!(
-            cx.opened_url(),
+            cx.platform().opened_url(),
             Some("https://opensource.org/licenses/MIT".into())
         );
     }
@@ -4447,9 +4446,9 @@ Sentence ending file2.rs.
                 },
             );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"
             // See https://examˇple.com for more info
@@ -4457,7 +4456,7 @@ Sentence ending file2.rs.
 
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(screen_coord, None, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // LSP document link range is highlighted, not just the URL portion
         cx.assert_editor_text_highlights(
@@ -4471,7 +4470,7 @@ Sentence ending file2.rs.
         // (Uri::to_string normalizes "https://host" to "https://host/")
         cx.simulate_click(screen_coord, modifiers);
         assert_eq!(
-            cx.opened_url(),
+            cx.platform().opened_url(),
             Some("https://lsp-provided.example.com/".into())
         );
     }
@@ -4538,9 +4537,9 @@ Sentence ending file2.rs.
                 ])))
             });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         document_link_requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"
             // See LICˇENSE for details
@@ -4549,7 +4548,7 @@ Sentence ending file2.rs.
         let modifiers = cx.read(Modifiers::secondary_key);
         cx.simulate_mouse_move(screen_coord, None, modifiers);
         definition_requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _, _| {
             let links = &editor
@@ -4579,7 +4578,7 @@ Sentence ending file2.rs.
         // mixed Url + Text case lets `navigate_to_hover_links` prefer the
         // location target over the external URL.
         cx.simulate_click(screen_coord, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(indoc! {"
             // See LICENSE for details
             fn «definitionˇ»() {}
@@ -4625,9 +4624,9 @@ Sentence ending file2.rs.
                 },
             );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"
             // See LICˇENSE for details
@@ -4636,9 +4635,8 @@ Sentence ending file2.rs.
         // alongside the regular LSP hover popovers.
         cx.simulate_mouse_move(screen_coord, None, Modifiers::none());
         let delay_ms = cx.update(|_, cx| EditorSettings::get_global(cx).hover_popover_delay.0);
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_millis(delay_ms + 100));
-        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_millis(delay_ms + 100));
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _, cx| {
             let tooltip_text = editor
@@ -4660,9 +4658,8 @@ Sentence ending file2.rs.
             // ˇSee LICENSE for details
         "});
         cx.simulate_mouse_move(off_link, None, Modifiers::none());
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_millis(delay_ms + 100));
-        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_millis(delay_ms + 100));
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             let still_present = editor.hover_state.info_popovers.iter().any(|popover| {
                 popover
@@ -4734,21 +4731,20 @@ Sentence ending file2.rs.
                 },
             );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         document_link_requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"
             // See LICˇENSE for details
         "});
         cx.simulate_mouse_move(screen_coord, None, Modifiers::none());
         let delay_ms = cx.update(|_, cx| EditorSettings::get_global(cx).hover_popover_delay.0);
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_millis(delay_ms + 100));
-        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_millis(delay_ms + 100));
+        cx.run_until_parked_with_frame();
         // Hover triggers resolve, not a viewport sweep.
         resolve_requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _, cx| {
             let tooltip_text = editor
@@ -4772,7 +4768,7 @@ Sentence ending file2.rs.
         init_test(cx, |_| {});
 
         cx.update(|cx| {
-            use gpui::BorrowAppContext as _;
+            use gpui::GlobalContext as _;
             cx.update_global::<settings::SettingsStore, _>(|settings, cx| {
                 settings.update_user_settings(cx, |settings| {
                     settings.editor.hover_popover_enabled = Some(false);
@@ -4815,17 +4811,16 @@ Sentence ending file2.rs.
                 },
             );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         requests.next().await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx.pixel_position(indoc! {"
             // See LICˇENSE for details
         "});
         cx.simulate_mouse_move(screen_coord, None, Modifiers::none());
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_millis(2000));
-        cx.run_until_parked();
+        cx.advance_clock(std::time::Duration::from_millis(2000));
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, _, _| {
             assert!(

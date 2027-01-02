@@ -1307,7 +1307,7 @@ async fn test_jk_delay(cx: &mut gpui::TestAppContext) {
 
     cx.set_state("ˇhello", Mode::Normal);
     cx.simulate_keystrokes("i j");
-    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
     cx.assert_state("ˇjhello", Mode::Insert);
     cx.update_editor(|editor, window, cx| {
@@ -1325,7 +1325,7 @@ async fn test_jk_delay(cx: &mut gpui::TestAppContext) {
             vec![MultiBufferOffset(0)..MultiBufferOffset(1)]
         )
     });
-    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
     cx.assert_state("jˇhello", Mode::Insert);
     cx.simulate_keystrokes("k j k");
@@ -1396,7 +1396,7 @@ async fn test_completion_menu_scroll_aside(cx: &mut TestAppContext) {
 
     cx.set_state("variableˇ", Mode::Insert);
     cx.simulate_keystroke(".");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut initial_offset: Pixels = px(0.0);
 
@@ -1488,6 +1488,7 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
 
     cx.simulate_keystrokes("c d");
     prepare_request.next().await.unwrap();
+    cx.run_until_parked_with_frame();
     cx.simulate_input("after");
     cx.simulate_keystrokes("enter");
     rename_request.next().await.unwrap();
@@ -1530,6 +1531,7 @@ async fn test_visual_rename_uses_visible_cursor_position(cx: &mut gpui::TestAppC
 
     cx.simulate_keystrokes("g r n");
     prepare_request.next().await.unwrap();
+    cx.run_until_parked_with_frame();
     cx.simulate_input("after");
     cx.simulate_keystrokes("enter");
     rename_request.next().await.unwrap();
@@ -1907,23 +1909,23 @@ async fn test_mouse_drag_across_anchor_does_not_drift(cx: &mut TestAppContext) {
     let anchor_pos = cx.pixel_position("one tˇwo three four");
 
     cx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     cx.simulate_mouse_move(drag_left, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.assert_state("«ˇone t»wo three four", Mode::Visual);
 
     cx.simulate_mouse_move(anchor_pos, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     cx.simulate_mouse_move(drag_left, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.assert_state("«ˇone t»wo three four", Mode::Visual);
 
     cx.simulate_mouse_move(anchor_pos, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.simulate_mouse_move(drag_left, MouseButton::Left, Modifiers::none());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     cx.assert_state("«ˇone t»wo three four", Mode::Visual);
 
     cx.simulate_mouse_up(drag_left, MouseButton::Left, Modifiers::none());
@@ -2476,13 +2478,13 @@ async fn test_remap_nested_pineapple(cx: &mut gpui::TestAppContext) {
 
     cx.set_shared_state("ˇ").await;
     cx.simulate_shared_keystrokes("i p i n").await;
-    cx.executor().advance_clock(Duration::from_millis(1000));
+    cx.advance_clock(Duration::from_millis(1000));
     cx.run_until_parked();
     cx.shared_state().await.assert_eq("📌ˇ");
 
     cx.set_shared_state("ˇ").await;
     cx.simulate_shared_keystrokes("i p i n e").await;
-    cx.executor().advance_clock(Duration::from_millis(1000));
+    cx.advance_clock(Duration::from_millis(1000));
     cx.run_until_parked();
     cx.shared_state().await.assert_eq("🌲ˇ");
 
@@ -2710,7 +2712,7 @@ async fn test_folded_multibuffer_excerpts(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         VimTestContext::init_keybindings(true, cx);
     });
-    let (editor, cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut cx) = cx.add_window_view(|window, cx| {
         let multi_buffer = MultiBuffer::build_multi(
             [
                 ("111\n222\n333\n444\n", vec![Point::row_range(0..2)]),
@@ -2737,6 +2739,7 @@ async fn test_folded_multibuffer_excerpts(cx: &mut gpui::TestAppContext) {
 
         editor
     });
+    let cx = &mut cx;
     let mut cx = EditorTestContext::for_editor_in(editor.clone(), cx).await;
 
     cx.assert_excerpts_with_selections(indoc! {"
@@ -3390,7 +3393,7 @@ async fn test_send_keystrokes_no_key_equivalent_mapping_46509(cx: &mut gpui::Tes
 async fn test_project_search_opens_in_normal_mode(cx: &mut gpui::TestAppContext) {
     VimTestContext::init(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({

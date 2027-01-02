@@ -584,7 +584,8 @@ mod tests {
 
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
         cx.run_until_parked();
         let (rendered, _) = cx.draw(
@@ -634,7 +635,8 @@ mod tests {
 
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
                 "<h1>Hello</h1><blockquote><p>world</p></blockquote><ul><li>item</li></ul>".into(),

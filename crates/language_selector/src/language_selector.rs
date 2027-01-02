@@ -554,8 +554,9 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         register_test_languages(&project, cx);
@@ -595,8 +596,9 @@ mod tests {
             .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/test").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         register_test_languages(&project, cx);

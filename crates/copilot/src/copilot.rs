@@ -1465,7 +1465,7 @@ mod tests {
         use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
 
         // Copilot and Node acquisition both use the process-global data directory.
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         if env::var_os("ZED_COPILOT_INSTALL_TEST_CHILD").is_none() {
             let output = util::command::new_command(env::current_exe().expect("test executable"))
                 .args([

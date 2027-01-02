@@ -517,7 +517,7 @@ mod tests {
         cx: &mut TestAppContext,
         rows: usize,
         cols: usize,
-    ) -> (Entity<TableView>, &mut VisualTestContext) {
+    ) -> (Entity<TableView>, VisualTestContext) {
         cx.update(|cx| {
             workspace::AppState::test(cx);
             editor::init(cx);
@@ -637,7 +637,8 @@ mod tests {
 
     #[gpui::test]
     fn test_compute_move_directions_and_edges(cx: &mut TestAppContext) {
-        let (view, cx) = setup_test_view(cx, 10, 5);
+        let (view, mut cx) = setup_test_view(cx, 10, 5);
+        let cx = &mut cx;
 
         view.read_with(cx, |this, cx| {
             use MoveUnit as U;
@@ -657,7 +658,8 @@ mod tests {
 
     #[gpui::test]
     fn test_navigation_and_selection_actions(cx: &mut TestAppContext) {
-        let (view, cx) = setup_test_view(cx, 10, 5);
+        let (view, mut cx) = setup_test_view(cx, 10, 5);
+        let cx = &mut cx;
 
         let cell = |row, column| DataCellId::new(DataRow(row), AnyColumn(column));
         let move_focus = |direction, unit| MoveFocusedCell { direction, unit };
@@ -714,7 +716,8 @@ mod tests {
 
     #[gpui::test]
     fn test_mouse_cell_selection_and_drag(cx: &mut TestAppContext) {
-        let (view, cx) = setup_test_view(cx, 10, 5);
+        let (view, mut cx) = setup_test_view(cx, 10, 5);
+        let cx = &mut cx;
         let cell = |row, column| DataCellId::new(DataRow(row), AnyColumn(column));
 
         // 1. Mouse down on (2, 1) creates single cell selection

@@ -1868,7 +1868,7 @@ pub mod tests {
             );
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -1895,7 +1895,7 @@ pub mod tests {
                 editor.handle_input("some change", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["2".to_string()];
@@ -1918,7 +1918,7 @@ pub mod tests {
             .await
             .into_response()
             .expect("inlay refresh request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["3".to_string()];
@@ -1971,8 +1971,8 @@ pub mod tests {
             );
         })
         .await;
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -1992,17 +1992,17 @@ pub mod tests {
                 editor.handle_input("foo", window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.advance_clock(Duration::from_millis(5));
         let refresh_request = fake_server
             .request::<lsp::request::InlayHintRefreshRequest>((), lsp::DEFAULT_LSP_REQUEST_TIMEOUT);
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.advance_clock(Duration::from_millis(5));
         editor
             .update(cx, |editor, _window, cx| {
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
         refresh_request.await.into_response().unwrap();
         editor
             .update(cx, |editor, _window, cx| {
@@ -2058,8 +2058,8 @@ pub mod tests {
             }
         })
         .await;
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -2076,12 +2076,12 @@ pub mod tests {
             .await
             .into_response()
             .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
 
         first_request_unblock.send(()).unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
         assert_eq!(
             2,
             lsp_request_count.load(Ordering::Acquire),
@@ -2144,7 +2144,7 @@ pub mod tests {
             );
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -2169,14 +2169,14 @@ pub mod tests {
             .await
             .into_response()
             .expect("work done progress create request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         fake_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
             token: lsp::ProgressToken::Number(progress_token),
             value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(
                 lsp::WorkDoneProgressBegin::default(),
             )),
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -2196,7 +2196,7 @@ pub mod tests {
                 lsp::WorkDoneProgressEnd::default(),
             )),
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -2229,7 +2229,7 @@ pub mod tests {
                 editor.handle_input("~", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 let expected_hints = vec!["2".to_string()];
@@ -2273,7 +2273,7 @@ pub mod tests {
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -2376,10 +2376,10 @@ pub mod tests {
         let rs_editor = cx.add_window(|window, cx| {
             Editor::for_buffer(rs_buffer, Some(project.clone()), window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let _rs_fake_server = rs_fake_servers.unwrap().next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Establish a viewport so the editor considers itself visible and the hint refresh
         // pipeline runs. Then explicitly trigger a refresh.
@@ -2390,7 +2390,7 @@ pub mod tests {
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         rs_editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["1".to_string()];
@@ -2403,7 +2403,7 @@ pub mod tests {
             })
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let md_buffer = project
             .update(cx, |project, cx| {
                 project.open_local_buffer(path!("/a/other.md"), cx)
@@ -2412,10 +2412,10 @@ pub mod tests {
             .unwrap();
         let md_editor =
             cx.add_window(|window, cx| Editor::for_buffer(md_buffer, Some(project), window, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let _md_fake_server = md_fake_servers.unwrap().next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Establish a viewport so the editor considers itself visible and the hint refresh
         // pipeline runs. Then explicitly trigger a refresh.
@@ -2426,7 +2426,7 @@ pub mod tests {
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         md_editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["1".to_string()];
@@ -2447,7 +2447,7 @@ pub mod tests {
                 editor.handle_input("some rs change", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         rs_editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["2".to_string()];
@@ -2479,7 +2479,7 @@ pub mod tests {
                 editor.handle_input("some md change", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         md_editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec!["2".to_string()];
@@ -2576,7 +2576,7 @@ pub mod tests {
             }
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -2611,7 +2611,7 @@ pub mod tests {
             .await
             .into_response()
             .expect("inlay refresh request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -2687,7 +2687,7 @@ pub mod tests {
                     toggle_on_modifiers_press: None,
                 })
             });
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             editor.update(cx, |editor, _, cx| {
                 assert_eq!(
                     lsp_request_count.load(Ordering::Relaxed),
@@ -2734,7 +2734,7 @@ pub mod tests {
                 toggle_on_modifiers_press: None,
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -2769,7 +2769,7 @@ pub mod tests {
             .await
             .into_response()
             .expect("inlay refresh request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _window, cx| {
                 assert_eq!(
@@ -2807,7 +2807,7 @@ pub mod tests {
                 toggle_on_modifiers_press: None,
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -2842,7 +2842,7 @@ pub mod tests {
             .await
             .into_response()
             .expect("inlay refresh request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -2930,7 +2930,7 @@ pub mod tests {
             expected_changes.push(change_after_opening);
         }
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -2976,7 +2976,7 @@ pub mod tests {
             }));
         }
         let _ = future::join_all(edits).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -3016,7 +3016,7 @@ pub mod tests {
 
         let (unblock_request, request_gate) = oneshot::channel::<()>();
         let request_gate = Arc::new(Mutex::new(Some(request_gate)));
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -3073,7 +3073,7 @@ pub mod tests {
         let _editor = cx.add_window(|window, cx| {
             Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let _fake_server = fake_servers.next().await.unwrap();
 
         // Query a single chunk far into the buffer, so that its chunk id is well past the
@@ -3097,7 +3097,7 @@ pub mod tests {
             1,
             "Should have started a hint fetch for exactly the queried chunk"
         );
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(
             request_gate.lock().is_none(),
             "Language server should have received the inlay hint request"
@@ -3109,7 +3109,7 @@ pub mod tests {
             let entire_buffer = 0..buffer.len();
             buffer.edit([(entire_buffer, "fn main() {}")], None, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // The stale response must be discarded rather than indexing the rebuilt, much
         // shorter chunk cache with the pending request's chunk id.
@@ -3134,7 +3134,7 @@ pub mod tests {
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -3206,10 +3206,10 @@ pub mod tests {
             .unwrap();
         let editor =
             cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let _fake_server = fake_servers.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let ranges = lsp_request_ranges
             .lock()
@@ -3228,15 +3228,15 @@ pub mod tests {
             })
             .unwrap();
         // Wait for the first hints request to fire off
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         editor
             .update(cx, |editor, window, cx| {
                 editor.scroll_screen(&ScrollAmount::Page(1.0), window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         let visible_range_after_scrolls = editor_visible_range(&editor, cx);
         let visible_line_count = editor
             .update(cx, |editor, _window, _| {
@@ -3294,8 +3294,8 @@ pub mod tests {
                 );
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         editor.update(cx, |_, _, _| {
             let ranges = lsp_request_ranges
                 .lock()
@@ -3311,8 +3311,8 @@ pub mod tests {
                 editor.handle_input("++++more text++++", window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
         editor.update(cx, |editor, _window, cx| {
             let mut ranges = lsp_request_ranges.lock().drain(..).collect::<Vec<_>>();
             ranges.sort_by_key(|r| r.start);
@@ -3350,7 +3350,7 @@ pub mod tests {
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
                 path!("/a"),
                 json!({
@@ -3421,7 +3421,7 @@ pub mod tests {
             multibuffer
         });
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multibuffer, Some(project.clone()), window, cx)
         });
@@ -3494,7 +3494,7 @@ pub mod tests {
             })
             .next()
             .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -3537,7 +3537,7 @@ pub mod tests {
                 );
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec![
@@ -3553,8 +3553,8 @@ pub mod tests {
                 assert_eq!(expected_hints, visible_hint_labels(editor, cx));
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec![
@@ -3591,8 +3591,9 @@ pub mod tests {
                 );
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec![
@@ -3632,7 +3633,7 @@ pub mod tests {
                 );
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec![
@@ -3669,7 +3670,7 @@ pub mod tests {
                 });
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         // Edit triggers the scrolling too
         editor_edited.store(true, Ordering::Release);
         editor
@@ -3677,10 +3678,10 @@ pub mod tests {
                 editor.handle_input("++++more text++++", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         // Wait again to trigger the inlay hints fetch on scroll
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _window, cx| {
                 let expected_hints = vec![
@@ -3719,7 +3720,7 @@ pub mod tests {
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -3835,8 +3836,8 @@ let c = 3;"#
         });
 
         let _fake_server = fake_servers.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         assert_eq!(
             vec![
@@ -3895,8 +3896,8 @@ let c = 3;"#
                 editor.handle_input("a", window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(1000));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(1000));
+        cx.run_until_parked();
         assert_eq!(
             vec![
                 (
@@ -3966,7 +3967,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -4021,7 +4022,7 @@ let c = 3;"#
             );
         });
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multibuffer, Some(project.clone()), window, cx)
         });
@@ -4092,8 +4093,8 @@ let c = 3;"#
             })
             .next()
             .await;
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4125,7 +4126,7 @@ let c = 3;"#
                 })
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4158,7 +4159,7 @@ let c = 3;"#
                 toggle_on_modifiers_press: None,
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4198,7 +4199,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -4258,7 +4259,7 @@ let c = 3;"#
             cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
 
         // Allow LSP to initialize
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Establish a viewport and explicitly trigger hint refresh.
         // This ensures we control exactly when hints are requested.
@@ -4273,8 +4274,8 @@ let c = 3;"#
         // Allow LSP initialization and hint request/response to complete.
         // Use multiple advance_clock + run_until_parked cycles to ensure all async work completes.
         for _ in 0..5 {
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked();
         }
 
         // At this point we should have exactly one hint from our explicit refresh.
@@ -4343,7 +4344,7 @@ let c = 3;"#
             })
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 let expected_hints = vec!["1".to_string()];
@@ -4361,7 +4362,7 @@ let c = 3;"#
                 editor.toggle_inlay_hints(&crate::ToggleInlayHints, window, cx)
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4390,7 +4391,7 @@ let c = 3;"#
                 toggle_on_modifiers_press: None,
             })
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 let expected_hints = vec!["1".to_string()];
@@ -4408,7 +4409,7 @@ let c = 3;"#
                 editor.toggle_inlay_hints(&crate::ToggleInlayHints, window, cx)
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4429,7 +4430,7 @@ let c = 3;"#
                 editor.toggle_inlay_hints(&crate::ToggleInlayHints, window, cx)
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor.update(cx, |editor, _, cx| {
             let expected_hints = vec!["1".to_string()];
             assert_eq!(
@@ -4485,7 +4486,7 @@ let c = 3;"#
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4502,7 +4503,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(true), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4523,7 +4524,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(Vec::<String>::new(), visible_hint_labels(editor, cx));
@@ -4535,7 +4536,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(true), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["1".to_string()], cached_hint_labels(editor, cx));
@@ -4552,7 +4553,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4572,7 +4573,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["1".to_string()], cached_hint_labels(editor, cx));
@@ -4589,7 +4590,7 @@ let c = 3;"#
                 editor.toggle_inlay_hints(&crate::ToggleInlayHints, window, cx)
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4610,7 +4611,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(true), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4630,7 +4631,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(true), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["1".to_string()], cached_hint_labels(editor, cx));
@@ -4647,7 +4648,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -4667,7 +4668,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["1".to_string()], cached_hint_labels(editor, cx));
@@ -4686,7 +4687,7 @@ let c = 3;"#
                 editor.handle_input("x", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["2".to_string()], cached_hint_labels(editor, cx));
@@ -4699,7 +4700,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::ModifiersChanged(false), cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(vec!["2".to_string()], cached_hint_labels(editor, cx));
@@ -4724,7 +4725,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -4834,8 +4835,9 @@ let c = 3;"#
 
         // Use a VisualTestContext and explicitly establish a viewport on the editor (the production
         // trigger for `NewLinesShown` / inlay hint refresh) by setting visible line/column counts.
-        let (editor_entity, cx) =
+        let (editor_entity, mut cx) =
             cx.add_window_view(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
+        let cx = &mut cx;
 
         editor_entity.update_in(cx, |editor, window, cx| {
             // Establish a viewport. The exact values are not important for this test; we just need
@@ -4846,18 +4848,18 @@ let c = 3;"#
             // Explicitly trigger a refresh now that the viewport exists.
             editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor_entity.update_in(cx, |editor, window, cx| {
             editor.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
                 s.select_ranges([Point::new(10, 0)..Point::new(10, 0)])
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Allow any async inlay hint request/response work to complete.
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         editor_entity.update(cx, |editor, cx| {
             let expected_hints = vec![
@@ -4885,7 +4887,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -5150,8 +5152,8 @@ let c = 3;"#
 
         let fake_server = fake_servers.next().await.unwrap();
         let _fake_server_2 = fake_servers_2.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -5204,6 +5206,7 @@ let c = 3;"#
                 editor.handle_input("a", window, cx);
             })
             .unwrap();
+        cx.run_until_parked_with_frame();
         // Add more racy additive hint tasks.
         editor
             .update(cx, |editor, window, cx| {
@@ -5211,8 +5214,8 @@ let c = 3;"#
             })
             .unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(1000));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(1000));
+        cx.run_until_parked_with_frame();
         refresh_request.await.into_response().unwrap();
         editor
             .update(cx, |editor, _window, cx| {
@@ -5268,7 +5271,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let mut file_content = String::from("fn main() {\n");
         for i in 0..150 {
             file_content.push_str(&format!("    let v{i} = {i};\n"));
@@ -5334,7 +5337,7 @@ let c = 3;"#
             .unwrap();
         let editor =
             cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let _fake_server = fake_servers.next().await.unwrap();
 
         editor
@@ -5344,8 +5347,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -5369,7 +5372,7 @@ let c = 3;"#
             })
             .unwrap();
         // Let the BufferEdited event propagate and the edit task get spawned.
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Step 2: Scroll down to reveal a new chunk, then trigger NewLinesShown.
         // This spawns a scroll task with the shorter 50ms debounce.
@@ -5388,8 +5391,8 @@ let c = 3;"#
         // Step 3: Advance clock past scroll debounce (50ms) but NOT past edit
         // debounce (700ms). The scroll task completes and adds hints for the
         // new chunk.
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         // The scroll task's apply_fetched_hints also processes
         // invalidate_hints_for_buffers (set by the earlier BufferEdited), which
@@ -5409,8 +5412,8 @@ let c = 3;"#
         // completes, calling apply_fetched_hints with should_invalidate()=true,
         // which removes ALL visible hints (including the scroll chunk's) but only
         // adds back hints for its own chunks (chunk_0).
-        cx.executor().advance_clock(Duration::from_millis(700));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(700));
+        cx.run_until_parked();
 
         // At this point the edit task has:
         //   - removed chunk_50's hint (via should_invalidate removing all visible)
@@ -5426,8 +5429,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -5468,7 +5471,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -5594,7 +5597,7 @@ let c = 3;"#
             .unwrap();
         let editor =
             cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let fake_server_a = fake_servers_a.next().await.unwrap();
         let _fake_server_b = fake_servers_b.next().await.unwrap();
@@ -5606,8 +5609,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         // Verify both servers' hints are present initially.
         editor
@@ -5629,8 +5632,8 @@ let c = 3;"#
             .await
             .into_response()
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         // Also trigger NewLinesShown to give the system a chance to recover
         // any chunks that might have been cleared.
@@ -5639,8 +5642,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _window, cx| {
@@ -5678,13 +5681,13 @@ let c = 3;"#
                 editor.accept_inlay_hint(&AcceptInlayHint, window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         fake_server_a
             .request::<lsp::request::InlayHintRefreshRequest>((), lsp::DEFAULT_LSP_REQUEST_TIMEOUT)
             .await
             .into_response()
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -5696,7 +5699,7 @@ let c = 3;"#
         release_resolve
             .send(())
             .expect("server B resolve must survive server A's refresh");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(
@@ -5724,7 +5727,7 @@ let c = 3;"#
                 ..InlayHintSettingsContent::default()
             })
         });
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -5837,12 +5840,12 @@ let c = 3;"#
             );
             multibuffer
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
         let fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(visible_hint_labels(editor, cx), vec![": u32", ": u64"]);
@@ -5876,7 +5879,7 @@ let c = 3;"#
                 editor.accept_inlay_hint(&AcceptInlayHint, window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             buffer_texts(cx),
             (
@@ -5890,7 +5893,7 @@ let c = 3;"#
                 editor.undo(&crate::Undo, window, cx)
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(buffer_texts(cx), original_texts);
 
         *eager_file.lock() = "second.rs";
@@ -5899,7 +5902,7 @@ let c = 3;"#
             .await
             .into_response()
             .expect("inlay hint refresh request");
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let (release_resolve, gate) = oneshot::channel();
         *resolve_gate.lock() = Some(gate);
         editor
@@ -5917,10 +5920,10 @@ let c = 3;"#
                 });
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(buffer_texts(cx), original_texts);
         release_resolve.send(()).expect("pending resolve gate");
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             buffer_texts(cx),
             original_texts,
@@ -5938,7 +5941,7 @@ let c = 3;"#
                 editor.accept_inlay_hint(&AcceptInlayHint, window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(buffer_texts(cx), original_texts);
 
         editor
@@ -5953,7 +5956,7 @@ let c = 3;"#
                 editor.accept_inlay_hint(&AcceptInlayHint, window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         let accepted_texts = (
             original_texts.0,
             "fn second() { let b: u64 = 2; }\n".to_string(),
@@ -5967,7 +5970,7 @@ let c = 3;"#
         cx.update_editor(|editor, window, cx| {
             window.focus(&editor.focus_handle, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let hint_row = cx
             .display_text()
             .lines()
@@ -6064,7 +6067,7 @@ let c = 3;"#
         )
         .await;
         cx.set_state("fn main() { let valueˇ = 1; }\n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec![": u32"]);
         });
@@ -6101,7 +6104,7 @@ let c = 3;"#
         cx.update_buffer(|buffer, cx| {
             buffer.edit([(trailing_newline.clone(), "")], None, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let hint_requests_after_edit = hint_requests.load(Ordering::Acquire);
         let version_after_edit = cx.buffer(|buffer, _| buffer.version());
 
@@ -6121,7 +6124,7 @@ let c = 3;"#
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.buffer_text(), "fn main() { let value = 1; }");
         assert_eq!(
             hint_requests.load(Ordering::Acquire),
@@ -6200,7 +6203,8 @@ let c = 3;"#
         )
         .await;
         cx.set_state("fn main() { let valueˇ = 1; }\n");
-        cx.background_executor.advance_clock(debounce);
+        cx.advance_clock(debounce);
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec![": u32"]);
         });
@@ -6213,13 +6217,13 @@ let c = 3;"#
             .await
             .into_response()
             .expect("inlay hint refresh request");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(hint_requests.load(Ordering::Acquire), 1);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec![": u32"]);
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             assert!(
                 window.is_action_available(&AcceptInlayHint, cx),
@@ -6229,7 +6233,7 @@ let c = 3;"#
         cx.dispatch_action(AcceptInlayHint);
         assert_eq!(cx.buffer_text(), "fn main() { let value = 1; }\n");
 
-        cx.background_executor.advance_clock(debounce);
+        cx.advance_clock(debounce);
         assert_eq!(hint_requests.load(Ordering::Acquire), 2);
         assert_eq!(cx.buffer_text(), "fn main() { let value: u64 = 1; }\n");
     }
@@ -6308,7 +6312,7 @@ let c = 3;"#
             .await
             .into_response()
             .expect("inlay hint refresh request");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, window, cx| {
                 assert!(editor.apply_inlay_hint_text_edits(
@@ -6328,8 +6332,8 @@ let c = 3;"#
                 assert_eq!(editor.text(cx), "fn main() { let value = 1; }\n");
             })
             .unwrap();
-        cx.executor().advance_clock(debounce);
-        cx.executor().run_until_parked();
+        cx.advance_clock(debounce);
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 assert_eq!(editor.text(cx), "fn main() { let value: u32 = 1; }\n");
@@ -6389,7 +6393,7 @@ let c = 3;"#
         });
 
         let text = "fn main() { f(x); } // padding to keep hints from being trimmed";
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/a"), json!({ "main.rs": text }))
             .await;
         let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
@@ -6477,7 +6481,7 @@ let c = 3;"#
             .await
             .unwrap();
         let editor = cx.add_window(|w, cx| Editor::for_buffer(buffer, Some(project), w, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let _a = servers_a.next().await.unwrap();
         editor
             .update(cx, |editor, window, cx| {
@@ -6486,8 +6490,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -6515,10 +6519,10 @@ let c = 3;"#
                 rust_servers(&["rust-analyzer", "secondary-ls"]),
             );
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let _b = servers_b.next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         // B's registration must go through the non-invalidating path: only B is queried,
         // A's displayed hint survives and has to be re-biased in place.
@@ -6573,7 +6577,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -6682,15 +6686,15 @@ let c = 3;"#
             multibuffer
         });
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
 
         let _rs_fake_server = rs_fake_servers.unwrap().next().await.unwrap();
         let _ts_fake_server = ts_fake_servers.unwrap().next().await.unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         // Verify initial state: both languages have exactly one hint each
         editor
@@ -6728,7 +6732,7 @@ let c = 3;"#
                 editor.handle_input("x", window, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Trigger NewLinesShown — this causes TypeScript chunks to be re-fetched
         // because hint_chunk_fetching was wiped by clear(). The cached hints pass
@@ -6739,7 +6743,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Assert: TypeScript hints must NOT be duplicated
         editor
@@ -6809,7 +6813,7 @@ let c = 3;"#
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         editor
             .update(cx, |editor, _, cx| {
                 let expected_hints = vec!["stale hint".to_string()];
@@ -6834,7 +6838,7 @@ let c = 3;"#
                 });
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         editor
             .update(cx, |editor, _, cx| {
@@ -6890,7 +6894,7 @@ let c = 3;"#
                     hint(1, 3, lsp::InlayHintKind::TYPE, "buffer_end"),
                 ]))
             });
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.assert_display_state("ˇfooclipped_column\nbarbuffer_end");
     }
@@ -7043,21 +7047,21 @@ let c = 3;"#
         )
         .await;
         cx.set_state("fn mainˇ() {}\n");
-        cx.background_executor.advance_clock(edit_debounce);
-        cx.run_until_parked();
+        cx.advance_clock(edit_debounce);
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec!["run 0"]);
         });
 
         cx.dispatch_action(RestartLanguageServer);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(server_runs.load(Ordering::Acquire), 2);
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec!["run 1"]);
         });
 
-        cx.background_executor.advance_clock(edit_debounce);
-        cx.run_until_parked();
+        cx.advance_clock(edit_debounce);
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             assert_eq!(visible_hint_labels(editor, cx), vec!["run 1"]);
         });
@@ -7139,7 +7143,7 @@ let c = 3;"#
         text: &'static str,
         initialize: impl 'static + Send + Fn(&mut FakeLanguageServer, &'static str) + Send + Sync,
     ) -> (&'static str, WindowHandle<Editor>, FakeLanguageServer) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -7182,7 +7186,7 @@ let c = 3;"#
             })
             .unwrap();
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let fake_server = fake_servers.next().await.unwrap();
 
         // Establish a viewport so the editor considers itself visible and the hint refresh
@@ -7194,7 +7198,7 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         (file_path, editor, fake_server)
     }
 
@@ -7255,7 +7259,7 @@ let c = 3;"#
             })
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -7374,7 +7378,7 @@ let c = 3;"#
         fake_server_b
             .receive_notification::<lsp::notification::DidOpenTextDocument>()
             .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let editor =
             cx.add_window(|window, cx| Editor::for_buffer(buffer, Some(project), window, cx));
@@ -7385,8 +7389,8 @@ let c = 3;"#
                 editor.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let expected = "fn main() { f(hint: x); } // padding to keep hints from being trimmed";
 
@@ -7417,8 +7421,8 @@ let c = 3;"#
             .await
             .into_response()
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         assert_eq!(
             b_requests.load(Ordering::SeqCst),
             2,
@@ -7479,20 +7483,20 @@ let c = 3;"#
             .await
             .into_response()
             .expect("work done progress create request failed");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         fake_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
             token: lsp::ProgressToken::Number(progress_token),
             value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::Begin(
                 lsp::WorkDoneProgressBegin::default(),
             )),
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         fake_server.notify::<lsp::notification::Progress>(lsp::ProgressParams {
             token: lsp::ProgressToken::Number(progress_token),
             value: lsp::ProgressParamsValue::WorkDone(lsp::WorkDoneProgress::End(
                 lsp::WorkDoneProgressEnd::default(),
             )),
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
     }
 }

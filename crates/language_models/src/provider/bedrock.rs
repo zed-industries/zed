@@ -4769,7 +4769,7 @@ mod tests {
                     .body(AsyncBody::from(catalog_json))?)
             }
         });
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         let provider = cx.update(|cx| new_test_provider_with_fs(http_client, fs.clone(), cx));
 
         cx.run_until_parked();
@@ -4803,7 +4803,7 @@ mod tests {
             cx,
             serde_json::json!({"endpoint_url": "https://gateway.example.com/bedrock"}),
         );
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         fs.create_dir(Path::new("/cache/bedrock"))
             .await
             .expect("create the cache directory");
@@ -5197,7 +5197,7 @@ mod tests {
         let pending = provider.resolve_request_auth_with(&cx.to_async(), no_environment, |_, _| {
             futures::future::pending()
         });
-        cx.executor().advance_clock(CREDENTIALS_LOAD_TIMEOUT);
+        cx.advance_clock(CREDENTIALS_LOAD_TIMEOUT);
         let error = pending.await.err().expect("resolution should time out");
         assert!(error.to_string().contains("timed out"), "{error}");
     }

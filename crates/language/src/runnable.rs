@@ -424,7 +424,7 @@ mod tests {
         let source_owned = source.to_string();
         let buffer = cx
             .new(|cx| Buffer::local(source_owned.clone(), cx).with_language(language.clone(), cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let range = offset_range.unwrap_or(0..source_owned.len());
         buffer.update(cx, |buffer, _| {
             buffer.snapshot().runnable_ranges(range).collect()

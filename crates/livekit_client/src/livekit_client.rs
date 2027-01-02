@@ -145,7 +145,7 @@ impl Room {
         let output_audio_device = AudioSettings::get_global(cx).output_audio_device.clone();
         Ok(self
             .playback
-            .play_remote_audio_track(&track.0, output_audio_device))
+            .play_remote_audio_track(&track.0, output_audio_device, cx))
     }
 
     pub async fn get_stats(&self) -> Result<livekit::SessionStats> {

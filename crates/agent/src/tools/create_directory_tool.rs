@@ -375,7 +375,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/root/project"), json!({})).await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
         let input_path = PathBuf::from("~")
@@ -437,7 +437,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(path!("/root/project"), json!({})).await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
         let outside_path = agent_skills::global_skills_dir()
@@ -499,7 +499,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
 
@@ -566,7 +566,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
 
@@ -626,7 +626,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
 
@@ -712,7 +712,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let tool = Arc::new(CreateDirectoryTool::new(project));
 
@@ -751,7 +751,7 @@ mod tests {
         fs.insert_tree(path!("/root"), json!({ "project": { "src": {} } }))
             .await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // The sandbox create path operates on the *real* filesystem, so use a
         // real directory outside the (fake) project.
@@ -815,7 +815,7 @@ mod tests {
         fs.insert_tree(path!("/root"), json!({ "project": { "src": {} } }))
             .await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let scratch = tempfile::tempdir().unwrap();
         let target = scratch.path().join("denied_dir");

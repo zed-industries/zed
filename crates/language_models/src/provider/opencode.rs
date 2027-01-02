@@ -1000,7 +1000,7 @@ mod tests {
             (Some(test_catalog()), true, true, 1),
             (None, false, false, 1),
         ] {
-            let fs = FakeFs::new(cx.background_executor.clone());
+            let fs = FakeFs::new(cx.background_executor().clone());
             let cache_path = PathBuf::from("/cache/opencode/models.json");
             if let Some(cached) = cached {
                 fs.create_dir(Path::new("/cache/opencode")).await.unwrap();
@@ -1066,8 +1066,7 @@ mod tests {
             }
 
             *fail_request.lock() = false;
-            cx.background_executor
-                .advance_clock(MODEL_CATALOG_REFRESH_INTERVAL);
+            cx.advance_clock(MODEL_CATALOG_REFRESH_INTERVAL);
             cx.run_until_parked();
             assert_eq!(*requests.lock(), initial_requests + 1);
             provider.state.read_with(cx, |state, _cx| {
@@ -1094,7 +1093,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_fresh_disk_catalog_is_usable(cx: &mut gpui::TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let cache_path = PathBuf::from("/cache/models.json");
         fs.set_next_mtime(SystemTime::now());
         fs.atomic_write(cache_path.clone(), test_catalog().to_string())
@@ -1102,7 +1101,7 @@ mod tests {
             .unwrap();
 
         let (catalog, is_fresh) =
-            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor)
+            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor())
                 .await
                 .unwrap()
                 .unwrap();
@@ -1113,14 +1112,14 @@ mod tests {
 
     #[gpui::test]
     async fn test_invalid_disk_catalog_falls_back_to_network(cx: &mut gpui::TestAppContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let cache_path = PathBuf::from("/cache/models.json");
         fs.atomic_write(cache_path.clone(), "not json".to_string())
             .await
             .unwrap();
 
         assert!(
-            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor)
+            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor())
                 .await
                 .is_err()
         );

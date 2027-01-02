@@ -150,7 +150,7 @@ impl Vim {
 mod test {
     use indoc::indoc;
 
-    use gpui::ClipboardItem;
+    use gpui::{ClipboardItem, ClipboardKind, Platform as _};
     use settings::UseSystemClipboard;
 
     use crate::{state::Mode, test::VimTestContext};
@@ -167,7 +167,10 @@ mod test {
             Mode::HelixNormal,
         );
 
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("clipboard".to_string()),
+        );
         cx.simulate_keystrokes("p");
         cx.assert_state(
             indoc! {"
@@ -193,7 +196,10 @@ mod test {
             Mode::HelixNormal,
         );
 
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("clipboard".to_string()),
+        );
         cx.simulate_keystrokes("p");
         cx.assert_state(
             indoc! {"
@@ -210,7 +216,10 @@ mod test {
         cx.enable_helix();
         cx.set_state("ˇ", Mode::HelixNormal);
 
-        cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("a\r\nb".to_string()),
+        );
         cx.simulate_keystrokes("\" + p");
 
         cx.assert_state("«a\nbˇ»", Mode::HelixNormal);
@@ -226,7 +235,10 @@ mod test {
             editor.expand_all_diff_hunks(&editor::actions::ExpandAllDiffHunks, window, cx);
         });
 
-        cx.write_to_clipboard(ClipboardItem::new_string("replacement text".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("replacement text".to_string()),
+        );
         cx.simulate_keystrokes("j p");
 
         let buffer_text = cx.update_editor(|editor, _window, cx| {
@@ -245,7 +257,10 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();
         cx.set_state("aˇb", Mode::HelixNormal);
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("clipboard".to_string()),
+        );
         cx.update_editor(|editor, _window, _cx| editor.set_read_only(true));
 
         cx.simulate_keystrokes("p");

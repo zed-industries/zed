@@ -2,7 +2,8 @@ use agent_skills::{Skill, SkillIndex, SkillSource, encode_skill_share_link};
 use anyhow::Context as _;
 use fs::RemoveOptions;
 use gpui::{
-    App, ClipboardItem, Entity, EntityId, PromptLevel, ScrollHandle, SharedString, Task, prelude::*,
+    App, ClipboardItem, ClipboardKind, Entity, EntityId, PromptLevel, ScrollHandle, SharedString,
+    Task, prelude::*,
 };
 use project::{Project, Worktree, WorktreeId};
 use std::path::PathBuf;
@@ -119,7 +120,10 @@ pub(crate) fn copy_skill_share_link(
                 let link = encode_skill_share_link(&content);
                 settings_window
                     .update(cx, |settings_window, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(link));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(link),
+                        );
                         settings_window.last_copied_skill_directory_path = Some(directory_path);
                         cx.notify();
                     })

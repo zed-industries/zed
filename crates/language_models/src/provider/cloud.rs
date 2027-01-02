@@ -843,7 +843,7 @@ mod tests {
     async fn free_plan_does_not_obtain_llm_token(cx: &mut TestAppContext) {
         let (client, user_store, provider) = cx.update(init_test);
         // Let the user store process the initial signed-out status, which clears organizations.
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         client
             .cloud_client()
             .set_credentials(TEST_USER_ID as u32, "token".into());
@@ -884,7 +884,7 @@ mod tests {
             provider
                 .state
                 .update(cx, |state, cx| state.refresh_models(cx));
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
         };
 
         select_organization(cx);
@@ -923,7 +923,7 @@ mod tests {
             .now_or_never()
             .expect("authenticate should return immediately when signed out")
             .expect("authenticate should not fail when no sign-in is in progress");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(authenticate_calls.load(Ordering::SeqCst), 0);
         assert!(matches!(
@@ -950,7 +950,7 @@ mod tests {
             }))
             .expect("authenticate receiver dropped");
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert!(!cx.read(|cx| provider.is_authenticated(cx)));
 
         authenticated_user_tx
@@ -1045,7 +1045,7 @@ mod tests {
             .send(())
             .expect("authenticated user receiver dropped");
         sign_in_task.await.expect("sign-in should complete");
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let model_id = cloud_llm_client::LanguageModelId(Arc::from("test-model"));
         cx.update(|cx| {
@@ -1073,7 +1073,7 @@ mod tests {
             })
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert!(!cx.read(|cx| provider.is_authenticated(cx)));
         assert!(cx.read(|cx| provider.provided_models(cx).is_empty()));

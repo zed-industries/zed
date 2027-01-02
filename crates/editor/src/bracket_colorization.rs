@@ -572,6 +572,7 @@ mod tests {
             cx,
         )
         .await;
+        cx.run_until_parked_with_frame();
 
         cx.set_state(indoc! {r#"ˇuse std::{collections::HashMap, future::Future};
 
@@ -602,8 +603,8 @@ where
     2
 }
 "#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         assert_eq!(
             r#"use std::«1{collections::HashMap, future::Future}1»;
@@ -666,8 +667,8 @@ where
             Editor::new(EditorMode::full(), multi_buffer, None, window, cx)
         });
 
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         assert_eq!(
             "fn main«1()1» «1{}1»
@@ -709,8 +710,8 @@ where
             editor.set_read_only(true);
             editor
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let bracket_colors = |cx: &mut gpui::TestAppContext| {
             editor
@@ -731,7 +732,7 @@ where
         });
         let expected = expected.replace("1;", "2;");
         assert_eq!(bracket_colors(cx), expected);
-        while cx.executor().tick() {
+        while cx.tick() {
             assert_eq!(bracket_colors(cx), expected);
         }
     }
@@ -749,8 +750,8 @@ where
         .await;
 
         cx.set_state(indoc! {r#"ˇ[LLM-powered features](./ai/overview.md), [bring and configure your own API keys](./ai/llm-providers.md#use-your-own-keys)"#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             r#"«1[LLM-powered features]1»«1(./ai/overview.md)1», «1[bring and configure your own API keys]1»«1(./ai/llm-providers.md#use-your-own-keys)1»
@@ -761,8 +762,8 @@ where
         );
 
         cx.set_state(indoc! {r#"ˇ{{}}"#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             r#"«1{«2{}2»}1»
@@ -778,8 +779,8 @@ where
 ((''))('')
 
 ('')((''))"#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             "«1('')1»«1('')1»\n\n«1(«2('')2»)1»«1('')1»\n\n«1('')1»«1(«2('')2»)1»\n1 hsla(207.80, 81.00%, 66.00%, 1.00)\n2 hsla(29.00, 54.00%, 61.00%, 1.00)\n",
@@ -809,8 +810,9 @@ where
         cx.update_editor(|editor, window, cx| {
             editor.move_to_end(&MoveToEnd, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             format!("{simple_brackets_highlights}\n{footer}"),
             bracket_colors_markup(&mut cx),
@@ -821,8 +823,8 @@ where
         let paired_brackets_highlights = (0..rows).map(|_| "«1[]1»«1()1»\n").collect::<String>();
         cx.set_state(&paired_brackets);
         // Wait for reparse to complete after content change
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         cx.update_editor(|editor, _, cx| {
             // Force invalidation of bracket cache after reparse
             editor.colorize_brackets(true, cx);
@@ -831,14 +833,14 @@ where
         cx.update_editor(|editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         // Scroll to end to fetch remaining chunks
         cx.update_editor(|editor, window, cx| {
             editor.move_to_end(&MoveToEnd, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             format!("{paired_brackets_highlights}\n{footer}"),
             bracket_colors_markup(&mut cx),
@@ -870,13 +872,13 @@ where
         cx.update_editor(|editor, window, cx| {
             editor.move_to_end(&MoveToEnd, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         cx.update_editor(|editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let expected = format!(
             "```rs\nfn main«1()1» «1{{\n    let a = vec!«2[\n{filler}    ]2»;\n}}1»\n```\n\n1 hsla(207.80, 81.00%, 66.00%, 1.00)\n2 hsla(29.00, 54.00%, 61.00%, 1.00)\n"
@@ -909,8 +911,8 @@ where
                 let v: Vec<Stringˇ> = vec![];
             }
         "#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         assert_eq!(
             r#"fn main«1()1» «1{
@@ -927,8 +929,8 @@ where
         cx.update_buffer(|buffer, cx| {
             buffer.set_language(Some(rust_lang()), cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         assert_eq!(
             r#"fn main«1()1» «1{
@@ -968,8 +970,8 @@ fn process_data() {
         cx.update_editor(|editor, window, cx| {
             editor.handle_input(" Result<", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             indoc! {r#"
 struct Foo«1<'a, T>1» «1{
@@ -991,8 +993,8 @@ fn process_data«1()1» «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input("Option<Foo<'_, ()", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             indoc! {r#"
 struct Foo«1<'a, T>1» «1{
@@ -1013,8 +1015,8 @@ fn process_data«1()1» «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input(">", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             indoc! {r#"
 struct Foo«1<'a, T>1» «1{
@@ -1036,8 +1038,8 @@ fn process_data«1()1» «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input(">", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             indoc! {r#"
 struct Foo«1<'a, T>1» «1{
@@ -1059,8 +1061,8 @@ fn process_data«1()1» «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input(", ()> = unimplemented!();", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             indoc! {r#"
 struct Foo«1<'a, T>1» «1{
@@ -1111,8 +1113,9 @@ mod foo {
             comment_lines,
         ));
 
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1143,8 +1146,9 @@ mod foo «1{
             editor.move_to_end(&MoveToEnd, window, cx);
             editor.move_up(&MoveUp, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1174,8 +1178,9 @@ mod foo «1{
         cx.update_editor(|editor, window, cx| {
             editor.handle_input("{{}}}", window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1205,8 +1210,9 @@ mod foo «1{
         cx.update_editor(|editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1240,7 +1246,7 @@ mod foo «1{
                 });
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1268,7 +1274,7 @@ mod foo {
                 });
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             &separate_with_comment_lines(
                 indoc! {r#"
@@ -1527,8 +1533,8 @@ mod foo «1{
                 };
             }
         "#});
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         let actual_ranges = cx.update_editor(|editor, window, cx| {
             editor
@@ -1555,8 +1561,8 @@ mod foo «1{
             );
             assert!(was_scrolled.0);
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         let ranges_after_scrolling = cx.update_editor(|editor, window, cx| {
             editor
@@ -1583,8 +1589,8 @@ mod foo «1{
             cx.update_editor(|editor, window, cx| {
                 editor.apply_scroll_delta(gpui::Point::new(0.0, 0.25), window, cx);
             });
-            cx.executor().advance_clock(Duration::from_millis(100));
-            cx.executor().run_until_parked();
+            cx.advance_clock(Duration::from_millis(100));
+            cx.run_until_parked_with_frame();
 
             let colored_brackets = cx.update_editor(|editor, window, cx| {
                 editor
@@ -1686,7 +1692,7 @@ mod foo «1{
         init_test(cx, |language_settings| {
             language_settings.defaults.colorize_brackets = Some(true);
         });
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -1768,8 +1774,8 @@ mod foo «1{
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let editor_snapshot = editor
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
@@ -1809,8 +1815,8 @@ or if the buffer pair spans across multiple excerpts (the one after `mod foo`)"
                 editor.handle_input("{[]", window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         let editor_snapshot = editor
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
             .unwrap();
@@ -1859,8 +1865,8 @@ mod foo «1{
                 });
             });
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
         let editor_snapshot = editor
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
             .unwrap();
@@ -1911,7 +1917,7 @@ mod foo «1{
         init_test(cx, |language_settings| {
             language_settings.defaults.colorize_brackets = Some(true);
         });
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/a"),
             json!({
@@ -1970,8 +1976,8 @@ mod foo «1{
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
 
         let editor_snapshot = editor
             .update(cx, |editor, window, cx| editor.snapshot(window, cx))
@@ -2023,8 +2029,8 @@ mod foo «1{
         );
 
         cx.set_state(&source);
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         cx.update_editor(|editor, window, cx| {
             editor.fold_ranges(
@@ -2034,8 +2040,8 @@ mod foo «1{
                 cx,
             );
         });
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             indoc! {r#"

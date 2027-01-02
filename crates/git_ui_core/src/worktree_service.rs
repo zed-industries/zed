@@ -1508,7 +1508,7 @@ mod tests {
         init_test(cx);
 
         let hook_tasks_json = r#"[{"label":"setup worktree","command":"echo","hide":"never","hooks":["create_worktree"]}]"#;
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
         fs.insert_tree(
             "/root",
@@ -1532,8 +1532,9 @@ mod tests {
             .update(cx, |project, cx| project.git_scans_complete(cx))
             .await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let spawned_task_labels = Arc::new(Mutex::new(Vec::new()));
         multi_workspace.update(cx, |multi_workspace, cx| {
@@ -1620,7 +1621,7 @@ mod tests {
             project::trusted_worktrees::init(collections::HashMap::default(), cx);
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
         fs.insert_tree(
             "/root",
@@ -1676,8 +1677,9 @@ mod tests {
             "main worktree should be trusted after explicit trust"
         );
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.retain_active_workspace(cx);
         });
@@ -1732,7 +1734,7 @@ mod tests {
             project::trusted_worktrees::init(collections::HashMap::default(), cx);
         });
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
         fs.insert_tree(
             "/root",
@@ -1756,9 +1758,10 @@ mod tests {
             project
                 .update(cx, |project, cx| project.git_scans_complete(cx))
                 .await;
-            let (multi_workspace, window_cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut window_cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let window_cx = &mut window_cx;
             multi_workspace.update(window_cx, |multi_workspace, cx| {
                 multi_workspace.retain_active_workspace(cx);
             });

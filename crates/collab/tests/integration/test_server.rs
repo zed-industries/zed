@@ -20,7 +20,7 @@ use collections::{HashMap, HashSet};
 use fs::FakeFs;
 use futures::{StreamExt as _, channel::oneshot};
 use git::GitHostingProviderRegistry;
-use gpui::{AppContext as _, BackgroundExecutor, Entity, Task, TestAppContext, VisualTestContext};
+use gpui::{AppContext as _, Entity, Task, TestAppContext, VisualTestContext};
 use http_client::{FakeHttpClient, Method};
 use language::LanguageRegistry;
 use notifications::NotificationStore;
@@ -85,15 +85,16 @@ pub struct ContactsSummary {
 }
 
 impl TestServer {
-    pub async fn start(deterministic: BackgroundExecutor) -> Self {
+    pub async fn start(cx: &TestAppContext) -> Self {
+        let executor = cx.executor();
         static NEXT_LIVEKIT_SERVER_ID: AtomicUsize = AtomicUsize::new(0);
 
         let use_postgres = env::var("USE_POSTGRES").ok();
         let use_postgres = use_postgres.as_deref();
         let test_db = if use_postgres == Some("true") || use_postgres == Some("1") {
-            TestDb::postgres(deterministic.clone())
+            TestDb::postgres(executor.clone())
         } else {
-            TestDb::sqlite(deterministic.clone())
+            TestDb::sqlite(executor.clone())
         };
         let livekit_server_id = NEXT_LIVEKIT_SERVER_ID.fetch_add(1, SeqCst);
         let livekit_timestamp_source = Arc::new(ManualUnixTimestampSource::new(1_234_567));
@@ -101,11 +102,11 @@ impl TestServer {
             format!("http://livekit.{}.test", livekit_server_id),
             format!("devkey-{}", livekit_server_id),
             format!("secret-{}", livekit_server_id),
-            deterministic.clone(),
+            executor.clone(),
             livekit_timestamp_source.clone(),
         )
         .unwrap();
-        let executor = Executor::Deterministic(deterministic.clone());
+        let executor = Executor::Deterministic(executor);
         let app_state = Self::build_app_state(&test_db, &livekit_server, executor.clone()).await;
         let epoch = app_state
             .db
@@ -115,7 +116,7 @@ impl TestServer {
         let server = Server::new(epoch, app_state.clone());
         server.start().await.unwrap();
         // Advance clock to ensure the server's cleanup task is finished.
-        deterministic.advance_clock(CLEANUP_TIMEOUT);
+        cx.advance_clock(CLEANUP_TIMEOUT);
         Self {
             app_state,
             server,
@@ -136,7 +137,7 @@ impl TestServer {
         cx_a: &mut TestAppContext,
         cx_b: &mut TestAppContext,
     ) -> (TestServer, TestClient, TestClient, ChannelId) {
-        let mut server = Self::start(cx_a.executor()).await;
+        let mut server = Self::start(cx_a).await;
         let client_a = server.create_client(cx_a, "user_a").await;
         let client_b = server.create_client(cx_b, "user_b").await;
         let channel_id = server
@@ -153,7 +154,7 @@ impl TestServer {
     }
 
     pub async fn start1(cx: &mut TestAppContext) -> (TestServer, TestClient) {
-        let mut server = Self::start(cx.executor().clone()).await;
+        let mut server = Self::start(cx).await;
         let client = server.create_client(cx, "user_a").await;
         (server, client)
     }
@@ -393,17 +394,13 @@ impl TestServer {
             .store(true, SeqCst);
     }
 
-    pub fn simulate_long_connection_interruption(
-        &self,
-        peer_id: PeerId,
-        deterministic: BackgroundExecutor,
-    ) {
+    pub fn simulate_long_connection_interruption(&self, peer_id: PeerId, cx: &TestAppContext) {
         self.forbid_connections();
         self.disconnect_client(peer_id);
-        deterministic.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+        cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
         self.allow_connections();
-        deterministic.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
-        deterministic.run_until_parked();
+        cx.advance_clock(RECEIVE_TIMEOUT + RECONNECT_TIMEOUT);
+        cx.run_until_parked();
     }
 
     pub fn forbid_connections(&self) {
@@ -427,7 +424,7 @@ impl TestServer {
                     })
                     .await
                     .unwrap();
-                cx_a.executor().run_until_parked();
+                cx_a.run_until_parked();
                 client_b
                     .app_state
                     .user_store
@@ -451,7 +448,7 @@ impl TestServer {
 
         // Subscribe to channels (simulates opening the collab panel)
         admin_client.initialize_channel_store(admin_cx);
-        admin_cx.executor().run_until_parked();
+        admin_cx.run_until_parked();
 
         let channel_id = admin_cx
             .read(ChannelStore::global)
@@ -464,7 +461,7 @@ impl TestServer {
         for (member_client, member_cx) in members {
             // Subscribe member to channels (simulates opening the collab panel)
             member_client.initialize_channel_store(member_cx);
-            member_cx.executor().run_until_parked();
+            member_cx.run_until_parked();
 
             admin_cx
                 .read(ChannelStore::global)
@@ -479,7 +476,7 @@ impl TestServer {
                 .await
                 .unwrap();
 
-            admin_cx.executor().run_until_parked();
+            admin_cx.run_until_parked();
 
             member_cx
                 .read(ChannelStore::global)
@@ -565,7 +562,7 @@ impl TestServer {
                 .await
                 .unwrap();
 
-            cx_b.executor().run_until_parked();
+            cx_b.run_until_parked();
             let active_call_b = cx_b.read(ActiveCall::global);
             active_call_b
                 .update(*cx_b, |call, cx| call.accept_incoming(cx))
@@ -841,14 +838,14 @@ impl TestClient {
         })
         .await
         .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
     }
 
     pub async fn join_workspace<'a>(
         &'a self,
         channel_id: ChannelId,
         cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         cx.update(|cx| workspace::join_channel(channel_id, self.app_state.clone(), None, None, cx))
             .await
             .unwrap();
@@ -902,7 +899,7 @@ impl TestClient {
         &'a self,
         project: &Entity<Project>,
         cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let app_state = self.app_state.clone();
         let project = project.clone();
         let window = cx.add_window(|window, cx| {
@@ -910,10 +907,10 @@ impl TestClient {
             let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = VisualTestContext::from_window(*window, cx);
         cx.run_until_parked();
         let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
+            .read_with(&cx, |mw, _| mw.workspace().clone())
             .unwrap();
         (workspace, cx)
     }
@@ -921,7 +918,7 @@ impl TestClient {
     pub async fn build_test_workspace<'a>(
         &'a self,
         cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let project = self.build_test_project(cx).await;
         let app_state = self.app_state.clone();
         let window = cx.add_window(|window, cx| {
@@ -929,9 +926,9 @@ impl TestClient {
             let workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
-        let cx = VisualTestContext::from_window(*window, cx).into_mut();
+        let cx = VisualTestContext::from_window(*window, cx);
         let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
+            .read_with(&cx, |mw, _| mw.workspace().clone())
             .unwrap();
         (workspace, cx)
     }
@@ -939,7 +936,7 @@ impl TestClient {
     pub fn active_workspace<'a>(
         &'a self,
         cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+    ) -> (Entity<Workspace>, VisualTestContext) {
         let window = cx.update(|cx| {
             cx.active_window()
                 .unwrap()
@@ -950,7 +947,7 @@ impl TestClient {
         let entity = window
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
-        let cx = VisualTestContext::from_window(*window.deref(), cx).into_mut();
+        let cx = VisualTestContext::from_window(*window.deref(), cx);
         // it might be nice to try and cleanup these at the end of each test.
         (entity, cx)
     }

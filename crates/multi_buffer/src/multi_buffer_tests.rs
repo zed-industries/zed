@@ -129,7 +129,7 @@ fn test_remote(cx: &mut App) {
 }
 
 #[gpui::test]
-fn test_excerpt_boundaries_and_clipping(cx: &mut App) {
+fn test_excerpt_boundaries_and_clipping(cx: &mut gpui::TestAppContext) {
     let buffer_1 = cx.new(|cx| Buffer::local(sample_text(7, 6, 'a'), cx));
     let buffer_2 = cx.new(|cx| Buffer::local(sample_text(7, 6, 'g'), cx));
     let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
@@ -209,7 +209,7 @@ fn test_excerpt_boundaries_and_clipping(cx: &mut App) {
         ]
     );
 
-    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let snapshot = multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
     assert_eq!(
         snapshot.text(),
         indoc!(
@@ -303,7 +303,7 @@ fn test_excerpt_boundaries_and_clipping(cx: &mut App) {
         );
     });
 
-    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let snapshot = multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
     assert_eq!(
         snapshot.text(),
         concat!(
@@ -324,7 +324,7 @@ fn test_excerpt_boundaries_and_clipping(cx: &mut App) {
         }]
     );
 
-    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let snapshot = multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
     assert_eq!(
         snapshot.clip_point(Point::new(0, 5), Bias::Left),
         Point::new(0, 4)
@@ -803,7 +803,7 @@ async fn test_editing_text_in_diff_hunks(cx: &mut TestAppContext) {
         (multibuffer.snapshot(cx), multibuffer.subscribe())
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     multibuffer.update(cx, |multibuffer, cx| {
         multibuffer.set_all_diff_hunks_expanded(cx);
     });
@@ -937,7 +937,7 @@ async fn test_editing_text_in_diff_hunks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn test_excerpt_events(cx: &mut App) {
+fn test_excerpt_events(cx: &mut gpui::TestAppContext) {
     let buffer_1 = cx.new(|cx| Buffer::local(sample_text(10, 3, 'a'), cx));
     let buffer_2 = cx.new(|cx| Buffer::local(sample_text(10, 3, 'm'), cx));
 
@@ -980,8 +980,8 @@ fn test_excerpt_events(cx: &mut App) {
         .detach();
     });
 
-    let buffer_1_snapshot = buffer_1.read(cx).snapshot();
-    let buffer_2_snapshot = buffer_2.read(cx).snapshot();
+    let buffer_1_snapshot = buffer_1.read_with(cx, |buffer, _| buffer.snapshot());
+    let buffer_2_snapshot = buffer_2.read_with(cx, |buffer, _| buffer.snapshot());
     leader_multibuffer.update(cx, |leader, cx| {
         leader.set_excerpt_ranges_for_path(
             PathKey::sorted(0),
@@ -1005,8 +1005,12 @@ fn test_excerpt_events(cx: &mut App) {
         );
     });
     assert_eq!(
-        leader_multibuffer.read(cx).snapshot(cx).text(),
-        follower_multibuffer.read(cx).snapshot(cx).text(),
+        leader_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
+        follower_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
     );
     assert_eq!(*follower_edit_event_count.read(), 2);
 
@@ -1027,8 +1031,12 @@ fn test_excerpt_events(cx: &mut App) {
         );
     });
     assert_eq!(
-        leader_multibuffer.read(cx).snapshot(cx).text(),
-        follower_multibuffer.read(cx).snapshot(cx).text(),
+        leader_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
+        follower_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
     );
     assert_eq!(*follower_edit_event_count.read(), 4);
 
@@ -1036,8 +1044,12 @@ fn test_excerpt_events(cx: &mut App) {
         leader.clear(cx);
     });
     assert_eq!(
-        leader_multibuffer.read(cx).snapshot(cx).text(),
-        follower_multibuffer.read(cx).snapshot(cx).text(),
+        leader_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
+        follower_multibuffer
+            .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+            .text(),
     );
     assert_eq!(*follower_edit_event_count.read(), 5);
 }
@@ -1369,10 +1381,12 @@ fn test_clone_with_pending_changes(cx: &mut App) {
 }
 
 #[gpui::test]
-fn test_set_excerpts_for_path_reuses_excerpts_when_only_primary_changes(cx: &mut App) {
+fn test_set_excerpts_for_path_reuses_excerpts_when_only_primary_changes(
+    cx: &mut gpui::TestAppContext,
+) {
     let buffer = cx.new(|cx| Buffer::local(sample_text(10, 6, 'a'), cx));
     let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
-    let path = PathKey::for_buffer(&buffer, cx);
+    let path = cx.read(|cx| PathKey::for_buffer(&buffer, cx));
 
     let edited_event_count = Arc::new(RwLock::new(0));
     let ranges_updated_event_count = Arc::new(RwLock::new(0));
@@ -1398,7 +1412,9 @@ fn test_set_excerpts_for_path_reuses_excerpts_when_only_primary_changes(cx: &mut
             cx,
         );
     });
-    let text = multibuffer.read(cx).snapshot(cx).text();
+    let text = multibuffer
+        .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
+        .text();
     assert_eq!(*edited_event_count.read(), 1);
     assert_eq!(*ranges_updated_event_count.read(), 1);
 
@@ -1411,14 +1427,16 @@ fn test_set_excerpts_for_path_reuses_excerpts_when_only_primary_changes(cx: &mut
             cx,
         );
     });
-    assert_eq!(multibuffer.read(cx).snapshot(cx).text(), text);
+    assert_eq!(
+        multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx).text()),
+        text
+    );
     assert_eq!(*edited_event_count.read(), 1);
     assert_eq!(*ranges_updated_event_count.read(), 2);
 
-    let buffer_snapshot = buffer.read(cx).snapshot();
+    let buffer_snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
     let primary_ranges = multibuffer
-        .read(cx)
-        .snapshot(cx)
+        .read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx))
         .excerpts()
         .map(|range| range.primary.to_point(&buffer_snapshot))
         .collect::<Vec<_>>();
@@ -1445,7 +1463,10 @@ fn test_set_excerpts_for_path_reuses_excerpts_when_only_primary_changes(cx: &mut
             cx,
         );
     });
-    assert_ne!(multibuffer.read(cx).snapshot(cx).text(), text);
+    assert_ne!(
+        multibuffer.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx).text()),
+        text
+    );
     assert_eq!(*edited_event_count.read(), 2);
     assert_eq!(*ranges_updated_event_count.read(), 3);
 }
@@ -1578,7 +1599,7 @@ fn test_ranges_grouped_by_excerpt_path_skips_stale_ranges(cx: &mut App) {
 }
 
 #[gpui::test]
-fn test_remove_excerpts_for_paths(cx: &mut App) {
+fn test_remove_excerpts_for_paths(cx: &mut gpui::TestAppContext) {
     let buffers = (0u64..4)
         .map(|index| {
             cx.new(|cx| Buffer::local(sample_text(4, 4, (b'a' + index as u8 * 4) as char), cx))
@@ -1626,7 +1647,7 @@ fn test_remove_excerpts_for_paths(cx: &mut App) {
             .detach();
         });
 
-        let old_snapshot = batched.read(cx).snapshot(cx);
+        let old_snapshot = batched.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
         let subscription = batched.update(cx, |multibuffer, _| multibuffer.subscribe());
         batched.update(cx, |multibuffer, cx| {
             multibuffer.remove_excerpts_for_paths(
@@ -1643,10 +1664,10 @@ fn test_remove_excerpts_for_paths(cx: &mut App) {
             }
         });
 
-        let batched_snapshot = batched.read(cx).snapshot(cx);
+        let batched_snapshot = batched.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx));
         assert_eq!(
             batched_snapshot.text(),
-            sequential.read(cx).snapshot(cx).text(),
+            sequential.read_with(cx, |multibuffer, cx| multibuffer.snapshot(cx).text()),
             "removing {paths_to_remove:?} in one batch must match sequential removals"
         );
         check_multibuffer_edits(&batched_snapshot, &old_snapshot, subscription);
@@ -1661,7 +1682,7 @@ fn test_remove_excerpts_for_paths(cx: &mut App) {
         let expected_removed_ids = paths_to_remove
             .iter()
             .filter_map(|index| buffers.get(*index as usize))
-            .map(|buffer| buffer.read(cx).remote_id())
+            .map(|buffer| buffer.read_with(cx, |buffer, _| buffer.remote_id()))
             .collect::<Vec<_>>();
         if expected_removed_ids.is_empty() {
             assert_eq!(*edited_event_count.read(), 0);

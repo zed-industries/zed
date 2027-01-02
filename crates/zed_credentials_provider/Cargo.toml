@@ -10,7 +10,6 @@ workspace = true
 
 [lib]
 path = "src/zed_credentials_provider.rs"
-test = false
 doctest = false
 
 [dependencies]
@@ -21,3 +20,12 @@ gpui.workspace = true
 paths.workspace = true
 release_channel.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+oo7.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+tempfile.workspace = true

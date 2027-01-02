@@ -7,8 +7,8 @@ use dap::{
 };
 use editor::Editor;
 use gpui::{
-    Action, AnyElement, ClickEvent, ClipboardItem, Context, DismissEvent, Empty, Entity,
-    FocusHandle, Focusable, Hsla, MouseDownEvent, Point, Subscription, TaskExt,
+    Action, AnyElement, ClickEvent, ClipboardItem, ClipboardKind, Context, DismissEvent, Empty,
+    Entity, FocusHandle, Focusable, Hsla, MouseDownEvent, Point, Subscription, TaskExt,
     TextStyleRefinement, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
     uniform_list,
 };
@@ -872,7 +872,10 @@ impl VariableList {
             DapEntry::Scope(_) => return,
         };
 
-        cx.write_to_clipboard(ClipboardItem::new_string(variable_name));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(variable_name),
+        );
     }
 
     fn copy_variable_value(
@@ -903,13 +906,19 @@ impl VariableList {
                 cx.spawn(async move |_, cx| {
                     let value = task.await.unwrap_or(fallback_value);
                     cx.update(|cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(value));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(value),
+                        );
                     });
                 })
                 .detach();
             }
             DapEntry::Watcher(watcher) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(watcher.value.to_string()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(watcher.value.to_string()),
+                );
             }
             DapEntry::Scope(_) => return,
         }

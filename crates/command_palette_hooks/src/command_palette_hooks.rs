@@ -6,7 +6,7 @@ use std::{any::TypeId, rc::Rc};
 
 use collections::{HashSet, TypeIdHashSet};
 use derive_more::{Deref, DerefMut};
-use gpui::{Action, App, BorrowAppContext, Global, Task, WeakEntity};
+use gpui::{Action, App, Global, GlobalContext, Task, WeakEntity};
 use workspace::Workspace;
 
 /// Initializes the command palette hooks.

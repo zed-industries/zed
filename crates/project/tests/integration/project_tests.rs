@@ -33,8 +33,8 @@ use git::{
     status::{DiffStat, FileStatus, StatusCode, TrackedStatus},
 };
 use gpui::{
-    App, AppContext, BackgroundExecutor, BorrowAppContext, Entity, FutureExt, SharedString, Task,
-    TestAppContext, UpdateGlobal,
+    App, AppContext, BackgroundExecutor, Entity, FutureExt, GlobalContext, SharedString, Task,
+    TestAppContext, TestBackgroundExecutorExt as _, TestEntityExt as _, UpdateGlobal,
 };
 use itertools::Itertools;
 use language::{
@@ -479,7 +479,7 @@ async fn test_editorconfig_support(cx: &mut gpui::TestAppContext) {
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let settings_for = async |path: &str, cx: &mut TestAppContext| -> Arc<LanguageSettings> {
         let buffer = project
@@ -565,7 +565,7 @@ async fn test_external_editorconfig_support(cx: &mut gpui::TestAppContext) {
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let settings_for = async |path: &str, cx: &mut TestAppContext| -> Arc<LanguageSettings> {
         let buffer = project
             .update(cx, |project, cx| {
@@ -614,7 +614,7 @@ async fn test_internal_editorconfig_root_stops_traversal(cx: &mut gpui::TestAppC
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -652,7 +652,7 @@ async fn test_external_editorconfig_root_stops_traversal(cx: &mut gpui::TestAppC
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -695,7 +695,7 @@ async fn test_external_editorconfig_root_in_parent_stops_traversal(cx: &mut gpui
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -746,7 +746,7 @@ async fn test_external_editorconfig_shared_across_worktrees(cx: &mut gpui::TestA
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
     language_registry.add(rust_lang());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let worktrees: Vec<_> = cx.update(|cx| project.read(cx).worktrees(cx).collect());
     assert_eq!(worktrees.len(), 2);
@@ -793,7 +793,7 @@ async fn test_external_editorconfig_not_loaded_without_internal_config(
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -835,7 +835,7 @@ async fn test_external_editorconfig_modification_triggers_refresh(cx: &mut gpui:
 
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -858,7 +858,7 @@ async fn test_external_editorconfig_modification_triggers_refresh(cx: &mut gpui:
     .await
     .unwrap();
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -901,7 +901,7 @@ async fn test_adding_worktree_discovers_external_editorconfigs(cx: &mut gpui::Te
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
     language_registry.add(rust_lang());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -925,7 +925,7 @@ async fn test_adding_worktree_discovers_external_editorconfigs(cx: &mut gpui::Te
         .await
         .unwrap();
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -967,7 +967,7 @@ async fn test_removing_worktree_cleans_up_external_editorconfig(cx: &mut gpui::T
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
     let worktree_id = worktree.read_with(cx, |tree, _| tree.id());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let store = cx.global::<SettingsStore>();
@@ -984,7 +984,7 @@ async fn test_removing_worktree_cleans_up_external_editorconfig(cx: &mut gpui::T
         project.remove_worktree(worktree_id, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let store = cx.global::<SettingsStore>();
@@ -1034,7 +1034,7 @@ async fn test_shared_external_editorconfig_cleanup_with_multiple_worktrees(
     let language_registry = project.read_with(cx, |project, _| project.languages().clone());
     language_registry.add(rust_lang());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let (worktree_a_id, worktree_b, worktree_b_id) = cx.update(|cx| {
         let worktrees: Vec<_> = project.read(cx).worktrees(cx).collect();
@@ -1061,7 +1061,7 @@ async fn test_shared_external_editorconfig_cleanup_with_multiple_worktrees(
         project.remove_worktree(worktree_a_id, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let store = cx.global::<SettingsStore>();
@@ -1124,7 +1124,7 @@ async fn test_git_provider_project_setting(cx: &mut gpui::TestAppContext) {
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let (_worktree, _) =
         project.read_with(cx, |project, cx| project.find_worktree(path, cx).unwrap());
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         let provider = GitHostingProviderRegistry::global(cx);
@@ -1194,7 +1194,7 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let worktree_id = cx.update(|cx| {
         project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
@@ -1682,7 +1682,7 @@ async fn test_fallback_to_single_worktree_tasks(cx: &mut gpui::TestAppContext) {
     let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
     let _worktree = project.update(cx, |project, cx| project.worktrees(cx).next().unwrap());
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let worktree_id = cx.update(|cx| {
         project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
@@ -1812,7 +1812,7 @@ async fn test_moving_single_file_worktree_reopens_buffer_in_language_server(
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let notifications = Arc::new(Mutex::new(Vec::new()));
     fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
@@ -1839,9 +1839,8 @@ async fn test_moving_single_file_worktree_reopens_buffer_in_language_server(
     )
     .await
     .unwrap();
-    cx.executor()
-        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
-    cx.executor().run_until_parked();
+    cx.advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.run_until_parked();
 
     let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
     assert_eq!(
@@ -1879,7 +1878,7 @@ async fn test_moving_directory_worktree_reopens_buffers_in_language_server(
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let notifications = Arc::new(Mutex::new(Vec::new()));
     fake_server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
@@ -1906,9 +1905,8 @@ async fn test_moving_directory_worktree_reopens_buffers_in_language_server(
     )
     .await
     .unwrap();
-    cx.executor()
-        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
-    cx.executor().run_until_parked();
+    cx.advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.run_until_parked();
 
     let uri = |path: &str| lsp::Uri::from_file_path(path).unwrap();
     assert_eq!(
@@ -2018,7 +2016,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let servers = project.update(cx, |project, cx| {
         project.lsp_store().update(cx, |this, cx| {
             first_buffer.update(cx, |buffer, cx| {
@@ -2028,7 +2026,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
             })
         })
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(servers.len(), 1);
     let (adapter, server) = servers.into_iter().next().unwrap();
     assert_eq!(adapter.name(), LanguageServerName::new_static("ty"));
@@ -2047,7 +2045,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let servers = project.update(cx, |project, cx| {
         project.lsp_store().update(cx, |this, cx| {
             second_project_buffer.update(cx, |buffer, cx| {
@@ -2057,7 +2055,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
             })
         })
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(servers.len(), 1);
     let (adapter, server) = servers.into_iter().next().unwrap();
     assert_eq!(adapter.name(), LanguageServerName::new_static("ty"));
@@ -2128,7 +2126,7 @@ async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
             })
         })
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(servers.len(), 1);
     let (adapter, server) = servers.into_iter().next().unwrap();
     assert_eq!(adapter.name(), LanguageServerName::new_static("ty"));
@@ -2171,7 +2169,7 @@ async fn test_save_as_notifies_language_servers_of_the_document_at_its_new_path(
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let file_name = |uri: &lsp::Uri| {
@@ -2222,7 +2220,7 @@ async fn test_save_as_notifies_language_servers_of_the_document_at_its_new_path(
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         std::mem::take(&mut *notifications.lock())
     };
 
@@ -2234,7 +2232,7 @@ async fn test_save_as_notifies_language_servers_of_the_document_at_its_new_path(
     let _untitled_handle = project.update(cx, |project, cx| {
         project.register_buffer_with_language_servers(&untitled_buffer, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         save_as(&untitled_buffer, "new.rs", cx).await,
         vec!["open new.rs".to_string(), "save new.rs".to_string()],
@@ -2246,7 +2244,7 @@ async fn test_save_as_notifies_language_servers_of_the_document_at_its_new_path(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     notifications.lock().clear();
     assert_eq!(
         save_as(&renamed_buffer, "renamed.rs", cx).await,
@@ -2362,7 +2360,7 @@ async fn test_managing_language_servers(cx: &mut gpui::TestAppContext) {
     // the relevant open buffers.
     language_registry.add(json_lang());
     language_registry.add(rust_lang());
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     rust_buffer.update(cx, |buffer, _| {
         assert_eq!(buffer.language().map(|l| l.name()), Some("Rust".into()));
     });
@@ -2823,7 +2821,7 @@ async fn test_late_lsp_adapter_registration(cx: &mut gpui::TestAppContext) {
 
     // Add the language first so the buffer gets assigned a language.
     language_registry.add(rust_lang());
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Open a buffer — it gets assigned the Rust language but there is no LSP adapter yet.
     let (rust_buffer, _handle) = project
@@ -2852,7 +2850,7 @@ async fn test_late_lsp_adapter_registration(cx: &mut gpui::TestAppContext) {
             ..Default::default()
         },
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The language server should start and receive a DidOpenTextDocument notification
     // for the already-open buffer.
@@ -3149,7 +3147,7 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
         },
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project
         .update(cx, |project, cx| {
@@ -3159,7 +3157,7 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let file_changes = Arc::new(Mutex::new(Vec::new()));
     fake_server
@@ -3194,11 +3192,11 @@ async fn test_rescan_fs_change_is_reported_to_language_servers_as_changed(
         }
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
 
     fs.emit_fs_event(path!("/the-root/Cargo.lock"), Some(PathEventKind::Rescan));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         &*file_changes.lock(),
@@ -3283,7 +3281,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
         },
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Start the language server by opening a buffer with a compatible file extension.
     project
@@ -3318,7 +3316,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
     let prev_read_dir_count = fs.read_dir_call_count();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let server_id = lsp_store.read_with(cx, |lsp_store, _| {
         let (id, _) = lsp_store.language_server_statuses().next().unwrap();
         id
@@ -3397,7 +3395,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
         }
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(mem::take(&mut *file_changes.lock()), &[]);
     assert_eq!(fs.read_dir_call_count() - prev_read_dir_count, 4);
 
@@ -3488,7 +3486,7 @@ async fn test_reporting_fs_changes_to_language_servers(cx: &mut gpui::TestAppCon
     .unwrap();
 
     // The language server receives events for the FS mutations that match its watch patterns.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         &*file_changes.lock(),
         &[
@@ -3899,7 +3897,7 @@ async fn test_disk_based_diagnostics_progress(cx: &mut gpui::TestAppContext) {
         version: None,
         diagnostics: Default::default(),
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(futures::poll!(events.next()), Poll::Pending);
 }
 
@@ -3937,7 +3935,7 @@ async fn test_restarting_server_with_diagnostics_running(cx: &mut gpui::TestAppC
     let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
     // Simulate diagnostics starting to update.
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     fake_server.start_progress(progress_token).await;
 
     // Restart the server before the diagnostics finish updating.
@@ -3948,7 +3946,7 @@ async fn test_restarting_server_with_diagnostics_running(cx: &mut gpui::TestAppC
 
     // Simulate the newly started server sending more diagnostics.
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         events.next().await.unwrap(),
         Event::LanguageServerRemoved(LanguageServerId(0))
@@ -4038,7 +4036,7 @@ async fn test_restarting_server_with_diagnostics_published(cx: &mut gpui::TestAp
         }],
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -4064,7 +4062,7 @@ async fn test_restarting_server_with_diagnostics_published(cx: &mut gpui::TestAp
     });
 
     // The diagnostics are cleared.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -4113,7 +4111,7 @@ async fn test_restarted_server_reporting_invalid_buffer_version(cx: &mut gpui::T
         version: Some(10000),
         diagnostics: Vec::new(),
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     project.update(cx, |project, cx| {
         project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx);
     });
@@ -4161,7 +4159,7 @@ async fn test_selecting_a_language_clears_the_old_servers_diagnostics(
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let diagnostic_messages = |buffer: &Buffer| {
         buffer
@@ -4181,7 +4179,7 @@ async fn test_selecting_a_language_clears_the_old_servers_diagnostics(
     project.update(cx, |project, cx| {
         project.set_language_for_buffer(&buffer, js_lang(), cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     buffer.update(cx, |buffer, _| {
         assert_eq!(diagnostic_messages(buffer), Vec::<String>::new());
@@ -4244,7 +4242,7 @@ async fn test_selecting_a_language_clears_diagnostics_when_the_server_keeps_othe
             },
         );
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let diagnostic_messages = |buffer: &Buffer| {
         buffer
@@ -4264,7 +4262,7 @@ async fn test_selecting_a_language_clears_diagnostics_when_the_server_keeps_othe
     project.update(cx, |project, cx| {
         project.set_language_for_buffer(&buffer_a, js_lang(), cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     buffer_a.update(cx, |buffer, _| {
         assert_eq!(diagnostic_messages(buffer), Vec::<String>::new());
@@ -4310,7 +4308,7 @@ async fn test_registry_reload_detaches_buffers_from_language_servers(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut fake_server = fake_servers.next().await.unwrap();
     let open_notification = fake_server
@@ -4322,7 +4320,7 @@ async fn test_registry_reload_detaches_buffers_from_language_servers(
     );
 
     language_registry.reload();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let close_notification = fake_server
         .receive_notification::<lsp::notification::DidCloseTextDocument>()
@@ -4383,7 +4381,7 @@ async fn test_cancel_language_server_work(cx: &mut gpui::TestAppContext) {
         )
         .await;
     // Ensure progress notification is fully processed before starting the next one
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .start_progress_with(
@@ -4396,12 +4394,12 @@ async fn test_cancel_language_server_work(cx: &mut gpui::TestAppContext) {
         )
         .await;
     // Ensure progress notification is fully processed before cancelling
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         project.cancel_language_server_work_for_buffers([buffer.clone()], cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let cancel_notification = fake_server
         .receive_notification::<lsp::notification::WorkDoneProgressCancel>()
@@ -4443,7 +4441,7 @@ async fn test_long_lines_disable_language_servers(cx: &mut gpui::TestAppContext)
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(fake_js_servers.next().now_or_never().is_none());
 
     let _normal_buffer = project
@@ -4462,7 +4460,7 @@ async fn test_long_lines_disable_language_servers(cx: &mut gpui::TestAppContext)
             .as_str(),
         uri!("file:///dir/normal.js")
     );
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(
         fake_js_server
             .receive_notification::<lsp::notification::DidOpenTextDocument>()
@@ -4496,7 +4494,7 @@ async fn test_max_buffer_line_length_can_be_overridden(cx: &mut gpui::TestAppCon
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(fake_js_servers.next().now_or_never().is_none());
 
     cx.update(|cx| {
@@ -4677,7 +4675,7 @@ async fn test_updating_lsp_settings_sends_one_did_change_configuration(
             did_change_count.fetch_add(1, atomic::Ordering::SeqCst);
         }
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     did_change_count.store(0, atomic::Ordering::SeqCst);
 
     cx.update(|cx| {
@@ -4693,7 +4691,7 @@ async fn test_updating_lsp_settings_sends_one_did_change_configuration(
             });
         })
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         did_change_count.load(atomic::Ordering::SeqCst),
@@ -4760,7 +4758,7 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
         .await
         .unwrap();
     let _fake_rust_server = fake_rust_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     did_change_count.store(0, atomic::Ordering::Release);
 
     let definitions = project
@@ -4768,7 +4766,7 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
         .await
         .unwrap()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let invisible_worktree_id = cx.update(|cx| {
         assert_eq!(definitions.len(), 1);
         let target_worktree_id = definitions[0]
@@ -4788,7 +4786,7 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
     });
 
     cx.update(|_| drop(definitions));
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert!(project.read_with(cx, |project, cx| {
         project.worktree_for_id(invisible_worktree_id, cx).is_none()
@@ -4804,13 +4802,13 @@ async fn test_removing_worktree_notifies_settings_only_for_local_settings(
     let worktree_with_settings_id =
         worktree_with_settings.read_with(cx, |worktree, _| worktree.id());
     drop(worktree_with_settings);
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     did_change_count.store(0, atomic::Ordering::Release);
 
     project.update(cx, |project, cx| {
         project.remove_worktree(worktree_with_settings_id, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 1);
 }
@@ -4894,7 +4892,7 @@ async fn test_transforming_diagnostics(cx: &mut gpui::TestAppContext) {
     });
 
     // The diagnostics have moved down since they were created.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -4974,7 +4972,7 @@ async fn test_transforming_diagnostics(cx: &mut gpui::TestAppContext) {
         ],
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -5068,7 +5066,7 @@ async fn test_transforming_diagnostics(cx: &mut gpui::TestAppContext) {
         ],
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -5162,7 +5160,7 @@ async fn test_markup_content_diagnostic_messages(cx: &mut gpui::TestAppContext) 
         ],
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(
             buffer
@@ -5623,7 +5621,7 @@ async fn test_diagnostic_summaries_cleared_on_worktree_entry_removal(
     fs.remove_file(path!("/dir/a.rs").as_ref(), Default::default())
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     lsp_store.update(cx, |lsp_store, cx| {
         assert_eq!(
@@ -5672,11 +5670,11 @@ async fn test_stored_diagnostics_not_replayed_after_entry_removal(cx: &mut gpui:
     fs.remove_file(path!("/dir/a.rs").as_ref(), Default::default())
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fs.insert_file(path!("/dir/a.rs"), "one".as_bytes().to_vec())
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -5727,7 +5725,7 @@ async fn test_diagnostic_summaries_cleared_on_server_restart(cx: &mut gpui::Test
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -5744,7 +5742,7 @@ async fn test_diagnostic_summaries_cleared_on_server_restart(cx: &mut gpui::Test
     project.update(cx, |project, cx| {
         project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut received_diagnostics_updated = false;
     while let Some(Some(event)) =
@@ -5833,7 +5831,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_reload(cx: &mut gpui::TestA
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Publish initial diagnostics via the fake server.
     fake_server.notify::<lsp::notification::PublishDiagnostics>(lsp::PublishDiagnosticsParams {
@@ -5846,7 +5844,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_reload(cx: &mut gpui::TestA
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -5869,7 +5867,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_reload(cx: &mut gpui::TestA
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let pulls_after = pull_count.load(atomic::Ordering::SeqCst);
     assert!(
@@ -5929,7 +5927,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_close_without_workspace_dia
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     lsp_store.update(cx, |lsp_store, cx| {
@@ -5937,7 +5935,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_close_without_workspace_dia
             .pull_diagnostics_for_buffer(buffer.clone(), cx)
             .detach();
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -5953,7 +5951,7 @@ async fn test_diagnostic_summaries_cleared_on_buffer_close_without_workspace_dia
         drop(buffer);
         drop(handle);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -6024,7 +6022,7 @@ async fn test_diagnostic_summaries_retained_on_buffer_close_with_workspace_diagn
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     lsp_store.update(cx, |lsp_store, cx| {
@@ -6032,7 +6030,7 @@ async fn test_diagnostic_summaries_retained_on_buffer_close_with_workspace_diagn
             .pull_diagnostics_for_buffer(buffer.clone(), cx)
             .detach();
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -6048,7 +6046,7 @@ async fn test_diagnostic_summaries_retained_on_buffer_close_with_workspace_diagn
         drop(buffer);
         drop(handle);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         assert_eq!(
@@ -6092,7 +6090,7 @@ async fn test_workspace_diagnostics_pull_timeout_releases_waiters(cx: &mut gpui:
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
@@ -6101,7 +6099,7 @@ async fn test_workspace_diagnostics_pull_timeout_releases_waiters(cx: &mut gpui:
 
     // The waiter must be released after the request times out, instead of
     // being held through every retry of the background refresh loop.
-    cx.executor().advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 2);
+    cx.advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 2);
     let refreshed = pull_task.await;
     assert!(
         !refreshed,
@@ -6152,12 +6150,12 @@ async fn test_workspace_diagnostics_long_poll_is_kept_open(cx: &mut gpui::TestAp
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
-    cx.executor().advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 3);
-    cx.executor().run_until_parked();
+    cx.advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 3);
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         1,
@@ -6193,7 +6191,7 @@ async fn test_workspace_diagnostics_long_poll_is_kept_open(cx: &mut gpui::TestAp
             }),
         ),
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     project.update(cx, |project, cx| {
         assert_eq!(
             project.diagnostic_summary(false, cx),
@@ -6205,8 +6203,8 @@ async fn test_workspace_diagnostics_long_poll_is_kept_open(cx: &mut gpui::TestAp
         );
     });
 
-    cx.executor().advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 3);
-    cx.executor().run_until_parked();
+    cx.advance_clock(DEFAULT_LSP_REQUEST_TIMEOUT * 3);
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         1,
@@ -6263,16 +6261,16 @@ async fn test_workspace_diagnostics_refresh_during_open_request_pulls_again(
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.pull_workspace_diagnostics_once(cx)
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         1,
@@ -6280,8 +6278,8 @@ async fn test_workspace_diagnostics_refresh_during_open_request_pulls_again(
     );
 
     first_response_tx.send(()).unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         2,
@@ -6342,8 +6340,8 @@ async fn test_workspace_diagnostics_refreshes_coalesce(cx: &mut gpui::TestAppCon
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
@@ -6354,12 +6352,12 @@ async fn test_workspace_diagnostics_refreshes_coalesce(cx: &mut gpui::TestAppCon
             })
         })
         .collect::<Vec<_>>();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
 
     first_response_tx.send(()).unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     for pull_task in pull_tasks {
         let refreshed = pull_task.await;
         assert!(
@@ -6424,21 +6422,21 @@ async fn test_workspace_diagnostics_refresh_during_failed_request_pulls_again(
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.pull_workspace_diagnostics_once(cx)
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
     first_response_tx.send(()).unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         2,
@@ -6508,7 +6506,7 @@ async fn test_cross_buffer_pull_respects_inter_file_dependencies(cx: &mut gpui::
             .unwrap();
 
         let _fake_server = fake_servers.next().await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         pulled_uris.lock().clear();
 
         let buffer_a_id = buffer_a.read_with(cx, |buffer, _| buffer.remote_id());
@@ -6516,8 +6514,8 @@ async fn test_cross_buffer_pull_respects_inter_file_dependencies(cx: &mut gpui::
         lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.pull_document_diagnostics_for_buffer_edit(buffer_a_id, cx);
         });
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
 
         let cross_buffer_pulls = pulled_uris
             .lock()
@@ -6579,28 +6577,28 @@ async fn test_workspace_diagnostics_repulled_after_server_closes_request(
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_millis(100));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         1,
         "the client must not re-pull before the repull delay elapses"
     );
 
-    cx.executor().advance_clock(Duration::from_millis(1500));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_millis(1500));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         2,
         "the client must re-trigger the workspace pull after the server closes the request"
     );
 
-    cx.executor().advance_clock(Duration::from_millis(2500));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_millis(2500));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         3,
@@ -6639,13 +6637,13 @@ async fn test_document_diagnostics_content_modified_is_suppressed(cx: &mut gpui:
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.pull_diagnostics_for_buffer(buffer, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     pull_task
         .await
         .expect("ContentModified pull failures must be suppressed instead of surfaced");
@@ -6692,8 +6690,8 @@ async fn test_workspace_diagnostics_stale_partial_results_are_ignored(
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
 
     let lsp::ProgressToken::String(current_token) = partial_result_token
         .lock()
@@ -6737,7 +6735,7 @@ async fn test_workspace_diagnostics_stale_partial_results_are_ignored(
             ),
         });
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     project.update(cx, |project, cx| {
         assert_eq!(
             project.diagnostic_summary(false, cx),
@@ -6771,7 +6769,7 @@ async fn test_workspace_diagnostics_stale_partial_results_are_ignored(
             }),
         ),
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     project.update(cx, |project, cx| {
         assert_eq!(
             project.diagnostic_summary(false, cx),
@@ -6830,12 +6828,12 @@ async fn test_workspace_diagnostics_server_cancellation_retriggers(cx: &mut gpui
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().advance_clock(Duration::from_millis(100));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
     assert_eq!(workspace_requests.load(atomic::Ordering::Acquire), 1);
 
-    cx.executor().advance_clock(Duration::from_secs(3));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
     assert_eq!(
         workspace_requests.load(atomic::Ordering::Acquire),
         2,
@@ -6911,14 +6909,14 @@ async fn test_document_diagnostics_server_cancellation_retriggers(cx: &mut gpui:
         .unwrap();
 
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.pull_diagnostics_for_buffer(buffer, cx)
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     pull_task.await.unwrap();
 
     assert_eq!(
@@ -6988,14 +6986,14 @@ async fn test_workspace_diagnostics_refresh_is_answered_before_pulling(
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let refresh_response = cx.executor().spawn(async move {
         fake_server
             .request::<lsp::request::WorkspaceDiagnosticRefresh>((), DEFAULT_LSP_REQUEST_TIMEOUT)
             .await
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     refresh_response
         .now_or_never()
@@ -7007,8 +7005,8 @@ async fn test_workspace_diagnostics_refresh_is_answered_before_pulling(
         0,
         "the document diagnostics pull must wait for the cross-buffer pacing delay"
     );
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
     assert_eq!(
         document_pulls_received.load(atomic::Ordering::Acquire),
         1,
@@ -7070,8 +7068,8 @@ async fn test_workspace_diagnostics_pulls_recover_after_repeated_failures(
         let pull_task = lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.pull_workspace_diagnostics_once(cx)
         });
-        cx.executor().advance_clock(Duration::from_secs(3));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
         pull_task.await;
     }
 
@@ -7080,8 +7078,8 @@ async fn test_workspace_diagnostics_pulls_recover_after_repeated_failures(
     let pull_task = lsp_store.update(cx, |lsp_store, cx| {
         lsp_store.pull_workspace_diagnostics_once(cx)
     });
-    cx.executor().advance_clock(Duration::from_secs(3));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
     let refreshed = pull_task.await;
     assert!(
         refreshed,
@@ -7467,7 +7465,7 @@ async fn test_on_type_format_newline_skips_replies_converted_before_buffer_chang
         if fake_server.is_none() {
             fake_server = fake_servers.next().await;
         }
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let server_id = fake_server.as_ref().unwrap().server.server_id();
         let (adapter, server) = lsp_store.read_with(cx, |lsp_store, _| {
             (
@@ -7728,7 +7726,7 @@ async fn test_on_type_format_newline_preserves_blank_line_indent(cx: &mut gpui::
         if fake_server.is_none() {
             fake_server = fake_servers.next().await;
         }
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let cursor_offset = marked_text_offsets(marked_text).1[0];
         let (cursor, cursor_point, untouched_code) = buffer.read_with(cx, |buffer, _| {
@@ -8121,7 +8119,7 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
         .await
         .unwrap();
     let _fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         server_document.lock().as_str(),
@@ -8136,7 +8134,7 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
             cx,
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         server_document.lock().as_str(),
@@ -8147,7 +8145,7 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
     buffer.update(cx, |buffer, cx| {
         buffer.set_line_ending(LineEnding::Unix, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         server_document.lock().as_str(),
@@ -8162,7 +8160,7 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
             cx,
         );
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         server_document.lock().as_str(),
@@ -8173,7 +8171,7 @@ async fn test_lsp_server_document_matches_buffer_line_endings(cx: &mut gpui::Tes
     buffer.update(cx, |buffer, cx| {
         buffer.set_line_ending(LineEnding::Windows, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         server_document.lock().as_str(),
@@ -8209,7 +8207,7 @@ async fn test_references_status_keeps_numeric_server_progress(cx: &mut gpui::Tes
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let server_tokens = (0..16).collect::<Vec<i32>>();
     for token in &server_tokens {
@@ -8230,7 +8228,7 @@ async fn test_references_status_keeps_numeric_server_progress(cx: &mut gpui::Tes
             )),
         });
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server.set_request_handler::<lsp::request::References, _, _>(|_, _| async move {
         Ok(Some(Vec::new()))
@@ -8239,7 +8237,7 @@ async fn test_references_status_keeps_numeric_server_progress(cx: &mut gpui::Tes
         .update(cx, |project, cx| project.references(&buffer, 0, cx))
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let pending_work = project.read_with(cx, |project, cx| {
         project
@@ -8287,7 +8285,7 @@ async fn test_definition(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server.set_request_handler::<lsp::request::GotoDefinition, _, _>(|params, _| async move {
         let params = params.text_document_position_params;
@@ -8311,7 +8309,7 @@ async fn test_definition(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     // Assert no new language server started
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert!(fake_servers.try_recv().is_err());
 
     assert_eq!(definitions.len(), 1);
@@ -8658,7 +8656,7 @@ async fn test_completions_with_text_edit(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // When text_edit exists, it takes precedence over insert_text and label
     let text = "let a = obj.fqn";
@@ -8741,7 +8739,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -8770,7 +8768,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert!(buffer.read_with(cx, |buffer, _| buffer.completion_triggers().is_empty()));
 
@@ -8826,7 +8824,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -8892,7 +8890,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -8912,7 +8910,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -8950,7 +8948,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert!(buffer.read_with(cx, |buffer, _| buffer.completion_triggers().is_empty()));
     let completions = project
@@ -9000,7 +8998,7 @@ async fn test_dynamic_diagnostic_registrations_honor_their_own_document_selector
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let file_diagnostic_requests = Arc::new(atomic::AtomicUsize::new(0));
     let untitled_diagnostic_requests = Arc::new(atomic::AtomicUsize::new(0));
@@ -9075,8 +9073,8 @@ async fn test_dynamic_diagnostic_registrations_honor_their_own_document_selector
         .await
         .into_response()
         .unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.executor().run_until_parked();
+    cx.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
 
     assert_eq!(file_diagnostic_requests.load(atomic::Ordering::SeqCst), 1);
     assert_eq!(
@@ -9119,7 +9117,7 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -9148,7 +9146,7 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -9178,7 +9176,7 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -9199,7 +9197,7 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -9219,7 +9217,7 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
@@ -9287,7 +9285,7 @@ async fn test_completions_with_edit_ranges(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let text = "let a = obj.fqn";
 
     // Test 1: When text_edit is None but text_edit_text exists with default edit_range
@@ -9425,7 +9423,7 @@ async fn test_completions_without_edit_ranges(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Test 1: When text_edit is None but insert_text exists (no edit_range in defaults)
     let text = "let a = b.fqn";
@@ -9524,7 +9522,7 @@ async fn test_completions_without_edit_ranges_after_concurrent_edits(
         .next()
         .await
         .expect("start the language server");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     fake_server.set_request_handler::<lsp::request::Completion, _, _>(|_, _| async move {
         Ok(Some(lsp::CompletionResponse::Array(vec![
             lsp::CompletionItem {
@@ -9626,7 +9624,7 @@ async fn test_completions_without_edit_ranges_after_reparse(cx: &mut gpui::TestA
         .next()
         .await
         .expect("start the language server");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| buffer.set_sync_parse_timeout(None));
 
     for (text, edits_before_request, position, edits_after_request, expected) in [
@@ -9646,7 +9644,7 @@ async fn test_completions_without_edit_ranges_after_reparse(cx: &mut gpui::TestA
         ),
     ] {
         buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let (respond_tx, respond_rx) = oneshot::channel();
         let mut respond_rx = Some(respond_rx);
         fake_server.set_request_handler::<lsp::request::Completion, _, _>(move |_, _| {
@@ -9675,7 +9673,7 @@ async fn test_completions_without_edit_ranges_after_reparse(cx: &mut gpui::TestA
             });
             completions
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         respond_tx
             .send(())
             .expect("the language server should wait for the response signal");
@@ -9720,7 +9718,7 @@ async fn test_completions_without_edit_ranges_after_edits_between_servers(
         .expect("open buffer with both language servers");
     let fast_server = fast_servers.next().await.expect("start the fast server");
     let slow_server = slow_servers.next().await.expect("start the slow server");
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     fast_server.set_request_handler::<lsp::request::Completion, _, _>(|_, _| async move {
         Ok(Some(lsp::CompletionResponse::Array(vec![
             lsp::CompletionItem {
@@ -9761,7 +9759,7 @@ async fn test_completions_without_edit_ranges_after_edits_between_servers(
         let completions = project.update(cx, |project, cx| {
             project.completions(&buffer, 8, DEFAULT_COMPLETION_CONTEXT, cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         buffer.update(cx, |buffer, cx| buffer.edit([edit.clone()], None, cx));
         respond_tx
             .send(())
@@ -9822,7 +9820,7 @@ async fn test_completions_with_carriage_returns(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let text = "let a = b.fqn";
     buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
@@ -9921,7 +9919,7 @@ async fn test_supports_range_formatting_ignores_unrelated_language_servers(
 
     let _typescript_language_server = typescript_language_servers.next().await.unwrap();
     let _rust_language_server = rust_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert!(project.read_with(cx, |project, cx| {
         project.supports_range_formatting(&typescript_buffer, cx)
@@ -9981,7 +9979,7 @@ async fn test_range_formatting_prefers_range_capable_current_server(cx: &mut gpu
         .unwrap();
     let full_format_server = full_format_servers.next().await.unwrap();
     let range_format_server = range_format_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let full_format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _full_format_requests = full_format_server
@@ -10077,7 +10075,7 @@ async fn test_full_buffer_formatting_edit_preserves_unchanged_anchors(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let _format_requests = fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
         let formatted_text = formatted_text.to_string();
@@ -10162,7 +10160,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Language server returns code actions that contain commands, and not edits.
     let actions = project.update(cx, |project, cx| {
@@ -10264,7 +10262,7 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 async fn test_rename_file_to_new_directory(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     let expected_contents = "content";
     fs.as_fake()
         .insert_tree(
@@ -10529,7 +10527,7 @@ async fn test_file_changes_multiple_times_on_disk(cx: &mut gpui::TestAppContext)
     .unwrap();
     worktree.next_event(cx).await;
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let on_disk_text = fs.load(Path::new(path!("/dir/file1"))).await.unwrap();
     buffer.read_with(cx, |buffer, _| {
         assert_eq!(buffer.text(), on_disk_text);
@@ -10579,7 +10577,7 @@ async fn test_edit_buffer_while_it_reloads(cx: &mut gpui::TestAppContext) {
         buffer.undo(cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let on_disk_text = fs.load(Path::new(path!("/dir/file1"))).await.unwrap();
     buffer.read_with(cx, |buffer, _| {
         let buffer_text = buffer.text();
@@ -10667,7 +10665,7 @@ async fn test_save_as(cx: &mut gpui::TestAppContext) {
         .unwrap();
     assert_eq!(fs.load(Path::new("/dir/file1.rs")).await.unwrap(), "abc");
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, cx| {
         assert_eq!(
             buffer.file().unwrap().full_path(cx),
@@ -10824,7 +10822,7 @@ async fn test_rescan_and_remote_updates(cx: &mut gpui::TestAppContext) {
         )
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         assert!(!buffer2.read(cx).is_dirty());
@@ -10898,14 +10896,14 @@ async fn test_rescan_and_remote_updates(cx: &mut gpui::TestAppContext) {
 
     // Update the remote worktree. Check that it becomes consistent with the
     // local worktree.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     remote.update(cx, |remote, _| {
         for update in updates.lock().drain(..) {
             remote.as_remote_mut().unwrap().update_from_remote(update);
         }
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     remote.update(cx, |remote, _| {
         assert_eq!(
             remote.paths().collect::<Vec<_>>(),
@@ -11015,7 +11013,7 @@ async fn test_buffer_identity_across_renames(cx: &mut gpui::TestAppContext) {
         .await
         .into_included()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(id_for_path("b", cx), dir_id);
     assert_eq!(id_for_path("b/file1", cx), file_id);
@@ -11194,7 +11192,7 @@ async fn test_buffer_is_dirty(cx: &mut gpui::TestAppContext) {
     fs.remove_file(path!("/dir/file2").as_ref(), fs::RemoveOptions::default())
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer2.update(cx, |buffer, _| assert!(!buffer.is_dirty()));
     assert_eq!(
         mem::take(&mut *events.lock()),
@@ -11257,7 +11255,7 @@ async fn test_buffer_is_dirty(cx: &mut gpui::TestAppContext) {
     fs.remove_file(path!("/dir/file3").as_ref(), fs::RemoveOptions::default())
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(*events.lock(), &[language::BufferEvent::FileHandleChanged]);
     cx.update(|cx| assert!(buffer3.read(cx).is_dirty()));
 }
@@ -11305,7 +11303,7 @@ async fn test_dirty_buffer_reloads_after_undo(cx: &mut gpui::TestAppContext) {
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     buffer.read_with(cx, |buffer, _| {
         assert!(buffer.has_conflict());
@@ -11319,7 +11317,7 @@ async fn test_dirty_buffer_reloads_after_undo(cx: &mut gpui::TestAppContext) {
     buffer.update(cx, |buffer, cx| {
         buffer.undo(cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     buffer.read_with(cx, |buffer, _| {
         assert_eq!(
@@ -11356,7 +11354,7 @@ async fn test_buffer_file_change_to_binary_fails(cx: &mut gpui::TestAppContext) 
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Test that existing buffer is left untouched
     buffer.read_with(cx, |buffer, _| {
@@ -11409,7 +11407,7 @@ async fn test_buffer_file_changes_on_disk(cx: &mut gpui::TestAppContext) {
     // Because the buffer was not modified, it is reloaded from disk. Its
     // contents are edited according to the diff between the old and new
     // file contents.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(buffer.text(), new_contents);
         assert!(!buffer.is_dirty());
@@ -11440,7 +11438,7 @@ async fn test_buffer_file_changes_on_disk(cx: &mut gpui::TestAppContext) {
 
     // Because the buffer is modified, it doesn't reload from disk, but is
     // marked as having a conflict.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer.update(cx, |buffer, _| {
         assert_eq!(buffer.text(), " ".to_string() + &new_contents);
         assert!(buffer.has_conflict());
@@ -11489,7 +11487,7 @@ async fn test_buffer_line_endings(cx: &mut gpui::TestAppContext) {
     )
     .await
     .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     buffer1.update(cx, |buffer, _| {
         assert_eq!(buffer.text(), "aaa\nb\nc\n");
         assert_eq!(buffer.line_ending(), LineEnding::Windows);
@@ -11596,7 +11594,7 @@ async fn test_line_ending_user_settings_on_format(cx: &mut gpui::TestAppContext)
                 });
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_line_endings_after_format(
             cx,
@@ -11665,7 +11663,7 @@ async fn test_line_ending_editorconfig_on_format_and_save(cx: &mut gpui::TestApp
         let project = Project::test(file_system.clone(), [path!("/dir").as_ref()], cx).await;
         let language_registry = project.read_with(cx, |project, _| project.languages().clone());
         language_registry.add(rust_lang());
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let worktree_id = project.update(cx, |project, cx| {
             project.worktrees(cx).next().unwrap().read(cx).id()
         });
@@ -11725,7 +11723,7 @@ async fn test_line_ending_initialization_for_new_buffers(cx: &mut gpui::TestAppC
                 });
             });
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let created_buffer = project
             .update(cx, |project, cx| project.create_buffer(None, false, cx))
@@ -12138,7 +12136,7 @@ async fn test_lsp_rename_notifications(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let response = project.update(cx, |project, cx| {
         let worktree = project.worktrees(cx).next().unwrap();
         let entry = worktree
@@ -12240,7 +12238,7 @@ async fn test_dynamic_call_hierarchy_followups_use_prepared_server(cx: &mut gpui
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -12258,7 +12256,7 @@ async fn test_dynamic_call_hierarchy_followups_use_prepared_server(cx: &mut gpui
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let item = lsp::CallHierarchyItem {
         name: "one".to_string(),
@@ -12354,7 +12352,7 @@ async fn test_dynamic_rename_registration_routes_prepare_rename(cx: &mut gpui::T
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -12383,7 +12381,7 @@ async fn test_dynamic_rename_registration_routes_prepare_rename(cx: &mut gpui::T
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let _prepare_rename_requests = fake_server
         .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(|_, _| async move {
@@ -12440,7 +12438,7 @@ async fn test_dynamic_rename_registration_without_prepare_provider_skips_prepare
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -12469,7 +12467,7 @@ async fn test_dynamic_rename_registration_without_prepare_provider_skips_prepare
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let prepare_rename_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _prepare_rename_requests = fake_server
@@ -12556,7 +12554,7 @@ async fn test_prepare_rename_prefers_server_with_prepare_support(cx: &mut gpui::
         .unwrap();
     let unprepared_server = unprepared_servers.next().await.unwrap();
     let prepared_server = prepared_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let unprepared_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _unprepared_requests = unprepared_server
@@ -12666,7 +12664,7 @@ async fn test_perform_rename_falls_back_when_prepared_server_is_gone(
         .await
         .unwrap();
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let rename_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _rename_requests = fake_server.set_request_handler::<lsp::request::Rename, _, _>({
@@ -12769,7 +12767,7 @@ async fn test_perform_rename_falls_back_when_server_unregisters_rename(
         .unwrap();
     let dynamic_server = dynamic_servers.next().await.unwrap();
     let static_server = static_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     dynamic_server
         .request::<lsp::request::RegisterCapability>(
@@ -12788,7 +12786,7 @@ async fn test_perform_rename_falls_back_when_server_unregisters_rename(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let dynamic_rename_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _dynamic_rename_requests = dynamic_server
@@ -12825,7 +12823,7 @@ async fn test_perform_rename_falls_back_when_server_unregisters_rename(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let dynamic_server_id = dynamic_server.server.server_id();
     project
@@ -12890,7 +12888,7 @@ async fn test_dynamic_formatting_registrations_honor_document_selectors(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _format_requests = fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
@@ -12928,7 +12926,7 @@ async fn test_dynamic_formatting_registrations_honor_document_selectors(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_buffer(cx).await.unwrap();
     assert_eq!(
@@ -12953,7 +12951,7 @@ async fn test_dynamic_formatting_registrations_honor_document_selectors(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_buffer(cx).await.unwrap();
     assert_eq!(
@@ -13000,7 +12998,7 @@ async fn test_dynamic_formatting_registration_with_pattern_only_selector(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _format_requests = fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
@@ -13045,7 +13043,7 @@ async fn test_dynamic_formatting_registration_with_pattern_only_selector(
     };
 
     register_formatting("pattern-only-formatting", "**/*.nomatch").await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     format(cx).await;
     assert_eq!(
         format_request_count.load(atomic::Ordering::SeqCst),
@@ -13054,7 +13052,7 @@ async fn test_dynamic_formatting_registration_with_pattern_only_selector(
     );
 
     register_formatting("matching-pattern-formatting", "**/*.rs").await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     format(cx).await;
     assert_eq!(
         format_request_count.load(atomic::Ordering::SeqCst),
@@ -13100,7 +13098,7 @@ async fn test_dynamic_formatting_registration_with_empty_selector_matches_nothin
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _format_requests = fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
@@ -13127,7 +13125,7 @@ async fn test_dynamic_formatting_registration_with_empty_selector_matches_nothin
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     project
         .update(cx, |project, cx| {
@@ -13185,7 +13183,7 @@ async fn test_dynamic_formatting_registration_honors_language_selector(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _format_requests = fake_server.set_request_handler::<lsp::request::Formatting, _, _>({
@@ -13223,7 +13221,7 @@ async fn test_dynamic_formatting_registration_honors_language_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_buffer(cx).await.unwrap();
     assert_eq!(
@@ -13248,7 +13246,7 @@ async fn test_dynamic_formatting_registration_honors_language_selector(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_buffer(cx).await.unwrap();
     assert_eq!(
@@ -13295,7 +13293,7 @@ async fn test_dynamic_range_formatting_registrations_honor_document_selectors(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let range_format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _range_format_requests = fake_server
@@ -13341,7 +13339,7 @@ async fn test_dynamic_range_formatting_registrations_honor_document_selectors(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_ranges(cx).await.unwrap();
     assert_eq!(
@@ -13366,7 +13364,7 @@ async fn test_dynamic_range_formatting_registrations_honor_document_selectors(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     format_ranges(cx).await.unwrap();
     assert_eq!(
@@ -13410,7 +13408,7 @@ async fn test_dynamic_on_type_formatting_registration_routes_matching_trigger(
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -13439,7 +13437,7 @@ async fn test_dynamic_on_type_formatting_registration_routes_matching_trigger(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let on_type_format_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _on_type_format_requests = fake_server
@@ -13507,7 +13505,7 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let response = project.update(cx, |project, cx| {
         project.prepare_rename(buffer.clone(), 7, cx)
@@ -13660,7 +13658,7 @@ async fn test_rename_that_also_renames_file(cx: &mut gpui::TestAppContext) {
         .unwrap();
 
     let fake_server = fake_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let response = project.update(cx, |project, cx| {
         project.perform_rename(buffer.clone(), 7, "THREE".to_string(), None, cx)
@@ -13694,7 +13692,7 @@ async fn test_rename_that_also_renames_file(cx: &mut gpui::TestAppContext) {
         .await
         .unwrap();
     response.await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The renamed file must contain the edited content, not the stale pre-edit
     // content, and the old file must be gone (no content swap).
@@ -14791,7 +14789,7 @@ async fn test_search_multiple_worktrees_with_inclusions(cx: &mut gpui::TestAppCo
 async fn test_search_in_gitignored_dirs(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -15361,7 +15359,7 @@ async fn test_multiple_language_server_hovers(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut servers_with_hover_requests = HashMap::default();
     for i in 0..language_server_names.len() {
@@ -15489,7 +15487,7 @@ async fn test_hovers_with_empty_parts(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let fake_server = fake_language_servers
         .next()
@@ -15563,7 +15561,7 @@ async fn test_code_actions_only_kinds(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let fake_server = fake_language_servers
         .next()
@@ -15662,7 +15660,7 @@ async fn test_code_actions_include_related_information(cx: &mut gpui::TestAppCon
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |params, _| {
@@ -15731,7 +15729,7 @@ async fn test_code_actions_without_related_information(cx: &mut gpui::TestAppCon
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|params, _| async move {
@@ -15788,7 +15786,7 @@ async fn test_code_actions_with_primary_diagnostic_outside_of_the_range(
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|params, _| async move {
@@ -15865,7 +15863,7 @@ async fn test_code_actions_preserve_supporting_diagnostic_entry(cx: &mut gpui::T
             },
         ],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(
@@ -15959,13 +15957,13 @@ async fn test_code_actions_related_information_follows_edits(cx: &mut gpui::Test
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let inserted_lines = 2;
     buffer.update(cx, |buffer, cx| {
         buffer.edit([(0..0, "zzz\nzzz\n")], None, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(
@@ -16027,7 +16025,7 @@ async fn test_code_actions_related_information_of_disk_based_diagnostics(
     buffer.update(cx, |buffer, cx| {
         buffer.edit([(0..0, "zzz\n")], None, cx);
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let uri = Uri::from_file_path(path!("/dir/a.ts")).unwrap();
     let note_line = 5;
@@ -16052,7 +16050,7 @@ async fn test_code_actions_related_information_of_disk_based_diagnostics(
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut request_handled = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(
@@ -16151,7 +16149,7 @@ async fn test_code_actions_related_information_drifts_across_merges(cx: &mut gpu
             ..Default::default()
         }],
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Each round edits the buffer and then pulls diagnostics. The pull reports nothing,
     // so the pushed diagnostic is not replaced but merged: it is re-collected from its
@@ -16161,13 +16159,13 @@ async fn test_code_actions_related_information_drifts_across_merges(cx: &mut gpu
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, lines)], None, cx);
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let pull = lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.pull_diagnostics_for_buffer(buffer.clone(), cx)
         });
         pull.await.unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         inserted_lines += lines.lines().count() as u32;
     }
@@ -16247,7 +16245,7 @@ async fn test_code_actions_with_related_information_from_multiple_servers(
             },
         );
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Both servers receive the same list, each primary with its own related information.
     let expected_diagnostics = fake_servers
@@ -16356,7 +16354,7 @@ async fn test_dynamic_code_action_registrations_use_matching_options(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -16385,7 +16383,7 @@ async fn test_dynamic_code_action_registrations_use_matching_options(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let code_action_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let mut code_action_requests = fake_server
@@ -16464,7 +16462,7 @@ async fn test_format_code_actions_skip_resolve_from_non_matching_registration(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -16484,7 +16482,7 @@ async fn test_format_code_actions_skip_resolve_from_non_matching_registration(
         .await
         .into_response()
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let _code_action_requests = fake_server
         .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|params, _| async move {
@@ -16590,7 +16588,7 @@ async fn test_code_actions_without_requested_kinds_do_not_send_only_filter(
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let fake_server = fake_language_servers
         .next()
@@ -16709,7 +16707,7 @@ async fn test_multiple_language_server_actions(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut servers_with_actions_requests = HashMap::default();
     for i in 0..language_server_names.len() {
@@ -17008,7 +17006,7 @@ async fn test_unstaged_diff_for_buffer(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17103,7 +17101,7 @@ async fn test_reopening_unstaged_diff_after_drop(cx: &mut gpui::TestAppContext) 
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17213,7 +17211,7 @@ async fn test_staged_diff_for_buffer(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17334,7 +17332,7 @@ async fn test_base_text_buffers_released_when_diffs_dropped(cx: &mut gpui::TestA
     let staged_contents = "one\nTWO\nthree\n";
     let file_contents = "one\nTWO\nTHREE\n";
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17431,7 +17429,7 @@ async fn test_staged_diff_without_unstaged_diff(cx: &mut gpui::TestAppContext) {
     let staged_contents = "one\nTWO\nthree\n";
     let file_contents = "one\nTWO\nthree\n";
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17506,7 +17504,7 @@ async fn test_staged_diff_without_unstaged_diff(cx: &mut gpui::TestAppContext) {
 async fn test_diffs_opened_together(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -17613,7 +17611,7 @@ async fn test_uncommitted_diff_for_buffer(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -17804,7 +17802,7 @@ async fn test_staging_hunks(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -18086,7 +18084,7 @@ async fn test_uncommitted_diff_opened_before_unstaged_diff(cx: &mut gpui::TestAp
     let committed_contents = "one\ntwo\nthree\n";
     let file_contents = "one\nTWO\nthree\n";
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -18182,7 +18180,7 @@ async fn test_staging_hunks_with_delayed_fs_event(cx: &mut gpui::TestAppContext)
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -18402,7 +18400,7 @@ async fn test_restaging_hunk_after_optimistic_unstage(cx: &mut gpui::TestAppCont
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -18556,7 +18554,7 @@ async fn test_staging_non_utf8_hunk_preserves_index_encoding(cx: &mut gpui::Test
     let committed_bytes = committed_bytes.into_owned();
     let file_bytes = file_bytes.into_owned();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(path!("/dir"), json!({ ".git": {} })).await;
     fs.insert_file(path!("/dir/file.txt"), file_bytes.clone())
         .await;
@@ -18860,7 +18858,7 @@ async fn test_blame_buffer_at_head(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     for case in cases {
         let file_name = case.file_name;
@@ -18922,7 +18920,7 @@ async fn test_blame_buffer_at_head_ignores_stale_diff_base(cx: &mut gpui::TestAp
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let buffer = project
         .update(cx, |project, cx| {
@@ -19102,7 +19100,7 @@ async fn test_blame_buffer_at_head_with_filter_or_ident(cx: &mut gpui::TestAppCo
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     for case in cases {
         let file_name = case.file_name;
@@ -19221,7 +19219,7 @@ async fn test_blame_buffer_falls_back_when_head_blame_fails(cx: &mut gpui::TestA
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let loaded_head_sha = project.read_with(cx, |project, cx| {
         project
             .repositories(cx)
@@ -19310,7 +19308,7 @@ async fn test_staging_random_hunks(
         })
         .collect::<String>();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -19378,7 +19376,7 @@ async fn test_staging_random_hunks(
             )
         })
         .unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     assert_eq!(
         repo.load_index_text(RepoPath::from_rel_path(rel_path("file.txt")))
             .await
@@ -19428,7 +19426,7 @@ async fn test_staging_random_hunks(
         }
     }
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     for hunk in &mut hunks {
         if hunk.secondary_status == SecondaryHunkRemovalPending {
@@ -19584,7 +19582,7 @@ async fn test_staging_random_hunks_with_edits(
         })
         .collect::<String>();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -19984,7 +19982,7 @@ async fn test_single_file_diffs(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -20222,7 +20220,7 @@ async fn test_repository_and_path_for_project_path(
 #[gpui::test]
 async fn test_home_dir_as_git_repository(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     let home = paths::home_dir();
     fs.insert_tree(
         home,
@@ -20308,7 +20306,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -20363,7 +20361,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _| {
         let entries = repository.cached_status().collect::<Vec<_>>();
@@ -20428,7 +20426,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     std::fs::remove_file(work_dir.join("a.txt")).unwrap();
     std::fs::remove_file(work_dir.join("b.txt")).unwrap();
@@ -20436,7 +20434,7 @@ async fn test_git_repository_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _cx| {
         let entries = repository.cached_status().collect::<Vec<_>>();
@@ -20467,7 +20465,7 @@ async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui:
     init_test(cx);
     cx.executor().allow_parking();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -20492,7 +20490,7 @@ async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui:
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -20540,7 +20538,7 @@ async fn test_git_repository_status_removes_directory_descendants(cx: &mut gpui:
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _| {
         assert_eq!(
@@ -20590,7 +20588,7 @@ async fn test_git_events_after_project_excludes_dot_git(cx: &mut gpui::TestAppCo
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -20618,7 +20616,7 @@ async fn test_git_events_after_project_excludes_dot_git(cx: &mut gpui::TestAppCo
     });
     cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     cx.update(|cx| {
         assert!(tree.read(cx).entry_for_path(rel_path(".git")).is_none());
@@ -20627,7 +20625,7 @@ async fn test_git_events_after_project_excludes_dot_git(cx: &mut gpui::TestAppCo
     git_checkout("other-branch", &repo);
 
     let mut events = cx.events::<RepositoryEvent, _>(&repository);
-    let timeout = futures::FutureExt::fuse(cx.background_executor.timer(Duration::from_secs(5)));
+    let timeout = futures::FutureExt::fuse(cx.background_executor().timer(Duration::from_secs(5)));
     futures::pin_mut!(timeout);
     loop {
         let branch = repository.read_with(cx, |repository, _| {
@@ -20677,7 +20675,7 @@ async fn test_git_status_postprocessing(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project
@@ -22038,7 +22036,7 @@ async fn test_conflicted_cherry_pick(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -22065,7 +22063,7 @@ async fn test_conflicted_cherry_pick(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let conflicts = repository.update(cx, |repository, _| {
         repository
             .merge_conflicts
@@ -22095,7 +22093,7 @@ async fn test_conflicted_cherry_pick(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 async fn test_update_gitignore(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -22122,7 +22120,7 @@ async fn test_update_gitignore(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -22147,7 +22145,7 @@ async fn test_update_gitignore(cx: &mut gpui::TestAppContext) {
         ],
     );
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     cx.read(|cx| {
         assert_entry_git_state(tree.read(cx), repository.read(cx), "a.xml", None, true);
         assert_entry_git_state(
@@ -22194,7 +22192,7 @@ async fn test_rename_work_directory(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     let _buffer = project
         .update(cx, |project, cx| {
             project.open_local_buffer(root_path.join("projects/project1/a"), cx)
@@ -22204,7 +22202,7 @@ async fn test_rename_work_directory(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -22238,7 +22236,7 @@ async fn test_rename_work_directory(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _| {
         assert_eq!(
@@ -22309,7 +22307,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -22344,7 +22342,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The worktree detects that the file's git status has changed.
     repository.read_with(cx, |repository, _| {
@@ -22365,7 +22363,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // The worktree detects that the files' git status have changed.
     repository.read_with(cx, |repository, _cx| {
@@ -22390,7 +22388,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Check that more complex repo changes are tracked
     repository.read_with(cx, |repository, _cx| {
@@ -22423,7 +22421,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     git_commit("Committing modified git ignore", &repo);
 
     tree.flush_fs_events(cx).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let mut renamed_dir_name = "first_directory/second_directory";
     const RENAMED_FILE: &str = "rf.txt";
@@ -22439,7 +22437,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _cx| {
         assert_eq!(
@@ -22465,7 +22463,7 @@ async fn test_file_status(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     repository.read_with(cx, |repository, _cx| {
         assert_eq!(
@@ -22659,19 +22657,19 @@ async fn test_ignored_dirs_events(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     std::fs::write(deps_dir.join("aa.tmp"), "something tmp").unwrap();
     tree.flush_fs_events(cx).await;
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     std::fs::remove_dir_all(&deps_dir).unwrap();
     tree.flush_fs_events(cx).await;
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     tree.update(cx, |tree, _| {
         assert_eq!(
@@ -22828,7 +22826,7 @@ async fn test_odd_events_for_ignored_dirs(
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     assert_eq!(
         repository_updates
@@ -22919,7 +22917,7 @@ async fn test_rescan_with_gitignore(cx: &mut gpui::TestAppContext) {
             });
         });
     });
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -22953,7 +22951,7 @@ async fn test_rescan_with_gitignore(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repository = project.read_with(cx, |project, cx| {
         project.repositories(cx).values().next().unwrap().clone()
@@ -23018,7 +23016,7 @@ async fn test_rescan_with_gitignore(cx: &mut gpui::TestAppContext) {
     .await
     .unwrap();
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
     cx.read(|cx| {
         assert_entry_git_state(
             tree.read(cx),
@@ -23225,7 +23223,7 @@ async fn test_git_worktrees_and_submodules(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 async fn test_repository_deduplication(cx: &mut gpui::TestAppContext) {
     init_test(cx);
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -23257,7 +23255,7 @@ async fn test_repository_deduplication(cx: &mut gpui::TestAppContext) {
     project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let repos = project.read_with(cx, |project, cx| {
         project
@@ -23279,7 +23277,7 @@ async fn test_buffer_changed_file_path_updates_git_diff(cx: &mut gpui::TestAppCo
     let file_2_staged = String::from(r#"file_2_staged"#);
     let buffer_contents = String::from(r#"buffer"#);
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -23448,7 +23446,7 @@ async fn test_undo_encoding_change(cx: &mut gpui::TestAppContext) {
     let reload_receiver = buffer.update(cx, |buffer, cx| {
         buffer.reload_with_encoding(encoding_rs::UTF_16LE, cx)
     });
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     // Wait for reload to complete
     let _ = reload_receiver.await;
@@ -24256,7 +24254,7 @@ async fn test_optimistic_hunks_in_staged_files(cx: &mut gpui::TestAppContext) {
     "#
     .unindent();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/dir"),
         json!({
@@ -24315,7 +24313,7 @@ async fn test_optimistic_hunks_in_staged_files(cx: &mut gpui::TestAppContext) {
     // Run a few ticks to let the job start and mark hunks as pending,
     // but don't run_until_parked which would complete the entire operation.
     for _ in 0..10 {
-        cx.executor().tick();
+        cx.tick();
         let [hunk]: [_; 1] = uncommitted_diff
             .read_with(cx, |diff, cx| {
                 diff.snapshot(cx).hunks(&snapshot).collect::<Vec<_>>()
@@ -24399,7 +24397,7 @@ async fn test_read_only_files_setting(cx: &mut gpui::TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -24473,7 +24471,7 @@ async fn test_read_only_files_splice_project_settings(cx: &mut gpui::TestAppCont
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -24487,7 +24485,7 @@ async fn test_read_only_files_splice_project_settings(cx: &mut gpui::TestAppCont
     )
     .await;
     let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     for (relative_path, expected_read_only) in [
         ("generated/schema.rs", true),
@@ -24522,7 +24520,7 @@ async fn test_read_only_files_empty_setting(cx: &mut gpui::TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -24617,7 +24615,7 @@ async fn test_read_only_files_with_lock_files(cx: &mut gpui::TestAppContext) {
         });
     });
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         path!("/root"),
         json!({
@@ -24975,7 +24973,7 @@ async fn test_staging_hunks_with_ambiguous_placement(cx: &mut gpui::TestAppConte
     )
     .to_string();
 
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     fs.insert_tree(
         "/dir",
         json!({
@@ -25162,7 +25160,7 @@ async fn code_action_project_with(
         .await
         .unwrap();
     let fake_server = fake_language_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     (project, buffer, handle, fake_server)
 }
@@ -25220,7 +25218,7 @@ async fn code_action_project(
     for fake_language_servers in &mut fake_language_servers {
         fake_servers.push(fake_language_servers.next().await.unwrap());
     }
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     (project, buffer, handle, fake_servers)
 }

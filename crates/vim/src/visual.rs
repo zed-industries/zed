@@ -945,6 +945,7 @@ impl Vim {
 }
 #[cfg(test)]
 mod test {
+    use gpui::{ClipboardKind, Platform as _};
     use std::time::Duration;
 
     use editor::HighlightKey;
@@ -968,6 +969,7 @@ mod test {
             the lazy dog"
         })
         .await;
+        cx.run_until_parked_with_frame();
         let cursor = cx.update_editor(|editor, _, cx| editor.pixel_position_of_cursor(cx));
 
         // entering visual mode should select the character
@@ -1006,6 +1008,7 @@ mod test {
             b
             "})
             .await;
+        cx.run_until_parked_with_frame();
         let cursor = cx.update_editor(|editor, _, cx| editor.pixel_position_of_cursor(cx));
         cx.simulate_shared_keystrokes("v").await;
         cx.shared_state().await.assert_eq(indoc! {"
@@ -1125,6 +1128,7 @@ mod test {
             b
             ˇ"})
             .await;
+        cx.run_until_parked_with_frame();
         let cursor = cx.update_editor(|editor, _, cx| editor.pixel_position_of_cursor(cx));
         cx.simulate_shared_keystrokes("shift-v").await;
         cx.shared_state().await.assert_eq(indoc! {"
@@ -1276,7 +1280,8 @@ mod test {
                     fox jumps over
                     the lazy dog"});
         assert_eq!(
-            cx.read_from_clipboard()
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
                 .map(|item| item.text().unwrap())
                 .unwrap(),
             "The q"
@@ -1332,7 +1337,7 @@ mod test {
                 fox jumps over
                 the lazy dog"},
         );
-        cx.executor().advance_clock(highlight_duration);
+        cx.advance_clock(highlight_duration);
         cx.run_until_parked();
         cx.assert_editor_background_highlights(
             HighlightKey::HighlightOnYank,
@@ -1350,7 +1355,7 @@ mod test {
                 fox jumps overˇ»
                 the lazy dog"},
         );
-        cx.executor().advance_clock(highlight_duration);
+        cx.advance_clock(highlight_duration);
         cx.run_until_parked();
 
         cx.simulate_keystrokes("ctrl-v j l y");
@@ -1728,6 +1733,7 @@ mod test {
         cx.set_shared_wrap(12).await;
 
         cx.set_shared_state("123456789012ˇ34\n12345678901234").await;
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.display_text(), "123456789012\n34\n123456789012\n34");
         cx.simulate_shared_keystrokes("ctrl-v shift-g").await;
         cx.shared_state()

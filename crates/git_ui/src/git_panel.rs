@@ -53,10 +53,10 @@ use git::{
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
-    ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal, ScrollStrategy,
-    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
-    deferred, uniform_list,
+    ClipboardItem, ClipboardKind, DismissEvent, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ReadGlobal,
+    ScrollStrategy, Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity,
+    actions, anchored, deferred, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -3170,16 +3170,19 @@ impl GitPanel {
             return;
         }
         let repo = repo.read(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            paths
-                .into_iter()
-                .map(|path| {
-                    repo.repo_path_to_abs_path(&path)
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .join("\n"),
-        ));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        repo.repo_path_to_abs_path(&path)
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .join("\n"),
+            ),
+        );
     }
 
     fn copy_relative_path(&mut self, _: &CopyRelativePath, _: &mut Window, cx: &mut Context<Self>) {
@@ -3189,12 +3192,15 @@ impl GitPanel {
             return;
         }
         let path_style = self.project.read(cx).path_style(cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            paths
-                .into_iter()
-                .map(|path| path.display(path_style).into_owned())
-                .join("\n"),
-        ));
+        cx.write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(
+                paths
+                    .into_iter()
+                    .map(|path| path.display(path_style).into_owned())
+                    .join("\n"),
+            ),
+        );
     }
 
     fn open_selected_entry_on_click(
@@ -10986,11 +10992,15 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 #[cfg(test)]
 mod tests {
     use editor::SplittableEditor;
+    use futures::FutureExt as _;
     use git::{
         repository::repo_path,
         status::{StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode},
     };
-    use gpui::{Modifiers, TestAppContext, UpdateGlobal, VisualTestContext, px};
+    use gpui::{
+        ClipboardKind, Modifiers, Platform as _, TestAppContext, UpdateGlobal, VisualTestContext,
+        px,
+    };
     use indoc::indoc;
     use project::FakeFs;
     use search::{BufferSearchBar, buffer_search::Deploy};
@@ -11207,7 +11217,7 @@ mod tests {
         let handle = cx.update_window_entity(panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
     }
 
@@ -11243,7 +11253,7 @@ mod tests {
         Entity<GitPanel>,
         VisualTestContext,
     ) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/project"), tree).await;
 
         if !status_entries.is_empty() {
@@ -11277,7 +11287,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -11399,7 +11409,7 @@ mod tests {
     async fn test_view_file_tracked(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -11457,7 +11467,7 @@ mod tests {
     async fn test_view_file_untracked(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -11587,12 +11597,14 @@ mod tests {
             mark_file(panel, "b.txt");
             panel.copy_relative_path(&CopyRelativePath, window, cx);
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text()),
                 Some("a.txt\nb.txt".to_owned())
             );
             panel.copy_path(&CopyPath, window, cx);
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text()),
                 Some(format!(
                     "{}\n{}",
                     path!("/project/a.txt"),
@@ -11708,17 +11720,21 @@ mod tests {
             panel.selected_entry = Some(entry_index);
             panel.list_focus_handle.focus(window, cx);
         });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
 
         cx.dispatch_action(CopyRelativePath);
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(path!("src/main.rs").to_owned())
         );
 
         cx.dispatch_action(CopyPath);
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(path!("/project/src/main.rs").to_owned())
         );
 
@@ -11735,13 +11751,17 @@ mod tests {
 
         cx.dispatch_action(CopyRelativePath);
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(path!("src").to_owned())
         );
 
         cx.dispatch_action(CopyPath);
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(path!("/project/src").to_owned())
         );
 
@@ -11757,7 +11777,8 @@ mod tests {
         });
         cx.dispatch_action(CopyRelativePath);
         let copied_paths = cx
-            .read_from_clipboard()
+            .platform()
+            .read_clipboard(ClipboardKind::Standard)
             .and_then(|item| item.text())
             .expect("selected paths should be copied");
         assert_eq!(
@@ -11796,13 +11817,13 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.activate_history_tab(&ActivateHistoryTab, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         HistoryPanelTest {
             workspace,
             panel,
@@ -11821,7 +11842,7 @@ mod tests {
     async fn test_history_tab_stops_loading_for_unborn_branch(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
             .await;
 
@@ -11844,7 +11865,7 @@ mod tests {
     async fn test_history_tab_loads_detached_head(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
             .await;
 
@@ -11879,7 +11900,7 @@ mod tests {
     async fn test_history_tab_surfaces_load_error(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
             .await;
 
@@ -11909,7 +11930,7 @@ mod tests {
     async fn test_history_tab_without_repository(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "project": {} })).await;
 
         let panel = history_panel_for_project(fs.clone(), cx).await.panel;
@@ -11923,7 +11944,7 @@ mod tests {
     async fn test_git_init_ignores_single_file_worktrees(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/demo"), json!({ "plain.txt": "hello" }))
             .await;
 
@@ -11941,7 +11962,7 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "git init should ask for a directory instead of running in a single-file worktree"
         );
         assert!(
@@ -11952,7 +11973,7 @@ mod tests {
 
     /// Opens a History tab over three commits, returned newest first.
     async fn history_panel_with_commits(cx: &mut TestAppContext) -> (HistoryPanelTest, [Oid; 3]) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
             .await;
 
@@ -12127,13 +12148,13 @@ mod tests {
             test.panel.update_in(cx, |panel, window, cx| {
                 panel.activation_focus_handle(cx).focus(window, cx)
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
         let focus_commit_view = |cx: &mut VisualTestContext| {
             commit_view.update_in(cx, |commit_view, window, cx| {
                 commit_view.focus_handle(cx).focus(window, cx)
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         };
 
         focus_commit_view(&mut test.cx);
@@ -12206,7 +12227,7 @@ mod tests {
     #[gpui::test]
     async fn test_entry_worktree_paths(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -12254,14 +12275,14 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -12295,7 +12316,7 @@ mod tests {
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
         pretty_assertions::assert_eq!(
@@ -12329,7 +12350,7 @@ mod tests {
     #[gpui::test]
     async fn test_discard_prompt_escapes_markdown_in_file_name(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -12367,14 +12388,14 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         panel.update_in(cx, |panel, window, cx| {
@@ -12383,6 +12404,7 @@ mod tests {
         });
 
         let (message, _detail) = cx
+            .platform()
             .pending_prompt()
             .expect("discard should show a confirmation prompt");
 
@@ -12397,7 +12419,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -12485,7 +12507,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -12676,7 +12698,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -12724,7 +12746,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -12819,7 +12841,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -12879,7 +12901,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -13051,7 +13073,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -13107,7 +13129,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -13373,9 +13395,9 @@ mod tests {
                     panel.entry_by_path_in_section(&repo_path("partial.rs"), section);
                 panel.open_diff(&menu::Confirm, window, cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             cx.dispatch_action(git::OpenFileDiff);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             let view = workspace.read_with(&cx, |workspace, cx| {
                 workspace
@@ -13403,7 +13425,7 @@ mod tests {
             workspace.update_in(&mut cx, |workspace, window, cx| {
                 workspace.activate_item(view, true, true, window, cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             workspace.read_with(&cx, |workspace, cx| {
                 assert_eq!(
                     workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
@@ -13416,7 +13438,7 @@ mod tests {
             // With a solo diff tab active, OpenFileDiff must keep reusing that
             // tab even when the panel selection points at the other section.
             cx.dispatch_action(git::OpenFileDiff);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             workspace.read_with(&cx, |workspace, cx| {
                 assert_eq!(
                     workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
@@ -13456,7 +13478,7 @@ mod tests {
             workspace.update_in(&mut cx, |workspace, window, cx| {
                 assert!(workspace.activate_item(diff_view.as_ref(), true, true, window, cx));
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             panel.read_with(&cx, |panel, _| {
                 assert_eq!(
                     panel
@@ -13467,7 +13489,7 @@ mod tests {
             });
 
             cx.dispatch_action(git::OpenFileDiff);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             workspace.read_with(&cx, |workspace, cx| {
                 assert_eq!(
                     workspace.active_item_as::<SoloDiffView>(cx).as_ref(),
@@ -13481,7 +13503,7 @@ mod tests {
         workspace.update_in(&mut cx, |workspace, window, cx| {
             ProjectDiff::deploy_at(workspace, None, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         panel.update_in(&mut cx, |panel, _window, cx| {
             let selected_index = panel
                 .entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged)
@@ -13489,7 +13511,7 @@ mod tests {
             panel.clear_marks_and_select(selected_index, cx);
         });
         cx.dispatch_action(git::OpenFileDiff);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(&cx, |workspace, cx| {
             let view = workspace
                 .active_item_as::<SoloDiffView>(cx)
@@ -13503,7 +13525,7 @@ mod tests {
     async fn test_group_by_staging_open_diff_uses_section_diff(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(search::buffer_search::init);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -13559,7 +13581,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -13620,7 +13642,9 @@ mod tests {
         cx.read(|cx| assert!(!search_bar.read(cx).is_dismissed()));
         assert_eq!(
             search_bar_events
-                .try_recv()
+                .next()
+                .now_or_never()
+                .flatten()
                 .expect("search bar location event"),
             ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Secondary)
         );
@@ -13660,7 +13684,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -13723,14 +13747,14 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         panel.read_with(cx, |panel, _| {
@@ -13779,12 +13803,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -13828,12 +13852,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -13860,7 +13884,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -13923,14 +13947,14 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -13999,12 +14023,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -14058,12 +14082,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -14098,7 +14122,7 @@ mod tests {
     #[gpui::test]
     async fn test_amend_commit_message_handling(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14170,7 +14194,7 @@ mod tests {
     #[gpui::test]
     async fn test_commit_message_restored_after_reconnect(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14338,7 +14362,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14432,7 +14456,7 @@ mod tests {
     #[gpui::test]
     async fn test_user_draft_preserved_when_template_changes(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14530,7 +14554,7 @@ mod tests {
     #[gpui::test]
     async fn test_pending_commit_state_is_per_repository(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14646,7 +14670,7 @@ mod tests {
     #[gpui::test]
     async fn test_amend(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -14676,7 +14700,7 @@ mod tests {
         // Wait for the project scanning to finish so that `head_commit(cx)` is
         // actually set, otherwise no head commit would be available from which
         // to fetch the latest commit message from.
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
         panel.read_with(cx, |panel, cx| {
@@ -14738,7 +14762,7 @@ mod tests {
     async fn test_open_diff(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -14804,7 +14828,7 @@ mod tests {
     async fn test_remote_operation_serialization(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -14846,7 +14870,7 @@ mod tests {
     async fn test_tree_view_without_status_grouping_combines_statuses(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -14892,7 +14916,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.update(|_window, cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -14908,7 +14932,7 @@ mod tests {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
 
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         panel.read_with(cx, |panel, _| {
@@ -14958,7 +14982,7 @@ mod tests {
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -15004,7 +15028,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         cx.update(|_window, cx| {
             SettingsStore::update_global(cx, |store, cx| {
@@ -15019,7 +15043,7 @@ mod tests {
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let src_key = panel.read_with(cx, |panel, _| {
@@ -15083,7 +15107,7 @@ mod tests {
     ) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -15133,7 +15157,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.update(|_window, cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -15147,7 +15171,7 @@ mod tests {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
 
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let foo_key = panel.read_with(cx, |panel, _| {
@@ -15410,10 +15434,10 @@ mod tests {
         buffer.update(&mut cx, |buffer, cx| buffer.set_text("Draft subject", cx));
 
         panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         provider.send_last_error(&model, anyhow::anyhow!("provider unavailable"));
         provider.end_last(&model);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             buffer.read_with(&cx, |buffer, _| buffer.text()),
             "Draft subject"
@@ -15430,9 +15454,9 @@ mod tests {
         ] {
             buffer.update(&mut cx, |buffer, cx| buffer.set_text(initial_draft, cx));
             panel.update(&mut cx, |panel, cx| panel.generate_commit_message(cx));
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             provider.send_last_text(&model, "");
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             assert_eq!(
                 buffer.read_with(&cx, |buffer, _| buffer.text()),
                 initial_draft
@@ -15442,7 +15466,7 @@ mod tests {
             provider.send_last_text(&model, "First");
             provider.send_last_text(&model, " line");
             provider.end_last(&model);
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             assert_eq!(buffer.read_with(&cx, |buffer, _| buffer.text()), expected);
         }
     }
@@ -15451,7 +15475,7 @@ mod tests {
     async fn test_suggest_commit_message(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -15479,7 +15503,7 @@ mod tests {
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -15513,12 +15537,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         // GitPanel
@@ -15550,12 +15574,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         // GitPanel
@@ -15587,12 +15611,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         // GitPanel
@@ -15623,12 +15647,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         // GitPanel
@@ -15714,7 +15738,7 @@ mod tests {
 
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -15770,8 +15794,7 @@ mod tests {
 
         assert_eq!(fetch_count(&fs), 0, "no fetch before timer fires");
 
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(40));
+        cx.advance_clock(std::time::Duration::from_secs(40));
         cx.run_until_parked();
         assert_eq!(
             fetch_count(&fs),
@@ -15801,8 +15824,7 @@ mod tests {
         });
 
         // Change an unrelated setting mid-wait — should not reset the timer
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(10));
+        cx.advance_clock(std::time::Duration::from_secs(10));
         cx.run_until_parked();
         assert_eq!(fetch_count(&fs), 0, "no fetch at 10s");
 
@@ -15818,8 +15840,7 @@ mod tests {
         });
 
         // Advance the remaining 10s — fetch should fire on the original schedule
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(10));
+        cx.advance_clock(std::time::Duration::from_secs(10));
         cx.run_until_parked();
 
         assert!(
@@ -15829,8 +15850,7 @@ mod tests {
 
         // Second fetch fires on schedule
         let count_after_first = fetch_count(&fs);
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(20));
+        cx.advance_clock(std::time::Duration::from_secs(20));
         cx.run_until_parked();
 
         assert!(
@@ -15850,8 +15870,7 @@ mod tests {
                     .unwrap();
             });
         });
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(30));
+        cx.advance_clock(std::time::Duration::from_secs(30));
         cx.run_until_parked();
 
         assert_eq!(
@@ -15874,8 +15893,7 @@ mod tests {
         let count_before_re_enable = fetch_count(&fs);
 
         // Advance less than the new interval — should not fetch
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(20));
+        cx.advance_clock(std::time::Duration::from_secs(20));
         cx.run_until_parked();
 
         assert_eq!(
@@ -15885,8 +15903,7 @@ mod tests {
         );
 
         // Advance past the new interval — should fetch
-        cx.background_executor
-            .advance_clock(std::time::Duration::from_secs(10));
+        cx.advance_clock(std::time::Duration::from_secs(10));
         cx.run_until_parked();
 
         assert!(
@@ -15911,7 +15928,9 @@ mod tests {
     fn expected_key_context_os(cx: &gpui::App) -> &'static str {
         match cx.platform_info().os {
             gpui::OperatingSystem::Mac => "macos",
-            gpui::OperatingSystem::Linux | gpui::OperatingSystem::FreeBsd => "linux",
+            gpui::OperatingSystem::Linux
+            | gpui::OperatingSystem::FreeBsd
+            | gpui::OperatingSystem::Illumos => "linux",
             gpui::OperatingSystem::Windows => "windows",
             gpui::OperatingSystem::Ios => "ios",
             gpui::OperatingSystem::Android => "android",
@@ -15922,8 +15941,8 @@ mod tests {
     fn draw_panel_frames(cx: &mut VisualTestContext) {
         for _ in 0..3 {
             cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                window.simulate_next_frame(cx);
+                window.draw(cx);
+                window.run_next_frame_callbacks(cx);
             });
             cx.run_until_parked();
         }
@@ -15949,7 +15968,7 @@ mod tests {
         cx.update(|window, cx| {
             open_menu(window, cx);
             // Test-mode updates draw dirty windows on return, so capture before this update finishes.
-            window.draw(cx).clear(cx);
+            window.draw(cx);
             window
                 .debug_a11y_tree_json()
                 .expect("initial menu frame should have an accessibility tree")
@@ -16333,7 +16352,8 @@ mod tests {
                 window
                     .highest_precedence_binding_for_action_in(
                         &git::FetchFrom,
-                        &menu.focus_handle(cx)
+                        &menu.focus_handle(cx),
+                        cx
                     )
                     .is_none()
             );
@@ -16438,8 +16458,7 @@ mod tests {
         draw_panel_frames(cx);
 
         cx.simulate_keystrokes("ctrl-alt-shift-f12");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(50));
+        cx.advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
         panel.read_with(cx, |panel, _| {
             assert!(panel.skip_hooks_enabled());
@@ -16791,8 +16810,7 @@ mod tests {
         assert_menu_keyboard_navigation(&panel, &menu, 0, 4, cx);
 
         cx.simulate_keystrokes("shift-x");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(50));
+        cx.advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
 
         assert_eq!(
@@ -16850,8 +16868,7 @@ mod tests {
         assert_menu_keyboard_navigation(&panel, &menu, 0, 1, cx);
 
         cx.simulate_keystrokes("shift-f12");
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(50));
+        cx.advance_clock(std::time::Duration::from_millis(50));
         cx.run_until_parked();
 
         assert_eq!(
@@ -17183,7 +17200,7 @@ mod tests {
     #[gpui::test]
     async fn test_commit_editor_context_menu_clipboard_actions(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs, [], cx).await;
 
         for in_panel in [true, false] {
@@ -17211,7 +17228,7 @@ mod tests {
                 // MouseContextMenu waits two frames before focusing its deferred element.
                 for _ in 0..2 {
                     cx.update(|window, cx| {
-                        window.simulate_next_frame(cx);
+                        window.run_next_frame_callbacks(cx);
                     });
                 }
                 editor.update_in(cx, |editor, window, cx| {
@@ -17238,11 +17255,16 @@ mod tests {
                 "menu should close after Copy"
             );
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
+                cx.platform()
+                    .read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text()),
                 Some("commit message".to_string())
             );
 
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string("replacement".to_string()));
+            cx.platform().write_clipboard(
+                ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string("replacement".to_string()),
+            );
             open_menu(cx);
             cx.dispatch_action(menu::SelectLast);
             cx.dispatch_action(menu::Confirm);
@@ -17251,7 +17273,10 @@ mod tests {
                 "replacement"
             );
 
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(" suffix".to_string()));
+            cx.platform().write_clipboard(
+                ClipboardKind::Standard,
+                gpui::ClipboardItem::new_string(" suffix".to_string()),
+            );
             open_menu(cx);
             cx.dispatch_action(menu::SelectFirst);
             cx.dispatch_action(menu::Confirm);
@@ -17267,7 +17292,9 @@ mod tests {
             cx.dispatch_action(menu::SelectFirst);
             cx.dispatch_action(menu::Confirm);
             assert_eq!(
-                cx.read_from_clipboard().and_then(|item| item.text()),
+                cx.platform()
+                    .read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text()),
                 Some("replacement suffix".to_string())
             );
             assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), "");
@@ -17281,7 +17308,7 @@ mod tests {
     #[gpui::test]
     async fn test_fill_commit_editor_toggle(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
@@ -17295,7 +17322,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
@@ -17325,7 +17352,7 @@ mod tests {
     #[gpui::test]
     async fn test_toggle_commit_editor_collapsed(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
@@ -17339,7 +17366,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
@@ -17376,7 +17403,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({ "project": { ".git": {}, "src": { "main.rs": "fn main() {}" } } }),
@@ -17393,7 +17420,7 @@ mod tests {
             workspace.set_random_database_id();
         });
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
@@ -17402,7 +17429,7 @@ mod tests {
             panel.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
             panel.focus_editor(&FocusEditor, window, cx);
         });
-        cx.executor().advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
 
         let async_cx = cx.update(|window, cx| window.to_async(cx));
@@ -17598,7 +17625,7 @@ mod tests {
     #[gpui::test]
     async fn test_discard_tracked_changes_respects_staging(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -17642,22 +17669,23 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         panel.update_in(cx, |panel, window, cx| {
             panel.restore_tracked_files(&RestoreTrackedFiles, window, cx);
         });
 
         let (message, detail) = cx
+            .platform()
             .pending_prompt()
             .expect("discard tracked should show a confirmation prompt");
         assert_eq!(message, "Discard changes to these files?");
@@ -17679,7 +17707,7 @@ mod tests {
     async fn test_collapse_selected_entry(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -17725,7 +17753,7 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         cx.update(|_window, cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -17829,7 +17857,7 @@ mod tests {
         use GitListEntry::*;
 
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({
@@ -17877,14 +17905,14 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -17920,12 +17948,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -17960,12 +17988,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -18002,12 +18030,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -18043,12 +18071,12 @@ mod tests {
         })
         .await;
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let handle = cx.update_window_entity(&panel, |panel, _, _| {
             std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
         });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        cx.advance_clock(2 * UPDATE_DEBOUNCE);
         handle.await;
 
         let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
@@ -18324,7 +18352,7 @@ mod tests {
         index: &[(&str, &str)],
         worktree: serde_json::Value,
     ) -> (Arc<FakeFs>, Entity<GitPanel>, VisualTestContext) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(path!("/project"), worktree).await;
         let dot_git = Path::new(path!("/project/.git"));
         fs.set_head_for_repo(
@@ -18359,7 +18387,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -18565,7 +18593,7 @@ mod tests {
         Entity<GitPanel>,
         VisualTestContext,
     ) {
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -18609,7 +18637,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -18634,7 +18662,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked_with_frame();
         await_git_panel_entries(panel, cx).await;
     }
 
@@ -19216,9 +19244,12 @@ mod tests {
             panel.revert_selected(&git::RestoreFile::default(), window, cx);
         });
 
-        assert!(cx.has_pending_prompt(), "bulk revert should prompt once");
-        cx.simulate_prompt_answer("Cancel");
-        cx.executor().run_until_parked();
+        assert!(
+            cx.platform().has_pending_prompt(),
+            "bulk revert should prompt once"
+        );
+        cx.platform().simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
 
         assert!(fs.is_file(path!("/project/a.txt").as_ref()).await);
         assert!(fs.is_file(path!("/project/new1.txt").as_ref()).await);
@@ -19234,7 +19265,7 @@ mod tests {
     async fn test_bulk_revert_trashes_created_files(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -19272,7 +19303,7 @@ mod tests {
                 .scan_complete()
         })
         .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -19284,9 +19315,9 @@ mod tests {
             panel.revert_selected(&git::RestoreFile::default(), window, cx);
         });
 
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Trash");
-        cx.executor().run_until_parked();
+        assert!(cx.platform().has_pending_prompt());
+        cx.platform().simulate_prompt_answer("Trash");
+        cx.run_until_parked();
 
         assert!(
             !fs.is_file(path!("/project/new1.txt").as_ref()).await,
@@ -19313,9 +19344,9 @@ mod tests {
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.clean_all(&TrashUntrackedFiles, window, cx);
         });
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Trash");
-        cx.executor().run_until_parked();
+        assert!(cx.platform().has_pending_prompt());
+        cx.platform().simulate_prompt_answer("Trash");
+        cx.run_until_parked();
 
         assert!(!fs.is_file(path!("/project/untracked.txt").as_ref()).await);
         assert_eq!(
@@ -19392,7 +19423,7 @@ mod tests {
     async fn test_marks_cleared_on_repo_switch(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/root"),
             json!({
@@ -19450,7 +19481,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
@@ -19466,7 +19497,7 @@ mod tests {
         repository_b.update(&mut cx, |repository, cx| {
             repository.set_as_active_repository(cx)
         });
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         await_git_panel_entries(&panel, &mut cx).await;
 
         panel.read_with(&cx, |panel, _| {
@@ -19497,7 +19528,7 @@ mod tests {
     ) -> (BranchModeTest, VisualTestContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             path!("/project"),
             json!({
@@ -19538,7 +19569,7 @@ mod tests {
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
             .unwrap();
         let mut cx = VisualTestContext::from_window(window_handle.into(), cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         settle_branch_mode(&mut cx);
@@ -19556,10 +19587,10 @@ mod tests {
 
     fn settle_branch_mode(cx: &mut VisualTestContext) {
         for _ in 0..3 {
-            cx.run_until_parked();
-            cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+            cx.run_until_parked_with_frame();
+            cx.advance_clock(2 * UPDATE_DEBOUNCE);
         }
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     fn branch_base(panel: &Entity<GitPanel>, cx: &mut VisualTestContext) -> Option<String> {
@@ -19781,7 +19812,7 @@ mod tests {
             panel.focus_handle.focus(window, cx);
         });
         // Actions only reach the panel's handlers once it has been drawn.
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.dispatch_action(ToggleStaged);
         settle_branch_mode(cx);
 
@@ -19952,7 +19983,7 @@ mod tests {
             panel.default_branch_may_have_changed(window, cx);
         });
         // Runs the lookup without advancing the clock to the debounce.
-        while cx.executor().tick() {}
+        while cx.tick() {}
         assert_eq!(branch_base(&panel, cx).as_deref(), Some("origin/develop"));
         assert!(
             listed_paths(&panel, cx).is_empty(),
@@ -20141,7 +20172,7 @@ mod tests {
         // frame, so it takes a couple of frames to appear.
         let draw = |cx: &mut VisualTestContext| {
             for _ in 0..3 {
-                cx.update(|window, cx| window.draw(cx).clear(cx));
+                cx.update(|window, cx| window.draw(cx));
                 cx.run_until_parked();
             }
         };

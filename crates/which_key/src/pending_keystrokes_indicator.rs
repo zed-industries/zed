@@ -597,7 +597,7 @@ mod tests {
     ) -> (
         Entity<PendingKeystrokesIndicator>,
         Rc<Cell<usize>>,
-        &mut VisualTestContext,
+        VisualTestContext,
     ) {
         cx.update(|cx| {
             settings::init(cx);
@@ -612,7 +612,7 @@ mod tests {
         });
 
         let open_key_context_view_count = Rc::new(Cell::new(0));
-        let (test_view, cx) = cx.add_window_view({
+        let (test_view, mut cx) = cx.add_window_view({
             let open_key_context_view_count = open_key_context_view_count.clone();
             |window, cx| TestView {
                 focus_handle: cx.focus_handle(),
@@ -621,7 +621,7 @@ mod tests {
                 input_text: None,
             }
         });
-        let (focus_handle, indicator) = test_view.read_with(cx, |test_view, _| {
+        let (focus_handle, indicator) = test_view.read_with(&cx, |test_view, _| {
             (test_view.focus_handle.clone(), test_view.indicator.clone())
         });
         cx.update(|window, cx| {
@@ -634,12 +634,13 @@ mod tests {
 
     fn start_pending_input_and_hover_indicator(cx: &mut VisualTestContext) {
         cx.simulate_keystrokes("ctrl-b");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let indicator_bounds = cx
             .debug_bounds("PENDING_KEYSTROKES_INDICATOR")
             .expect("rendered pending keystrokes indicator");
         cx.simulate_mouse_move(indicator_bounds.center(), None, Modifiers::none());
+        cx.run_frame();
     }
 
     fn move_pointer_over_popover(cx: &mut VisualTestContext) {
@@ -666,8 +667,8 @@ mod tests {
 
     /// Advances the clock well past the default 1s pending input timeout.
     fn advance_past_pending_timeout(cx: &mut VisualTestContext) {
-        cx.executor().advance_clock(Duration::from_secs(5));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked_with_frame();
     }
 
     fn window_pending_keystrokes(cx: &mut VisualTestContext) -> Vec<Keystroke> {
@@ -730,7 +731,8 @@ mod tests {
 
     #[gpui::test]
     fn test_indicator_stays_hidden_without_pending_input(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
         cx.run_until_parked();
 
         // Before any input, neither the indicator's state nor its rendered element should exist.
@@ -756,12 +758,13 @@ mod tests {
     fn test_pending_bindings_shortcut_respects_character_input(cx: &mut TestAppContext) {
         // Whether the focused input accepts text is covered by GPUI's own preference tests.
         for prefer_character_input in [true, false] {
-            let (indicator, action_count, cx) = setup_indicator_test(
+            let (indicator, action_count, mut cx) = setup_indicator_test(
                 cx,
                 counted_bindings(["j k"])
                     .into_iter()
                     .chain([binding("ctrl-alt-a", ShowPendingBindings)]),
             );
+            let cx = &mut cx;
             let text = Rc::new(RefCell::new(String::new()));
             cx.update(|window, cx| {
                 window
@@ -775,7 +778,7 @@ mod tests {
             });
 
             cx.simulate_keystrokes("j");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let pending_keystrokes = window_pending_keystrokes(cx);
             assert_eq!(
                 pending_keystrokes
@@ -800,7 +803,7 @@ mod tests {
                     cx,
                 )
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             if prefer_character_input {
                 assert!(result.propagate);
@@ -825,12 +828,13 @@ mod tests {
     #[gpui::test]
     fn test_disabled_shortcut_lets_longer_chord_complete(cx: &mut TestAppContext) {
         // Only `ctrl-b alt-/` is counted, so a count of 1 means the chord completed.
-        let (_, action_count, cx) = setup_indicator_test(
+        let (_, action_count, mut cx) = setup_indicator_test(
             cx,
             counted_bindings(["ctrl-b alt-/"])
                 .into_iter()
                 .chain([binding("alt-/", gpui::NoAction)]),
         );
+        let cx = &mut cx;
         cx.simulate_keystrokes("ctrl-b alt-/");
         cx.run_until_parked();
         assert_eq!(action_count.get(), 1);
@@ -840,11 +844,12 @@ mod tests {
 
     #[gpui::test]
     fn test_keyboard_popover_cancels_hover_dismissal(cx: &mut TestAppContext) {
-        let (indicator, action_count, cx) =
+        let (indicator, action_count, mut cx) =
             setup_indicator_test(cx, counted_bindings(["ctrl-b", "ctrl-b h"]));
+        let cx = &mut cx;
         start_popover_dismissal(cx);
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
         cx.simulate_keystrokes("alt-/");
         advance_past_pending_timeout(cx);
         assert!(popover_rendered(cx));
@@ -858,10 +863,11 @@ mod tests {
     #[gpui::test]
     fn test_keyboard_popover_preserves_and_completes_pending_input(cx: &mut TestAppContext) {
         // `ctrl-b alt-/` is bound too, but while `ctrl-b` is pending the help shortcut wins.
-        let (indicator, action_count, cx) = setup_indicator_test(
+        let (indicator, action_count, mut cx) = setup_indicator_test(
             cx,
             counted_bindings(["ctrl-b", "ctrl-b h", "ctrl-b h j", "ctrl-b alt-/"]),
         );
+        let cx = &mut cx;
         let focus_handle = cx.update(|window, cx| window.focused(cx));
         cx.simulate_keystrokes("ctrl-b");
         let pending_keystrokes = window_pending_keystrokes(cx);
@@ -921,8 +927,9 @@ mod tests {
 
     #[gpui::test]
     fn test_keyboard_popover_stays_open_when_pending_chord_restarts(cx: &mut TestAppContext) {
-        let (indicator, action_count, cx) =
+        let (indicator, action_count, mut cx) =
             setup_indicator_test(cx, counted_bindings(["ctrl-b", "ctrl-b h"]));
+        let cx = &mut cx;
 
         // The second `ctrl-b` doesn't continue the chord, so the first `ctrl-b` runs its action
         // and a new chord starts. The keyboard-opened popover stays open across the restart.
@@ -957,8 +964,9 @@ mod tests {
             ),
         ] {
             cx.update(|cx| cx.clear_key_bindings());
-            let (indicator, action_count, cx) =
+            let (indicator, action_count, mut cx) =
                 setup_indicator_test(cx, timed_bindings().into_iter().chain([override_binding]));
+            let cx = &mut cx;
 
             cx.simulate_keystrokes("ctrl-b alt-/");
             cx.run_until_parked();
@@ -971,7 +979,7 @@ mod tests {
     #[gpui::test]
     fn test_keyboard_popover_shortcut_ignores_inactive_context_bindings(cx: &mut TestAppContext) {
         // The `x` binding in an inactive context must not shadow the active help shortcut.
-        let (indicator, _, cx) = setup_indicator_test(
+        let (indicator, _, mut cx) = setup_indicator_test(
             cx,
             timed_bindings().into_iter().chain([
                 binding("alt-/", gpui::NoAction),
@@ -979,6 +987,7 @@ mod tests {
                 KeyBinding::new("x", ShorterBinding, Some("InactiveContext")),
             ]),
         );
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b x");
         cx.run_until_parked();
@@ -992,22 +1001,23 @@ mod tests {
 
     #[gpui::test]
     fn test_keyboard_popover_can_use_a_standalone_modifier_shortcut(cx: &mut TestAppContext) {
-        let (indicator, action_count, cx) = setup_indicator_test(
+        let (indicator, action_count, mut cx) = setup_indicator_test(
             cx,
             counted_bindings(["ctrl-b", "ctrl-b h"])
                 .into_iter()
                 .chain([binding("shift", ShowPendingBindings)]),
         );
+        let cx = &mut cx;
         cx.simulate_keystrokes("ctrl-b");
         let pending_keystrokes = window_pending_keystrokes(cx);
 
         // Standalone modifier bindings match on release, not on press.
         cx.simulate_modifiers_change(Modifiers::shift());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(!popover_rendered(cx));
 
         cx.simulate_modifiers_change(Modifiers::none());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(popover_rendered(cx));
         assert_eq!(window_pending_keystrokes(cx), pending_keystrokes);
         assert_eq!(window_timeout_paused(cx), Some(true));
@@ -1021,8 +1031,9 @@ mod tests {
 
     #[gpui::test]
     fn test_multistroke_shortcut_binding_does_not_open_popover(cx: &mut TestAppContext) {
-        let (indicator, _, cx) =
+        let (indicator, _, mut cx) =
             setup_indicator_test(cx, [binding("ctrl-b h", ShowPendingBindings)]);
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b");
         cx.run_until_parked();
@@ -1038,10 +1049,12 @@ mod tests {
     #[gpui::test]
     fn test_keyboard_popover_is_scoped_to_its_window(cx: &mut TestAppContext) {
         // Both indicators need pending input to render and register an interceptor.
-        let (first_indicator, _, first_cx) = setup_indicator_test(cx, timed_bindings());
+        let (first_indicator, _, mut first_cx) = setup_indicator_test(cx, timed_bindings());
+        let first_cx = &mut first_cx;
         first_cx.simulate_keystrokes("ctrl-b");
         first_cx.run_until_parked();
-        let (second_indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+        let (second_indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b alt-/");
         cx.run_until_parked();
@@ -1057,12 +1070,13 @@ mod tests {
     fn test_keyboard_popover_does_not_open_unrendered_indicator(cx: &mut TestAppContext) {
         // Like an indicator in an inactive workspace, the replacement indicator observes the
         // same window's pending input without being rendered.
-        let (initial_indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+        let (initial_indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
         let replacement_indicator =
             cx.update(|window, cx| cx.new(|cx| PendingKeystrokesIndicator::new(window, cx)));
 
         cx.simulate_keystrokes("ctrl-b alt-/");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(initial_indicator.read_with(cx, |indicator, _| indicator.popover.visible));
         assert!(!replacement_indicator.read_with(cx, |indicator, _| indicator.popover.visible));
 
@@ -1078,10 +1092,10 @@ mod tests {
                     cx.notify();
                 });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.simulate_keystrokes("alt-/");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(replacement_indicator.read_with(cx, |indicator, _| indicator.popover.visible));
         assert!(!initial_indicator.read_with(cx, |indicator, _| indicator.popover.visible));
     }
@@ -1092,13 +1106,14 @@ mod tests {
         // `ctrl-b h` while `ctrl-b h j` is still possible, starting a timeout that the open
         // popover must pause. GPUI keeps an already paused timeout paused as the chord advances,
         // so this is the only case that relies on the popover.
-        let (indicator, _, cx) = setup_indicator_test(
+        let (indicator, _, mut cx) = setup_indicator_test(
             cx,
             [
                 binding("ctrl-b h", ShorterBinding),
                 binding("ctrl-b h j", LongerBinding),
             ],
         );
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b alt-/");
         cx.update(|window, _| {
@@ -1124,9 +1139,10 @@ mod tests {
             r#"{"status_bar":{"pending_keystrokes_indicator":false}}"#,
             r#"{"which_key":{"enabled":true}}"#,
         ] {
-            let (indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+            let (indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+            let cx = &mut cx;
             cx.simulate_keystrokes("ctrl-b");
-            cx.executor().advance_clock(Duration::from_millis(600));
+            cx.advance_clock(Duration::from_millis(600));
             cx.run_until_parked();
             cx.simulate_keystrokes("alt-/");
             advance_past_pending_timeout(cx);
@@ -1167,7 +1183,8 @@ mod tests {
 
     #[gpui::test]
     fn test_indicator_tracks_pending_input(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b");
         cx.run_until_parked();
@@ -1213,13 +1230,14 @@ mod tests {
 
     #[gpui::test]
     fn test_indicator_does_not_apply_which_key_binding_filter(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(
+        let (indicator, _, mut cx) = setup_indicator_test(
             cx,
             [
                 KeyBinding::new("g", ShorterBinding, Some("PendingKeystrokesIndicatorTest")),
                 KeyBinding::new("g j", LongerBinding, Some("PendingKeystrokesIndicatorTest")),
             ],
         );
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("g");
         cx.run_until_parked();
@@ -1247,7 +1265,8 @@ mod tests {
     fn test_which_key_disables_popover_but_keeps_indicator_and_hover_pause(
         cx: &mut TestAppContext,
     ) {
-        let (indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
 
         cx.update(|_, cx| {
             cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -1300,7 +1319,8 @@ mod tests {
 
     #[gpui::test]
     fn test_clicking_indicator_opens_key_context_view(cx: &mut TestAppContext) {
-        let (_, open_key_context_view_count, cx) = setup_indicator_test(cx, timed_bindings());
+        let (_, open_key_context_view_count, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b");
         cx.run_until_parked();
@@ -1315,7 +1335,8 @@ mod tests {
 
     #[gpui::test]
     fn test_hovering_indicator_opens_popover_and_pauses_timeout(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_pending_input_and_hover_indicator(cx);
 
         let paused_render_state = indicator
@@ -1327,7 +1348,8 @@ mod tests {
 
     #[gpui::test]
     fn test_popover_is_positioned_above_indicator(cx: &mut TestAppContext) {
-        let (_, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (_, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_pending_input_and_hover_indicator(cx);
 
         let indicator_bounds = cx
@@ -1348,7 +1370,8 @@ mod tests {
 
     #[gpui::test]
     fn test_pointer_handoff_keeps_popover_open_and_timeout_paused(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_pending_input_and_hover_indicator(cx);
         move_pointer_over_popover(cx);
 
@@ -1359,8 +1382,8 @@ mod tests {
         assert!(handoff_render_state.popover_visible);
         assert!(handoff_render_state.popover_pointer_over);
 
-        cx.executor().advance_clock(POPOVER_HIDE_DELAY);
-        cx.run_until_parked();
+        cx.advance_clock(POPOVER_HIDE_DELAY);
+        cx.run_until_parked_with_frame();
         let stationary_popover_render_state = indicator
             .read_with(cx, |indicator, _| indicator_snapshot(indicator))
             .expect("pending input while pointer remains over popover");
@@ -1371,7 +1394,8 @@ mod tests {
 
     #[gpui::test]
     fn test_open_popover_tracks_pending_input_lifecycle(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_pending_input_and_hover_indicator(cx);
         let initial_render_state = indicator
             .read_with(cx, |indicator, _| indicator_snapshot(indicator))
@@ -1379,7 +1403,7 @@ mod tests {
         move_pointer_over_popover(cx);
 
         cx.simulate_keystrokes("h");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let updated_render_state = indicator
             .read_with(cx, |indicator, _| indicator_snapshot(indicator))
             .expect("updated pending input while popover is open");
@@ -1390,7 +1414,7 @@ mod tests {
         assert!(cx.debug_bounds("PENDING_KEYSTROKES_POPOVER").is_some());
 
         cx.simulate_keystrokes("j");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert!(indicator.read_with(cx, |indicator, _| indicator.render_state().is_none()));
@@ -1399,8 +1423,9 @@ mod tests {
 
     #[gpui::test]
     fn test_hover_pauses_timeout_when_untimed_input_becomes_timed(cx: &mut TestAppContext) {
-        let (indicator, _, cx) =
+        let (indicator, _, mut cx) =
             setup_indicator_test(cx, nested_timed_bindings().into_iter().skip(1));
+        let cx = &mut cx;
         start_pending_input_and_hover_indicator(cx);
         move_pointer_over_popover(cx);
         cx.update(|window, _| {
@@ -1414,7 +1439,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("h");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, _| {
             assert!(
                 window
@@ -1426,14 +1451,14 @@ mod tests {
             );
         });
 
-        cx.executor().advance_clock(Duration::from_secs(2));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked_with_frame();
         assert!(indicator.read_with(cx, |indicator, _| indicator.render_state().is_some()));
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
 
         move_pointer_outside(cx);
-        cx.executor().advance_clock(POPOVER_HIDE_DELAY);
-        cx.run_until_parked();
+        cx.advance_clock(POPOVER_HIDE_DELAY);
+        cx.run_until_parked_with_frame();
         cx.update(|window, _| {
             assert!(
                 !window
@@ -1446,7 +1471,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("j");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
         assert!(indicator.read_with(cx, |indicator, _| indicator.render_state().is_none()));
         assert!(cx.debug_bounds("PENDING_KEYSTROKES_POPOVER").is_none());
@@ -1471,11 +1496,12 @@ mod tests {
         cx: &mut TestAppContext,
         bindings: impl IntoIterator<Item = KeyBinding>,
     ) {
-        let (indicator, _, cx) = setup_indicator_test(cx, bindings);
+        let (indicator, _, mut cx) = setup_indicator_test(cx, bindings);
+        let cx = &mut cx;
         start_popover_dismissal(cx);
 
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         // The pointer has left, but only 100 ms of the 300 ms dismissal delay has elapsed.
         indicator.read_with(cx, |indicator, _| {
@@ -1485,7 +1511,7 @@ mod tests {
 
         // Continuing the chord must close the popover now, without waiting for the delay.
         cx.simulate_keystrokes("h");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         indicator.read_with(cx, |indicator, _| {
             assert!(!indicator.popover.visible);
@@ -1504,14 +1530,14 @@ mod tests {
             assert_eq!(timeout.remaining(cx), Duration::from_secs(1));
         });
 
-        cx.executor().advance_clock(Duration::from_millis(999));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(999));
+        cx.run_until_parked_with_frame();
 
         // The chord must still be pending just before its one-second timeout.
         cx.update(|window, _| assert!(window.has_pending_keystrokes()));
 
-        cx.executor().advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(1));
+        cx.run_until_parked_with_frame();
 
         // At exactly one second, the timeout must clear pending input and the indicator.
         cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
@@ -1520,11 +1546,12 @@ mod tests {
 
     #[gpui::test]
     fn test_timeout_notifications_preserve_popover_dismissal_delay(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_popover_dismissal(cx);
 
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_until_parked_with_frame();
 
         // Trigger notifications without changing the pending keys. They must neither
         // close the popover early nor restart its 300 ms dismissal delay.
@@ -1532,18 +1559,18 @@ mod tests {
             assert!(window.set_pending_input_timeout_paused(&indicator, false, cx));
             assert!(window.set_pending_input_timeout_paused(&indicator, true, cx));
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(indicator.read_with(cx, |indicator, _| indicator.popover.visible));
 
-        cx.executor().advance_clock(Duration::from_millis(199));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(199));
+        cx.run_until_parked_with_frame();
 
         // At 299 ms since the pointer left, the popover must not have closed early.
         assert!(indicator.read_with(cx, |indicator, _| indicator.popover.visible));
 
-        cx.executor().advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(1));
+        cx.run_until_parked_with_frame();
 
         // It must close at the original 300 ms deadline. Restarting the delay when
         // the notifications arrived at 100 ms would leave it open until 400 ms.
@@ -1552,12 +1579,12 @@ mod tests {
 
     #[gpui::test]
     fn test_popover_hides_and_timeout_resumes_after_delay(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, nested_timed_bindings());
+        let cx = &mut cx;
         start_popover_dismissal(cx);
 
-        cx.executor()
-            .advance_clock(POPOVER_HIDE_DELAY - Duration::from_millis(1));
-        cx.run_until_parked();
+        cx.advance_clock(POPOVER_HIDE_DELAY - Duration::from_millis(1));
+        cx.run_until_parked_with_frame();
 
         let dismissing_render_state = indicator
             .read_with(cx, |indicator, _| indicator_snapshot(indicator))
@@ -1565,8 +1592,8 @@ mod tests {
         assert!(dismissing_render_state.timeout_paused);
         assert!(dismissing_render_state.popover_visible);
 
-        cx.executor().advance_clock(Duration::from_millis(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(1));
+        cx.run_until_parked_with_frame();
 
         let resumed_render_state = indicator
             .read_with(cx, |indicator, _| indicator_snapshot(indicator))
@@ -1577,7 +1604,8 @@ mod tests {
 
     #[gpui::test]
     fn test_disabling_indicator_releases_timeout_pause(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(cx, timed_bindings());
+        let (indicator, _, mut cx) = setup_indicator_test(cx, timed_bindings());
+        let cx = &mut cx;
 
         cx.simulate_keystrokes("ctrl-b");
         cx.run_until_parked();
@@ -1613,7 +1641,7 @@ mod tests {
 
     #[gpui::test]
     fn test_indicator_shows_pending_input_without_timeout(cx: &mut TestAppContext) {
-        let (indicator, _, cx) = setup_indicator_test(
+        let (indicator, _, mut cx) = setup_indicator_test(
             cx,
             [KeyBinding::new(
                 "ctrl-b h",
@@ -1621,6 +1649,7 @@ mod tests {
                 Some("PendingKeystrokesIndicatorTest"),
             )],
         );
+        let cx = &mut cx;
 
         let notification_count = Rc::new(Cell::new(0));
         let _notification_subscription = cx.update({
@@ -1666,7 +1695,7 @@ mod tests {
         assert!(notification_count.get() > 0);
 
         // Waiting longer than the usual one-second timeout must not hide an untimed chord.
-        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         assert!(indicator.read_with(cx, |indicator, _| indicator.render_state().is_some()));
 

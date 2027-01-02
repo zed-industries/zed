@@ -40,11 +40,11 @@ use git_ui::staged_diff::StagedDiffToolbar;
 use git_ui::unstaged_diff::UnstagedDiffToolbar;
 use git_ui_core::file_diff_view::FileDiffStyleToolbar;
 use gpui::{
-    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
-    Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
-    PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, ClipboardKind, Context,
+    DismissEvent, Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding,
+    ParentElement, PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt,
+    TitlebarOptions, UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, actions, image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -1015,7 +1015,7 @@ fn register_actions(
              window: &mut Window,
              cx: &mut Context<Workspace>| {
                 let json = accessibility_tree_dump(window);
-                cx.write_to_clipboard(ClipboardItem::new_string(json));
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(json));
             },
         )
         .register_action(|_, _: &Minimize, window, _| {
@@ -1024,17 +1024,17 @@ fn register_actions(
         .register_action(|_, _: &Zoom, window, _| {
             window.zoom_window();
         })
-        .register_action(|_, _: &ToggleFullScreen, window, cx| {
-            let use_simple_fullscreen = PlatformStyle::platform() == PlatformStyle::Mac
-                && (window.is_simple_fullscreen()
-                    || (!window.is_fullscreen()
-                        && WorkspaceSettings::get_global(cx).fullscreen_mode
-                            == settings::FullscreenMode::Simple));
-            if use_simple_fullscreen {
+        .register_action(|_, _: &ToggleFullScreen, window, _cx| {
+            #[cfg(target_os = "macos")]
+            if window.is_simple_fullscreen()
+                || (!window.is_fullscreen()
+                    && WorkspaceSettings::get_global(_cx).fullscreen_mode
+                        == settings::FullscreenMode::Simple)
+            {
                 window.toggle_simple_fullscreen();
-            } else {
-                window.toggle_fullscreen();
+                return;
             }
+            window.toggle_fullscreen();
         })
         .register_action(|_, _: &zed_actions::dev::ToggleFpsOverlay, window, _| {
             window.cycle_debug_frame_overlay_mode();
@@ -1083,6 +1083,7 @@ fn register_actions(
                     directories: true,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 if action.create_new_window.unwrap_or_else(|| {
                     WorkspaceSettings::get_global(cx).default_open_behavior
@@ -1106,6 +1107,7 @@ fn register_actions(
                     directories,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 if WorkspaceSettings::get_global(cx).default_open_behavior
                     == DefaultOpenBehavior::NewWindow
@@ -1140,6 +1142,7 @@ fn register_actions(
                     directories: true,
                     multiple: true,
                     prompt: None,
+                    starting_directory: None,
                 },
                 DirectoryLister::Project(workspace.project().clone()),
                 if create_new_window {
@@ -1604,7 +1607,7 @@ fn open_about_window(cx: &mut App) {
                 }
                 None => format!("{}\nVersion: {}", self.message, self.full_version),
             };
-            cx.write_to_clipboard(ClipboardItem::new_string(content));
+            cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(content));
             window.remove_window();
         }
     }
@@ -2921,7 +2924,7 @@ mod tests {
     use extension::ExtensionHostProxy;
     use fs::FakeFs;
     use gpui::{
-        Action, AnyWindowHandle, App, AssetSource, BorrowAppContext, MenuItem, Modifiers,
+        Action, AnyWindowHandle, App, AssetSource, GlobalContext, MenuItem, Modifiers,
         TestAppContext, UpdateGlobal, VisualTestContext, WindowHandle, actions, point, px,
     };
     use http_client::BlockedHttpClient;
@@ -2999,8 +3002,9 @@ mod tests {
         .await;
 
         let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let indicator = workspace.update_in(cx, |workspace, window, cx| {
@@ -3032,7 +3036,7 @@ mod tests {
             );
         });
 
-        cx.executor().advance_clock(
+        cx.advance_clock(
             activity_indicator::DEFERRED_SCAN_MESSAGE_TIMEOUT + Duration::from_secs(1),
         );
         cx.run_until_parked();
@@ -3100,7 +3104,6 @@ mod tests {
         server_cx: &mut TestAppContext,
     ) {
         let app_state = init_test(cx);
-        let executor = cx.executor();
 
         server_cx.update(|cx| {
             release_channel::init(Version::new(0, 0, 0), cx);
@@ -3153,7 +3156,7 @@ mod tests {
         )
         .await
         .expect("opening the initial remote project should succeed");
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
         let window = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
@@ -3173,7 +3176,7 @@ mod tests {
                 });
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window
             .update(cx, |multi_workspace, window, cx| {
@@ -3198,15 +3201,15 @@ mod tests {
                 );
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(
             cx.update(|cx| cx.windows().len()),
             1,
             "create_new_window: false should reuse the current window"
         );
-        cx.simulate_prompt_answer("Cancel");
-        executor.run_until_parked();
+        cx.platform().simulate_prompt_answer("Cancel");
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
@@ -3226,7 +3229,8 @@ mod tests {
         assert_eq!(cx.windows().len(), 0);
         cx.update(|cx| cx.dispatch_action(&workspace::Open::default()));
         cx.run_until_parked();
-        cx.simulate_path_prompt_response(|_| Some(vec![PathBuf::from(path!("/root/file.txt"))]));
+        cx.platform()
+            .simulate_path_prompt_response(|_| Some(vec![PathBuf::from(path!("/root/file.txt"))]));
         cx.run_until_parked();
         assert_eq!(cx.windows().len(), 1);
         cx.windows()[0]
@@ -3367,7 +3371,7 @@ mod tests {
         })
         .await
         .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.read(|cx| cx.windows().len()), 2);
     }
 
@@ -3528,7 +3532,6 @@ mod tests {
 
     #[gpui::test]
     async fn test_window_edit_state_restoring_disabled(cx: &mut TestAppContext) {
-        let executor = cx.executor();
         let app_state = init_test(cx);
 
         cx.update(|cx| {
@@ -3624,13 +3627,13 @@ mod tests {
                 })
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
-        cx.simulate_prompt_answer("Don't Save");
+        cx.platform().simulate_prompt_answer("Don't Save");
         close.await.unwrap();
 
         // Advance the clock to ensure that the item has been serialized and dropped from the queue
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
 
         weak.assert_released();
         assert!(!window_is_edited(window, cx));
@@ -3645,7 +3648,7 @@ mod tests {
         })
         .await
         .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         window
             .update(cx, |multi_workspace, _, cx| {
@@ -3682,18 +3685,18 @@ mod tests {
                 editor.update(cx, |editor, cx| editor.insert("EDIT", window, cx));
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked();
         assert!(window_is_edited(window, cx));
 
         // Ensure closing the window via the mouse gets preempted due to the
         // buffer having unsaved changes.
         assert!(!VisualTestContext::from_window(window.into(), cx).simulate_close());
-        executor.run_until_parked();
+        cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 1);
 
         // The window is successfully closed after the user dismisses the prompt.
-        cx.simulate_prompt_answer("Don't Save");
-        executor.run_until_parked();
+        cx.platform().simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
         assert_eq!(cx.update(|cx| cx.windows().len()), 0);
     }
 
@@ -3761,7 +3764,7 @@ mod tests {
         assert!(window_is_edited(window, cx));
 
         // Advance the clock to make sure the workspace is serialized
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
 
         // When closing the window, no prompt shows up and the window is closed.
         // buffer having unsaved changes.
@@ -3864,8 +3867,9 @@ mod tests {
             })
             .unwrap();
         app_state.fs.create_dir(Path::new("/root")).await.unwrap();
-        cx.background_executor.run_until_parked();
-        cx.simulate_new_path_selection(|_| Some(PathBuf::from("/root/the-new-name")));
+        cx.run_until_parked();
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(PathBuf::from("/root/the-new-name")));
         save_task.await.unwrap();
         multi_workspace
             .update(cx, |_, _, cx| {
@@ -4862,8 +4866,8 @@ mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
-        cx.simulate_prompt_answer("Overwrite");
+        cx.run_until_parked();
+        cx.platform().simulate_prompt_answer("Overwrite");
         save_task.await.unwrap();
         window
             .update(cx, |_, _, cx| {
@@ -4933,8 +4937,8 @@ mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
-        cx.simulate_new_path_selection(|parent_dir| {
+        cx.run_until_parked();
+        cx.platform().simulate_new_path_selection(|parent_dir| {
             assert_eq!(parent_dir, Path::new(path!("/root")));
             Some(parent_dir.join("the-new-name.rs"))
         });
@@ -4983,7 +4987,7 @@ mod tests {
             .unwrap();
         save_task.await.unwrap();
 
-        assert!(!cx.did_prompt_for_new_path());
+        assert!(!cx.platform().did_prompt_for_new_path());
         window
             .update(cx, |_, _, cx| {
                 editor.update(cx, |editor, cx| {
@@ -5091,8 +5095,9 @@ mod tests {
                 })
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
-        cx.simulate_new_path_selection(|_| Some(PathBuf::from("/root/the-new-name.rs")));
+        cx.run_until_parked();
+        cx.platform()
+            .simulate_new_path_selection(|_| Some(PathBuf::from("/root/the-new-name.rs")));
         save_task.await.unwrap();
         // The buffer is not dirty anymore and the language is assigned based on the path.
         window
@@ -5178,7 +5183,7 @@ mod tests {
             close_pinned: false,
         });
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         workspace.read_with(cx, |workspace, _| {
             assert_eq!(workspace.panes().len(), 1);
             assert_eq!(workspace.active_pane(), &pane_1);
@@ -5188,17 +5193,16 @@ mod tests {
             save_intent: None,
             close_pinned: false,
         });
-        cx.background_executor.run_until_parked();
-        cx.simulate_prompt_answer("Don't Save");
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.platform().simulate_prompt_answer("Don't Save");
+        cx.run_until_parked_with_frame();
 
         workspace.read_with(cx, |workspace, cx| {
             assert_eq!(workspace.panes().len(), 1);
             assert!(workspace.active_item(cx).is_none());
         });
 
-        cx.background_executor
-            .advance_clock(SERIALIZATION_THROTTLE_TIME);
+        cx.advance_clock(SERIALIZATION_THROTTLE_TIME);
         cx.update(|_, _| {});
         editor_1.assert_released();
         editor_2.assert_released();
@@ -5257,7 +5261,7 @@ mod tests {
             .unwrap();
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         // mouse_wheel_zoom is disabled by default — zoom should not work.
@@ -5289,7 +5293,7 @@ mod tests {
         });
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         cx.simulate_event(gpui::ScrollEvent {
@@ -5308,7 +5312,7 @@ mod tests {
         );
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         cx.simulate_event(gpui::ScrollEvent {
@@ -5339,7 +5343,7 @@ mod tests {
             cx.update(|_, cx| ThemeSettings::get_global(cx).buffer_font_size(cx).as_f32());
 
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
 
         cx.simulate_event(gpui::ScrollEvent {
@@ -5599,7 +5603,7 @@ mod tests {
             .remove_file(Path::new(path!("/root/a/file2")), Default::default())
             .await
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         workspace
             .update_in(cx, |w, window, cx| {
@@ -6055,7 +6059,7 @@ mod tests {
         } else {
             gpui::OperatingSystem::Mac
         };
-        cx.set_platform_info(other_platform);
+        cx.platform().set_platform_info(other_platform);
         sender
             .unbounded_send(
                 r#"[{
@@ -6069,7 +6073,7 @@ mod tests {
         cx.run_until_parked();
         sender.unbounded_send("[".into()).unwrap();
         cx.run_until_parked();
-        cx.set_platform_info(platform);
+        cx.platform().set_platform_info(platform);
 
         for (helix, mode, action) in [
             (false, "normal", "workspace::MovePaneLeft"),
@@ -6215,7 +6219,7 @@ mod tests {
             )
             .await
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.update(|cx| {
             let (keymap_rx, keymap_watcher) = watch_config_file(
                 &executor,
@@ -6236,7 +6240,7 @@ mod tests {
                 });
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         // Test loading the keymap base at all
         assert_key_bindings_for(
             window.into(),
@@ -6256,7 +6260,7 @@ mod tests {
             .await
             .unwrap();
 
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_key_bindings_for(
             window.into(),
@@ -6276,7 +6280,7 @@ mod tests {
             .await
             .unwrap();
 
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_key_bindings_for(
             window.into(),
@@ -6299,7 +6303,7 @@ mod tests {
             .await
             .unwrap();
 
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window
             .update(cx, |_, _, cx| {
@@ -6309,7 +6313,7 @@ mod tests {
                 });
             })
             .unwrap();
-        executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_key_bindings_for(
             window.into(),
@@ -6375,9 +6379,9 @@ mod tests {
             handle_keymap_file_changes(keymap_rx, keymap_watcher, cx);
         });
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
         // Test loading the keymap base at all
         assert_key_bindings_for(
             window.into(),
@@ -6397,7 +6401,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_key_bindings_for(
             window.into(),
@@ -6417,7 +6421,7 @@ mod tests {
             .await
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_key_bindings_for(window.into(), cx, vec![("6", &Deploy)], line!());
     }
@@ -6507,6 +6511,7 @@ mod tests {
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gpui",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
@@ -6694,7 +6699,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_bundled_languages(cx: &mut TestAppContext) {
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         env_logger::builder().is_test(true).try_init().ok();
         let settings = cx.update(SettingsStore::test);
         cx.set_global(settings);
@@ -6823,7 +6828,9 @@ mod tests {
             .unwrap();
         for (key, action) in actions {
             let bindings = cx
-                .update(|cx| window.update(cx, |_, window, _| window.bindings_for_action(action)))
+                .update(|cx| {
+                    window.update(cx, |_, window, cx| window.bindings_for_action(action, cx))
+                })
                 .unwrap();
             // assert that...
             assert!(
@@ -6903,7 +6910,7 @@ mod tests {
         eprintln!("Added .zed to file_scan_exclusions in settings");
 
         // 4. Run tasks to apply settings
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // 5. Critical: Verify .zed is actually excluded from worktree
         let worktree = cx.update(|cx| project.read(cx).worktrees(cx).next().unwrap());
@@ -6940,7 +6947,7 @@ mod tests {
             .unwrap();
 
         // 7. Run background tasks until completion
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // 8. Verify file contents after calling function
         let new_content = app_state
@@ -7574,11 +7581,11 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Case 1: Should prompt to save dirty item in active workspace"
         );
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
         assert_eq!(
@@ -7598,7 +7605,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Don't Save");
+        cx.platform().simulate_prompt_answer("Don't Save");
         close_task.await.ok();
         cx.run_until_parked();
 
@@ -7656,11 +7663,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Case 2: Should prompt to save dirty item in non-active workspace"
         );
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
         assert_eq!(
@@ -7680,7 +7687,7 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        cx.simulate_prompt_answer("Don't Save");
+        cx.platform().simulate_prompt_answer("Don't Save");
         close_task.await.ok();
         cx.run_until_parked();
 
@@ -7740,11 +7747,11 @@ mod tests {
         );
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Case 3: Should prompt to save dirty item in non-active window"
         );
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
         assert_eq!(
@@ -7846,7 +7853,7 @@ mod tests {
             })
             .unwrap();
 
-        let mut will_restart = cx.expect_restart();
+        let mut will_restart = cx.platform().expect_restart();
 
         cx.dispatch_action(*window, workspace::Reload);
         cx.run_until_parked();
@@ -7862,11 +7869,11 @@ mod tests {
             .unwrap();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Reload should prompt to save the dirty item in the non-active workspace"
         );
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
         assert_eq!(
@@ -7888,10 +7895,10 @@ mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.has_pending_prompt(),
+            cx.platform().has_pending_prompt(),
             "Reload should prompt again for the dirty item"
         );
-        cx.simulate_prompt_answer("Don't Save");
+        cx.platform().simulate_prompt_answer("Don't Save");
         cx.run_until_parked();
 
         will_restart
@@ -8164,7 +8171,7 @@ mod tests {
             .unwrap()
             .await
             .expect("failed to open second workspace");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Focus dir1 (the first workspace). dir2 was activated last when it was
         // opened and is iterated last by the quit-time close-prompt loop, so
@@ -8175,7 +8182,7 @@ mod tests {
                 multi_workspace.activate(workspace, None, window, cx);
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         window
             .read_with(cx, |mw, cx| {
@@ -8190,11 +8197,12 @@ mod tests {
             })
             .unwrap();
 
-        // Quit. With no dirty items there are no save prompts, so the quit flow
-        // runs the prepare_to_close loop and then flushes serialization. cx.quit() is
-        // a no-op in tests, so the window stays around for inspection.
-        cx.dispatch_action(*window, Quit);
-        cx.run_until_parked();
+        // Run the part of the quit flow that precedes `cx.quit()`, which would close the
+        // window before it can be inspected. With no dirty items there are no save prompts,
+        // so this runs the prepare_to_close loop and then flushes serialization.
+        let mut async_cx = cx.to_async();
+        assert!(workspace::prepare_windows_to_quit(&[window], &mut async_cx).await);
+        cx.run_until_parked_with_frame();
 
         window
             .read_with(cx, |mw, cx| {
@@ -8215,7 +8223,7 @@ mod tests {
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|cx| {
             app_state.session.update(cx, |app_session, _cx| {
@@ -8228,7 +8236,7 @@ mod tests {
         crate::restore_or_create_workspace(app_state.clone(), &mut async_cx)
             .await
             .expect("failed to restore workspaces");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let restored_windows: Vec<WindowHandle<MultiWorkspace>> = cx.read(|cx| {
             cx.windows()
@@ -8301,7 +8309,7 @@ mod tests {
         )
         .await;
 
-        let restart = cx.expect_restart();
+        let restart = cx.platform().expect_restart();
         cx.update(workspace::reload);
         let (restart_path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(restart_path, None);
@@ -8571,7 +8579,7 @@ mod tests {
             .unwrap();
 
         window.update(cx, |mw, _, cx| mw.open_sidebar(cx)).unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         let project_key = ProjectGroupKey::new(None, PathList::new(&[path!("/my-project")]));
         let keys = window
@@ -8636,7 +8644,7 @@ mod tests {
                 multi_workspace.test_add_workspace(project_b, window, cx);
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         // Reactivate workspace A so we close it via CloseProject.
         window
@@ -8644,7 +8652,7 @@ mod tests {
                 multi_workspace.activate(workspace_a, None, window, cx);
             })
             .unwrap();
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         let keys_before = window
             .read_with(cx, |multi_workspace, _| {
@@ -8658,7 +8666,7 @@ mod tests {
         );
 
         cx.dispatch_action(window.into(), CloseProject);
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
 
         let keys_after = window
             .read_with(cx, |multi_workspace, _| {
@@ -8814,7 +8822,7 @@ mod tests {
             )
             .await
             .expect("failed to save malformed keymap.json to the fake fs");
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         cx.update(|cx| {
             let (keymap_rx, keymap_watcher) = watch_config_file(
@@ -8825,7 +8833,7 @@ mod tests {
             watch_settings_files(app_state.fs.clone(), cx);
             handle_keymap_file_changes(keymap_rx, keymap_watcher, cx);
         });
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         app_state
             .fs
@@ -8836,8 +8844,8 @@ mod tests {
             )
             .await
             .expect("failed to save disable_ai=true to the fake settings file");
-        executor.advance_clock(Duration::from_secs(2));
-        executor.run_until_parked();
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
 
         cx.update(|cx| {
             assert!(
@@ -8859,7 +8867,7 @@ mod tests {
             )
             .await
             .expect("failed to save disable_ai=false to the fake settings file");
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         cx.update(|cx| {
             assert!(
@@ -8902,7 +8910,7 @@ mod tests {
             })
             .await
             .expect("open workspace paths");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         result
     }
 
@@ -8943,7 +8951,7 @@ mod tests {
                 .update(cx, |_, window, _| window.remove_window())
                 .unwrap();
         }
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(cx.read(|cx| cx.active_window()), None);
         cx.update(|cx| {
             app_state.session.update(cx, |session, _| {
@@ -9553,8 +9561,8 @@ mod tests {
         while cx.windows().is_empty() {
             steps += 1;
             assert!(steps < 100_000, "no window was opened");
-            if !cx.executor().tick() {
-                cx.executor().advance_clock(Duration::from_millis(1));
+            if !cx.tick() {
+                cx.advance_clock(Duration::from_millis(1));
             }
         }
     }
@@ -10367,7 +10375,7 @@ mod tests {
                 pane.update(cx, |pane, cx| pane.activate_item(0, true, true, window, cx));
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let tabs = project_windows(cx)
             .into_iter()
@@ -10723,7 +10731,7 @@ mod tests {
         )
         .await;
         restart_startup_test_session(&app_state, cx).await;
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
         let saved = crate::restorable_workspaces(&mut cx.to_async(), &app_state)
             .await
@@ -10738,7 +10746,7 @@ mod tests {
             startup_windows(cx),
             vec![project_window_with(&[("project file", false)])]
         );
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
     }
 
     #[gpui::test]

@@ -362,7 +362,7 @@ mod tests {
 
     #[gpui::test]
     fn test_pending_keybinding_uses_active_vim_style(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+        let mut cx = cx.add_empty_window();
         cx.update(|window, cx| {
             // Toggle Vim notation on and back off to catch stale formatting after a mode change.
             for vim_mode in [false, true, false] {
@@ -731,7 +731,7 @@ mod tests {
             zed_actions::OpenSettings.name()
         );
 
-        // The longer chord comes between the two cmd-k cmd-s bindings, so they aren't adjacent.
+        // The longer chord can't be reached, because the editor's cmd-k cmd-s runs first.
         let candidates = keymap.possible_next_bindings_for_input(&input[..1], &contexts);
         assert_eq!(
             candidates
@@ -740,7 +740,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 zed_actions::OpenSettings.name(),
-                zed_actions::OpenKeymapFile.name(),
                 zed_actions::OpenKeymap.name(),
             ],
         );
@@ -761,18 +760,11 @@ mod tests {
                     row.is_group,
                 ))
                 .collect::<Vec<_>>(),
-            vec![
-                (
-                    parse_keystrokes("cmd-s"),
-                    command_palette::humanize_action_name(first_match.action().name()),
-                    false,
-                ),
-                (
-                    parse_keystrokes("cmd-s cmd-,"),
-                    command_palette::humanize_action_name(zed_actions::OpenKeymapFile.name()),
-                    false,
-                ),
-            ],
+            vec![(
+                parse_keystrokes("cmd-s"),
+                command_palette::humanize_action_name(first_match.action().name()),
+                false,
+            )],
         );
     }
 }

@@ -1,6 +1,6 @@
 use client::telemetry;
 use extension_host::ExtensionStore;
-use gpui::{App, ClipboardItem, PromptLevel, actions};
+use gpui::{App, ClipboardItem, ClipboardKind, PromptLevel, actions};
 use system_specs::{CopySystemSpecsIntoClipboard, SystemSpecs};
 use util::ResultExt;
 use workspace::Workspace;
@@ -56,7 +56,10 @@ pub fn init(cx: &mut App) {
                     let specs = specs.await.to_string();
 
                     cx.update(|_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(specs.clone()))
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(specs.clone()),
+                        )
                     })
                     .log_err();
 
@@ -72,7 +75,10 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|_, _: &CopyInstalledExtensionsIntoClipboard, window, cx| {
                 let clipboard_text = format_installed_extensions_for_clipboard(cx);
-                cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text.clone()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(clipboard_text.clone()),
+                );
                 drop(window.prompt(
                     PromptLevel::Info,
                     "Copied into clipboard",

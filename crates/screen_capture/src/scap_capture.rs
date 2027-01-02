@@ -18,7 +18,7 @@ pub(crate) fn sources(
 /// Runs blocking screen capture work on a thread of its own.
 fn spawn_capture_thread(executor: &ForegroundExecutor, work: impl FnOnce() + Send + 'static) {
     executor
-        .scheduler_executor()
+        .background_executor()
         .dedicated()
         .name("screen-capture")
         .spawn(move |_| async move { work() })

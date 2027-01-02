@@ -1,7 +1,7 @@
 use crate::TestServer;
 use call::ActiveCall;
 use client::ChannelId;
-use gpui::{App, BackgroundExecutor, Entity, TestAppContext};
+use gpui::{App, Entity, TestAppContext};
 use project::Project;
 use rpc::proto::PeerId;
 use screen_capture::TestScreenCaptureSource;
@@ -89,27 +89,26 @@ async fn setup_auto_watch_test_with_initial_participants(
 
 #[gpui::test]
 async fn test_auto_watch_opens_existing_share_on_toggle(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -120,25 +119,24 @@ async fn test_auto_watch_opens_existing_share_on_toggle(
 
 #[gpui::test]
 async fn test_auto_watch_opens_share_when_no_one_is_sharing_yet(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
 
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -149,25 +147,24 @@ async fn test_auto_watch_opens_share_when_no_one_is_sharing_yet(
 
 #[gpui::test]
 async fn test_auto_watch_switches_to_next_share_on_share_end(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
 
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -176,12 +173,12 @@ async fn test_auto_watch_switches_to_next_share_on_share_end(
     });
 
     start_screen_share(user_c).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     stop_screen_share(user_b);
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_c.peer_id().unwrap(),
@@ -192,29 +189,28 @@ async fn test_auto_watch_switches_to_next_share_on_share_end(
 
 #[gpui::test]
 async fn test_auto_watch_ignores_shares_while_user_is_sharing(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    start_screen_share(user_a).await;
-    executor.run_until_parked();
+    start_screen_share(&mut user_a).await;
+    user_a.run_until_parked();
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     // Should NOT open B's screen cause we are sharing
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_no_screen_share_tabs_exist(
             workspace,
             "should not open anyone's screen share when toggling on while sharing",
@@ -225,30 +221,29 @@ async fn test_auto_watch_ignores_shares_while_user_is_sharing(
 
 #[gpui::test]
 async fn test_auto_watch_opens_share_after_local_user_stops_sharing(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    start_screen_share(user_a).await;
-    executor.run_until_parked();
+    start_screen_share(&mut user_a).await;
+    user_a.run_until_parked();
 
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    stop_screen_share(user_a);
-    executor.run_until_parked();
+    stop_screen_share(&mut user_a);
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -259,24 +254,23 @@ async fn test_auto_watch_opens_share_after_local_user_stops_sharing(
 
 #[gpui::test]
 async fn test_auto_watch_toggle_off_leaves_tabs_open(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -284,11 +278,11 @@ async fn test_auto_watch_toggle_off_leaves_tabs_open(
         );
     });
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -299,46 +293,45 @@ async fn test_auto_watch_toggle_off_leaves_tabs_open(
 
 #[gpui::test]
 async fn test_auto_watch_reopens_screen_share_from_returning_channel_participant(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_late_joiner_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
-    let (workspace_b, user_b) = setup
+    let (workspace_b, mut user_b) = setup
         .client_b
         .build_workspace(&setup.user_b_project, user_b);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    workspace_b.update_in(user_b, |workspace, window, cx| {
+    workspace_b.update_in(&mut user_b, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     let active_call_c = user_c.read(ActiveCall::global);
     active_call_c
         .update(user_c, |call, cx| call.join_channel(setup.channel_id, cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     start_screen_share(user_c).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_c.peer_id().unwrap(),
             cx,
         );
     });
-    workspace_b.update(user_b, |workspace, cx| {
+    workspace_b.update(&mut user_b, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_c.peer_id().unwrap(),
@@ -350,16 +343,16 @@ async fn test_auto_watch_reopens_screen_share_from_returning_channel_participant
         .update(user_c, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_no_screen_share_tabs_exist(
             workspace,
             "user A should stop seeing user C's screen after user C hangs up",
             cx,
         );
     });
-    workspace_b.update(user_b, |workspace, cx| {
+    workspace_b.update(&mut user_b, |workspace, cx| {
         assert_no_screen_share_tabs_exist(
             workspace,
             "user B should stop seeing user C's screen after user C hangs up",
@@ -372,19 +365,19 @@ async fn test_auto_watch_reopens_screen_share_from_returning_channel_participant
         .update(user_c, |call, cx| call.join_channel(setup.channel_id, cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
     start_screen_share(user_c).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_c.peer_id().unwrap(),
             cx,
         );
     });
-    workspace_b.update(user_b, |workspace, cx| {
+    workspace_b.update(&mut user_b, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_c.peer_id().unwrap(),
@@ -395,25 +388,24 @@ async fn test_auto_watch_reopens_screen_share_from_returning_channel_participant
 
 #[gpui::test]
 async fn test_auto_watch_is_disabled_when_following_collaborator(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
     let user_b_peer_id = setup.client_b.peer_id().unwrap();
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
     start_screen_share(user_b).await;
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, cx| {
+    workspace_a.update(&mut user_a, |workspace, cx| {
         assert_active_item_is_screen_share_for_peer(
             workspace,
             setup.client_b.peer_id().unwrap(),
@@ -421,35 +413,34 @@ async fn test_auto_watch_is_disabled_when_following_collaborator(
         );
     });
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.follow(user_b_peer_id, window, cx);
     });
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, _cx| {
+    workspace_a.update(&mut user_a, |workspace, _cx| {
         assert_eq!(*workspace.auto_watch_state(), AutoWatch::Off);
     });
 }
 
 #[gpui::test]
 async fn test_auto_watch_is_disabled_when_leaving_call(
-    executor: BackgroundExecutor,
     user_a: &mut TestAppContext,
     user_b: &mut TestAppContext,
     user_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(user_a).await;
     let setup = setup_auto_watch_test(&mut server, user_a, user_b, user_c).await;
-    let (workspace_a, user_a) = setup
+    let (workspace_a, mut user_a) = setup
         .client_a
         .build_workspace(&setup.user_a_project, user_a);
 
-    workspace_a.update_in(user_a, |workspace, window, cx| {
+    workspace_a.update_in(&mut user_a, |workspace, window, cx| {
         workspace.toggle_auto_watch(window, cx);
     });
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, _cx| {
+    workspace_a.update(&mut user_a, |workspace, _cx| {
         assert_eq!(
             *workspace.auto_watch_state(),
             AutoWatch::Active { watched_peer: None },
@@ -459,12 +450,12 @@ async fn test_auto_watch_is_disabled_when_leaving_call(
 
     let active_call_a = user_a.read(ActiveCall::global);
     active_call_a
-        .update(user_a, |call, cx| call.hang_up(cx))
+        .update(&mut user_a, |call, cx| call.hang_up(cx))
         .await
         .unwrap();
-    executor.run_until_parked();
+    user_a.run_until_parked();
 
-    workspace_a.update(user_a, |workspace, _cx| {
+    workspace_a.update(&mut user_a, |workspace, _cx| {
         assert_eq!(
             *workspace.auto_watch_state(),
             AutoWatch::Off,

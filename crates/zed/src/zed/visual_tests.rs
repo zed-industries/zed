@@ -116,7 +116,8 @@ pub fn default_window_size() -> Size<gpui::Pixels> {
 /// Waits for the UI to stabilize by running pending work and waiting for animations.
 pub async fn wait_for_ui_stabilization(cx: &VisualTestAppContext) {
     cx.run_until_parked();
-    cx.background_executor
+    cx.application_handle()
+        .background_executor()
         .timer(Duration::from_millis(100))
         .await;
     cx.run_until_parked();

@@ -16,8 +16,8 @@ use git::{
 use git_ui::git_graph::GitGraph;
 use git_ui::{git_panel::GitPanel, project_diff::ProjectDiff};
 use gpui::{
-    AppContext as _, BackgroundExecutor, Entity, IntoElement as _, SharedString, TestAppContext,
-    VisualContext as _, VisualTestContext, point, px, size,
+    AppContext as _, Entity, IntoElement as _, SharedString, TestAppContext, VisualTestContext,
+    WindowContext as _, point, px, size,
 };
 use parking_lot::Mutex;
 use project::{
@@ -40,12 +40,8 @@ use remote::{MockConnection, RemoteClient};
 use remote_server::{HeadlessAppState, HeadlessProject};
 
 #[gpui::test]
-async fn test_root_repo_common_dir_sync(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_root_repo_common_dir_sync(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -63,7 +59,7 @@ async fn test_root_repo_common_dir_sync(
         .await;
 
     let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Host should see root_repo_common_dir pointing to .git at the root.
     let host_common_dir = project_a.read_with(cx_a, |project, cx| {
@@ -81,7 +77,7 @@ async fn test_root_repo_common_dir_sync(
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Guest should see the same root_repo_common_dir as the host.
     let guest_common_dir = project_b.read_with(cx_b, |project, cx| {
@@ -95,12 +91,8 @@ async fn test_root_repo_common_dir_sync(
 }
 
 #[gpui::test]
-async fn test_remote_file_permalink(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_remote_file_permalink(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -137,7 +129,7 @@ async fn test_remote_file_permalink(
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let tracked_path = ProjectPath {
         worktree_id,
@@ -177,7 +169,6 @@ fn collect_diff_stats<C: gpui::AppContext>(
 async fn load_commit_data_batch(
     repository: &gpui::Entity<Repository>,
     shas: &[Oid],
-    executor: &BackgroundExecutor,
     cx: &mut TestAppContext,
 ) -> HashMap<Oid, CommitData> {
     let states = cx.update(|cx| {
@@ -193,7 +184,7 @@ async fn load_commit_data_batch(
             .collect::<Vec<_>>()
     });
 
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     let mut commit_data = HashMap::default();
     for (sha, state) in states {
@@ -329,11 +320,11 @@ fn assert_remote_cache_matches_local_cache(
 
 #[gpui::test]
 async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
-    let mut server = TestServer::start(cx_a.background_executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
-    cx_a.set_name("cx_a");
-    cx_b.set_name("cx_b");
+    cx_a.update(|cx| cx.set_name("cx_a"));
+    cx_b.update(|cx| cx.set_name("cx_b"));
 
     server
         .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
@@ -391,6 +382,7 @@ async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext)
         .read_with(cx_b, |multi_workspace, _| {
             multi_workspace.workspace().clone()
         });
+    cx_b.run_until_parked_with_frame();
 
     cx_b.update(|window, cx| {
         window
@@ -402,7 +394,7 @@ async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext)
         workspace.active_item(cx).unwrap().act_as::<ProjectDiff>(cx)
     });
     let diff = diff.unwrap();
-    cx_b.run_until_parked();
+    cx_b.run_until_parked_with_frame();
 
     diff.update(cx_b, |diff, cx| {
         assert_eq!(
@@ -428,7 +420,7 @@ async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext)
             }),
         )
         .await;
-    cx_b.run_until_parked();
+    cx_b.run_until_parked_with_frame();
 
     project_b.update(cx_b, |project, cx| {
         let project_path = ProjectPath {
@@ -459,12 +451,11 @@ async fn test_project_diff(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext)
 
 #[gpui::test]
 async fn test_blob_read_rpcs_are_bounded_on_host(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -508,7 +499,7 @@ async fn test_blob_read_rpcs_are_bounded_on_host(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
     let project_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Two guests exceed the cap combined; only the host's own limiter holds them to it.
     let mut diffs = Vec::with_capacity(names.len() * 2);
@@ -527,12 +518,12 @@ async fn test_blob_read_rpcs_are_bounded_on_host(
             }));
         }
     }
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     assert_eq!(gate.peak_concurrent(), MAX_CONCURRENT_OBJECT_READS);
 
     gate.open();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     for diff in diffs {
         diff.await.unwrap();
     }
@@ -540,13 +531,12 @@ async fn test_blob_read_rpcs_are_bounded_on_host(
 
 #[gpui::test]
 async fn test_show_rpcs_are_routed_by_revision_kind_on_host(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
     use futures::FutureExt as _;
 
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -569,7 +559,7 @@ async fn test_show_rpcs_are_routed_by_revision_kind_on_host(
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_a = project_a.read_with(cx_a, |project, cx| project.active_repository(cx).unwrap());
     let repo_b = project_b.read_with(cx_b, |project, cx| project.active_repository(cx).unwrap());
@@ -583,7 +573,7 @@ async fn test_show_rpcs_are_routed_by_revision_kind_on_host(
 
     let mut by_sha = repo_b.update(cx_b, |repo, cx| repo.show_commit(head_sha.clone(), cx));
     let mut by_ref = repo_b.update(cx_b, |repo, _| repo.show("HEAD".into()));
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     let details = (&mut by_sha)
         .now_or_never()
         .expect("show_commit waited on the host job queue")
@@ -596,17 +586,13 @@ async fn test_show_rpcs_are_routed_by_revision_kind_on_host(
 
     release_tx.send(()).ok();
     held.await.unwrap();
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     assert_eq!(by_ref.await.unwrap().unwrap().sha.as_ref(), head_sha);
 }
 
 #[gpui::test]
-async fn test_remote_git_worktrees(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_remote_git_worktrees(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -630,7 +616,7 @@ async fn test_remote_git_worktrees(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
@@ -660,7 +646,7 @@ async fn test_remote_git_worktrees(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B lists worktrees — should see main + the one just created
     let worktrees = cx_b
@@ -716,7 +702,7 @@ async fn test_remote_git_worktrees(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Client B lists worktrees — should now have main + two created
     let worktrees = cx_b
@@ -763,7 +749,7 @@ async fn test_remote_git_worktrees(
         "Guest should not be able to rename worktrees via collab"
     );
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify worktrees are unchanged — still 3
     let worktrees = cx_b
@@ -792,7 +778,7 @@ async fn test_remote_git_worktrees(
         "Guest should not be able to remove worktrees via collab"
     );
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify worktrees are unchanged — still 3
     let worktrees = cx_b
@@ -808,12 +794,8 @@ async fn test_remote_git_worktrees(
 }
 
 #[gpui::test]
-async fn test_remote_git_head_sha(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_remote_git_head_sha(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -845,7 +827,7 @@ async fn test_remote_git_head_sha(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let remote_head_sha = cx_b.update(|cx| {
         project_b
@@ -860,12 +842,8 @@ async fn test_remote_git_head_sha(
 }
 
 #[gpui::test]
-async fn test_remote_git_commit_data_batches(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_remote_git_commit_data_batches(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -915,11 +893,11 @@ async fn test_remote_git_commit_data_batches(
     );
 
     let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_a = cx_a.update(|cx| project_a.read(cx).active_repository(cx).unwrap());
 
-    let primed_before = load_commit_data_batch(&repo_a, &commit_shas[..2], &executor, cx_a).await;
+    let primed_before = load_commit_data_batch(&repo_a, &commit_shas[..2], cx_a).await;
     assert_eq!(
         primed_before.len(),
         2,
@@ -932,12 +910,11 @@ async fn test_remote_git_commit_data_batches(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
-    let remote_batch_one =
-        load_commit_data_batch(&repo_b, &commit_shas[..3], &executor, cx_b).await;
+    let remote_batch_one = load_commit_data_batch(&repo_b, &commit_shas[..3], cx_b).await;
     assert_eq!(remote_batch_one.len(), 3);
     for (index, sha) in commit_shas[..3].iter().enumerate() {
         let commit_data = remote_batch_one.get(sha).unwrap();
@@ -949,15 +926,14 @@ async fn test_remote_git_commit_data_batches(
         );
     }
 
-    let primed_after = load_commit_data_batch(&repo_a, &commit_shas[2..], &executor, cx_a).await;
+    let primed_after = load_commit_data_batch(&repo_a, &commit_shas[2..], cx_a).await;
     assert_eq!(
         primed_after.len(),
         2,
         "host should prime remaining commits after remote fetches"
     );
 
-    let remote_batch_two =
-        load_commit_data_batch(&repo_b, &commit_shas[1..], &executor, cx_b).await;
+    let remote_batch_two = load_commit_data_batch(&repo_b, &commit_shas[1..], cx_b).await;
     assert_eq!(remote_batch_two.len(), 3);
 
     assert_remote_cache_matches_local_cache(&repo_a, &repo_b, cx_a, cx_b);
@@ -965,11 +941,10 @@ async fn test_remote_git_commit_data_batches(
 
 #[gpui::test]
 async fn test_remote_git_graph_data_and_search(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1020,16 +995,17 @@ async fn test_remote_git_graph_data_and_search(
     );
 
     let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let project_id = active_call_a
         .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
         .await
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let remote_graph = build_git_graph(&project_b, &workspace_b, cx_b);
     render_git_graph(&remote_graph, cx_b);
     let remote_initial_graph_data =
@@ -1041,7 +1017,8 @@ async fn test_remote_git_graph_data_and_search(
     let remote_search_results =
         remote_graph.read_with(cx_b, |graph, _| graph.search_matches_for_test());
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let local_graph = build_git_graph(&project_a, &workspace_a, cx_a);
     render_git_graph(&local_graph, cx_a);
     let local_initial_graph_data =
@@ -1060,12 +1037,8 @@ async fn test_remote_git_graph_data_and_search(
 }
 
 #[gpui::test]
-async fn test_branch_list_sync(
-    executor: BackgroundExecutor,
-    cx_a: &mut TestAppContext,
-    cx_b: &mut TestAppContext,
-) {
-    let mut server = TestServer::start(executor.clone()).await;
+async fn test_branch_list_sync(cx_a: &mut TestAppContext, cx_b: &mut TestAppContext) {
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     server
@@ -1086,7 +1059,7 @@ async fn test_branch_list_sync(
     );
 
     let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_snapshot = branch_list_snapshot(&project_a, cx_a);
     assert_eq!(host_snapshot.0.as_deref(), Some("main"));
@@ -1105,7 +1078,7 @@ async fn test_branch_list_sync(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repo_b = cx_b.update(|cx| project_b.read(cx).active_repository(cx).unwrap());
 
@@ -1127,7 +1100,7 @@ async fn test_branch_list_sync(
     .unwrap()
     .unwrap();
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let host_snapshot_after_update = branch_list_snapshot(&project_a, cx_a);
     assert_eq!(
@@ -1150,12 +1123,11 @@ async fn test_branch_list_sync(
 
 #[gpui::test]
 async fn test_linked_worktrees_sync(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -1202,7 +1174,7 @@ async fn test_linked_worktrees_sync(
     let (project_a, _) = client_a.build_local_project(path!("/project"), cx_a).await;
 
     // Wait for git scanning to complete on the host.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify the host sees 2 linked worktrees (main worktree is filtered out).
     let host_linked = project_a.read_with(cx_a, |project, cx| {
@@ -1242,7 +1214,7 @@ async fn test_linked_worktrees_sync(
         .unwrap();
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify the guest sees the same linked worktrees as the host.
     let guest_linked = project_b.read_with(cx_b, |project, cx| {
@@ -1273,7 +1245,7 @@ async fn test_linked_worktrees_sync(
         .await;
 
     // Wait for the host to re-scan and propagate the update.
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify host now sees 3 linked worktrees.
     let host_linked_updated = project_a.read_with(cx_a, |project, cx| {
@@ -1312,7 +1284,7 @@ async fn test_linked_worktrees_sync(
         )
         .await;
 
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     // Verify host now sees 2 linked worktrees (feature-branch and hotfix-branch).
     let (host_linked_after_removal, host_git_paths_after_removal) =
@@ -1354,7 +1326,7 @@ async fn test_linked_worktrees_sync(
     // Test DB roundtrip: client C joins late, getting state from the database.
     // This verifies that linked_worktrees are persisted and restored correctly.
     let project_c = client_c.join_remote_project(project_id, cx_c).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let late_joiner_linked = project_c.read_with(cx_c, |project, cx| {
         let repos = project.repositories(cx);
@@ -1387,12 +1359,12 @@ async fn test_linked_worktrees_sync(
     // Test reconnection: disconnect client B (guest) and reconnect.
     // After rejoining, client B should get linked_worktrees back from the DB.
     server.disconnect_client(client_b.peer_id().unwrap());
-    executor.advance_clock(RECEIVE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.run_until_parked();
 
     // Client B reconnects automatically.
-    executor.advance_clock(RECEIVE_TIMEOUT);
-    executor.run_until_parked();
+    cx_a.advance_clock(RECEIVE_TIMEOUT);
+    cx_a.run_until_parked();
 
     // Verify client B still has the correct linked worktrees after reconnection.
     let (guest_linked_after_reconnect, guest_git_paths_after_reconnect) =
@@ -1429,7 +1401,7 @@ async fn test_diff_stat_sync_between_host_and_downstream_client(
     cx_b: &mut TestAppContext,
     cx_c: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(cx_a.background_executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
     let client_c = server.create_client(cx_c, "user_c").await;
@@ -1485,8 +1457,10 @@ async fn test_diff_stat_sync_between_host_and_downstream_client(
     let _project_c = client_c.join_remote_project(project_id, cx_c).await;
     cx_a.run_until_parked();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
 
     let panel_a = workspace_a.update_in(cx_a, GitPanel::new_test);
     workspace_a.update_in(cx_a, |workspace, window, cx| {
@@ -1604,7 +1578,8 @@ async fn test_diff_stat_sync_between_host_and_downstream_client(
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
     cx_a.run_until_parked();
 
-    let (workspace_b, cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let (workspace_b, mut cx_b) = client_b.build_workspace(&project_b, cx_b);
+    let cx_b = &mut cx_b;
     let panel_b = workspace_b.update_in(cx_b, GitPanel::new_test);
     workspace_b.update_in(cx_b, |workspace, window, cx| {
         workspace.add_panel(panel_b.clone(), window, cx);
@@ -1620,11 +1595,10 @@ async fn test_diff_stat_sync_between_host_and_downstream_client(
 
 #[gpui::test]
 async fn test_load_commit_template_over_collab(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,
 ) {
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
     let client_b = server.create_client(cx_b, "user_b").await;
 
@@ -1660,7 +1634,7 @@ async fn test_load_commit_template_over_collab(
         .unwrap();
 
     let project_b = client_b.join_remote_project(project_id, cx_b).await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
 
     let repository_b = project_b.update(cx_b, |project, cx| project.active_repository(cx).unwrap());
     let commit_template = repository_b
@@ -1677,13 +1651,12 @@ async fn test_load_commit_template_over_collab(
 
 #[gpui::test]
 async fn test_ssh_branch_switch_does_not_fetch_history(
-    executor: BackgroundExecutor,
     cx_a: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
     cx_a.update(|cx| git_ui::init(cx));
     server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
-    let mut server = TestServer::start(executor.clone()).await;
+    let mut server = TestServer::start(cx_a).await;
     let client_a = server.create_client(cx_a, "user_a").await;
 
     let (opts, server_ssh, _) = RemoteClient::fake_server(cx_a, server_cx);
@@ -1758,15 +1731,16 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
     let (project_a, _) = client_a
         .build_ssh_project(path!("/project"), client_ssh, false, cx_a)
         .await;
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.run_until_parked();
 
-    let (workspace_a, cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let (workspace_a, mut cx_a) = client_a.build_workspace(&project_a, cx_a);
+    let cx_a = &mut cx_a;
     let panel = workspace_a.update_in(cx_a, GitPanel::new_test);
     workspace_a.update_in(cx_a, |workspace, window, cx| {
         workspace.add_panel(panel.clone(), window, cx);
     });
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.run_until_parked();
     let repository =
         project_a.read_with(cx_a, |project, cx| project.active_repository(cx).unwrap());
@@ -1779,7 +1753,7 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
     *delayed_updates.lock() = Some(Vec::new());
     remote_fs.set_branch_name(dot_git, Some("feature"));
     remote_fs.set_head_for_repo(dot_git, &[("file.txt", "changed".into())], "sha2");
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.run_until_parked();
     let branch = repository.read_with(cx_a, |repository, _| {
         repository
@@ -1809,7 +1783,7 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
     for update in updates {
         server_ssh.send(update).unwrap();
     }
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.run_until_parked();
     assert_eq!(branch_list_head(cx_a).as_deref(), Some("feature"));
     assert_eq!(history_sources.lock().len(), 0);
@@ -1818,7 +1792,7 @@ async fn test_ssh_branch_switch_does_not_fetch_history(
         workspace.focus_panel::<GitPanel>(window, cx);
     });
     cx_a.dispatch_action(git_ui::git_panel::ActivateHistoryTab);
-    executor.run_until_parked();
+    cx_a.run_until_parked();
     server_cx.run_until_parked();
     assert_eq!(
         *history_sources.lock(),

@@ -26,10 +26,11 @@ use editor::{
 use file_icons::FileIcons;
 use futures::FutureExt as _;
 use gpui::{
-    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, CursorStyle, ElementId, Empty,
-    Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle, WeakEntity,
-    Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list, pulsating_between,
+    Action, Animation, AnimationExt, App, ClickEvent, ClipboardItem, ClipboardKind, CursorStyle,
+    ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState,
+    ObjectFit, ScrollHandle, SharedString, StyledText, Subscription, Task, TextRun, TextStyle,
+    WeakEntity, Window, div, ease_in_out, img, linear_color_stop, linear_gradient, list,
+    pulsating_between,
 };
 use language::{Buffer, Language};
 use language_model::{
@@ -3421,7 +3422,10 @@ impl ConversationView {
                             &this.saved_submissions,
                         ) {
                             Ok(saved) => {
-                                cx.write_to_clipboard(ClipboardItem::new_string(saved));
+                                cx.write_clipboard(
+                                    ClipboardKind::Standard,
+                                    ClipboardItem::new_string(saved),
+                                );
                             }
                             Err(error) => this.handle_load_error(
                                 LoadError::Other(
@@ -4451,7 +4455,10 @@ pub(crate) mod tests {
     use editor::actions::Paste;
     use feature_flags::FeatureFlagAppExt as _;
     use fs::{FakeFs, Fs};
-    use gpui::{ClipboardItem, EventEmitter, TestAppContext, VisualTestContext, point, size};
+    use gpui::{
+        ClipboardItem, ClipboardKind, EventEmitter, Platform as _, TestAppContext,
+        VisualTestContext, point, size,
+    };
     use parking_lot::Mutex;
     use project::Project;
     use serde_json::json;
@@ -4710,7 +4717,7 @@ pub(crate) mod tests {
         Entity<ConversationView>,
         Entity<agent::Thread>,
         Arc<language_model::fake_provider::FakeLanguageModelProvider>,
-        &mut VisualTestContext,
+        VisualTestContext,
     ) {
         init_test(cx);
 
@@ -4723,7 +4730,7 @@ pub(crate) mod tests {
         });
         let (conversation_view, cx) = setup_conversation_view(server, cx).await;
         let native_thread = conversation_view
-            .read_with(cx, |view, cx| view.as_native_thread(cx))
+            .read_with(&cx, |view, cx| view.as_native_thread(cx))
             .expect("native thread");
         (conversation_view, native_thread, fake_provider, cx)
     }
@@ -4766,7 +4773,9 @@ pub(crate) mod tests {
     async fn test_picking_profile_saves_it_unless_the_thread_is_thread_only(
         cx: &mut TestAppContext,
     ) {
-        let (_conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
+        let (_conversation_view, native_thread, _fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         let settings_fs = write_agent_settings(&native_thread, json!({}), cx).await;
 
         for (profile, thread_only, expected_default_profile, expected_thread_only) in [
@@ -4794,7 +4803,9 @@ pub(crate) mod tests {
     async fn test_picking_thinking_effort_saves_it_unless_the_thread_is_thread_only(
         cx: &mut TestAppContext,
     ) {
-        let (conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
+        let (conversation_view, native_thread, _fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         let model = thread_model_selection(&native_thread, cx);
         let settings_fs = write_agent_settings(
             &native_thread,
@@ -4831,7 +4842,9 @@ pub(crate) mod tests {
     async fn test_picking_thinking_effort_leaves_a_different_default_model_untouched(
         cx: &mut TestAppContext,
     ) {
-        let (conversation_view, native_thread, _fake_provider, cx) = setup_native_thread(cx).await;
+        let (conversation_view, native_thread, _fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         let thread_model = thread_model_selection(&native_thread, cx);
         let mut default_model = thread_model.clone();
         default_model["model"] = json!("not-the-thread-model");
@@ -4856,7 +4869,9 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_resetting_thread_only_thread_restores_defaults_in_place(cx: &mut TestAppContext) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
+        let (conversation_view, native_thread, fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let session_id =
             thread_view.read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
@@ -4952,7 +4967,9 @@ pub(crate) mod tests {
     async fn test_reset_thread_to_defaults_action_only_resets_thread_only_threads(
         cx: &mut TestAppContext,
     ) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
+        let (conversation_view, native_thread, fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
@@ -4991,7 +5008,9 @@ pub(crate) mod tests {
     async fn test_save_thread_as_defaults_action_only_saves_thread_only_threads(
         cx: &mut TestAppContext,
     ) {
-        let (conversation_view, native_thread, fake_provider, cx) = setup_native_thread(cx).await;
+        let (conversation_view, native_thread, fake_provider, mut cx) =
+            setup_native_thread(cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let message_editor = thread_view.read_with(cx, |view, _cx| view.message_editor.clone());
@@ -5081,7 +5100,8 @@ pub(crate) mod tests {
             let server = NativeAgentServer::new(fs, thread_store);
             (server, model_selector_focus, context_menu_focus)
         });
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let native_thread = conversation_view
             .read_with(cx, |view, cx| view.as_native_thread(cx))
@@ -5175,7 +5195,8 @@ pub(crate) mod tests {
         let server = ReleaseRequestElicitationServer {
             response: response.clone(),
         };
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         let _connection = conversation_view
             .read_with(cx, |view, _cx| view.request_elicitation_connection())
             .expect("conversation should have an active connection");
@@ -5224,7 +5245,8 @@ pub(crate) mod tests {
         let server = ReleaseRequestElicitationServer {
             response: response.clone(),
         };
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         let connection = conversation_view
             .read_with(cx, |view, _cx| view.request_elicitation_connection())
             .expect("conversation should have an active connection");
@@ -5278,7 +5300,8 @@ pub(crate) mod tests {
             store: store.clone(),
             response: response.clone(),
         };
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         let first_request_id = acp_v2::RequestId::Number(1);
         let second_request_id = acp_v2::RequestId::Number(2);
         let first_elicitation_id = store.read_with(cx, |store, _cx| {
@@ -5352,12 +5375,13 @@ pub(crate) mod tests {
         let Some(prompt) = crate::ExternalSourcePrompt::new("Write me a script") else {
             panic!("expected prompt from external source to sanitize successfully");
         };
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::default_response(),
             prompt.into(),
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert!(view.show_external_source_prompt_warning);
@@ -5373,18 +5397,19 @@ pub(crate) mod tests {
         let Some(prompt) = crate::ExternalSourcePrompt::new("Write me a script") else {
             panic!("expected prompt from external source to sanitize successfully");
         };
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::default_response(),
             prompt.into(),
             cx,
         )
         .await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert!(!view.show_external_source_prompt_warning);
@@ -5401,12 +5426,13 @@ pub(crate) mod tests {
         init_test(cx);
         let text = "Review this line.\n".repeat(500);
         let prompt = crate::ExternalSourcePrompt::new(&text).expect("non-empty prompt");
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::default_response(),
             prompt.into(),
             cx,
         )
         .await;
+        let cx = &mut cx;
 
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
 
@@ -5435,12 +5461,13 @@ pub(crate) mod tests {
         init_test(cx);
         let text = "Review this part of the prompt. ".repeat(300);
         let prompt = crate::ExternalSourcePrompt::new(&text).expect("non-empty prompt");
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::default_response(),
             prompt.into(),
             cx,
         )
         .await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
 
         let thread_view = active_thread(&conversation_view, cx);
@@ -5499,14 +5526,15 @@ pub(crate) mod tests {
         let Some(prompt) = crate::ExternalSourcePrompt::new(&long_prompt) else {
             panic!("expected prompt from external source to sanitize successfully");
         };
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::default_response(),
             prompt.into(),
             cx,
         )
         .await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let thread_view = active_thread(&conversation_view, cx);
         thread_view.read_with(cx, |view, _| {
@@ -5518,7 +5546,7 @@ pub(crate) mod tests {
             view.show_external_source_prompt_warning = false;
             view.send(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         thread_view.read_with(cx, |view, cx| {
             assert!(view.external_source_prompt_needs_review);
@@ -5543,7 +5571,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, _| {
             assert!(view.external_source_prompt_needs_review);
         });
@@ -5555,7 +5583,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         thread_view.read_with(cx, |view, _| {
             assert!(!view.external_source_prompt_needs_review);
@@ -5563,7 +5591,7 @@ pub(crate) mod tests {
         });
 
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         thread_view.read_with(cx, |view, cx| {
             assert!(!view.show_external_source_prompt_warning);
@@ -5586,7 +5614,7 @@ pub(crate) mod tests {
                 Default::default(),
             )),
         ];
-        let (conversation_view, cx) = setup_conversation_view_with_initial_content(
+        let (conversation_view, mut cx) = setup_conversation_view_with_initial_content(
             StubAgentServer::new(StubAgentConnection::new().with_receipt_submissions(true)),
             AgentInitialContent::ContentBlock {
                 blocks: source.clone(),
@@ -5595,6 +5623,7 @@ pub(crate) mod tests {
             cx,
         )
         .await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let message_editor = message_editor(&conversation_view, cx);
@@ -5606,11 +5635,11 @@ pub(crate) mod tests {
             assert!(view.thread.read(cx).entries().is_empty());
         });
         message_editor.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.update(cx, |view, cx| view.schedule_draft_prompt_persist(cx));
-        cx.run_until_parked();
-        cx.executor().advance_clock(DRAFT_PROMPT_PERSIST_DEBOUNCE);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(DRAFT_PROMPT_PERSIST_DEBOUNCE);
+        cx.run_until_parked_with_frame();
         assert_eq!(
             cx.update(|_, cx| crate::draft_prompt_store::read(thread_id, cx)),
             Some(source.clone()),
@@ -5619,7 +5648,7 @@ pub(crate) mod tests {
         thread_view.update_in(cx, |view, window, cx| {
             view.send_impl(message_editor.clone(), window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, cx| {
             assert!(!view.is_loading_contents);
             assert!(matches!(
@@ -5656,15 +5685,15 @@ pub(crate) mod tests {
                     .expect("independent activity finished");
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let discard = cx
             .debug_bounds("discard-protected-draft")
             .expect("protected draft should have an explicit discard control");
         cx.simulate_click(discard.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        cx.executor().advance_clock(DRAFT_PROMPT_PERSIST_DEBOUNCE);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(DRAFT_PROMPT_PERSIST_DEBOUNCE);
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, cx| {
             assert!(!view.message_editor.read(cx).editor().read(cx).read_only(cx));
             assert!(view.message_editor.read(cx).is_empty(cx));
@@ -5696,7 +5725,7 @@ pub(crate) mod tests {
             (queued_id, entry.editor.clone())
         });
         queued_editor.update(cx, |_, cx| cx.emit(MessageEditorEvent::LostFocus));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, cx| {
             assert_eq!(
                 view.message_queue
@@ -5790,8 +5819,9 @@ pub(crate) mod tests {
     async fn test_notification_for_stop_event(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -5805,7 +5835,7 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        assert!(!cx.delivered_system_notifications().is_empty());
+        assert!(!cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -5815,8 +5845,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
@@ -5831,14 +5862,16 @@ pub(crate) mod tests {
         cx.run_until_parked();
         connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
-        let first_tag = cx.delivered_system_notifications()[0].tag.clone();
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
+        let first_tag = cx.platform().delivered_system_notifications()[0]
+            .tag
+            .clone();
         conversation_view.update_in(cx, |view, window, cx| {
             view.show_notification("Duplicate completion", window, cx);
         });
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
         assert!(
-            !cx.delivered_system_notifications()[0]
+            !cx.platform().delivered_system_notifications()[0]
                 .body
                 .contains("Duplicate completion")
         );
@@ -5849,12 +5882,15 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
         cx.run_until_parked();
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
 
         connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
-        assert_eq!(cx.delivered_system_notifications()[0].tag, first_tag);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
+        assert_eq!(
+            cx.platform().delivered_system_notifications()[0].tag,
+            first_tag
+        );
     }
 
     #[gpui::test]
@@ -5862,8 +5898,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         cx.deactivate_window();
@@ -5878,9 +5915,9 @@ pub(crate) mod tests {
         conversation_view.update_in(cx, |view, window, cx| {
             view.notify_for_action("Waiting for input", window, cx);
         });
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
         assert!(
-            cx.delivered_system_notifications()[0]
+            cx.platform().delivered_system_notifications()[0]
                 .body
                 .contains("Waiting for input")
         );
@@ -5896,9 +5933,9 @@ pub(crate) mod tests {
                 .expect("direct idle");
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
         assert!(
-            !cx.delivered_system_notifications()[0]
+            !cx.platform().delivered_system_notifications()[0]
                 .body
                 .contains("Waiting for input"),
             "completion should replace the unresolved action notification"
@@ -5912,8 +5949,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
@@ -5926,7 +5964,9 @@ pub(crate) mod tests {
         cx.run_until_parked();
         connection.end_turn(root_session_id.clone(), acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
-        let completion = cx.delivered_system_notifications()[0].body.clone();
+        let completion = cx.platform().delivered_system_notifications()[0]
+            .body
+            .clone();
         assert!(!completion.contains("Waiting for input"));
 
         let project = conversation_view.read_with(cx, |view, _| view.project.clone());
@@ -5960,14 +6000,20 @@ pub(crate) mod tests {
             id
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
+        assert_eq!(
+            cx.platform().delivered_system_notifications()[0].body,
+            completion
+        );
 
         child.update(cx, |thread, cx| {
             thread.cancel_elicitation(&elicitation_id, cx);
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
-        assert_eq!(cx.delivered_system_notifications()[0].body, completion);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
+        assert_eq!(
+            cx.platform().delivered_system_notifications()[0].body,
+            completion
+        );
     }
 
     #[gpui::test]
@@ -5975,8 +6021,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -6027,7 +6074,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.delivered_system_notifications().len(),
+            cx.platform().delivered_system_notifications().len(),
             0,
             "No notification should fire when a queued message will be auto-sent on Stopped"
         );
@@ -6038,8 +6085,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (background_conversation, cx) =
+        let (background_conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(background_conversation.clone(), cx);
         let background_thread = active_thread(&background_conversation, cx);
         message_editor(&background_conversation, cx).update_in(cx, |editor, window, cx| {
@@ -6110,8 +6158,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         for send_now in [false, true] {
-            let (conversation, cx) =
+            let (conversation, mut cx) =
                 setup_conversation_view(StubAgentServer::default_response(), cx).await;
+            let cx = &mut cx;
             add_to_workspace(conversation.clone(), cx);
             let thread_view = active_thread(&conversation, cx);
             thread_view.update_in(cx, |view, window, cx| {
@@ -6145,7 +6194,8 @@ pub(crate) mod tests {
             let thread_store = cx.new(|cx| ThreadStore::new(cx));
             NativeAgentServer::new(fs, thread_store)
         });
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let native_thread = conversation_view
             .read_with(cx, |view, cx| view.as_native_thread(cx))
@@ -6204,8 +6254,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -6216,7 +6267,7 @@ pub(crate) mod tests {
             editor.set_text("receipt prompt", window, cx);
         });
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let submission_id = thread_view.read_with(cx, |view, cx| {
             assert_eq!(view.thread.read(cx).entries().len(), 0);
@@ -6228,9 +6279,8 @@ pub(crate) mod tests {
             cx.debug_bounds(copy_selector).is_none(),
             "a fresh submission should not flash its status row"
         );
-        cx.executor()
-            .advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
-        cx.run_until_parked();
+        cx.advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds(copy_selector).is_some());
         thread.update(cx, |thread, cx| {
             thread
@@ -6240,14 +6290,14 @@ pub(crate) mod tests {
                 )
                 .expect("running state update");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.update_in(cx, |view, window, cx| {
             view.add_to_queue(vec!["queued".into()], vec![], window, cx);
         });
         finish_receipt
             .send(Ok(acp_v2::PromptResponse::new("receipt-echo")))
             .expect("receipt response pending");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(cx.debug_bounds(copy_selector).is_some());
         thread_view.read_with(cx, |view, cx| {
@@ -6271,7 +6321,7 @@ pub(crate) mod tests {
                 )
                 .expect("echo update");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds(copy_selector).is_none());
         thread_view.read_with(cx, |view, cx| {
             assert!(matches!(
@@ -6295,7 +6345,7 @@ pub(crate) mod tests {
                 )
                 .expect("idle state update");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, _| {
             assert!(view.turn_fields.turn_started_at.is_none());
             assert_eq!(view.message_queue.len(), 0);
@@ -6303,7 +6353,7 @@ pub(crate) mod tests {
         finish_queued
             .send(Ok(acp_v2::PromptResponse::new("queued-echo")))
             .expect("queued submission pending");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     #[gpui::test]
@@ -6312,8 +6362,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation.clone(), cx);
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
@@ -6322,17 +6373,17 @@ pub(crate) mod tests {
             view.add_to_queue(vec!["queued".into()], vec![], window, cx);
             assert!(!view.send_queued_message_after_generation_stopped(false, window, cx));
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("activity-unconfirmed").is_some());
         assert!(connection.take_receipt_prompt().is_none());
         let response = connection.defer_next_receipt_response();
         message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
             editor.set_text("manual", window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let button = cx.debug_bounds("ICON-Send").expect("manual send button");
         cx.simulate_click(button.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             connection.take_receipt_prompt(),
             Some(vec!["manual".into()])
@@ -6348,7 +6399,7 @@ pub(crate) mod tests {
                 )
                 .expect("echo");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.thread.read(cx).status(), ThreadStatus::Unconfirmed);
             assert_eq!(view.message_queue.len(), 1);
@@ -6368,7 +6419,7 @@ pub(crate) mod tests {
                 )
                 .expect("first confirmed idle");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             connection.take_receipt_prompt(),
             Some(vec!["queued".into()])
@@ -6384,7 +6435,7 @@ pub(crate) mod tests {
                 )
                 .expect("queued echo");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("activity-unconfirmed").is_none());
         view.read_with(cx, |view, cx| {
             assert!(view.message_queue.is_empty());
@@ -6399,8 +6450,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation.clone(), cx);
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
@@ -6413,7 +6465,7 @@ pub(crate) mod tests {
                 )
                 .expect("running");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let turn_started_at = view.read_with(cx, |view, _| {
             assert!(view.generating_indicator_in_list);
             view.turn_fields
@@ -6429,7 +6481,7 @@ pub(crate) mod tests {
                 )
                 .expect("unknown");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("activity-unknown").is_some());
         view.read_with(cx, |view, _| {
             assert!(!view.generating_indicator_in_list);
@@ -6445,7 +6497,7 @@ pub(crate) mod tests {
                 )
                 .expect("running again");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("activity-unknown").is_none());
         view.read_with(cx, |view, _| {
             assert!(view.generating_indicator_in_list);
@@ -6457,8 +6509,9 @@ pub(crate) mod tests {
     async fn test_unconfirmed_stop_and_send_waits_for_confirmed_idle(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
@@ -6507,11 +6560,12 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_reported_usage_counts_each_interval_once(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation, cx) = setup_conversation_view(
+        let (conversation, mut cx) = setup_conversation_view(
             StubAgentServer::new(StubAgentConnection::new().with_receipt_submissions(true)),
             cx,
         )
         .await;
+        let cx = &mut cx;
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         for output_tokens in [7, 7] {
@@ -6616,11 +6670,12 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation, cx) = setup_conversation_view(
+        let (conversation, mut cx) = setup_conversation_view(
             StubAgentServer::new(StubAgentConnection::new().with_receipt_submissions(true)),
             cx,
         )
         .await;
+        let cx = &mut cx;
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         thread.update(cx, |thread, cx| {
@@ -6666,11 +6721,12 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_reported_usage_survives_thread_view_recreation(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation, cx) = setup_conversation_view(
+        let (conversation, mut cx) = setup_conversation_view(
             StubAgentServer::new(StubAgentConnection::new().with_receipt_submissions(true)),
             cx,
         )
         .await;
+        let cx = &mut cx;
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         thread.update(cx, |thread, cx| {
@@ -6702,8 +6758,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_partial_context_usage_displays_only_reported_values(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation.clone(), cx);
         cx.simulate_accessibility_activation();
         let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
@@ -6732,7 +6789,7 @@ pub(crate) mod tests {
             thread.update(cx, |thread, cx| {
                 thread.update_usage(serde_json::from_value(patch).expect("usage patch"), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let tree =
                 cx.update(|window, _| window.debug_a11y_tree_json().expect("rendered thread"));
             if let Some(label) = expected_label {
@@ -6756,8 +6813,9 @@ pub(crate) mod tests {
         init_test(cx);
         let connection = StubAgentConnection::new();
         let complete = connection.defer_next_prompt_response();
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
         message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
@@ -6804,8 +6862,9 @@ pub(crate) mod tests {
                 .with_auth_methods(vec![acp_v2::AuthMethod::Agent(
                     acp_v2::AuthMethodAgent::new(method_id.clone(), "Sign in"),
                 )]);
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             add_to_workspace(conversation_view.clone(), cx);
             let thread_view = active_thread(&conversation_view, cx);
             let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -6815,7 +6874,7 @@ pub(crate) mod tests {
                 editor.set_text("retain this prompt", window, cx);
             });
             thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(connection.take_receipt_prompt().is_some());
             let submission_id = thread.read_with(cx, |thread, _| {
                 thread.latest_submission_id().expect("submission")
@@ -6842,7 +6901,7 @@ pub(crate) mod tests {
                         )
                         .expect("running");
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 thread.update(cx, |thread, cx| {
                     thread
                         .update_session_state(
@@ -6863,7 +6922,7 @@ pub(crate) mod tests {
                     .send(Err(anyhow!(acp_v2::Error::new(-32000, "Sign in"))))
                     .expect("rejection");
             }
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             thread_view.read_with(cx, |view, _| {
                 assert!(matches!(
                     view.thread_error,
@@ -6877,7 +6936,7 @@ pub(crate) mod tests {
                 .debug_bounds("authenticate-submission")
                 .expect("authentication");
             cx.simulate_click(authenticate.center(), gpui::Modifiers::default());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 message_editor.read_with(cx, |editor, cx| editor.text(cx)),
                 "newer draft"
@@ -6895,7 +6954,7 @@ pub(crate) mod tests {
                         anyhow!("Authentication failed")
                     }))
                     .expect("authentication response");
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 conversation_view.read_with(cx, |view, cx| {
                     assert!(matches!(
                         &view.as_connected().expect("connection").auth_state,
@@ -6919,7 +6978,7 @@ pub(crate) mod tests {
                 view.authenticate(method_id.clone(), window, cx)
             });
             login.send(Ok(())).expect("successful login");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             conversation_view.read_with(cx, |view, _| {
                 assert!(
                     view.as_connected()
@@ -6965,8 +7024,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -6976,14 +7036,14 @@ pub(crate) mod tests {
             editor.set_text("first rejected text", window, cx);
         });
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let first_id = thread.read_with(cx, |thread, _| {
             thread.latest_submission_id().expect("first submission")
         });
         reject
             .send(Err(anyhow!("first rejected")))
             .expect("rejection receiver");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(thread_view.read_with(cx, |view, _| view.thread_error.is_some()));
         thread.update(cx, |thread, cx| {
             thread
@@ -6993,7 +7053,7 @@ pub(crate) mod tests {
                 )
                 .expect("running after rejection");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(thread_view.read_with(cx, |view, _| view.thread_error.is_some()));
         thread.update(cx, |thread, cx| {
             thread
@@ -7003,24 +7063,23 @@ pub(crate) mod tests {
                 )
                 .expect("idle after independent activity");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let accept = connection.defer_next_receipt_response();
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("second un-echoed text", window, cx);
         });
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let second_id = thread.read_with(cx, |thread, _| {
             thread.latest_submission_id().expect("second submission")
         });
         accept
             .send(Ok(acp_v2::PromptResponse::new("second-echo")))
             .expect("receipt receiver");
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
+        cx.run_until_parked_with_frame();
         thread.read_with(cx, |thread, _| {
             assert_eq!(
                 thread
@@ -7043,7 +7102,9 @@ pub(crate) mod tests {
             .expect("failed submission copy button");
         cx.simulate_click(copy.center(), gpui::Modifiers::default());
         assert_eq!(
-            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            cx.update(|_, cx| cx
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text())),
             Some("first rejected text".to_string())
         );
 
@@ -7054,7 +7115,7 @@ pub(crate) mod tests {
             .debug_bounds(first_restore)
             .expect("failed submission restore button");
         cx.simulate_click(restore.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             message_editor.read_with(cx, |editor, cx| editor.text(cx)),
             "keep this draft"
@@ -7067,7 +7128,7 @@ pub(crate) mod tests {
             .debug_bounds(first_restore)
             .expect("failed submission remains restorable");
         cx.simulate_click(restore.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             message_editor.read_with(cx, |editor, cx| editor.text(cx)),
             "first rejected text"
@@ -7084,7 +7145,7 @@ pub(crate) mod tests {
         });
         assert!(cx.debug_bounds(first_copy).is_some());
         thread.update(cx, |thread, cx| thread.forget_submission(first_id, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(thread.read_with(cx, |thread, _| thread.submission(first_id).is_none()));
         assert!(cx.debug_bounds(first_copy).is_none());
         assert!(cx.debug_bounds(second_copy).is_some());
@@ -7094,8 +7155,9 @@ pub(crate) mod tests {
     async fn test_reconnect_without_full_replay_keeps_saved_input(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7105,7 +7167,7 @@ pub(crate) mod tests {
             editor.set_text("unknown content", window, cx);
         });
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let pending_id = thread.read_with(cx, |thread, _| {
             thread.latest_submission_id().expect("pending")
         });
@@ -7114,13 +7176,13 @@ pub(crate) mod tests {
             editor.set_text("keep my draft", window, cx);
         });
         thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             editor.read_with(cx, |editor, cx| editor.text(cx)),
             "keep my draft"
         );
         conversation_view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, _| {
             assert!(matches!(&view.server_state,
                 ServerState::LoadError { error } if error.to_string().contains("full history replay")
@@ -7132,8 +7194,11 @@ pub(crate) mod tests {
             .expect("saved input remains accessible");
         cx.simulate_click(copy.center(), gpui::Modifiers::default());
         let saved: serde_json::Value = serde_json::from_str(
-            &cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                .expect("saved input"),
+            &cx.update(|_, cx| {
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+            })
+            .expect("saved input"),
         )
         .expect("JSON export");
         assert_eq!(saved["draft"][0]["text"], "keep my draft");
@@ -7154,8 +7219,9 @@ pub(crate) mod tests {
     async fn test_hidden_command_marker_keeps_empty_editor_mode(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7197,8 +7263,9 @@ pub(crate) mod tests {
         cx.update(language_model::init);
         for action in ["stop", "interrupt", "queued"] {
             let connection = StubAgentConnection::new().with_receipt_submissions(true);
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             add_to_workspace(conversation_view.clone(), cx);
             let thread_view = active_thread(&conversation_view, cx);
             let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7266,8 +7333,9 @@ pub(crate) mod tests {
     async fn test_reported_stale_stop_and_token_limit_do_not_send_queue(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7377,8 +7445,9 @@ pub(crate) mod tests {
         init_test(cx);
         cx.update(language_model::init);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7500,8 +7569,9 @@ pub(crate) mod tests {
     async fn test_reported_subagent_failure_is_scoped_to_its_view(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new().with_receipt_submissions(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let root_view = active_thread(&conversation_view, cx);
         let (root, conversation) = root_view.read_with(cx, |view, _| {
@@ -7566,8 +7636,9 @@ pub(crate) mod tests {
         for (responses_are_errors, defer_contents) in [(false, false), (true, false), (true, true)]
         {
             let connection = StubAgentConnection::new();
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             add_to_workspace(conversation_view.clone(), cx);
             let thread_view = active_thread(&conversation_view, cx);
             let message_editor = message_editor(&conversation_view, cx);
@@ -7675,8 +7746,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -7785,7 +7857,8 @@ pub(crate) mod tests {
         init_test(cx);
 
         let server = FakeAcpAgentServer::new();
-        let (conversation_view, cx) = setup_conversation_view(server.clone(), cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server.clone(), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -7800,15 +7873,16 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        assert!(!cx.delivered_system_notifications().is_empty());
+        assert!(!cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
     async fn test_session_notices_render_and_dismiss_outside_transcript(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -7836,7 +7910,7 @@ pub(crate) mod tests {
             );
             assert!(thread.to_markdown(cx).is_empty());
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         thread_view.read_with(cx, |view, cx| {
             assert_eq!(view.list_state.item_count(), 0);
@@ -7848,7 +7922,7 @@ pub(crate) mod tests {
             .expect("the first notice should render a dismiss button");
         assert!(cx.debug_bounds("dismiss-session-notice-1").is_some());
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.notices(), &[(1, custom_notice)]);
         });
@@ -7863,7 +7937,7 @@ pub(crate) mod tests {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").expect("valid keystroke"),
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("session-notices").is_none());
         thread_view.update_in(cx, |view, window, cx| {
             assert!(view.activation_focus_handle(cx).is_focused(window));
@@ -7877,8 +7951,9 @@ pub(crate) mod tests {
         init_test(cx);
         // This connection cannot load sessions, so views can only come from the registry.
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
@@ -7922,8 +7997,9 @@ pub(crate) mod tests {
     async fn test_subagent_views_keep_the_root_thread_under_review(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
@@ -8313,8 +8389,9 @@ pub(crate) mod tests {
             let connection = StubAgentConnection::new()
                 .with_supports_load_session(true)
                 .with_announced_subagents(announces_subagents);
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection), cx).await;
+            let cx = &mut cx;
             let root_session_id = active_thread(&conversation_view, cx)
                 .read_with(cx, |view, _| view.session_id.clone());
             let referenced = acp_v2::SessionId::new("referenced");
@@ -8334,7 +8411,9 @@ pub(crate) mod tests {
     async fn test_concurrent_subagent_loads_create_one_thread_view(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) = setup_conversation_view(FakeAcpAgentServer::new(), cx).await;
+        let (conversation_view, mut cx) =
+            setup_conversation_view(FakeAcpAgentServer::new(), cx).await;
+        let cx = &mut cx;
         let root_session_id =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.session_id.clone());
         let subagent_session_id = acp_v2::SessionId::new("subagent");
@@ -8386,8 +8465,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new().with_supports_load_session(true);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root_thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -8396,14 +8476,14 @@ pub(crate) mod tests {
         conversation_view.update(cx, |view, cx| {
             view.load_subagent_session(other_session_id.clone(), root_session_id.clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let baseline_updated_at = Instant::now();
         conversation_view.update_in(cx, |view, window, cx| {
             view.set_updated_at(baseline_updated_at, cx);
             view.navigate_to_thread(other_session_id.clone(), window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let metadata_updates = Rc::new(std::cell::Cell::new(0));
         let _subscription = cx.update(|_, cx| {
             cx.subscribe(&conversation_view, {
@@ -8425,9 +8505,9 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("session-notices").is_none());
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert_eq!(view.thread.read(cx).session_id(), &other_session_id);
             assert!(view.thread.read(cx).notices().is_empty());
@@ -8437,18 +8517,18 @@ pub(crate) mod tests {
             window.activate_window();
             view.navigate_to_thread(root_session_id.clone(), window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let dismiss = cx
             .debug_bounds("dismiss-session-notice-0")
             .expect("the background notice should render when its session becomes active");
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         for session_id in [other_session_id, root_session_id] {
             conversation_view.update_in(cx, |view, window, cx| {
                 view.navigate_to_thread(session_id, window, cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(cx.debug_bounds("session-notices").is_none());
         }
         root_thread.read_with(cx, |thread, cx| {
@@ -8468,8 +8548,9 @@ pub(crate) mod tests {
     async fn test_session_notices_scroll_without_hiding_composer(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         cx.simulate_resize(size(px(480.), px(480.)));
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -8494,7 +8575,7 @@ pub(crate) mod tests {
             }
         });
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let notices = cx
             .debug_bounds("session-notices")
@@ -8508,7 +8589,7 @@ pub(crate) mod tests {
             touch_phase: gpui::TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let dismiss = cx
             .debug_bounds("dismiss-session-notice-7")
@@ -8516,7 +8597,7 @@ pub(crate) mod tests {
         assert!(dismiss.center().y >= notices.top());
         assert!(dismiss.center().y < notices.bottom());
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread.read_with(cx, |thread, _| {
             assert_eq!(thread.notices().len(), 7);
             assert!(thread.notices().iter().all(|(id, _)| *id != 7));
@@ -8539,7 +8620,7 @@ pub(crate) mod tests {
                     .update(cx, |view, cx| view.set_editor_is_expanded(true, cx));
             }
             editor.update_in(cx, |editor, window, cx| editor.set_text("", window, cx));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let editor_bounds = editor.read_with(cx, |editor, cx| {
                 *editor
                     .editor()
@@ -8567,7 +8648,8 @@ pub(crate) mod tests {
 
         let server = FakeAcpAgentServer::new();
         let close_session_count = server.close_session_count();
-        let (conversation_view, cx) = setup_conversation_view(server.clone(), cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server.clone(), cx).await;
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -8595,8 +8677,9 @@ pub(crate) mod tests {
 
         let connection = PreloadedElicitationConnection::default();
         let elicitation_id = connection.elicitation_id.clone();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         let elicitation_id = elicitation_id
             .lock()
@@ -8617,8 +8700,9 @@ pub(crate) mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -8780,8 +8864,9 @@ pub(crate) mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -8937,10 +9022,12 @@ pub(crate) mod tests {
         {
             let fs = FakeFs::new(cx.executor());
             let project = Project::test(fs, [], cx).await;
-            let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
                 MultiWorkspace::test_new(project.clone(), window, cx)
             });
+            let cx = &mut cx;
             let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+            cx.run_until_parked_with_frame();
             let thread_id = ThreadId::new();
             let session_id = acp_v2::SessionId::new(format!("early-title-{index}"));
             cx.update(|_, cx| {
@@ -8996,7 +9083,7 @@ pub(crate) mod tests {
                 })
             });
             add_to_workspace(conversation_view.clone(), cx);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(
                 load_response.lock().is_none(),
                 "load operation should have started"
@@ -9018,7 +9105,7 @@ pub(crate) mod tests {
             });
 
             finish_load.send(()).expect("load should still be pending");
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let active = active_thread(&conversation_view, cx);
             active.read_with(cx, |view, cx| {
                 assert_eq!(view.thread.read(cx).title().as_deref(), title);
@@ -9051,8 +9138,9 @@ pub(crate) mod tests {
         )
         .await;
         let project = Project::test(fs, [Path::new("/project")], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let connection = CwdCapturingConnection::new();
@@ -9096,8 +9184,9 @@ pub(crate) mod tests {
     async fn test_refusal_handling(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(RefusalAgentConnection), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -9123,7 +9212,8 @@ pub(crate) mod tests {
     async fn test_connect_failure_transitions_to_load_error(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) = setup_conversation_view(FailingAgentServer, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(FailingAgentServer, cx).await;
+        let cx = &mut cx;
 
         conversation_view.read_with(cx, |view, cx| {
             let title = view.title(cx);
@@ -9164,7 +9254,8 @@ pub(crate) mod tests {
             .with_interrupted_sessions(true);
         let (server, fail) = FlakyAgentServer::new(connection.clone());
         fail.store(false, Ordering::SeqCst);
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         // Only a new connection fails from here on.
         fail.store(true, Ordering::SeqCst);
 
@@ -9191,7 +9282,8 @@ pub(crate) mod tests {
             .with_supports_load_session(true);
         let (server, fail) = FlakyAgentServer::new(connection.clone());
         fail.store(false, Ordering::SeqCst);
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let previous_view = active_thread(&conversation_view, cx);
         let previous_thread = previous_view.read_with(cx, |view, _| view.thread.clone());
@@ -9222,14 +9314,14 @@ pub(crate) mod tests {
             });
         });
         previous_thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(unknown.await.is_err());
         drop(previous_view);
 
         fail.store(true, Ordering::SeqCst);
         for _ in 0..2 {
             conversation_view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             conversation_view.read_with(cx, |view, _| {
                 assert!(matches!(view.server_state, ServerState::LoadError { .. }));
                 assert!(view.recovery.is_some());
@@ -9241,8 +9333,11 @@ pub(crate) mod tests {
             .expect("copy while disconnected");
         cx.simulate_click(copy.center(), gpui::Modifiers::default());
         let saved: serde_json::Value = serde_json::from_str(
-            &cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                .expect("saved JSON"),
+            &cx.update(|_, cx| {
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+            })
+            .expect("saved JSON"),
         )
         .expect("recovery export");
         assert_eq!(
@@ -9264,14 +9359,14 @@ pub(crate) mod tests {
                     cx.emit(project::AgentServersUpdated);
                 });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, _| {
             assert!(matches!(view.server_state, ServerState::LoadError { .. }));
         });
 
         connection.set_next_load_error(anyhow!(AuthRequired::new()));
         conversation_view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, _| {
             assert!(matches!(
                 view.as_connected().expect("authentication gate").auth_state,
@@ -9282,7 +9377,7 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("copy-saved-agent-input").is_some());
         assert!(cx.debug_bounds("saved-input-outcome-unknown").is_some());
         conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let current_view = active_thread(&conversation_view, cx);
         let current_thread = current_view.read_with(cx, |view, _| view.thread.clone());
         assert_ne!(current_thread, previous_thread);
@@ -9305,7 +9400,7 @@ pub(crate) mod tests {
         });
         for _ in 0..2 {
             current_thread.update(cx, |_, cx| cx.emit(AcpThreadEvent::ActivityConfirmedIdle));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             current_view.read_with(cx, |view, cx| {
                 assert_eq!(view.message_editor.read(cx).text(cx), "keep this draft");
                 assert!(view.thread_error.is_none());
@@ -9327,8 +9422,11 @@ pub(crate) mod tests {
             .expect("old submissions stay copyable");
         cx.simulate_click(copy.center(), gpui::Modifiers::default());
         let after_reconnect: serde_json::Value = serde_json::from_str(
-            &cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
-                .expect("saved copies"),
+            &cx.update(|_, cx| {
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+            })
+            .expect("saved copies"),
         )
         .expect("JSON export");
         assert_eq!(after_reconnect["submissions"], saved["submissions"]);
@@ -9349,9 +9447,9 @@ pub(crate) mod tests {
             });
         });
         current_thread.update(cx, |thread, cx| thread.handle_connection_lost(cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.update_in(cx, |view, window, cx| view.retry_connection(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert!(view.message_editor.read(cx).editor().read(cx).read_only(cx));
             assert_eq!(
@@ -9366,7 +9464,7 @@ pub(crate) mod tests {
             .debug_bounds("discard-saved-agent-submissions")
             .expect("discard local copies");
         cx.simulate_click(discard.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, _| assert!(view.saved_submissions.is_empty()));
         assert!(cx.debug_bounds("copy-saved-agent-input").is_none());
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
@@ -9388,8 +9486,9 @@ pub(crate) mod tests {
             let connection = StubAgentConnection::new()
                 .with_supports_load_session(true)
                 .with_receipt_submissions(reported_activity);
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection), cx).await;
+            let cx = &mut cx;
             let previous_view = active_thread(&conversation_view, cx);
             let previous_thread = previous_view.read_with(cx, |view, _| view.thread.clone());
             conversation_view.update_in(cx, |view, window, cx| view.reset(window, cx));
@@ -9473,8 +9572,9 @@ pub(crate) mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -9584,7 +9684,8 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new().with_supports_load_session(true);
         let (server, fail) = FlakyAgentServer::new(connection);
-        let (conversation_view, cx) = setup_conversation_view(server, cx).await;
+        let (conversation_view, mut cx) = setup_conversation_view(server, cx).await;
+        let cx = &mut cx;
 
         conversation_view.update_in(cx, |view, window, cx| {
             assert!(matches!(view.server_state, ServerState::LoadError { .. }));
@@ -9667,12 +9768,13 @@ pub(crate) mod tests {
                 blocks: vec!["keep my draft".into()],
                 auto_submit: false,
             };
-            let (view, cx) = setup_conversation_view_with_initial_content(
+            let (view, mut cx) = setup_conversation_view_with_initial_content(
                 StubAgentServer::new(connection.clone()),
                 initial_content,
                 cx,
             )
             .await;
+            let cx = &mut cx;
             assert_eq!(*connection.new_session_calls.lock(), 0);
             assert!(view.read_with(cx, |view, _| view.has_auth_methods()));
 
@@ -9711,10 +9813,11 @@ pub(crate) mod tests {
         let mut connection = AuthGatedAgentConnection::new();
         let (mut reports, receiver) = watch::channel(None);
         connection.auth_status = Some(receiver);
-        let (view, cx) =
+        let (view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         assert_eq!(*connection.new_session_calls.lock(), 0);
-        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         // session/new, not the optional probe, knows whether it was allowed.
         reports
@@ -9756,7 +9859,8 @@ pub(crate) mod tests {
         init_test(cx);
         let mut connection = AuthGatedAgentConnection::new();
         connection.error_source = AuthErrorSource::V2;
-        let (view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let (view, mut cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         let assert_literal = |document: &Markdown, message: &str| {
             let parsed = document.parsed_markdown_snapshot();
@@ -9826,8 +9930,9 @@ pub(crate) mod tests {
     ) {
         let mut connection = AuthGatedAgentConnection::new();
         connection.error_source = error_source;
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         // When new_session returns AuthRequired, the server should transition
         // to Connected + Unauthenticated rather than getting stuck in Loading.
@@ -10097,8 +10202,9 @@ pub(crate) mod tests {
         for auth_methods in [unsupported_methods, Vec::new()] {
             let mut connection = connection.clone();
             connection.auth_methods = auth_methods;
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             conversation_view.update_in(cx, |view, window, cx| {
                 assert!(!view.has_auth_methods());
                 assert!(!view.supports_logout());
@@ -10153,8 +10259,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -10168,7 +10275,7 @@ pub(crate) mod tests {
 
         cx.run_until_parked();
 
-        assert!(!cx.delivered_system_notifications().is_empty());
+        assert!(!cx.platform().delivered_system_notifications().is_empty());
     }
 
     #[gpui::test]
@@ -10190,8 +10297,9 @@ pub(crate) mod tests {
                 )]),
             )]));
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         cx.deactivate_window();
@@ -10202,7 +10310,7 @@ pub(crate) mod tests {
             .update_in(cx, |view, window, cx| view.send(window, cx));
         cx.run_until_parked();
 
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
         let request_id = thread.read_with(cx, |thread, _| {
             thread
                 .pending_permission_requests()
@@ -10214,16 +10322,16 @@ pub(crate) mod tests {
             thread.sync_local_action_state(cx);
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
 
         thread.update(cx, |thread, cx| {
             thread.cancel_permission_request(request_id, cx);
             thread.sync_local_action_state(cx);
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
         assert!(
-            !cx.delivered_system_notifications()[0]
+            !cx.platform().delivered_system_notifications()[0]
                 .body
                 .contains("Waiting for tool confirmation"),
             "the old permission notification should not suppress completion"
@@ -10235,8 +10343,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
@@ -10266,32 +10375,33 @@ pub(crate) mod tests {
             id
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
 
         thread.update(cx, |thread, cx| {
             thread.sync_local_action_state(cx);
         });
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
 
         thread.update(cx, |thread, cx| {
             thread.cancel_elicitation(&elicitation_id, cx);
             thread.sync_local_action_state(cx);
         });
         cx.run_until_parked();
-        assert!(cx.delivered_system_notifications().is_empty());
+        assert!(cx.platform().delivered_system_notifications().is_empty());
 
         connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
-        assert_eq!(cx.delivered_system_notifications().len(), 1);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 1);
     }
 
     #[gpui::test]
     async fn test_notification_when_panel_hidden(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         add_to_workspace(conversation_view.clone(), cx);
 
@@ -10312,7 +10422,7 @@ pub(crate) mod tests {
 
         // Should show notification because window is active but panel is hidden
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification when panel is hidden"
         );
     }
@@ -10321,8 +10431,9 @@ pub(crate) mod tests {
     async fn test_notification_still_works_when_window_inactive(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -10339,7 +10450,7 @@ pub(crate) mod tests {
 
         // Should still show notification when window is inactive (existing behavior)
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification when window is inactive"
         );
     }
@@ -10441,7 +10552,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification when a different conversation is active in the visible panel"
         );
     }
@@ -10527,7 +10638,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            cx.delivered_system_notifications().is_empty(),
+            cx.platform().delivered_system_notifications().is_empty(),
             "Expected no notification when the sidebar is open, even if focused on another thread"
         );
     }
@@ -10598,7 +10709,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification when the sidebar is open but the thread list is hidden"
         );
     }
@@ -10665,7 +10776,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.delivered_system_notifications().len(),
+            cx.platform().delivered_system_notifications().len(),
             1,
             "Expected a notification while the thread is not visible"
         );
@@ -10679,7 +10790,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert_eq!(
-            cx.delivered_system_notifications().len(),
+            cx.platform().delivered_system_notifications().len(),
             0,
             "Notification should auto-dismiss when the sidebar opens and makes the thread visible"
         );
@@ -10811,15 +10922,18 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification when workspace is in background within MultiWorkspace"
         );
 
         // Also verify: clicking "View Panel" should switch to workspace1.
-        cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
-            tag: cx.delivered_system_notifications()[0].tag.clone(),
-            action_id: None,
-        });
+        cx.platform()
+            .simulate_system_notification_response(gpui::SystemNotificationResponse {
+                tag: cx.platform().delivered_system_notifications()[0]
+                    .tag
+                    .clone(),
+                action_id: None,
+            });
 
         cx.run_until_parked();
 
@@ -10852,8 +10966,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new().with_supports_set_title(false);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::SessionInfoUpdate(
@@ -10868,6 +10983,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         let first_notification = cx
+            .platform()
             .delivered_system_notifications()
             .into_iter()
             .next()
@@ -10920,6 +11036,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         let notification_title = cx
+            .platform()
             .delivered_system_notifications()
             .into_iter()
             .next()
@@ -10943,8 +11060,9 @@ pub(crate) mod tests {
             );
         });
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -10960,7 +11078,7 @@ pub(crate) mod tests {
 
         // Should NOT show notification because notify_when_agent_waiting is Never
         assert!(
-            cx.delivered_system_notifications().is_empty(),
+            cx.platform().delivered_system_notifications().is_empty(),
             "Expected no notification when notify_when_agent_waiting is Never"
         );
     }
@@ -10969,8 +11087,9 @@ pub(crate) mod tests {
     async fn test_notification_closed_when_thread_view_dropped(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         let weak_view = conversation_view.downgrade();
 
@@ -10988,7 +11107,7 @@ pub(crate) mod tests {
 
         // Verify notification is shown
         assert!(
-            !cx.delivered_system_notifications().is_empty(),
+            !cx.platform().delivered_system_notifications().is_empty(),
             "Expected notification to be shown"
         );
 
@@ -11007,7 +11126,7 @@ pub(crate) mod tests {
 
         // The notification should be automatically closed via on_release
         assert!(
-            cx.delivered_system_notifications().is_empty(),
+            cx.platform().delivered_system_notifications().is_empty(),
             "Notification should be closed when thread view is dropped"
         );
     }
@@ -11015,7 +11134,7 @@ pub(crate) mod tests {
     async fn setup_conversation_view(
         agent: impl AgentServer + 'static,
         cx: &mut TestAppContext,
-    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
+    ) -> (Entity<ConversationView>, VisualTestContext) {
         setup_conversation_view_with_initial_content_opt(agent, None, cx).await
     }
 
@@ -11026,21 +11145,22 @@ pub(crate) mod tests {
         ))
     }
 
-    async fn setup_full_size_conversation_and_send<'a>(
+    async fn setup_full_size_conversation_and_send(
         connection: StubAgentConnection,
         prompt: &str,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<ConversationView>, &'a mut VisualTestContext) {
-        let (conversation_view, cx) =
+        cx: &mut TestAppContext,
+    ) -> (Entity<ConversationView>, VisualTestContext) {
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        add_to_workspace_with_size(conversation_view.clone(), true, &mut cx);
         let thread =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+            active_thread(&conversation_view, &cx).read_with(&cx, |view, _| view.thread.clone());
         thread
-            .update(cx, |thread, cx| thread.send_raw(prompt, cx))
+            .update(&mut cx, |thread, cx| thread.send_raw(prompt, cx))
             .await
             .expect("prompt should succeed");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.run_until_parked_with_frame();
         (conversation_view, cx)
     }
 
@@ -11051,8 +11171,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
         let editor_pane = workspace
@@ -11068,7 +11189,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
             view.send(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
@@ -11083,9 +11204,9 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(1));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
+            cx.advance_clock(Duration::from_secs(1));
+            cx.run_until_parked_with_frame();
         };
 
         stream_text("См. [док](https://exa", cx);
@@ -11111,7 +11232,7 @@ pub(crate) mod tests {
             point(bounds.right() - px(2.), bounds.center().y),
             gpui::Modifiers::default(),
         );
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.update(|window, cx| markdown.read(cx).focus_handle(cx).is_focused(window)));
 
         stream_text("mple.com) далее и ещё", cx);
@@ -11128,7 +11249,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         cx.update(|window, cx| {
-            assert!(window.simulate_next_frame(cx) > 0);
+            assert!(window.run_next_frame_callbacks(cx) > 0);
         });
     }
 
@@ -11137,8 +11258,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
             editor.set_text("Hello", window, cx);
@@ -11299,8 +11421,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -11317,7 +11440,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let markdown = thread.read_with(cx, |thread, _| {
             thread.plan().expect("visible plan").entries()[0]
                 .content
@@ -11328,7 +11451,7 @@ pub(crate) mod tests {
         let dismiss = cx.debug_bounds("ICON-Close").expect("Clear Plan button");
         assert!(plan_bounds.contains(&dismiss.center()));
         cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("plan_summary").is_none());
         thread.read_with(cx, |thread, _| {
             assert!(thread.plan().is_none());
@@ -11347,7 +11470,7 @@ pub(crate) mod tests {
                 );
             }
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("plan_summary").is_none());
         thread.update(cx, |thread, cx| {
             thread.upsert_plan_items(
@@ -11359,10 +11482,10 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let summary = cx.debug_bounds("plan_summary").expect("plan disclosure");
         cx.simulate_click(summary.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("plan-entry-0-TodoProgress").is_some());
 
         for (status, summary, row) in [
@@ -11389,7 +11512,7 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(cx.debug_bounds(summary).is_some(), "{summary}");
             assert!(cx.debug_bounds(row).is_some(), "{row}");
             thread.read_with(cx, |thread, cx| {
@@ -11417,7 +11540,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("plan-status-Finished").is_some());
         assert!(cx.debug_bounds("plan-entry-0-Close").is_some());
         assert!(cx.debug_bounds("plan-entry-1-TodoComplete").is_some());
@@ -11434,7 +11557,7 @@ pub(crate) mod tests {
             );
             assert!(thread.entries().is_empty());
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("plan_summary").is_none());
         thread_view.update_in(cx, |view, window, cx| {
             assert!(view.render_activity_bar(window, cx).is_none());
@@ -11445,7 +11568,7 @@ pub(crate) mod tests {
         agent: impl AgentServer + 'static,
         initial_content: AgentInitialContent,
         cx: &mut TestAppContext,
-    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
+    ) -> (Entity<ConversationView>, VisualTestContext) {
         setup_conversation_view_with_initial_content_opt(agent, Some(initial_content), cx).await
     }
 
@@ -11453,12 +11576,12 @@ pub(crate) mod tests {
         agent: impl AgentServer + 'static,
         initial_content: Option<AgentInitialContent>,
         cx: &mut TestAppContext,
-    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
+    ) -> (Entity<ConversationView>, VisualTestContext) {
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
         let connection_store =
@@ -11486,7 +11609,7 @@ pub(crate) mod tests {
                 )
             })
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         (conversation_view, cx)
     }
@@ -12570,8 +12693,9 @@ pub(crate) mod tests {
         )
         .await;
         let project = Project::test(fs, [Path::new("/project")], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -12745,8 +12869,9 @@ pub(crate) mod tests {
         )
         .await;
         let project = Project::test(fs, [Path::new("/project")], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -12915,8 +13040,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Response 1".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread = conversation_view
             .read_with(cx, |view, cx| {
@@ -12980,7 +13106,8 @@ pub(crate) mod tests {
             (1200.0, false, Some(repeated_destination)),
             (1200.0, true, Some(repeated_destination)),
         ] {
-            let (thread_view, cx) = setup_pending_scroll_restore(0, cx).await;
+            let (thread_view, mut cx) = setup_pending_scroll_restore(0, cx).await;
+            let cx = &mut cx;
             let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
             let restored = ListOffset {
                 item_ix: 5,
@@ -13054,7 +13181,8 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_scroll_to_end_during_pending_restore_renders_bottom(cx: &mut TestAppContext) {
         init_test(cx);
-        let (thread_view, cx) = setup_pending_scroll_restore(0, cx).await;
+        let (thread_view, mut cx) = setup_pending_scroll_restore(0, cx).await;
+        let cx = &mut cx;
         let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
         draw_restored_thread(&thread_view, cx);
         assert!(!list_state.is_following_tail());
@@ -13082,7 +13210,8 @@ pub(crate) mod tests {
     async fn test_scrollbar_drag_cancels_pending_restore(cx: &mut TestAppContext) {
         init_test(cx);
         for draw_during_drag in [false, true] {
-            let (thread_view, cx) = setup_pending_scroll_restore(40, cx).await;
+            let (thread_view, mut cx) = setup_pending_scroll_restore(40, cx).await;
+            let cx = &mut cx;
             let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
             let restored = ListOffset {
                 item_ix: 5,
@@ -13124,8 +13253,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         // With no entries, scrolling should be a no-op and must not panic.
         active_thread(&conversation_view, cx).update(cx, |view, cx| {
@@ -13153,8 +13283,9 @@ pub(crate) mod tests {
             .meta(acp_thread::meta_with_tool_name("ask_user")),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread = conversation_view
             .read_with(cx, |view, cx| {
@@ -13272,8 +13403,9 @@ pub(crate) mod tests {
             .status(acp_v1::ToolCallStatus::InProgress),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread = conversation_view
             .read_with(cx, |view, cx| {
@@ -13380,8 +13512,9 @@ pub(crate) mod tests {
             ),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -13478,8 +13611,9 @@ pub(crate) mod tests {
             ),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -13561,8 +13695,9 @@ pub(crate) mod tests {
             )),
         ]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -13634,8 +13769,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         thread.update(cx, |thread, cx| {
@@ -13743,8 +13879,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         thread
@@ -13807,8 +13944,7 @@ pub(crate) mod tests {
             })
             .expect("replace original thought and add another");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
 
         thread.read_with(cx, |thread, _| {
@@ -13853,8 +13989,9 @@ pub(crate) mod tests {
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("".into())),
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(png_image())),
         ]);
-        let (_conversation_view, cx) =
+        let (_conversation_view, mut cx) =
             setup_full_size_conversation_and_send(connection, "Show an image", cx).await;
+        let cx = &mut cx;
 
         let image_bounds = cx
             .debug_bounds("agent-output-image")
@@ -13895,8 +14032,9 @@ pub(crate) mod tests {
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(resource)),
         ]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_full_size_conversation_and_send(connection, "Show mixed content", cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let first_image_bounds = cx
@@ -13954,7 +14092,10 @@ pub(crate) mod tests {
             .expect("Copy This Agent Response");
         cx.simulate_click(copy_response.center(), gpui::Modifiers::default());
         let copied = cx
-            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .update(|_, cx| {
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+            })
             .expect("assistant response should be copied");
         assert_eq!(
             copied,
@@ -13974,7 +14115,7 @@ pub(crate) mod tests {
             });
             search_bar.update_matches(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_eq!(search_bar.read_with(cx, |bar, _| bar.match_count()), 3);
         for (source, should_be_highlighted) in [
@@ -14015,8 +14156,9 @@ pub(crate) mod tests {
                 linked_image.into(),
             )),
         ]);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -14024,7 +14166,7 @@ pub(crate) mod tests {
             .update(cx, |thread, cx| thread.send_raw("Show links", cx))
             .await
             .expect("link prompt");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         for (selector, offset, expected) in [
             (
@@ -14052,7 +14194,10 @@ pub(crate) mod tests {
             );
             let copy = cx.debug_bounds("MENU_ITEM-Copy Link").expect("Copy Link");
             cx.simulate_click(copy.center(), gpui::Modifiers::default());
-            let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            let copied = cx.update(|_, cx| {
+                cx.read_clipboard(ClipboardKind::Standard)
+                    .and_then(|item| item.text())
+            });
             assert_eq!(copied.as_deref(), Some(expected));
         }
 
@@ -14091,8 +14236,9 @@ pub(crate) mod tests {
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentThoughtChunk(
             acp_v1::ContentChunk::new("**first**".into()),
         )]);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_full_size_conversation_and_send(connection, "Think first", cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         thread_view.update(cx, |view, cx| {
             view.entry_view_state.update(cx, |state, cx| {
@@ -14100,7 +14246,7 @@ pub(crate) mod tests {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         for is_constrained in [true, false] {
             if !is_constrained {
@@ -14110,7 +14256,7 @@ pub(crate) mod tests {
                     });
                     cx.notify();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             thread_view.read_with(cx, |view, cx| {
                 assert_eq!(
@@ -14155,8 +14301,10 @@ pub(crate) mod tests {
                     .debug_bounds(menu_item)
                     .expect("thinking selection copy command");
                 cx.simulate_click(copy.center(), gpui::Modifiers::default());
-                let copied =
-                    cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+                let copied = cx.update(|_, cx| {
+                    cx.read_clipboard(ClipboardKind::Standard)
+                        .and_then(|item| item.text())
+                });
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
@@ -14171,8 +14319,9 @@ pub(crate) mod tests {
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(png_image())),
             acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new("*second*".into())),
         ]);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -14180,7 +14329,7 @@ pub(crate) mod tests {
             .update(cx, |thread, cx| thread.send_raw("Show text", cx))
             .await
             .expect("text prompt");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         for (selector, plain, markdown) in [
             ("message-content-1-0-0", "first", "**first**"),
@@ -14216,8 +14365,10 @@ pub(crate) mod tests {
                 );
                 let copy = cx.debug_bounds(menu_item).expect("selection copy command");
                 cx.simulate_click(copy.center(), gpui::Modifiers::default());
-                let copied =
-                    cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+                let copied = cx.update(|_, cx| {
+                    cx.read_clipboard(ClipboardKind::Standard)
+                        .and_then(|item| item.text())
+                });
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
@@ -14239,8 +14390,9 @@ pub(crate) mod tests {
             .content(vec!["Tool output mentions papaya once.".into()]),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -14317,8 +14469,7 @@ pub(crate) mod tests {
             })
             .expect("tool output replacement should apply");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(
             bar.read_with(cx, |bar, _| bar.match_count()),
@@ -14364,8 +14515,7 @@ pub(crate) mod tests {
                 })
                 .expect("raw output update should apply");
             cx.run_until_parked();
-            cx.executor()
-                .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+            cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
             cx.run_until_parked();
             assert_eq!(
                 bar.read_with(cx, |bar, _| bar.match_count()),
@@ -14389,8 +14539,9 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let tool_call_id = acp_v2::ToolCallId::new("new-patch");
@@ -14479,8 +14630,9 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let tool_call_id = acp_v2::ToolCallId::new("authorization-patch");
@@ -14586,8 +14738,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         let tool_call_id = acp_v2::ToolCallId::new("shared-search-tool");
@@ -14669,8 +14822,7 @@ pub(crate) mod tests {
             .update(cx, |thread, cx| thread.upsert_wire_tool_call(patch, cx))
             .expect("diff patch should apply");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(search_bar.read_with(cx, |bar, _| bar.match_count()), 0);
 
@@ -14845,8 +14997,7 @@ pub(crate) mod tests {
             0,
             "the active query should await the patch buffer's debounced refresh",
         );
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         let expected_start = cx.read(|cx| {
             hunk_buffer
@@ -14898,8 +15049,7 @@ pub(crate) mod tests {
             .update(cx, |thread, cx| thread.upsert_wire_tool_call(patch, cx))
             .expect("clear patch should apply");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(search_bar.read_with(cx, |bar, _| bar.match_count()), 0);
         thread_view.read_with(cx, |view, cx| {
@@ -14947,8 +15097,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -15020,8 +15171,7 @@ pub(crate) mod tests {
             })
             .expect("chunk should append to the historical tool");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(
             search_bar.read_with(cx, |bar, _| bar.match_source_ranges()),
@@ -15062,8 +15212,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("First reply, no fruit here.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread =
@@ -15134,8 +15285,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("First reply, no fruit here.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread =
@@ -15217,8 +15369,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Mango is a tropical fruit.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -15267,8 +15420,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Mango is a tropical fruit.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -15339,8 +15493,9 @@ pub(crate) mod tests {
     async fn test_thread_search_highlights_expanded_compaction_details(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         thread_view.update_in(cx, |view, window, cx| {
@@ -15464,8 +15619,7 @@ pub(crate) mod tests {
                 thread.upsert_context_compaction_update(replacement, cx);
             });
             cx.run_until_parked();
-            cx.executor()
-                .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+            cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
             cx.run_until_parked();
             assert_eq!(
                 search_bar.read_with(cx, |search_bar, _| search_bar.match_count()),
@@ -15535,8 +15689,7 @@ pub(crate) mod tests {
                 );
             });
             cx.run_until_parked();
-            cx.executor()
-                .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+            cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
             cx.run_until_parked();
             thread.read_with(cx, |thread, _| {
                 let AgentThreadEntry::ContextCompaction(compaction) = thread
@@ -15564,8 +15717,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_thread_search_tracks_tool_name_fallback(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         thread_view.update_in(cx, |view, window, cx| {
@@ -15610,8 +15764,7 @@ pub(crate) mod tests {
                 .update(cx, |thread, cx| thread.handle_session_update(update, cx))
                 .expect("tool update should apply");
             cx.run_until_parked();
-            cx.executor()
-                .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+            cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
             cx.run_until_parked();
             assert_eq!(
                 search_bar.read_with(cx, |search_bar, _| search_bar.match_count()),
@@ -15638,8 +15791,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("First reply mentions banana once.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -15691,8 +15845,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
 
         let (count_after, active_after) =
@@ -15714,8 +15867,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         thread
@@ -15768,8 +15922,7 @@ pub(crate) mod tests {
             })
             .expect("replace older assistant snapshot");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(
             bar.read_with(cx, |bar, _| bar.match_count()),
@@ -15815,8 +15968,7 @@ pub(crate) mod tests {
             })
             .expect("clear older assistant snapshot");
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
+        cx.advance_clock(super::thread_search_bar::SEARCH_UPDATE_DEBOUNCE * 2);
         cx.run_until_parked();
         assert_eq!(
             bar.read_with(cx, |bar, _| bar.match_count()),
@@ -15839,8 +15991,9 @@ pub(crate) mod tests {
             ),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let thread =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -15903,8 +16056,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Sure, I can help with that.".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread =
@@ -15972,15 +16126,16 @@ pub(crate) mod tests {
     async fn test_thread_search_editor_cancel_dismisses_bar(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread_view = active_thread(&conversation_view, cx);
         thread_view.update_in(cx, |view, window, cx| {
             view.toggle_search(&crate::ToggleSearch, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let visible_before = thread_view.read_with(cx, |view, _| view.thread_search_visible);
         assert!(
@@ -15995,12 +16150,12 @@ pub(crate) mod tests {
         cx.update(|window, cx| {
             window.focus(&query_focus, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(editor::actions::Cancel.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let visible_after = thread_view.read_with(cx, |view, _| view.thread_search_visible);
         assert!(
@@ -16047,8 +16202,9 @@ pub(crate) mod tests {
             ),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread =
@@ -16147,8 +16303,9 @@ pub(crate) mod tests {
             ),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread =
@@ -16227,8 +16384,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Response".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -16238,7 +16396,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let user_message_editor = conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
@@ -16261,6 +16419,7 @@ pub(crate) mod tests {
 
         // Focus
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
                 view.active_thread()
@@ -16299,8 +16458,9 @@ pub(crate) mod tests {
         let connection = StubAgentConnection::new()
             .with_supports_truncate(false)
             .with_receipt_submissions(true);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation.clone(), cx);
         let view = active_thread(&conversation, cx);
         let thread = view.read_with(cx, |view, _| view.thread.clone());
@@ -16481,8 +16641,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) -> bool {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
         let thread = if subagent {
@@ -16538,8 +16699,9 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -16577,8 +16739,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread_view = active_thread(&conversation_view, cx);
@@ -16666,8 +16829,9 @@ pub(crate) mod tests {
         use multi_buffer::MultiBufferOffset;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -16731,8 +16895,9 @@ pub(crate) mod tests {
         use agent_client_protocol::v2::schema as acp_v2;
 
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread_view = active_thread(&conversation_view, cx);
@@ -16741,7 +16906,7 @@ pub(crate) mod tests {
             .update(cx, |thread, cx| thread.send_raw("original", cx))
             .await
             .expect("send initial message");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let client_id = ClientUserMessageId::new();
         thread.update(cx, |thread, cx| {
@@ -16751,7 +16916,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let index = thread.read_with(cx, |thread, _| thread.entries().len() - 1);
         let entry_view_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
@@ -16763,11 +16928,12 @@ pub(crate) mod tests {
                 .expect("user message editor")
         });
         cx.focus(&editor);
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, _| assert_eq!(view.editing_message, Some(index)));
         thread.update(cx, |thread, cx| {
             thread.push_user_content_block(Some(client_id), unsupported.clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         thread_view.read_with(cx, |view, _| assert_eq!(view.editing_message, None));
         let rendered = editor.update(cx, |editor, cx| editor.text(cx));
@@ -16804,7 +16970,7 @@ pub(crate) mod tests {
         });
         let composer = message_editor(&conversation_view, cx);
         cx.focus(&composer);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, _| assert_eq!(view.editing_message, None));
         thread.read_with(cx, |thread, _| {
             assert_eq!(
@@ -16857,8 +17023,9 @@ pub(crate) mod tests {
             [(false, false), (true, false), (false, true)]
         {
             let connection = StubAgentConnection::new();
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             add_to_workspace(conversation_view.clone(), cx);
             let thread_view = active_thread(&conversation_view, cx);
             let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -16949,8 +17116,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Response".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -16960,7 +17128,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let user_message_editor = conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
@@ -16998,6 +17166,7 @@ pub(crate) mod tests {
         user_message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("Edited message content", window, cx);
         });
+        cx.run_until_parked_with_frame();
 
         // Send
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
@@ -17008,7 +17177,7 @@ pub(crate) mod tests {
             window.dispatch_action(Box::new(Chat), cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
@@ -17053,8 +17222,9 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -17064,7 +17234,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let (user_message_editor, session_id) = conversation_view.read_with(cx, |view, cx| {
             let thread = view.active_thread().unwrap().read(cx).thread.read(cx);
@@ -17087,6 +17257,7 @@ pub(crate) mod tests {
 
         // Focus
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
 
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
@@ -17129,7 +17300,7 @@ pub(crate) mod tests {
             );
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Should still be editing
         cx.update(|window, cx| {
@@ -17156,8 +17327,9 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -17213,21 +17385,21 @@ pub(crate) mod tests {
 
     async fn setup_generating_thread(
         cx: &mut TestAppContext,
-    ) -> (GeneratingThreadSetup, &mut VisualTestContext) {
+    ) -> (GeneratingThreadSetup, VisualTestContext) {
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace(conversation_view.clone(), &mut cx);
 
-        let message_editor = message_editor(&conversation_view, cx);
-        message_editor.update_in(cx, |editor, window, cx| {
+        let message_editor = message_editor(&conversation_view, &cx);
+        message_editor.update_in(&mut cx, |editor, window, cx| {
             editor.set_text("Hello", window, cx);
         });
-        active_thread(&conversation_view, cx)
-            .update_in(cx, |view, window, cx| view.send(window, cx));
+        active_thread(&conversation_view, &cx)
+            .update_in(&mut cx, |view, window, cx| view.send(window, cx));
 
-        let (thread, session_id) = conversation_view.read_with(cx, |view, cx| {
+        let (thread, session_id) = conversation_view.read_with(&cx, |view, cx| {
             let thread = view
                 .active_thread()
                 .as_ref()
@@ -17238,7 +17410,7 @@ pub(crate) mod tests {
             (thread.clone(), thread.read(cx).session_id().clone())
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|_, cx| {
             connection.send_update(
@@ -17250,9 +17422,9 @@ pub(crate) mod tests {
             );
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
-        thread.read_with(cx, |thread, _cx| {
+        thread.read_with(&cx, |thread, _cx| {
             assert_eq!(thread.status(), ThreadStatus::Generating);
         });
 
@@ -17270,7 +17442,8 @@ pub(crate) mod tests {
     async fn test_escape_cancels_generation_from_conversation_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (setup, cx) = setup_generating_thread(cx).await;
+        let (setup, mut cx) = setup_generating_thread(cx).await;
+        let cx = &mut cx;
 
         let focus_handle = setup
             .conversation_view
@@ -17283,7 +17456,7 @@ pub(crate) mod tests {
             window.dispatch_action(menu::Cancel.boxed_clone(), cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         setup.thread.read_with(cx, |thread, _cx| {
             assert_eq!(thread.status(), ThreadStatus::Idle);
@@ -17294,7 +17467,8 @@ pub(crate) mod tests {
     async fn test_escape_cancels_generation_from_editor_focus(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (setup, cx) = setup_generating_thread(cx).await;
+        let (setup, mut cx) = setup_generating_thread(cx).await;
+        let cx = &mut cx;
 
         let editor_focus_handle = setup
             .message_editor
@@ -17307,7 +17481,7 @@ pub(crate) mod tests {
             window.dispatch_action(editor::actions::Cancel.boxed_clone(), cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         setup.thread.read_with(cx, |thread, _cx| {
             assert_eq!(thread.status(), ThreadStatus::Idle);
@@ -17318,8 +17492,9 @@ pub(crate) mod tests {
     async fn test_escape_when_idle_is_noop(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let thread = conversation_view.read_with(cx, |view, cx| {
@@ -17352,8 +17527,9 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -17484,8 +17660,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Response".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -17494,7 +17671,7 @@ pub(crate) mod tests {
         });
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let user_message_editor = conversation_view.read_with(cx, |conversation_view, cx| {
             conversation_view
@@ -17511,6 +17688,7 @@ pub(crate) mod tests {
         });
 
         cx.focus(&user_message_editor);
+        cx.run_until_parked_with_frame();
         conversation_view.read_with(cx, |view, cx| {
             assert_eq!(
                 view.active_thread()
@@ -17586,8 +17764,9 @@ pub(crate) mod tests {
             acp_v1::ContentChunk::new("Response".into()),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -17650,8 +17829,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_terminal_snapshots_reuse_the_read_only_tool_view(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -17669,7 +17849,7 @@ pub(crate) mod tests {
                 )
                 .expect("reference before terminal state");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
         entry_state.update(cx, |state, cx| {
             state.expand_tool_call(acp_v2::ToolCallId::new("tool"));
@@ -17713,7 +17893,7 @@ pub(crate) mod tests {
                 )
                 .expect("terminal snapshot");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("terminal-tool-failed-Some(7)").is_some());
         assert!(
             renderer
@@ -17739,7 +17919,7 @@ pub(crate) mod tests {
                 )
                 .expect("replace output without changing completion");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         renderer.read_with(cx, |terminal, _| {
             let content = terminal.get_content();
             assert!(content.contains("new output"));
@@ -17772,7 +17952,7 @@ pub(crate) mod tests {
                 )
                 .expect("clear output and exit information");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             renderer
                 .read_with(cx, |terminal, _| terminal.get_content())
@@ -17800,8 +17980,9 @@ pub(crate) mod tests {
                 "terminal-tool-failed-Some(4294967295)",
             ),
         ] {
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+            let cx = &mut cx;
             add_to_workspace_with_size(conversation_view.clone(), true, cx);
             let thread_view = active_thread(&conversation_view, cx);
             let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -17849,7 +18030,7 @@ pub(crate) mod tests {
                     )
                     .expect("terminal tool call");
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let entry_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
             entry_state.update(cx, |state, cx| {
                 state.expand_tool_call(tool_id.clone());
@@ -17891,7 +18072,7 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(
                 display_terminal
                     .read_with(cx, |terminal, _| terminal.get_content())
@@ -17911,7 +18092,7 @@ pub(crate) mod tests {
                     )
                     .expect("tool completion");
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
             assert!(cx.debug_bounds(failure_selector).is_none());
             thread.update(cx, |thread, cx| {
@@ -17923,7 +18104,7 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(entry_state.read_with(cx, |state, _| state.is_tool_call_expanded(&tool_id)));
             assert!(
                 cx.debug_bounds(failure_selector).is_some(),
@@ -17936,8 +18117,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_acp_owned_terminal_tool_card_is_interactive(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -18068,8 +18250,9 @@ pub(crate) mod tests {
                 )]),
         )]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         cx.simulate_resize(size(px(480.), px(320.)));
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
 
@@ -18104,7 +18287,7 @@ pub(crate) mod tests {
             editor.set_text(&"Earlier context\n".repeat(100), window, cx);
         });
         thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let entry_view_state = thread_view.read_with(cx, |view, _| view.entry_view_state.clone());
         entry_view_state.update(cx, |state, cx| {
@@ -18120,9 +18303,10 @@ pub(crate) mod tests {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        cx.run_until_parked_with_frame();
         let permission_buttons_selector = format!("PERMISSION_BUTTONS-{session_id}-Only this time");
         let permission_buttons = cx
             .debug_bounds(Box::leak(permission_buttons_selector.into_boxed_str()))
@@ -18167,8 +18351,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         cx.update(|_window, cx| {
             AgentSettings::override_global(
@@ -18281,8 +18466,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         // Disable notifications
         cx.update(|_window, cx| {
@@ -18376,8 +18562,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         // Disable notifications
         cx.update(|_window, cx| {
@@ -18474,8 +18661,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
 
         // Disable notifications
         cx.update(|_window, cx| {
@@ -18580,8 +18768,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         cx.update(|_window, cx| {
@@ -18602,7 +18791,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify tool call is waiting for confirmation
         conversation_view.read_with(cx, |conversation_view, cx| {
@@ -18628,7 +18817,7 @@ pub(crate) mod tests {
             );
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify tool call is no longer waiting for confirmation (was authorized)
         conversation_view.read_with(cx, |conversation_view, cx| {
@@ -18663,8 +18852,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         cx.update(|_window, cx| {
@@ -18685,7 +18875,7 @@ pub(crate) mod tests {
         active_thread(&conversation_view, cx)
             .update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Find the pattern option ID (the choice with non-empty sub_patterns)
         let pattern_option = match &permission_options {
@@ -18712,7 +18902,7 @@ pub(crate) mod tests {
             );
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify tool call was authorized
         conversation_view.read_with(cx, |conversation_view, cx| {
@@ -18747,7 +18937,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (thread_view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let (thread_view, mut cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(thread_view.clone(), cx);
 
         cx.update(|_window, cx| {
@@ -18767,7 +18959,7 @@ pub(crate) mod tests {
 
         active_thread(&thread_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify default granularity is the last option (index 2 = "Only this time")
         thread_view.read_with(cx, |thread_view, cx| {
@@ -18804,7 +18996,7 @@ pub(crate) mod tests {
             );
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Verify the selection was updated
         thread_view.read_with(cx, |thread_view, cx| {
@@ -18832,8 +19024,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_toggle_command_pattern_toggles_only_clicked_pattern(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         let (thread, conversation) = active_thread(&conversation_view, cx)
             .read_with(cx, |view, _| {
                 (view.thread.clone(), view.conversation.clone())
@@ -18922,7 +19115,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (thread_view, cx) = setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let (thread_view, mut cx) =
+            setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(thread_view.clone(), cx);
 
         cx.update(|_window, cx| {
@@ -19001,8 +19196,9 @@ pub(crate) mod tests {
 
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         cx.update(|_window, cx| {
@@ -19308,8 +19504,9 @@ pub(crate) mod tests {
         init_test(cx);
 
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let active = active_thread(&conversation_view, cx);
@@ -19349,20 +19546,23 @@ pub(crate) mod tests {
                     .unwrap_or(MaybeUndefined::Null);
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.run_until_parked();
-        cx.write_to_clipboard(ClipboardItem::new_string(DEFAULT_THREAD_TITLE.into()));
+        cx.run_until_parked_with_frame();
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string(DEFAULT_THREAD_TITLE.into()),
+        );
         cx.dispatch_action(Paste);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_title(None, Some(DEFAULT_THREAD_TITLE), cx);
         assert!(connection.take_set_title_calls().is_empty());
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_title(Some(DEFAULT_THREAD_TITLE), None, cx);
         assert_eq!(
             connection.take_set_title_calls(),
@@ -19375,7 +19575,7 @@ pub(crate) mod tests {
                     .unwrap_or(MaybeUndefined::Null);
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
@@ -19386,19 +19586,22 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_title(Some("Agent title to keep"), None, cx);
         assert!(connection.take_set_title_calls().is_empty());
         cx.focus(&title_editor);
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.run_until_parked();
-        cx.write_to_clipboard(ClipboardItem::new_string("Agent title to keep".into()));
+        cx.run_until_parked_with_frame();
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("Agent title to keep".into()),
+        );
         cx.dispatch_action(Paste);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_title(Some("Agent title to keep"), Some("Agent title to keep"), cx);
         assert!(connection.take_set_title_calls().is_empty());
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             connection.take_set_title_calls(),
             vec![(session_id.clone(), "Agent title to keep".into())]
@@ -19410,7 +19613,7 @@ pub(crate) mod tests {
                     .unwrap_or(MaybeUndefined::Null);
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
@@ -19425,13 +19628,13 @@ pub(crate) mod tests {
         cx.dispatch_action(editor::actions::DeleteLine);
         cx.simulate_input("My  Custom Title");
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert_title(None, Some("My  Custom Title"), cx);
         assert!(connection.take_set_title_calls().is_empty());
         let response = connection.defer_next_title_response();
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             connection.take_set_title_calls(),
             vec![(session_id, "My  Custom Title".into())]
@@ -19439,7 +19642,7 @@ pub(crate) mod tests {
         response
             .send(Ok("My Custom Title".into()))
             .expect("reply to rename");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_title(Some("My Custom Title"), None, cx);
 
         cx.focus(&conversation_view);
@@ -19450,7 +19653,7 @@ pub(crate) mod tests {
                     .unwrap_or(MaybeUndefined::Null);
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_title(title, None, cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
@@ -19460,8 +19663,9 @@ pub(crate) mod tests {
     async fn test_empty_title_edit_restores_local_title(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let title_editor = active_thread(&conversation_view, cx)
             .read_with(cx, |view, _| view.title_editor.clone());
@@ -19470,18 +19674,18 @@ pub(crate) mod tests {
         store.update(cx, |store, cx| {
             store.set_title_override(thread_id, "Previous local title".into(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&title_editor);
         cx.dispatch_action(editor::actions::SelectAll);
         cx.simulate_input("ab");
         cx.dispatch_action(editor::actions::Backspace);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.dispatch_action(editor::actions::Backspace);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(connection.take_set_title_calls().is_empty());
         assert_eq!(
@@ -19500,7 +19704,7 @@ pub(crate) mod tests {
         cx.dispatch_action(editor::actions::SelectAll);
         cx.simulate_input("First  title");
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let calls = connection.take_set_title_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, "First  title");
@@ -19509,14 +19713,14 @@ pub(crate) mod tests {
         cx.dispatch_action(editor::actions::SelectAll);
         cx.simulate_input("Second");
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         response
             .send(Ok("First title".into()))
             .expect("finish the earlier rename");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
         cx.focus(&conversation_view);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(connection.take_set_title_calls().is_empty());
         assert_eq!(
             title_editor.read_with(cx, |editor, cx| editor.text(cx)),
@@ -19535,8 +19739,9 @@ pub(crate) mod tests {
 
         let connection = StubAgentConnection::new();
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
 
         let message_editor = message_editor(&conversation_view, cx);
         message_editor.update_in(cx, |editor, window, cx| {
@@ -19650,7 +19855,7 @@ pub(crate) mod tests {
     ) {
         let handle = child_view.read_with(cx, |view, _| view.permission_dropdown_handle.clone());
         cx.update(|window, cx| handle.show(window, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             handle.is_deployed(),
             "the embedded child's dropdown should open"
@@ -19659,24 +19864,24 @@ pub(crate) mod tests {
             .debug_bounds("MENU_ITEM-Always for terminal")
             .expect("the rendered dropdown should offer the terminal-wide choice");
         cx.simulate_click(choice.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         if with_patterns {
             let pattern = cx
                 .debug_bounds("MENU_ITEM-Always for `cargo test` commands")
                 .expect("the rendered persistent dropdown should offer the cargo pattern");
             cx.simulate_click(pattern.center(), gpui::Modifiers::default());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             // Toggling `sort` on and off must leave only `cargo test` checked.
             for _ in 0..2 {
                 let pattern = cx
                     .debug_bounds("MENU_ITEM-Always for `sort` commands")
                     .expect("the rendered persistent dropdown should offer the sort pattern");
                 cx.simulate_click(pattern.center(), gpui::Modifiers::default());
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
             cx.update(|_, cx| handle.hide(cx));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
     }
 
@@ -19685,8 +19890,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         cx.update(|_, cx| {
             AgentSettings::override_global(
@@ -19750,7 +19956,7 @@ pub(crate) mod tests {
                 .handle_session_update(acp_v1::SessionUpdate::ToolCall(spawn), cx)
                 .expect("running subagent tool should be accepted");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.focus(&root_view);
         cx.dispatch_action(crate::SelectPermissionGranularity {
             tool_call_id: "unrelated-parent".into(),
@@ -19758,7 +19964,7 @@ pub(crate) mod tests {
             session_id: Some(root_session_id.0.to_string()),
             index: 0,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let mut child_request_ids = HashSet::default();
         for with_patterns in [false, true] {
@@ -19790,7 +19996,7 @@ pub(crate) mod tests {
                     cx,
                 );
                 assert!(child_request_ids.insert(request_id));
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 assert!(
                     cx.debug_bounds("PERMISSION_BUTTONS-embedded-permission-child-Only this time")
                         .is_some(),
@@ -19833,7 +20039,7 @@ pub(crate) mod tests {
                             ),
                             gpui::Modifiers::default(),
                         );
-                        cx.run_until_parked();
+                        cx.run_until_parked_with_frame();
                         let acp_thread::RequestPermissionOutcome::Selected(outcome) =
                             response.await
                         else {
@@ -19858,7 +20064,7 @@ pub(crate) mod tests {
                         child.update(cx, |thread, cx| {
                             thread.cancel_permission_request(request_id, cx);
                         });
-                        cx.run_until_parked();
+                        cx.run_until_parked_with_frame();
                         assert!(matches!(
                             response.await,
                             acp_thread::RequestPermissionOutcome::Cancelled
@@ -19873,7 +20079,7 @@ pub(crate) mod tests {
                                 cx,
                             );
                         assert!(child_request_ids.insert(successor_id));
-                        cx.run_until_parked();
+                        cx.run_until_parked_with_frame();
                         assert!(matches!(
                             response.await,
                             acp_thread::RequestPermissionOutcome::Cancelled
@@ -19903,14 +20109,14 @@ pub(crate) mod tests {
                         child.update(cx, |thread, cx| {
                             thread.cancel_permission_request(successor_id, cx);
                         });
-                        cx.run_until_parked();
+                        cx.run_until_parked_with_frame();
                         assert!(matches!(
                             successor_response.await,
                             acp_thread::RequestPermissionOutcome::Cancelled
                         ));
                     }
                 }
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 conversation.read_with(cx, |conversation, cx| {
                     assert_eq!(conversation.permission_selections.len(), 1);
                     assert_eq!(
@@ -19942,7 +20148,7 @@ pub(crate) mod tests {
         root.update(cx, |thread, cx| {
             thread.cancel_permission_request(parent_id, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(matches!(
             parent_response.await,
             acp_thread::RequestPermissionOutcome::Cancelled
@@ -19955,8 +20161,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_dropped_permission_waiter_selection_and_cancel_cleanup(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -19978,7 +20185,7 @@ pub(crate) mod tests {
                     .expect("permission request should succeed")
             });
             drop(response);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             conversation_view.update_in(cx, |_, window, cx| {
                 window.dispatch_action(
                     crate::SelectPermissionGranularity {
@@ -19991,7 +20198,7 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             thread_view.read_with(cx, |view, cx| {
                 assert_eq!(
                     view.conversation
@@ -20018,7 +20225,7 @@ pub(crate) mod tests {
                     window.dispatch_action(AllowOnce.boxed_clone(), cx);
                 });
             }
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             thread_view.read_with(cx, |view, cx| {
                 assert!(
                     !view
@@ -20061,8 +20268,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_permission_action_rejects_unknown_kinds(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -20084,7 +20292,7 @@ pub(crate) mod tests {
                 )]),
                 cx,
             );
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let action = crate::AuthorizeToolCall {
                 tool_call_id: "permission-action".into(),
                 request_id: Some(request_id),
@@ -20095,7 +20303,7 @@ pub(crate) mod tests {
             conversation_view.update_in(cx, |_, window, cx| {
                 window.dispatch_action(action.boxed_clone(), cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             thread.read_with(cx, |thread, _| {
                 assert!(
                     thread.permission_request(request_id).is_some(),
@@ -20113,7 +20321,7 @@ pub(crate) mod tests {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let acp_thread::RequestPermissionOutcome::Selected(outcome) = response.await else {
                 panic!("known permission action should select an option");
             };
@@ -20128,8 +20336,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_replaced_permission_ignores_captured_actions(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -20154,11 +20363,11 @@ pub(crate) mod tests {
             session_id: Some(session_id.0.to_string()),
             index: 0,
         };
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(captured_selection.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, cx| {
             assert!(
                 view.conversation
@@ -20181,7 +20390,7 @@ pub(crate) mod tests {
             first_response.await,
             acp_thread::RequestPermissionOutcome::Cancelled
         ));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(captured_selection.boxed_clone(), cx);
             window.dispatch_action(captured_action.boxed_clone(), cx);
@@ -20189,7 +20398,7 @@ pub(crate) mod tests {
         thread.update(cx, |thread, cx| {
             thread.cancel_permission_request(first_id, cx)
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.read_with(cx, |view, cx| {
             let conversation = view.conversation.read(cx);
             assert!(!conversation.permission_selections.contains_key(&first_id));
@@ -20213,7 +20422,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(matches!(second_response.await,
             acp_thread::RequestPermissionOutcome::Selected(outcome) if outcome.option_id == "allow".into()));
         thread_view.read_with(cx, |view, cx| {
@@ -20806,7 +21015,7 @@ pub(crate) mod tests {
             .debug_bounds(Box::leak(selector.into_boxed_str()))
             .expect("rendered permission control");
         cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     fn upsert_permission_test_tool(
@@ -20829,13 +21038,14 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_generic_tool_permissions_attach_to_existing_tool(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
         upsert_permission_test_tool(&thread, "permission-tool", cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let request = generic_permission_prompt(
             &thread,
             Some(serde_json::json!({
@@ -20847,7 +21057,7 @@ pub(crate) mod tests {
             request_test_generic_permission(&thread, request.clone(), cx);
         let (second_id, second_response) =
             request_test_generic_permission(&thread, request.clone(), cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let card = cx
             .debug_bounds("tool-call-permission-tool-standalone")
             .expect("existing tool card");
@@ -20866,6 +21076,7 @@ pub(crate) mod tests {
             assert_eq!(tool.status(), acp_thread::ToolCallStatus::InProgress);
             assert_eq!(thread.entries().len(), 1);
         });
+        cx.run_until_parked_with_frame();
         click_generic_permission(second_id, Some("custom"), cx);
         assert_eq!(
             second_response.await,
@@ -20893,8 +21104,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -20906,8 +21118,9 @@ pub(crate) mod tests {
             cx,
         );
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 1));
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         assert!(
             cx.debug_bounds("tool-call-late-permission-tool-standalone")
@@ -20926,8 +21139,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_generic_tool_permission_floats_only_when_offscreen(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -20950,7 +21164,7 @@ pub(crate) mod tests {
             cx,
         );
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.update(cx, |view, cx| {
             view.list_state.scroll_to(ListOffset {
                 item_ix: 0,
@@ -20958,7 +21172,7 @@ pub(crate) mod tests {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         thread_view.update_in(cx, |view, window, cx| {
             assert!(
                 view.render_main_agent_awaiting_permission(window, cx)
@@ -20969,7 +21183,7 @@ pub(crate) mod tests {
             view.list_state.scroll_to_end();
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("tool-call-floating-permission-tool-floating")
                 .is_some()
@@ -20992,8 +21206,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_generic_tool_permission_with_multiple_terminals(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -21019,7 +21234,8 @@ pub(crate) mod tests {
             cx,
         );
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         click_generic_permission(request_id, Some("always"), cx);
         assert_eq!(
@@ -21033,14 +21249,15 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn v2_permission_description_click_does_not_answer_request(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation, cx) =
+        let (conversation, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation.clone(), true, cx);
         let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
         let source = "**[Read details](https://example.org)**";
         let request = generic_permission_prompt(&thread, None, cx).description(source);
         let (id, mut response) = request_test_generic_permission(&thread, request, cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let text = cx
             .debug_bounds("generic-permission-description-**[Read details](https://example.org)**")
             .expect("permission description");
@@ -21048,8 +21265,8 @@ pub(crate) mod tests {
             gpui::point(text.left() + px(5.), text.center().y),
             gpui::Modifiers::default(),
         );
-        cx.run_until_parked();
-        assert!(cx.opened_url().is_none());
+        cx.run_until_parked_with_frame();
+        assert!(cx.platform().opened_url().is_none());
         assert!((&mut response).now_or_never().is_none());
         click_generic_permission(id, Some("reject"), cx);
         assert_eq!(
@@ -21063,8 +21280,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_generic_permissions_render_without_transcript_anchors(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -21088,7 +21306,7 @@ pub(crate) mod tests {
             let request = generic_permission_prompt(&thread, subject, cx);
             let (request_id, response) =
                 request_test_generic_permission(&thread, request.clone(), cx);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert!(
                 cx.debug_bounds("generic-permission-title-**Permission title**")
                     .is_some()
@@ -21132,6 +21350,7 @@ pub(crate) mod tests {
                     Some(&request)
                 );
             });
+            cx.run_until_parked_with_frame();
             click_generic_permission(request_id, None, cx);
             assert_eq!(
                 response.await,
@@ -21170,8 +21389,9 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_generic_permission_long_choices_fit_narrow_card(cx: &mut TestAppContext) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -21202,7 +21422,7 @@ pub(crate) mod tests {
             thread_view: thread_view.clone(),
             requests: vec![(request_id, request)],
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let card_selector: &'static str =
             Box::leak(format!("generic-permission-{request_id:?}").into_boxed_str());
         let card = cx
@@ -21234,8 +21454,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
@@ -21251,7 +21472,7 @@ pub(crate) mod tests {
             request_test_generic_permission(&thread, request.clone(), cx);
         let (second_id, second_response) =
             request_test_generic_permission(&thread, request.clone(), cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let first_selector: &'static str =
             Box::leak(format!("generic-permission-option-{first_id:?}-once").into_boxed_str());
         let second_selector: &'static str =
@@ -21291,7 +21512,7 @@ pub(crate) mod tests {
             thread_view: thread_view.clone(),
             requests: vec![(second_id, request.clone()), (third_id, request)],
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         click_generic_permission(second_id, Some("once"), cx);
         click_generic_permission(second_id, None, cx);
         thread.read_with(cx, |thread, _| {
@@ -21311,8 +21532,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let thread_view = active_thread(&conversation_view, cx);
         let (thread, conversation) = thread_view.read_with(cx, |view, _| {
@@ -21382,8 +21604,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root_view = active_thread(&conversation_view, cx);
         let (root, conversation) = root_view.read_with(cx, |view, _| {
@@ -21416,7 +21639,7 @@ pub(crate) mod tests {
         let (root_id, root_response) = request_test_generic_permission(&root, root_request, cx);
         let (child_id, child_response) =
             request_test_generic_permission(&child, child_request.clone(), cx);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("generic-permission-source-generic-child")
                 .is_some()
@@ -21455,7 +21678,7 @@ pub(crate) mod tests {
                 )]));
             thread.upsert_tool_call(spawn, cx).expect("spawning tool");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("generic-permission-source-generic-child")
                 .is_some()
@@ -21470,7 +21693,7 @@ pub(crate) mod tests {
         conversation_view.update_in(cx, |view, window, cx| {
             view.navigate_to_thread(child_session_id, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let root_selector: &'static str =
             Box::leak(format!("generic-permission-cancel-{root_id:?}").into_boxed_str());
         assert!(cx.debug_bounds(root_selector).is_none());
@@ -21494,7 +21717,7 @@ pub(crate) mod tests {
         conversation_view.update_in(cx, |view, window, cx| {
             view.navigate_to_thread(root_session_id, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         click_generic_permission(root_id, None, cx);
         assert_eq!(
             root_response.await,
@@ -21507,8 +21730,9 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root_view = active_thread(&conversation_view, cx);
         let (root, conversation) = root_view.read_with(cx, |view, _| {
@@ -21516,7 +21740,7 @@ pub(crate) mod tests {
         });
         let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
         let project = conversation_view.read_with(cx, |view, _| view.project.clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         for queued_event in [false, true] {
             let child_session_id = acp_v2::SessionId::new(if queued_event {
@@ -21548,7 +21772,7 @@ pub(crate) mod tests {
                 })
             } else {
                 let pending = request_test_generic_permission(&child, request, cx);
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 conversation.update(cx, |conversation, cx| {
                     conversation.register_thread(child.clone(), cx);
                 });
@@ -21560,7 +21784,7 @@ pub(crate) mod tests {
                     Some(&vec![request_id])
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let selector: &'static str =
                 Box::leak(format!("generic-permission-cancel-{request_id:?}").into_boxed_str());
             assert!(
@@ -21588,7 +21812,7 @@ pub(crate) mod tests {
             });
             let request = generic_permission_prompt(&child, None, cx).description(None);
             let (later_id, later_response) = request_test_generic_permission(&child, request, cx);
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             click_generic_permission(later_id, None, cx);
             assert_eq!(
                 later_response.await,
@@ -21601,14 +21825,14 @@ pub(crate) mod tests {
     /// Set up a `ConversationView` whose active thread has a single tool call
     /// awaiting permission. Returns the conversation view, its active
     /// `ThreadView`, and the entry index of the tool call within the thread.
-    async fn setup_pending_permission_thread<'a>(
+    async fn setup_pending_permission_thread(
         tool_call_id: &str,
-        cx: &'a mut TestAppContext,
+        cx: &mut TestAppContext,
     ) -> (
         Entity<ConversationView>,
         Entity<ThreadView>,
         usize,
-        &'a mut VisualTestContext,
+        VisualTestContext,
     ) {
         let tool_call_id_value = acp_v2::ToolCallId::new(tool_call_id);
         let tool_call = acp_v1::ToolCall::new(
@@ -21628,9 +21852,9 @@ pub(crate) mod tests {
             )]));
         connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::ToolCall(tool_call)]);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace(conversation_view.clone(), &mut cx);
 
         cx.update(|_window, cx| {
             AgentSettings::override_global(
@@ -21642,18 +21866,18 @@ pub(crate) mod tests {
             );
         });
 
-        let message_editor = message_editor(&conversation_view, cx);
-        message_editor.update_in(cx, |editor, window, cx| {
+        let message_editor = message_editor(&conversation_view, &cx);
+        message_editor.update_in(&mut cx, |editor, window, cx| {
             editor.set_text("Hello", window, cx);
         });
 
-        active_thread(&conversation_view, cx)
-            .update_in(cx, |view, window, cx| view.send(window, cx));
+        active_thread(&conversation_view, &cx)
+            .update_in(&mut cx, |view, window, cx| view.send(window, cx));
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
-        let thread_view = active_thread(&conversation_view, cx);
-        let entry_ix = thread_view.read_with(cx, |view, cx| {
+        let thread_view = active_thread(&conversation_view, &cx);
+        let entry_ix = thread_view.read_with(&cx, |view, cx| {
             view.thread
                 .read(cx)
                 .entries()
@@ -21707,8 +21931,9 @@ pub(crate) mod tests {
     async fn test_permission_row_hidden_when_inline_bounds_unavailable(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (_view, thread_view, entry_ix, cx) =
+        let (_view, thread_view, entry_ix, mut cx) =
             setup_pending_permission_thread("perm-no-bounds", cx).await;
+        let cx = &mut cx;
 
         // Pin the scroll top to the entry so it isn't treated as above the
         // viewport, forcing the unmeasured-bounds path we want to exercise.
@@ -21775,8 +22000,9 @@ pub(crate) mod tests {
     async fn test_permission_row_scroll_to_dismisses_row(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (_view, thread_view, entry_ix, cx) =
+        let (_view, thread_view, entry_ix, mut cx) =
             setup_pending_permission_thread("perm-scroll", cx).await;
+        let cx = &mut cx;
 
         // Start off-screen below the viewport. The row is visible because the
         // item has bounds that do not intersect the viewport.
@@ -21829,8 +22055,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
 
-        let (_view, thread_view, _entry_ix, cx) =
+        let (_view, thread_view, _entry_ix, mut cx) =
             setup_pending_permission_thread("perm-flicker", cx).await;
+        let cx = &mut cx;
 
         // Give the pending tool call tall content (like a full plan awaiting
         // approval), so the floating row embedding it dwarfs the panel.
@@ -21852,7 +22079,7 @@ pub(crate) mod tests {
                 )
                 .expect("tool call content update should be accepted");
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Park the inline prompt below the viewport so the floating row renders.
         thread_view.read_with(cx, |view, _cx| {
@@ -21873,7 +22100,7 @@ pub(crate) mod tests {
         let mut row_visibility = Vec::new();
         for _ in 0..4 {
             thread_view.update(cx, |_, cx| cx.notify());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             thread_view.update_in(cx, |view, window, cx| {
                 row_visibility.push(
                     view.render_main_agent_awaiting_permission(window, cx)
@@ -21894,8 +22121,9 @@ pub(crate) mod tests {
     ) {
         init_test(cx);
 
-        let (_view, thread_view, entry_ix, cx) =
+        let (_view, thread_view, entry_ix, mut cx) =
             setup_pending_permission_thread("perm-above", cx).await;
+        let cx = &mut cx;
 
         let thread = thread_view.read_with(cx, |view, _cx| view.thread.clone());
         thread.update(cx, |thread, cx| {
@@ -21955,8 +22183,9 @@ pub(crate) mod tests {
     async fn test_permission_row_disappears_when_authorized(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, thread_view, _entry_ix, cx) =
+        let (conversation_view, thread_view, _entry_ix, mut cx) =
             setup_pending_permission_thread("perm-allow", cx).await;
+        let cx = &mut cx;
 
         // Park the inline prompt below the viewport so the floating row would render.
         draw_thread_list_at(
@@ -21975,8 +22204,8 @@ pub(crate) mod tests {
             );
         });
 
-        // Dispatch the same AuthorizeToolCall action the row's Allow button
-        // wires up.
+        // The isolated list draw replaced the conversation's action handlers.
+        cx.update(|window, cx| window.draw(cx));
         conversation_view.update_in(cx, |_, window, cx| {
             window.dispatch_action(
                 crate::AuthorizeToolCall {
@@ -22013,8 +22242,9 @@ pub(crate) mod tests {
 
         // Build a baseline ConversationView with no permission requests, so we
         // have a real `ThreadView` to call `render_main_agent_awaiting_permission` on.
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         let message_editor = message_editor(&conversation_view, cx);
@@ -22080,8 +22310,9 @@ pub(crate) mod tests {
     async fn test_move_queued_message_to_empty_main_editor(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         // Add a plain-text message to the queue directly.
         active_thread(&conversation_view, cx).update_in(cx, |thread, window, cx| {
@@ -22119,8 +22350,9 @@ pub(crate) mod tests {
     async fn test_move_queued_message_to_non_empty_main_editor(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         // Seed the main editor with existing content.
         message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
@@ -22166,8 +22398,9 @@ pub(crate) mod tests {
     async fn test_move_up_in_empty_editor_restores_last_queued_message(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
         add_to_workspace(conversation_view.clone(), cx);
 
         active_thread(&conversation_view, cx).update_in(cx, |thread, window, cx| {
@@ -22188,7 +22421,7 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let editor = message_editor(&conversation_view, cx);
         cx.focus(&editor);
@@ -22196,7 +22429,7 @@ pub(crate) mod tests {
         editor.update_in(cx, |_editor, window, cx| {
             window.dispatch_action(Box::new(zed_actions::editor::MoveUp), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let queue_len = active_thread(&conversation_view, cx)
             .read_with(cx, |thread, _cx| thread.message_queue.len());
@@ -22214,7 +22447,7 @@ pub(crate) mod tests {
         editor.update_in(cx, |_editor, window, cx| {
             window.dispatch_action(Box::new(zed_actions::editor::MoveUp), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let queue_len = active_thread(&conversation_view, cx)
             .read_with(cx, |thread, _cx| thread.message_queue.len());
@@ -22227,7 +22460,7 @@ pub(crate) mod tests {
     async fn test_paste_text_into_queued_message_promotes_to_main_editor(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) = paste_into_queued_message(
+        let (conversation_view, mut cx) = paste_into_queued_message(
             cx,
             ClipboardItem::new_string("PASTED".to_string()),
             watch::Receiver::constant(
@@ -22235,6 +22468,7 @@ pub(crate) mod tests {
             ),
         )
         .await;
+        let cx = &mut cx;
 
         let queue_len = active_thread(&conversation_view, cx)
             .read_with(cx, |thread, _cx| thread.message_queue.len());
@@ -22270,8 +22504,9 @@ pub(crate) mod tests {
                 vec![image_file.path().to_path_buf()].into(),
             ))],
         };
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             paste_into_queued_message(cx, image_clipboard.clone(), capabilities_receiver).await;
+        let cx = &mut cx;
 
         let queue_len = active_thread(&conversation_view, cx)
             .read_with(cx, |thread, _cx| thread.message_queue.len());
@@ -22352,7 +22587,8 @@ pub(crate) mod tests {
         });
 
         let editor = message_editor(&conversation_view, cx);
-        cx.write_to_clipboard(image_clipboard);
+        cx.platform()
+            .write_clipboard(ClipboardKind::Standard, image_clipboard);
         editor.update_in(cx, |editor, window, cx| {
             editor.clear(window, cx);
             editor.paste(&Paste, window, cx);
@@ -22370,13 +22606,13 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
         clipboard: ClipboardItem,
         prompt_capabilities: watch::Receiver<acp_v2::PromptCapabilities>,
-    ) -> (Entity<ConversationView>, &mut VisualTestContext) {
+    ) -> (Entity<ConversationView>, VisualTestContext) {
         let connection = StubAgentConnection::new().with_prompt_capabilities(prompt_capabilities);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
+        add_to_workspace(conversation_view.clone(), &mut cx);
 
-        active_thread(&conversation_view, cx).update_in(cx, |thread, window, cx| {
+        active_thread(&conversation_view, &cx).update_in(&mut cx, |thread, window, cx| {
             thread.add_to_queue(
                 vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
                     "queued message".to_string(),
@@ -22386,10 +22622,10 @@ pub(crate) mod tests {
                 cx,
             );
         });
-        conversation_view.update(cx, |_, cx| cx.notify());
+        conversation_view.update(&mut cx, |_, cx| cx.notify());
         cx.run_until_parked();
 
-        let queued_editor = active_thread(&conversation_view, cx).read_with(cx, |thread, _cx| {
+        let queued_editor = active_thread(&conversation_view, &cx).read_with(&cx, |thread, _cx| {
             thread
                 .message_queue
                 .first()
@@ -22397,9 +22633,10 @@ pub(crate) mod tests {
                 .expect("queued message editor not created")
         });
 
-        cx.write_to_clipboard(clipboard);
+        cx.platform()
+            .write_clipboard(ClipboardKind::Standard, clipboard);
 
-        queued_editor.update_in(cx, |message_editor, window, cx| {
+        queued_editor.update_in(&mut cx, |message_editor, window, cx| {
             message_editor.editor().update(cx, |editor, cx| {
                 editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
                     selections.select_ranges([MultiBufferOffset(7)..MultiBufferOffset(7)]);
@@ -22418,8 +22655,9 @@ pub(crate) mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, [], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
@@ -22480,8 +22718,9 @@ pub(crate) mod tests {
             let connection = CloseCapableConnection::new();
             assert!(connection.should_close_sessions_on_release());
             let calls = connection.closed_sessions.clone();
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection), cx).await;
+            let cx = &mut cx;
             let expected = conversation_view.read_with(cx, |view, _| {
                 view.as_connected().expect("connected").threads.len()
             });
@@ -22588,8 +22827,9 @@ pub(crate) mod tests {
     async fn test_session_message_participant_opens_its_session(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -22658,7 +22898,7 @@ pub(crate) mod tests {
             )
         })
         .expect("incoming message");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             for (session_id, expected) in [
@@ -22681,7 +22921,7 @@ pub(crate) mod tests {
             .debug_bounds("session-message-participant-0")
             .expect("the sender links to its session");
         cx.simulate_click(link.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let (active_session_id, scroll_top) =
             active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
                 (
@@ -22700,8 +22940,9 @@ pub(crate) mod tests {
     async fn test_tool_call_session_reference_opens_its_session(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -22738,7 +22979,7 @@ pub(crate) mod tests {
         })
         .expect("tool call");
         conversation_view.update(cx, |view, cx| view.expand_tool_call("delegate".into(), cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(
             cx.debug_bounds("tool-call-session-reference-0-1").is_none(),
@@ -22748,7 +22989,7 @@ pub(crate) mod tests {
             .debug_bounds("tool-call-session-reference-0-0")
             .expect("the reference links to its session");
         cx.simulate_click(link.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let active_session_id = active_thread(&conversation_view, cx)
             .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
         assert_eq!(active_session_id, acp_v2::SessionId::new("child"));
@@ -22759,8 +23000,9 @@ pub(crate) mod tests {
         init_test(cx);
         let connection = StubAgentConnection::new()
             .with_description_format(acp_thread::AgentDescriptionFormat::Markdown);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -22807,7 +23049,7 @@ pub(crate) mod tests {
             })
             .expect("outgoing message");
         }
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(
             cx.debug_bounds("subagent-card-0").is_some(),
@@ -22831,7 +23073,7 @@ pub(crate) mod tests {
                 )
                 .expect("child description")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("subagent-description-0").is_none(),
             "descriptions do not replace the card title"
@@ -22841,7 +23083,7 @@ pub(crate) mod tests {
         thread_view.update_in(cx, |view, window, cx| {
             view.toggle_search(&crate::ToggleSearch, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let bar = thread_view
             .read_with(cx, |view, _| view.thread_search_bar.clone())
             .expect("search bar");
@@ -22851,7 +23093,7 @@ pub(crate) mod tests {
             });
             bar.update_matches(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             bar.read_with(cx, |bar, _| bar.match_count()),
             1,
@@ -22869,12 +23111,12 @@ pub(crate) mod tests {
                 )
                 .expect("ACP subagent")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let stop = cx
             .debug_bounds("stop-subagent-0")
             .expect("a running subagent that advertises cancel can be stopped");
         cx.simulate_click(stop.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert_eq!(
             connection.take_cancel_calls(),
             vec![acp_v2::SessionId::new("child")],
@@ -22891,7 +23133,7 @@ pub(crate) mod tests {
                 )
                 .expect("reported state")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("stop-subagent-0").is_none(),
             "an idle subagent cannot be stopped"
@@ -22924,7 +23166,7 @@ pub(crate) mod tests {
             });
             cx.notify();
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("subagent-card-0").is_some());
         assert!(cx.debug_bounds("subagent-description-0").is_some());
         child.update(cx, |child, cx| {
@@ -22936,7 +23178,7 @@ pub(crate) mod tests {
                 )
                 .expect("clear child description")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("subagent-description-0").is_none());
     }
 
@@ -22946,8 +23188,9 @@ pub(crate) mod tests {
 
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -23068,7 +23311,7 @@ pub(crate) mod tests {
             "an earlier message shows the first outcome after it"
         );
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         for selector in ["subagent-card-0", "subagent-card-1", "subagent-card-2"] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector}");
         }
@@ -23102,10 +23345,10 @@ pub(crate) mod tests {
                 });
                 cx.notify();
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let toggle = cx.debug_bounds(selector).expect("full screen button");
             cx.simulate_click(toggle.center(), gpui::Modifiers::default());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             assert_eq!(active_thread(&conversation_view, cx), child_view);
         };
 
@@ -23130,8 +23373,9 @@ pub(crate) mod tests {
     async fn test_acp_subagent_titlebar_stops_only_with_cancel(cx: &mut TestAppContext) {
         init_test(cx);
         let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
         let root =
             active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
@@ -23154,11 +23398,11 @@ pub(crate) mod tests {
                 .expect("reported state")
         });
         root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         conversation_view.update_in(cx, |view, window, cx| {
             view.navigate_to_thread(acp_v2::SessionId::new("child"), window, cx)
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(
             cx.debug_bounds("subagent-titlebar-stop").is_none(),
             "a running subagent that does not advertise cancel cannot be stopped"
@@ -23175,7 +23419,7 @@ pub(crate) mod tests {
                 )
                 .expect("ACP subagent")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("subagent-titlebar-stop").is_some());
     }
 
@@ -23186,8 +23430,9 @@ pub(crate) mod tests {
             let connection = StubAgentConnection::new()
                 .with_supports_close_session(true)
                 .with_close_sessions_on_release(false);
-            let (conversation_view, cx) =
+            let (conversation_view, mut cx) =
                 setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+            let cx = &mut cx;
             conversation_view.read_with(cx, |view, _| {
                 let connection = &view.as_connected().expect("connected").connection;
                 assert!(connection.supports_close_session());
@@ -23231,8 +23476,9 @@ pub(crate) mod tests {
         let connection = StubAgentConnection::new()
             .with_supports_close_session(true)
             .with_close_sessions_on_release(false);
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        let cx = &mut cx;
         let second = conversation_view
             .update(cx, |view, cx| {
                 Rc::new(connection.clone()).new_session(
@@ -23304,8 +23550,9 @@ pub(crate) mod tests {
     async fn test_close_session_returns_error_when_unsupported(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let (conversation_view, cx) =
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        let cx = &mut cx;
 
         cx.run_until_parked();
 
@@ -23339,13 +23586,13 @@ pub(crate) mod tests {
     async fn setup_pending_scroll_restore(
         tool_call_count: usize,
         cx: &mut TestAppContext,
-    ) -> (Entity<ThreadView>, &mut VisualTestContext) {
-        let (conversation_view, cx) =
+    ) -> (Entity<ThreadView>, VisualTestContext) {
+        let (conversation_view, mut cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let conversation = active_thread(&conversation_view, cx)
-            .read_with(cx, |view, _| view.conversation.clone());
-        let thread = conversation_view.update(cx, |view, cx| {
+        add_to_workspace_with_size(conversation_view.clone(), true, &mut cx);
+        let conversation = active_thread(&conversation_view, &cx)
+            .read_with(&cx, |view, _| view.conversation.clone());
+        let thread = conversation_view.update(&mut cx, |view, cx| {
             create_test_acp_thread(
                 None,
                 "restore-scroll",
@@ -23356,7 +23603,7 @@ pub(crate) mod tests {
         });
 
         let reply = "Long reply line.\n\n".repeat(200);
-        let result = thread.update(cx, |thread, cx| -> Result<()> {
+        let result = thread.update(&mut cx, |thread, cx| -> Result<()> {
             for turn in 0..4 {
                 thread.handle_session_update(
                     acp_v1::SessionUpdate::UserMessageChunk(acp_v1::ContentChunk::new(
@@ -23397,7 +23644,7 @@ pub(crate) mod tests {
         });
         assert!(result.is_ok(), "{result:?}");
 
-        let thread_view = conversation_view.update_in(cx, |view, window, cx| {
+        let thread_view = conversation_view.update_in(&mut cx, |view, window, cx| {
             conversation.update(cx, |conversation, cx| {
                 conversation.register_thread(thread.clone(), cx);
             });

@@ -1,7 +1,7 @@
 #[cfg(all(test, feature = "unit-eval"))]
 use futures::future::LocalBoxFuture;
 #[cfg(all(test, feature = "unit-eval"))]
-use gpui::TestAppContext;
+use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
 #[cfg(all(test, feature = "unit-eval"))]
 use std::{fmt::Display, time::Duration};
 
@@ -28,21 +28,17 @@ fn run_gpui_eval<T>(
 where
     T: Display,
 {
-    let dispatcher = gpui::TestDispatcher::new(rand::random());
-    let mut cx = TestAppContext::build(dispatcher.clone(), None);
-    let entity_refcounts = cx.app.borrow().ref_counts_drop_handle();
-    let foreground_executor = cx.foreground_executor().clone();
-    let result = foreground_executor.block_test(eval(&mut cx));
+    let mut cx = TestAppContext::builder().with_seed(rand::random()).build();
+    let entity_refcounts = cx.read(|cx| cx.ref_counts_drop_handle());
+    let driver = cx.driver().clone();
+    let result = driver.block_on(eval(&mut cx));
+    drop(driver);
 
     cx.run_until_parked();
-    cx.update(|cx| {
-        cx.background_executor().forbid_parking();
-        cx.quit();
-    });
+    cx.background_executor().forbid_parking();
+    cx.quit();
     cx.run_until_parked();
     drop(cx);
-    dispatcher.drain_tasks();
-    drop(dispatcher);
     drop(entity_refcounts);
 
     match result {

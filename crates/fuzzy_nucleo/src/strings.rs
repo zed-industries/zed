@@ -300,7 +300,7 @@ fn length_penalty_for(s: &str, length_penalty: LengthPenalty) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::BackgroundExecutor;
+    use gpui::{BackgroundExecutor, TestBackgroundExecutorExt as _};
 
     fn options() -> StringMatchOptions {
         StringMatchOptions {

@@ -8,7 +8,7 @@ use std::{
 use collections::{HashMap, HashSet};
 use fs::{FakeFs, Fs};
 use futures::{FutureExt, StreamExt};
-use gpui::{Entity, TestAppContext, UpdateGlobal as _};
+use gpui::{Entity, TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal as _};
 use language::{
     Buffer, CodeLabel, DiagnosticSourceKind, FakeLspAdapter, HighlightId, LocalFile, rust_lang,
 };

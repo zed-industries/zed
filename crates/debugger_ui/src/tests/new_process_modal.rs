@@ -206,7 +206,7 @@ async fn test_save_debug_scenario_to_file(executor: BackgroundExecutor, cx: &mut
         modal.save_debug_scenario(window, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let editor = workspace
         .update(cx, |workspace, _window, cx| {
@@ -253,7 +253,7 @@ async fn test_save_debug_scenario_to_file(executor: BackgroundExecutor, cx: &mut
         modal.save_debug_scenario(window, cx);
     });
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let expected_content = indoc::indoc! {r#"
         [
@@ -345,7 +345,7 @@ async fn test_debug_modal_subtitles_with_multiple_worktrees(
         .unwrap()
         .expect("Modal should be active");
 
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let subtitles = modal.update_in(cx, |modal, _, cx| {
         modal.debug_picker_candidate_subtitles(cx)

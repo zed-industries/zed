@@ -5,9 +5,7 @@ mod path_range;
 mod selection;
 
 use base64::Engine as _;
-use gpui::EdgesRefinement;
-use gpui::HitboxBehavior;
-use gpui::UnderlineStyle;
+use gpui::{ClipboardKind, EdgesRefinement, HitboxBehavior, UnderlineStyle};
 use language::LanguageName;
 
 use log::Level;
@@ -1185,12 +1183,15 @@ impl Markdown {
             return;
         }
         let text = text.text_for_range(self.selection.start..self.selection.end);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn copy_as_markdown(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.context_menu_selected_markdown.take() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string(text.to_string()),
+            );
             return;
         }
         if self.selection.end <= self.selection.start {
@@ -1199,7 +1200,7 @@ impl Markdown {
         let text = self
             .parsed_markdown
             .rebalanced_markdown_for_selection(self.selection.start..self.selection.end);
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(text));
     }
 
     fn capture_for_context_menu(
@@ -2691,7 +2692,7 @@ impl MarkdownElement {
                     {
                         let text = rendered_text
                             .text_for_range(markdown.selection.start..markdown.selection.end);
-                        cx.write_to_primary(ClipboardItem::new_string(text))
+                        cx.write_clipboard(ClipboardKind::Primary, ClipboardItem::new_string(text))
                     }
                     cx.notify();
                 }
@@ -2742,8 +2743,9 @@ impl MarkdownElement {
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
                 let text_system = window.text_system();
                 let em_width = text_system
-                    .em_width(font_id, font_size)
-                    .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_size));
+                    .typographic_bounds(font_id, font_size, 'm')
+                    .map(|bounds| bounds.size.width)
+                    .unwrap_or_else(|_| text_system.layout_width(font_id, font_size, 'm'));
                 window.request_autoscroll(Bounds::from_corners(
                     point(position.x - 3. * em_width, position.y - 3. * line_height),
                     point(position.x + 3. * em_width, position.y + 3. * line_height),
@@ -3864,7 +3866,10 @@ fn render_copy_code_block_button(
                 markdown.update(cx, |this, cx| {
                     this.copied_code_blocks.insert(id.clone());
 
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(code.clone()),
+                    );
 
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -5529,10 +5534,10 @@ impl InputHandler for MarkdownInputHandler {
 mod tests {
     use super::*;
     use gpui::{
-        Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
-        Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
-        ScrollEvent, Size, TestAppContext, TestDispatcher, TextRenderingMode, TouchPhase,
-        UpdateGlobal, VisualTestContext, size,
+        Background, ClipboardKind, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId,
+        LineLayout, Modifiers, NoopTextSystem, Platform as _, PlatformTextSystem,
+        RenderGlyphParams, RenderImage, ScrollDelta, ScrollEvent, Size, TestAppContext,
+        TextRenderingMode, TouchPhase, UpdateGlobal, VisualTestContext, size,
     };
     use language::{Language, LanguageConfig, LanguageMatcher};
     use std::borrow::Cow;
@@ -5545,7 +5550,7 @@ mod tests {
     #[gpui::test]
     fn test_deferred_parsing_preserves_updates_and_autoscroll(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         for (initial_source, parse_on_layout) in [("", false), ("obsolete", true)] {
             let markdown = cx.new(|cx| Markdown::new_deferred(initial_source, None, cx));
@@ -5632,7 +5637,8 @@ mod tests {
 
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = "```sh\necho hello\n```";
         let first_markdown = cx.new(|cx| Markdown::new(markdown.into(), None, None, cx));
         let second_markdown = cx.new(|cx| Markdown::new(markdown.into(), None, None, cx));
@@ -5767,9 +5773,9 @@ mod tests {
             last paragraph
         "#};
         let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let rendered_text = rendered_text.clone();
             let markdown = markdown.clone();
             move |_, cx| {
@@ -5784,8 +5790,9 @@ mod tests {
                 }))
             }
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(1000.), px(200.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let rendered = rendered_text.borrow().clone().expect("rendered");
         let first_line = &rendered.lines[0];
         let clipped_character_index = 60;
@@ -5847,7 +5854,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let rendered = rendered_text
             .borrow()
             .clone()
@@ -6443,7 +6450,8 @@ mod tests {
         let markdown_source = "![alt](https://example.com/a.png)\ncaption";
         let caption_range = markdown_source.len() - "caption".len()..markdown_source.len();
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
                 markdown_source.to_string().into(),
@@ -6738,7 +6746,8 @@ mod tests {
                 ),
             ] {
                 let source = format!("| # | Link |\n| --- | {alignment} |\n| 1 | {cell} |\n");
-                let (view, cx) = open_link_interaction_test_window(&source, cx);
+                let (view, mut cx) = open_link_interaction_test_window(&source, cx);
+                let cx = &mut cx;
                 let rendered = view
                     .read_with(cx, |view, _| view.rendered_text.borrow().clone())
                     .expect("table should be rendered");
@@ -6773,13 +6782,14 @@ mod tests {
     #[gpui::test]
     fn test_wrapped_table_link_hover_click_and_resize(cx: &mut TestAppContext) {
         let source = format!("Before\n\n{WRAPPED_LINK_TABLE}\nAfter");
-        let (view, cx) = open_link_interaction_test_window(&source, cx);
+        let (view, mut cx) = open_link_interaction_test_window(&source, cx);
+        let cx = &mut cx;
         let rendered_text = view.read_with(cx, |view, _| view.rendered_text.clone());
 
         for width in [1200., 240., 360., 1200.] {
             *rendered_text.borrow_mut() = None;
             cx.simulate_resize(size(px(width), px(1600.)));
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let rendered = rendered_text
                 .borrow()
                 .clone()
@@ -6952,7 +6962,7 @@ mod tests {
                 let markdown = cx.new(|cx| Markdown::new(REVIEW_TABLE.into(), None, None, cx));
                 TableView { markdown }
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             gpui::VisualTestContext::from_window(window.into(), cx)
                 .debug_bounds("markdown_table")
                 .expect("table should have been rendered")
@@ -7834,7 +7844,8 @@ mod tests {
     #[gpui::test]
     fn test_context_menu_link_initial_state(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown =
             cx.new(|cx| Markdown::new("Hello [world](https://example.com)".into(), None, None, cx));
         cx.run_until_parked();
@@ -7865,7 +7876,7 @@ mod tests {
 
         ensure_theme_initialized(cx);
         let hovered_urls = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let hovered_urls = hovered_urls.clone();
             move |_, cx| HoverTestView {
                 markdown: cx
@@ -7873,6 +7884,7 @@ mod tests {
                 hovered_urls,
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cx.simulate_mouse_move(point(px(8.), px(8.)), None, gpui::Modifiers::default());
@@ -7907,7 +7919,7 @@ mod tests {
 
         ensure_theme_initialized(cx);
         let hovered_urls = Rc::new(RefCell::new(Vec::new()));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let hovered_urls = hovered_urls.clone();
             move |_, cx| HoverTestView {
                 markdown: cx.new(|cx| {
@@ -7921,6 +7933,7 @@ mod tests {
                 hovered_urls,
             }
         });
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cx.simulate_mouse_move(point(px(4.), px(4.)), None, gpui::Modifiers::default());
@@ -7942,7 +7955,8 @@ mod tests {
     #[gpui::test]
     fn test_capture_for_context_menu(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| Markdown::new("some text".into(), None, None, cx));
         cx.run_until_parked();
 
@@ -7990,7 +8004,8 @@ mod tests {
     #[gpui::test]
     fn test_preview_body_font_size_is_rem_based(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         cx.update(|window, cx| {
             let style = MarkdownStyle::themed(MarkdownFont::Preview, window, cx);
             assert!(
@@ -8013,7 +8028,7 @@ mod tests {
     fn test_clicking_image_fallback_opens_original_url_when_permitted(cx: &mut TestAppContext) {
         let url = "https://example.com/diagram%23v2.png";
         let permitted = Rc::new(Cell::new(false));
-        let cx = open_markdown_image_test_window(
+        let cx = &mut open_markdown_image_test_window(
             &format!("![alt text]({url})"),
             failing_image_source(),
             {
@@ -8030,16 +8045,16 @@ mod tests {
 
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
         cx.run_until_parked();
-        assert_eq!(cx.opened_url(), None);
+        assert_eq!(cx.platform().opened_url(), None);
         permitted.set(true);
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
         cx.run_until_parked();
-        assert_eq!(cx.opened_url().as_deref(), Some(url));
+        assert_eq!(cx.platform().opened_url().as_deref(), Some(url));
     }
 
     #[gpui::test]
     fn test_clicking_image_fallback_inside_link_opens_link_url(cx: &mut TestAppContext) {
-        let cx = open_markdown_image_test_window(
+        let cx = &mut open_markdown_image_test_window(
             "[![alt text](https://example.com/image.png)](https://example.com/link)",
             failing_image_source(),
             |element| element.can_open_image_fallback(|_, _| Task::ready(false)),
@@ -8048,14 +8063,14 @@ mod tests {
 
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
         assert_eq!(
-            cx.opened_url(),
+            cx.platform().opened_url(),
             Some("https://example.com/link".to_string())
         );
     }
 
     #[gpui::test]
     fn test_clicking_loaded_image_inside_link_opens_link_url(cx: &mut TestAppContext) {
-        let cx = open_markdown_image_test_window(
+        let cx = &mut open_markdown_image_test_window(
             "[![alt text](https://example.com/image.png)](https://example.com/link)",
             loaded_image_source(),
             |element| element,
@@ -8064,7 +8079,7 @@ mod tests {
 
         cx.simulate_click(point(px(8.), px(8.)), gpui::Modifiers::default());
         assert_eq!(
-            cx.opened_url(),
+            cx.platform().opened_url(),
             Some("https://example.com/link".to_string())
         );
     }
@@ -8173,7 +8188,8 @@ mod tests {
             [FontWeight::NORMAL; 6]
         );
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         cx.update(|window, cx| {
             let editor_style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
             assert!(
@@ -8295,10 +8311,10 @@ mod tests {
                 });
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let mut style = {
-            let window = cx.add_empty_window();
+            let window = &mut cx.add_empty_window();
             window.update(|window, cx| MarkdownStyle::themed(MarkdownFont::Preview, window, cx))
         };
 
@@ -8342,7 +8358,7 @@ mod tests {
 
         let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
         let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let rendered_text = rendered_text.clone();
             move |_, _| MarkdownTestView {
                 markdown,
@@ -8354,8 +8370,9 @@ mod tests {
                 rendered_text,
             }
         });
+        let cx = &mut cx;
         cx.simulate_resize(size(px(300.), px(200.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let (event_position, right_cell_before_scroll) = {
             let rendered_text = rendered_text.borrow();
@@ -8383,7 +8400,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let right_cell_after_scroll = rendered_text
             .borrow()
@@ -8419,7 +8436,7 @@ mod tests {
         markdown.update(cx, |markdown, cx| {
             markdown.set_search_highlights(vec![code_range.clone()], None, cx);
         });
-        let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+        let (_, mut cx) = cx.add_window_view(move |_, _| MarkdownTestView {
             markdown,
             style: MarkdownStyle {
                 code_block_overflow_x_scroll: true,
@@ -8428,9 +8445,10 @@ mod tests {
             code_span_link: None,
             rendered_text: Rc::new(RefCell::new(None)),
         });
+        let cx = &mut cx;
         let window_width = px(300.);
         cx.simulate_resize(size(window_width, px(200.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let highlight_color = cx.update(|_, cx| cx.theme().colors().search_match_background);
 
@@ -8481,7 +8499,7 @@ mod tests {
             touch_phase: TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let (quad_bounds, content_mask) = painted_highlight(cx, highlight_color);
         let visible_bounds = quad_bounds.intersect(&content_mask);
@@ -8532,7 +8550,7 @@ mod tests {
                     markdown.selection.end = range.end;
                     markdown.set_search_highlights(vec![range], None, cx);
                 });
-                let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+                let (_, mut cx) = cx.add_window_view(move |_, _| MarkdownTestView {
                     markdown,
                     style: MarkdownStyle {
                         inline_code: TextStyleRefinement {
@@ -8545,7 +8563,8 @@ mod tests {
                     code_span_link: None,
                     rendered_text: Rc::new(RefCell::new(None)),
                 });
-                cx.run_until_parked();
+                let cx = &mut cx;
+                cx.run_until_parked_with_frame();
                 cx.update(|window, cx| {
                     // Quads are drawn in this order: by draw order, then in paint
                     // order. At an equal draw order, quads are drawn before underlines.
@@ -8607,7 +8626,7 @@ mod tests {
         markdown.update(cx, |markdown, cx| {
             markdown.set_search_highlights(vec![highlight_range], None, cx);
         });
-        let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+        let (_, mut cx) = cx.add_window_view(move |_, _| MarkdownTestView {
             markdown,
             style: MarkdownStyle {
                 link: TextStyleRefinement {
@@ -8619,7 +8638,8 @@ mod tests {
             code_span_link: None,
             rendered_text: Rc::new(RefCell::new(None)),
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
 
         let highlight_color = cx.update(|_, cx| cx.theme().colors().search_match_background);
         cx.update(|window, _| {
@@ -8663,18 +8683,17 @@ mod tests {
             text_system: NoopTextSystem,
             shaped_lines: Mutex::default(),
         });
-        let mut cx = TestAppContext::build_with_text_system(
-            TestDispatcher::new(0),
-            None,
-            text_system.clone(),
-        );
+        let mut cx = TestAppContext::builder()
+            .with_seed(0)
+            .with_text_system(text_system.clone())
+            .build();
         ensure_theme_initialized(&mut cx);
         // Only the link background distinguishes `f` from its neighbors, so the
         // run boundaries around it must survive shaping to keep `f` and `i` from
         // forming a ligature across them
         let source = "a[f](https://zed.dev)i b";
         let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+        let (_, mut cx) = cx.add_window_view(move |_, _| MarkdownTestView {
             markdown,
             style: MarkdownStyle {
                 link: TextStyleRefinement {
@@ -8686,7 +8705,8 @@ mod tests {
             code_span_link: None,
             rendered_text: Rc::new(RefCell::new(None)),
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
 
         let shaped_lines = text_system
             .shaped_lines
@@ -8728,10 +8748,11 @@ mod tests {
         let mut failures = Vec::new();
         for (example, source, expected_blocks) in COMMONMARK_CODE_BLOCK_EXAMPLES {
             let markdown = cx.new(|cx| Markdown::new(source.to_string().into(), None, None, cx));
-            let (_, window_cx) = cx.add_window_view(|_, _| CopyButtonTestView {
+            let (_, mut window_cx) = cx.add_window_view(|_, _| CopyButtonTestView {
                 markdown: markdown.clone(),
             });
-            window_cx.run_until_parked();
+            let window_cx = &mut window_cx;
+            window_cx.run_until_parked_with_frame();
 
             let code_block_ends = markdown.read_with(window_cx, |markdown, _| {
                 markdown
@@ -8785,20 +8806,23 @@ mod tests {
                     ));
                 }
 
-                window_cx.write_to_clipboard(ClipboardItem::new_string(NOT_COPIED.to_string()));
+                window_cx.platform().write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(NOT_COPIED.to_string()),
+                );
                 window_cx.simulate_click(copy_button.center(), gpui::Modifiers::default());
 
                 // An empty code block must still copy a text entry, rather than
                 // accepting unrelated clipboard entries as an empty string.
-                let copied =
-                    window_cx
-                        .read_from_clipboard()
-                        .and_then(|clipboard_item| match clipboard_item.entries() {
-                            [gpui::ClipboardEntry::String(clipboard_string)] => {
-                                Some(clipboard_string.text().clone())
-                            }
-                            _ => None,
-                        });
+                let copied = window_cx
+                    .platform()
+                    .read_clipboard(ClipboardKind::Standard)
+                    .and_then(|clipboard_item| match clipboard_item.entries() {
+                        [gpui::ClipboardEntry::String(clipboard_string)] => {
+                            Some(clipboard_string.text().clone())
+                        }
+                        _ => None,
+                    });
 
                 if copied.as_deref() != Some(*expected) {
                     failures.push(format!(
@@ -8824,7 +8848,7 @@ mod tests {
         let sibling_renders = Rc::new(Cell::new(0));
         let sibling = cx.new(|_| RenderCounter(sibling_renders.clone()));
         let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let markdown = markdown.clone();
             let rendered_text = rendered_text.clone();
             move |_, _| MarkdownWithCachedSibling {
@@ -8833,11 +8857,12 @@ mod tests {
                 rendered_text,
             }
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
         let initial_sibling_renders = sibling_renders.get();
 
         markdown.update(cx, |markdown, cx| markdown.append(" world", cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let rendered_text = rendered_text.borrow().clone().unwrap();
         assert_eq!(
@@ -8858,11 +8883,12 @@ mod tests {
             markdown: markdown.clone(),
             rendered_text: rendered_text.clone(),
         });
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let child = child.clone();
             |_, _| CachedChild(child)
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
 
         let text = rendered_text.borrow().clone().unwrap();
         assert_eq!(text.text_for_range(0.."Hello".len()).trim_end(), "Hello");
@@ -8870,7 +8896,7 @@ mod tests {
         markdown.update(cx, |markdown, cx| markdown.append(" world", cx));
         child.update(cx, |_, cx| cx.notify());
         assert!(markdown.read_with(cx, |markdown, _| markdown.is_parsing()));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let text = rendered_text.borrow().clone().unwrap();
         let range = 0.."Hello world".len();
@@ -9073,10 +9099,10 @@ mod tests {
         }
     }
 
-    fn open_link_interaction_test_window<'a>(
+    fn open_link_interaction_test_window(
         source: &str,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<LinkInteractionTestView>, &'a mut VisualTestContext) {
+        cx: &mut TestAppContext,
+    ) -> (Entity<LinkInteractionTestView>, VisualTestContext) {
         ensure_theme_initialized(cx);
         let markdown = cx.new(|cx| Markdown::new(source.to_string().into(), None, None, cx));
         let (view, cx) = cx.add_window_view(move |_, _| LinkInteractionTestView {
@@ -9086,7 +9112,7 @@ mod tests {
             opened_urls: Rc::new(RefCell::new(Vec::new())),
         });
         cx.simulate_resize(size(px(240.), px(1600.)));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         (view, cx)
     }
 
@@ -9273,7 +9299,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> RenderedText {
         let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
+        let (_, mut cx) = cx.add_window_view({
             let rendered_text = rendered_text.clone();
             move |_, _| MarkdownTestView {
                 markdown,
@@ -9282,10 +9308,11 @@ mod tests {
                 rendered_text,
             }
         });
+        let cx = &mut cx;
         if let Some(width) = width {
             cx.simulate_resize(size(width, px(600.)));
         }
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         rendered_text
             .borrow()
@@ -9334,7 +9361,7 @@ mod tests {
         ensure_theme_initialized(cx);
 
         let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, Some(width), cx)
     }
 
@@ -9389,7 +9416,8 @@ mod tests {
     ) -> RenderedText {
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(markdown.to_string().into(), None, None, options, cx)
         });
@@ -9495,7 +9523,7 @@ mod tests {
                 wide_image,
             }
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         VisualTestContext::from_window(window.into(), cx)
     }
 
@@ -9534,12 +9562,12 @@ mod tests {
         ))))
     }
 
-    fn open_markdown_image_test_window<'a>(
+    fn open_markdown_image_test_window(
         source: &str,
         image_source: ImageSource,
         configure: impl Fn(MarkdownElement) -> MarkdownElement + 'static,
-        cx: &'a mut TestAppContext,
-    ) -> &'a mut gpui::VisualTestContext {
+        cx: &mut TestAppContext,
+    ) -> gpui::VisualTestContext {
         struct ImageTestView<F> {
             markdown: Entity<Markdown>,
             image_source: ImageSource,
@@ -9605,7 +9633,8 @@ mod tests {
     }
 
     fn preview_heading_weights(cx: &mut TestAppContext, font: MarkdownFont) -> [FontWeight; 6] {
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         cx.update(|window, cx| {
             let style = MarkdownStyle::themed(font, window, cx);
             let levels = style
@@ -9719,10 +9748,10 @@ mod tests {
                 });
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let style = {
-            let window = cx.add_empty_window();
+            let window = &mut cx.add_empty_window();
             window.update(|window, cx| MarkdownStyle::themed(MarkdownFont::Preview, window, cx))
         };
 
@@ -9821,26 +9850,30 @@ mod tests {
         ensure_theme_initialized(cx);
 
         let source = source.to_string();
-        let (_, cx) = cx.add_window_view(|_, cx| CodeBlockCopyTestView {
+        let (_, mut cx) = cx.add_window_view(|_, cx| CodeBlockCopyTestView {
             markdown: cx.new(|cx| Markdown::new(source.into(), None, None, cx)),
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
 
         let copy_button_bounds = cx
             .debug_bounds("ICON-Copy")
             .expect("copy code button should be rendered");
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            "<copy button did not write to the clipboard>".to_string(),
-        ));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("<copy button did not write to the clipboard>".to_string()),
+        );
         cx.simulate_click(copy_button_bounds.center(), Modifiers::default());
 
         assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
+            cx.platform()
+                .read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text()),
             Some(expected.to_string())
         );
 
-        cx.executor().advance_clock(Duration::from_secs(2));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked_with_frame();
     }
 
     /// Every example in the CommonMark 0.31.2 spec (https://spec.commonmark.org/0.31.2/)

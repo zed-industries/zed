@@ -697,7 +697,7 @@ mod tests {
         let result = task.await;
         assert!(result.is_ok());
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let new_content = fs.load(path!("/root/src/main.rs").as_ref()).await.unwrap();
         assert_eq!(
@@ -751,7 +751,7 @@ mod tests {
         let result = task.await;
         assert!(result.is_ok());
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let new_content = fs.load(path!("/root/src/main.rs").as_ref()).await.unwrap();
         assert_eq!(
@@ -808,7 +808,7 @@ mod tests {
             .await;
         assert!(result.is_ok());
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         assert_eq!(
             fs.load(path!("/root/src/main.rs").as_ref())
@@ -853,7 +853,7 @@ mod tests {
             .await;
         assert!(result.is_ok());
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let final_content = fs.load(path!("/root/src/main.rs").as_ref()).await.unwrap();
         assert_eq!(

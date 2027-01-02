@@ -3557,7 +3557,7 @@ mod test {
     async fn test_matching_in_multibuffer(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
 
-        let (editor, cx) = cx.add_window_view(|window, cx| {
+        let (editor, mut cx) = cx.add_window_view(|window, cx| {
             let multi_buffer = MultiBuffer::build_multi(
                 [
                     (
@@ -3589,6 +3589,7 @@ mod test {
 
             Editor::new(EditorMode::full(), multi_buffer, None, window, cx)
         });
+        let cx = &mut cx;
 
         let mut cx = EditorTestContext::for_editor_in(editor.clone(), cx).await;
 

@@ -330,7 +330,8 @@ mod tests {
                     .expect("agent settings");
             });
         });
-        let (page, cx) = cx.add_window_view(AgentRegistryPage::new);
+        let (page, mut cx) = cx.add_window_view(AgentRegistryPage::new);
+        let cx = &mut cx;
         cx.simulate_accessibility_activation();
         for (query, expected) in [
             ("available", "Install"),
@@ -342,7 +343,7 @@ mod tests {
                 page.query_editor
                     .update(cx, |editor, cx| editor.set_text(query, window, cx));
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
             let tree = cx.update(|window, _| window.debug_a11y_tree_json().expect("registry"));
             assert_eq!(tree.matches("install-agent-").count(), 1, "{query}");
             assert!(tree.contains(&format!("\"{expected}\"")), "{query}: {tree}");
@@ -350,7 +351,7 @@ mod tests {
         let website = cx.debug_bounds("ICON-Link").expect("agent website");
         cx.simulate_click(website.center(), gpui::Modifiers::default());
         assert_eq!(
-            cx.opened_url().as_deref(),
+            cx.platform().opened_url().as_deref(),
             Some("https://example.test/manual")
         );
     }

@@ -545,7 +545,7 @@ pub(crate) struct HelixAppendState {
 }
 
 // Hack: Vim intercepts events dispatched to a window and updates the view in response.
-// This means it needs a VisualContext. The easiest way to satisfy that constraint is
+// This means it needs a WindowContext. The easiest way to satisfy that constraint is
 // to make Vim a "View" that is just never actually rendered.
 impl Render for Vim {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {

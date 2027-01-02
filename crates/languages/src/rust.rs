@@ -1442,7 +1442,7 @@ mod tests {
 
     use super::*;
     use crate::language;
-    use gpui::{BorrowAppContext, Hsla, TestAppContext};
+    use gpui::{GlobalContext, Hsla, TestAppContext};
     use lsp::CompletionItemLabelDetails;
     use pretty_assertions::assert_eq;
     use settings::SettingsStore;
@@ -2241,7 +2241,7 @@ mod tests {
         "#};
         let language = language("rust", tree_sitter_rust::LANGUAGE.into());
         let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language, cx));
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let doc_tests = buffer.read_with(cx, |buffer, _| {
             let snapshot = buffer.snapshot();

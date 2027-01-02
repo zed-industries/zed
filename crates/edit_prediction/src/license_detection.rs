@@ -744,7 +744,7 @@ mod tests {
     async fn test_watcher_single_file(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "main.rs": "fn main() {}" }))
             .await;
 
@@ -769,7 +769,7 @@ mod tests {
     async fn test_watcher_updates_on_changes(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/root", json!({ "main.rs": "fn main() {}" }))
             .await;
 
@@ -793,14 +793,14 @@ mod tests {
             .await
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(watcher.is_project_open_source());
 
         fs.write(Path::new("/root/LICENSE-APACHE"), APACHE_2_0_TXT.as_bytes())
             .await
             .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(watcher.is_project_open_source());
 
         fs.write(Path::new("/root/LICENSE-MIT"), "Nevermind".as_bytes())
@@ -808,7 +808,7 @@ mod tests {
             .unwrap();
 
         // Still considered open source as LICENSE-APACHE is present
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(watcher.is_project_open_source());
 
         fs.write(
@@ -818,7 +818,7 @@ mod tests {
         .await
         .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(!watcher.is_project_open_source());
     }
 
@@ -826,7 +826,7 @@ mod tests {
     async fn test_watcher_initially_opensource_and_then_deleted(cx: &mut TestAppContext) {
         init_test(cx);
 
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             "/root",
             json!({ "main.rs": "fn main() {}", "LICENSE-MIT": MIT_TXT }),
@@ -848,7 +848,7 @@ mod tests {
         let watcher = cx.update(|cx| LicenseDetectionWatcher::new(&worktree, cx));
         assert!(matches!(watcher, LicenseDetectionWatcher::Local { .. }));
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(watcher.is_project_open_source());
 
         fs.remove_file(
@@ -861,7 +861,7 @@ mod tests {
         .await
         .unwrap();
 
-        cx.background_executor.run_until_parked();
+        cx.run_until_parked();
         assert!(!watcher.is_project_open_source());
     }
 }

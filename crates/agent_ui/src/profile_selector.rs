@@ -993,7 +993,7 @@ mod tests {
                         selector.menu_handle().toggle(window, cx);
                     })
                     .unwrap();
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
             }
         };
         let highlighted_profile_and_scroll_top = |cx: &mut gpui::VisualTestContext| {
@@ -1023,7 +1023,7 @@ mod tests {
         window_handle
             .update(&mut cx, |_selector, _window, cx| cx.notify())
             .unwrap();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let (profile_id, scroll_top) = highlighted_profile_and_scroll_top(&mut cx);
         assert_eq!(profile_id, Some(last_profile_id));

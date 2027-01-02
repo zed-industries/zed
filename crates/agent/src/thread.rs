@@ -7652,7 +7652,7 @@ mod tests {
             LanguageModelRegistry::test(cx)
         });
 
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         let project = Project::test(fs.clone(), [], cx).await;
         let thread = cx.update(|cx| new_thread_for_test(project, cx));
 
@@ -7778,8 +7778,7 @@ mod tests {
         );
         fake.end_last(model);
         cx.run_until_parked();
-        cx.executor()
-            .advance_clock(crate::maximum_retry_delay_with_jitter(retry_after));
+        cx.advance_clock(crate::maximum_retry_delay_with_jitter(retry_after));
         cx.run_until_parked();
     }
 
@@ -10421,7 +10420,7 @@ mod tests {
             LanguageModelRegistry::test(cx);
             project::trusted_worktrees::init(HashMap::default(), cx);
         });
-        let fs = fs::FakeFs::new(cx.background_executor.clone());
+        let fs = fs::FakeFs::new(cx.background_executor().clone());
         fs.insert_tree("/a", json!({})).await;
         fs.create_dir(paths::settings_file().parent().unwrap())
             .await

@@ -421,7 +421,7 @@ mod tests {
     use crate::ToolCallEventStream;
 
     use super::*;
-    use gpui::{TestAppContext, UpdateGlobal};
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal};
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::{SettingsStore, SplicingVec};
@@ -1659,7 +1659,7 @@ mod tests {
         .await;
 
         // Wait for worktrees to be fully scanned
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         // Search for "secret" - should exclude files based on worktree-specific settings
         let result = run_grep_tool(

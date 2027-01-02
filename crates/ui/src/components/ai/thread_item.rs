@@ -1026,10 +1026,12 @@ mod tests {
             cx.set_global(settings_store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let (view, cx) = cx.add_window_view(|_, _| ThreadItemTestView { clicks: 0 });
+        let (view, mut cx) = cx.add_window_view(|_, _| ThreadItemTestView { clicks: 0 });
+        let cx = &mut cx;
         let action_bounds = cx.debug_bounds("ACTION_SLOT").expect("action bounds");
         let position = point(action_bounds.left() + px(2.), action_bounds.center().y);
         cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.run_until_parked_with_frame();
         let before = painted_backgrounds(cx);
         cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
         assert_eq!(painted_backgrounds(cx), before);
@@ -1039,6 +1041,7 @@ mod tests {
         let position = point(px(25.), action_bounds.center().y);
         cx.simulate_mouse_move(position, None, Modifiers::default());
         cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked_with_frame();
         let active = cx.update(|_, cx| Background::from(cx.theme().colors().ghost_element_active));
         assert_eq!(painted_backgrounds(cx).first(), Some(&active));
         cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());

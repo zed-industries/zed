@@ -270,7 +270,7 @@ impl EditorTestContext {
     }
 
     pub fn run_until_parked(&mut self) {
-        self.cx.background_executor.run_until_parked();
+        self.cx.run_until_parked();
     }
 
     #[track_caller]
@@ -294,6 +294,7 @@ impl EditorTestContext {
     }
 
     pub fn pixel_position_for(&mut self, display_point: DisplayPoint) -> Point<Pixels> {
+        self.run_frame();
         self.update_editor(|editor, window, cx| {
             let newest_point = editor
                 .selections

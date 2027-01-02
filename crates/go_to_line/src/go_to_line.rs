@@ -390,8 +390,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let worktree_id = workspace.update(cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {
@@ -477,7 +478,7 @@ mod tests {
     #[gpui::test]
     async fn test_go_to_line_unfolds_enclosing_sections(cx: &mut TestAppContext) {
         init_test(cx);
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let buffer = cx
             .new(|cx| Buffer::local("first\nouter\ninner\ntarget\nend\nunrelated\nend\nlast", cx));
         let editor =
@@ -523,7 +524,7 @@ mod tests {
     #[gpui::test]
     async fn test_go_to_line_uses_buffer_rows_in_multibuffers(cx: &mut TestAppContext) {
         init_test(cx);
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let file_content = (1..=60)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
@@ -597,8 +598,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         workspace.update_in(cx, |workspace, window, cx| {
             let cursor_position = cx.new(|_| CursorPosition::new(workspace));
@@ -627,7 +629,7 @@ mod tests {
             .downcast::<Editor>()
             .unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         workspace.update(cx, |workspace, cx| {
             assert_eq!(
                 &SelectionStats {
@@ -648,7 +650,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.select_all(&SelectAll, window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         workspace.update(cx, |workspace, cx| {
             assert_eq!(
                 &SelectionStats {
@@ -683,8 +685,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         workspace.update_in(cx, |workspace, window, cx| {
             let cursor_position = cx.new(|_| CursorPosition::new(workspace));
@@ -716,7 +719,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         assert_eq!(
             user_caret_position(1, 1),
             current_position(&workspace, cx),
@@ -728,7 +731,7 @@ mod tests {
             editor.update_in(cx, |editor, window, cx| {
                 editor.move_right(&MoveRight, window, cx)
             });
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.advance_clock(Duration::from_millis(200));
             assert_eq!(
                 user_caret_position(1, i + 1),
                 current_position(&workspace, cx),
@@ -739,7 +742,7 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.move_right(&MoveRight, window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         assert_eq!(
             user_caret_position(1, text.chars().count() as u32 + 1),
             current_position(&workspace, cx),
@@ -762,8 +765,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         workspace.update_in(cx, |workspace, window, cx| {
             let cursor_position = cx.new(|_| CursorPosition::new(workspace));
@@ -795,14 +799,14 @@ mod tests {
         editor.update_in(cx, |editor, window, cx| {
             editor.move_to_beginning(&MoveToBeginning, window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         assert_eq!(user_caret_position(1, 1), current_position(&workspace, cx));
 
         for (i, c) in text.chars().enumerate() {
             let i = i as u32 + 1;
             let point = user_caret_position(1, i + 1);
             go_to_point(point, user_caret_position(1, i), &workspace, cx);
-            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.advance_clock(Duration::from_millis(200));
             assert_eq!(
                 point,
                 current_position(&workspace, cx),
@@ -816,7 +820,7 @@ mod tests {
             &workspace,
             cx,
         );
-        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.advance_clock(Duration::from_millis(200));
         assert_eq!(
             user_caret_position(1, text.chars().count() as u32 + 1),
             current_position(&workspace, cx),
@@ -967,8 +971,9 @@ mod tests {
             .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let worktree_id = workspace.update(cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {
@@ -1025,8 +1030,9 @@ mod tests {
             .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let worktree_id = workspace.update(cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {
@@ -1081,8 +1087,9 @@ mod tests {
             .await;
 
         let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         let worktree_id = workspace.update(cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {

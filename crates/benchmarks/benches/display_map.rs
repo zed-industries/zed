@@ -1,6 +1,6 @@
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use editor::{EditorStyle, MultiBuffer, display_map::*};
-use gpui::{AppContext as _, HighlightStyle, Hsla, TestDispatcher, font, px};
+use gpui::{AppContext as _, HighlightStyle, Hsla, TestAppContext, font, px};
 use itertools::Itertools;
 use multi_buffer::MultiBufferOffset;
 use project::project_settings::DiagnosticSeverity;
@@ -12,8 +12,7 @@ use text::Bias;
 use util::RandomCharIter;
 
 fn to_tab_point_benchmark(c: &mut Criterion) {
-    let dispatcher = TestDispatcher::new(1);
-    let cx = gpui::TestAppContext::build(dispatcher, None);
+    let cx = TestAppContext::builder().with_seed(1).build();
 
     let create_tab_map = |length: usize| {
         let mut rng = StdRng::seed_from_u64(1);
@@ -57,8 +56,7 @@ fn to_tab_point_benchmark(c: &mut Criterion) {
 }
 
 fn to_fold_point_benchmark(c: &mut Criterion) {
-    let dispatcher = TestDispatcher::new(1);
-    let cx = gpui::TestAppContext::build(dispatcher, None);
+    let cx = TestAppContext::builder().with_seed(1).build();
 
     let create_tab_map = |length: usize| {
         let mut rng = StdRng::seed_from_u64(1);
@@ -109,8 +107,7 @@ fn create_highlight_endpoints_benchmark(c: &mut Criterion) {
     const LINE_VIEW_PORT_COUNT: usize = 100;
     const HIGHLIGHTS_PER_LINE: usize = 4;
 
-    let dispatcher = TestDispatcher::new(1);
-    let mut cx = gpui::TestAppContext::build(dispatcher, None);
+    let mut cx = TestAppContext::builder().with_seed(1).build();
     cx.update(|cx| {
         let store = SettingsStore::test(cx);
         cx.set_global(store);
@@ -209,8 +206,7 @@ fn create_highlight_endpoints_benchmark(c: &mut Criterion) {
 fn highlighted_chunks_benchmark(c: &mut Criterion) {
     const LINE_COUNT: usize = 500;
 
-    let dispatcher = TestDispatcher::new(1);
-    let mut cx = gpui::TestAppContext::build(dispatcher, None);
+    let mut cx = TestAppContext::builder().with_seed(1).build();
     cx.update(|cx| {
         let store = SettingsStore::test(cx);
         cx.set_global(store);

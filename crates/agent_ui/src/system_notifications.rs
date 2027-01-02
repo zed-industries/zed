@@ -84,12 +84,13 @@ mod tests {
         });
 
         for tag in ["terminal", "dismissed", "thread", "terminal"] {
-            cx.simulate_system_notification_response(SystemNotificationResponse {
-                tag: tag.into(),
-                action_id: None,
-            });
+            cx.platform()
+                .simulate_system_notification_response(SystemNotificationResponse {
+                    tag: tag.into(),
+                    action_id: None,
+                });
         }
         assert_eq!(*responses.borrow(), ["terminal", "thread"]);
-        assert_eq!(cx.delivered_system_notifications().len(), 2);
+        assert_eq!(cx.platform().delivered_system_notifications().len(), 2);
     }
 }

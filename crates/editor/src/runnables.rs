@@ -1083,8 +1083,8 @@ mod tests {
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
 
         // Clear stale data from startup events, then refresh.
         // first.rs is long enough that second.rs is below the ~47-line viewport.
@@ -1094,8 +1094,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
         assert_eq!(
             editor
                 .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1110,8 +1110,8 @@ mod tests {
                 editor.scroll_screen(&ScrollAmount::Page(1.0), window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
 
         let after_scroll = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1136,8 +1136,8 @@ mod tests {
                 editor.scroll_screen(&ScrollAmount::Page(-1.0), window, cx);
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(200));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
 
         assert_eq!(
             editor
@@ -1202,8 +1202,8 @@ mod tests {
         let editor = cx.add_window(|window, cx| {
             Editor::for_multibuffer(multi_buffer, Some(project.clone()), window, cx)
         });
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.executor().run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
 
         let labels = editor.update(cx, |editor, _, _| collect_runnable_labels(editor));
         assert_eq!(labels.unwrap(), expected);
@@ -1214,8 +1214,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx)
             })
             .unwrap();
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
         assert_eq!(
             listings.load(Ordering::Relaxed),
             4,
@@ -1310,8 +1310,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx);
             })
             .expect("editor update");
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
 
         let labels = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1332,8 +1332,8 @@ mod tests {
         fake_server
             .set_request_handler::<Runnables, _, _>(move |_, _| async move { Ok(Vec::new()) });
 
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
 
         let labels = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1385,8 +1385,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx);
             })
             .expect("editor update");
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
 
         let labels = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1424,8 +1424,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx);
             })
             .expect("editor update");
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
 
         let labels = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))
@@ -1529,8 +1529,8 @@ mod tests {
                 editor.refresh_runnables(None, window, cx);
             })
             .expect("editor update");
-        cx.executor().advance_clock(UPDATE_DEBOUNCE);
-        cx.executor().run_until_parked();
+        cx.advance_clock(UPDATE_DEBOUNCE);
+        cx.run_until_parked();
 
         let labels = editor
             .update(cx, |editor, _, _| collect_runnable_labels(editor))

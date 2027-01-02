@@ -300,13 +300,14 @@ impl ImageView {
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.modifiers.control || event.modifiers.platform {
             let delta: f32 = match event.delta {
                 ScrollDelta::Pixels(pixels) => pixels.y.into(),
                 ScrollDelta::Lines(lines) => lines.y * SCROLL_LINE_MULTIPLIER,
+                ScrollDelta::Pages(pages) => pages.y * SCROLL_LINE_MULTIPLIER,
             };
             let zoom_factor = if delta > 0.0 {
                 1.0 + delta.abs() * 0.01
@@ -315,10 +316,12 @@ impl ImageView {
             };
             self.set_zoom(self.zoom_level * zoom_factor, Some(event.position), cx);
         } else {
-            let delta = match event.delta {
-                ScrollDelta::Pixels(pixels) => pixels,
-                ScrollDelta::Lines(lines) => lines.map(|d| px(d * SCROLL_LINE_MULTIPLIER)),
-            };
+            let viewport_size = self
+                .container_bounds
+                .map_or_else(|| window.viewport_size(), |bounds| bounds.size);
+            let delta = event
+                .delta
+                .pixel_delta(px(SCROLL_LINE_MULTIPLIER), viewport_size);
             self.pan_offset += delta;
             cx.notify();
         }
@@ -1179,7 +1182,7 @@ mod tests {
     fn draw_window(cx: &mut VisualTestContext) {
         cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         });
     }
 
@@ -1238,8 +1241,9 @@ mod tests {
         let (project, image_item) = open_test_image(cx).await;
         let original_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-        let (image_view, cx) = cx
+        let (image_view, mut cx) = cx
             .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
         draw_window(cx);
@@ -1270,8 +1274,9 @@ mod tests {
         init_test(cx);
         let (project, image_item) = open_test_image(cx).await;
 
-        let (image_view, cx) = cx
+        let (image_view, mut cx) = cx
             .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+        let cx = &mut cx;
 
         let superseded_image = test_image(1);
         replace_image_and_draw(&image_item, superseded_image.clone(), cx);
@@ -1311,7 +1316,7 @@ mod tests {
         let (project, image_item) = open_test_image(cx).await;
         let prefetched_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let image_view = cx.update(|window, cx| {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
@@ -1332,7 +1337,7 @@ mod tests {
         init_test(cx);
         let (project, image_item) = open_test_image(cx).await;
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let original_image_view = cx.update(|window, cx| {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
@@ -1390,7 +1395,7 @@ mod tests {
         drop(original_render_image);
         drop(split_render_image);
         drop(split_image_view);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.run_until_parked();
 
         assert_eq!(split_render_image_weak.strong_count(), 0);
@@ -1410,8 +1415,9 @@ mod tests {
         let (project, image_item) = open_test_image(cx).await;
         let original_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-        let (image_view, cx) = cx
+        let (image_view, mut cx) = cx
             .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+        let cx = &mut cx;
 
         cx.run_until_parked();
         draw_window(cx);
@@ -1443,7 +1449,7 @@ mod tests {
         let (project, image_item) = open_test_image(cx).await;
         let original_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let image_view = cx.update(|window, cx| {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
@@ -1463,7 +1469,7 @@ mod tests {
         assert!(image_is_cached(&pending_image, cx));
 
         drop(image_view);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.run_until_parked();
 
         assert!(
@@ -1482,8 +1488,9 @@ mod tests {
         let (project, image_item) = open_test_image(cx).await;
         let original_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-        let (image_view, window_cx) = cx
+        let (image_view, mut window_cx) = cx
             .add_window_view(|window, cx| ImageView::new(image_item.clone(), project, window, cx));
+        let window_cx = &mut window_cx;
 
         window_cx.run_until_parked();
         draw_window(window_cx);
@@ -1510,7 +1517,7 @@ mod tests {
         init_test(cx);
         let (project, image_item) = open_test_image(cx).await;
 
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let image_view = cx.update(|window, cx| {
             cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
         });
@@ -1526,7 +1533,7 @@ mod tests {
 
         drop(render_image);
         drop(image_view);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.run_until_parked();
 
         assert!(
@@ -1542,7 +1549,7 @@ mod tests {
             let (project, image_item) = open_test_image(cx).await;
             let original_image = cx.read(|cx| image_item.read(cx).image.clone());
 
-            let window_cx = cx.add_empty_window();
+            let window_cx = &mut cx.add_empty_window();
             let original_view = window_cx.update(|window, cx| {
                 cx.new(|cx| ImageView::new(image_item.clone(), project, window, cx))
             });
@@ -1601,7 +1608,7 @@ mod tests {
             );
 
             drop(survivor);
-            window_cx.update(|window, cx| window.draw(cx).clear(cx));
+            window_cx.update(|window, cx| window.draw(cx));
             window_cx.run_until_parked();
             assert!(!image_is_cached(&original_image, window_cx));
             assert!(!image_is_cached(&reloaded_image, window_cx));

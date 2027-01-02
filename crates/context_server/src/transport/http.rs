@@ -517,7 +517,7 @@ mod tests {
                 client,
                 "http://mcp.example.com/mcp".to_string(),
                 HashMap::default(),
-                cx.background_executor.clone(),
+                cx.background_executor().clone(),
             );
 
             transport
@@ -527,7 +527,10 @@ mod tests {
 
             let mut responses = transport.receive();
             let next_response = responses.next().fuse();
-            let timeout = cx.background_executor.timer(Duration::from_secs(1)).fuse();
+            let timeout = cx
+                .background_executor()
+                .timer(Duration::from_secs(1))
+                .fuse();
             futures::pin_mut!(next_response, timeout);
 
             let response = futures::select_biased! {
@@ -562,7 +565,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider),
         );
 
@@ -595,7 +598,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         );
 
         transport
@@ -625,7 +628,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider.clone()),
         );
 
@@ -673,7 +676,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider.clone()),
         );
 
@@ -718,7 +721,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider.clone()),
         );
 
@@ -755,7 +758,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider.clone()),
         );
 
@@ -802,7 +805,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
         );
 
         let err = transport
@@ -841,7 +844,7 @@ mod tests {
             client,
             "http://mcp.example.com/mcp".to_string(),
             HashMap::default(),
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(provider.clone()),
         );
 

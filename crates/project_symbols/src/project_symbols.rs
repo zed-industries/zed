@@ -339,7 +339,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use gpui::{TestAppContext, VisualContext};
+    use gpui::{TestAppContext, WindowContext};
     use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use lsp::OneOf;
     use project::FakeFs;
@@ -440,8 +440,9 @@ mod tests {
             },
         );
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         // Create the project symbols view.
@@ -577,8 +578,9 @@ mod tests {
             },
         );
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let symbols = cx.new_window_entity(|window, cx| {
@@ -588,12 +590,13 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked_with_frame();
 
         symbols.update_in(cx, |p, window, cx| {
             p.update_matches("안".to_string(), window, cx);
         });
 
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         symbols.read_with(cx, |symbols, _| {
             assert_eq!(symbols.delegate.matches.len(), 1);
             assert_eq!(symbols.delegate.matches[0].string, "안녕");

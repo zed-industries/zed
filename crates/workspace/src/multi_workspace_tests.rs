@@ -20,27 +20,29 @@ fn init_test(cx: &mut TestAppContext) {
     });
 }
 
-fn setup_multi_workspace<'a>(
+fn setup_multi_workspace(
     projects: &[Entity<Project>],
-    cx: &'a mut TestAppContext,
-) -> (Entity<MultiWorkspace>, &'a mut VisualTestContext) {
+    cx: &mut TestAppContext,
+) -> (Entity<MultiWorkspace>, VisualTestContext) {
     let mut iterator = projects.iter();
     let project = iterator
         .next()
         .expect("At least one project should be provided")
         .clone();
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
 
     for project in iterator {
-        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+        multi_workspace.update_in(&mut cx, |multi_workspace, window, cx| {
             multi_workspace.test_add_workspace(project.clone(), window, cx);
         })
     }
 
     // Opening the sidebar retains the workspaces and establishes their project groups.
-    multi_workspace.update(cx, |multi_workspace, cx| multi_workspace.open_sidebar(cx));
+    multi_workspace.update(&mut cx, |multi_workspace, cx| {
+        multi_workspace.open_sidebar(cx)
+    });
     cx.run_until_parked();
 
     (multi_workspace, cx)
@@ -52,8 +54,9 @@ async fn test_sidebar_disabled_when_disable_ai_is_enabled(cx: &mut TestAppContex
     let fs = FakeFs::new(cx.executor());
     let project = Project::test(fs, [], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.read_with(cx, |mw, cx| {
         assert!(mw.multi_workspace_enabled(cx));
@@ -126,8 +129,9 @@ async fn test_multi_workspace_collapses_when_agent_is_disabled(cx: &mut TestAppC
     let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/root_b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(project_b, window, cx);
@@ -163,8 +167,9 @@ async fn test_project_group_keys_initial(cx: &mut TestAppContext) {
 
     let expected_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -193,8 +198,9 @@ async fn test_project_group_keys_add_workspace(cx: &mut TestAppContext) {
         "different roots should produce different keys"
     );
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -233,8 +239,9 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
     let key_a = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
     let key_b = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(project_b, window, cx);
     });
@@ -548,7 +555,8 @@ async fn test_local_workspace_lookup_skips_collab_with_same_paths(cx: &mut TestA
     collab_project.update(cx, |project, _| project.mark_as_collab_for_testing());
 
     let local_project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-    let (multi_workspace, cx) = setup_multi_workspace(&[collab_project, local_project], cx);
+    let (multi_workspace, mut cx) = setup_multi_workspace(&[collab_project, local_project], cx);
+    let cx = &mut cx;
 
     let paths = PathList::new(&[PathBuf::from(path!("/project"))]);
 
@@ -585,8 +593,9 @@ async fn test_project_group_keys_duplicate_not_added(cx: &mut TestAppContext) {
     let key_a2 = project_a2.read_with(cx, |p, cx| p.project_group_key(cx));
     assert_eq!(key_a, key_a2, "same root path should produce the same key");
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -616,8 +625,9 @@ async fn test_adding_worktree_updates_project_group_key(cx: &mut TestAppContext)
 
     let initial_key = project.read_with(cx, |p, cx| p.project_group_key(cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
 
     // Open sidebar to retain the workspace and create the initial group.
     multi_workspace.update(cx, |mw, cx| {
@@ -665,8 +675,9 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_when_sideba
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
     let project = Project::test(fs, ["/root_a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
 
     let active_workspace = multi_workspace.read_with(cx, |mw, cx| {
         assert!(
@@ -734,8 +745,9 @@ async fn test_find_or_create_workspace_uses_project_group_key_when_paths_are_mis
 
     let project_group_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
 
     let main_workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let main_workspace_id = main_workspace.entity_id();
@@ -790,8 +802,9 @@ async fn test_remove_fallback_via_find_or_create_skips_removed_workspaces(cx: &m
     let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/root_a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let workspace_a = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -840,8 +853,9 @@ async fn test_remove_keeping_the_project_does_not_switch_projects(cx: &mut TestA
     let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/root_b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let workspace_a = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let _workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -885,8 +899,9 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_after_sideb
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
     let project = Project::test(fs, ["/root_a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -948,8 +963,9 @@ async fn test_close_workspace_prefers_already_loaded_neighboring_workspace(
     let project_c = Project::test(fs, ["/root_c".as_ref()], cx).await;
     let project_c_key = project_c.read_with(cx, |project, cx| project.project_group_key(cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |multi_workspace, cx| {
         multi_workspace.open_sidebar(cx);
@@ -1042,7 +1058,9 @@ async fn test_close_workspace_prefers_workspace_in_same_project_group(cx: &mut T
     let project_b = Project::test(fs, ["/project-b".as_ref()], cx).await;
     let key_a = project_a_1.read_with(cx, |project, cx| project.project_group_key(cx));
     let key_b = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
-    let (multi_workspace, cx) = setup_multi_workspace(&[project_a_1, project_a_2, project_b], cx);
+    let (multi_workspace, mut cx) =
+        setup_multi_workspace(&[project_a_1, project_a_2, project_b], cx);
+    let cx = &mut cx;
 
     let (workspace_a_1, workspace_a_2) = multi_workspace.read_with(cx, |multi_workspace, cx| {
         let mut workspaces = multi_workspace.workspaces_for_project_group(&key_a, cx);
@@ -1110,7 +1128,8 @@ async fn test_close_workspace_opens_unloaded_local_neighbor(cx: &mut TestAppCont
     let project_a = Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/project-b".as_ref()], cx).await;
     let key_b = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
-    let (multi_workspace, cx) = setup_multi_workspace(&[project_a], cx);
+    let (multi_workspace, mut cx) = setup_multi_workspace(&[project_a], cx);
+    let cx = &mut cx;
     let workspace_a = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
     });
@@ -1154,7 +1173,8 @@ async fn test_remove_unloaded_project_group_removes_its_row(cx: &mut TestAppCont
     let project_a = Project::test(fs, ["/project-a".as_ref()], cx).await;
     let key_a = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
     let key_b = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project-b")]));
-    let (multi_workspace, cx) = setup_multi_workspace(&[project_a], cx);
+    let (multi_workspace, mut cx) = setup_multi_workspace(&[project_a], cx);
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |multi_workspace, _cx| {
         multi_workspace.test_add_project_group(ProjectGroup {
@@ -1189,7 +1209,8 @@ async fn test_remove_project_group_opens_unloaded_local_neighbor(cx: &mut TestAp
     let project_b = Project::test(fs, ["/project-b".as_ref()], cx).await;
     let key_a = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
     let key_b = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
-    let (multi_workspace, cx) = setup_multi_workspace(&[project_a], cx);
+    let (multi_workspace, mut cx) = setup_multi_workspace(&[project_a], cx);
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |multi_workspace, _cx| {
         multi_workspace.test_add_project_group(ProjectGroup {
@@ -1234,8 +1255,9 @@ async fn test_remove_project_group_replaces_unretained_active_workspace(cx: &mut
         )),
         PathList::new(&[PathBuf::from("/remote/project")]),
     );
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let workspace_a = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
     });
@@ -1306,8 +1328,9 @@ async fn test_switching_projects_with_sidebar_closed_retains_old_active_workspac
     let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/root_b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let workspace_a = multi_workspace.read_with(cx, |mw, cx| {
         assert!(
@@ -1355,8 +1378,9 @@ async fn test_remote_project_root_dir_changes_update_groups(cx: &mut TestAppCont
     let project_a = Project::test(fs.clone(), ["/root_a".as_ref()], cx).await;
     let project_b = Project::test(fs.clone(), ["/local_b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -1496,8 +1520,8 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
     cx.run_until_parked();
 
     // Cancelling keeps the empty workspace.
-    assert!(cx.has_pending_prompt(),);
-    cx.simulate_prompt_answer("Cancel");
+    assert!(cx.platform().has_pending_prompt(),);
+    cx.platform().simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert_eq!(open_task.await.unwrap(), empty_workspace);
     window
@@ -1522,8 +1546,8 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
         .unwrap();
     cx.run_until_parked();
 
-    assert!(cx.has_pending_prompt(),);
-    cx.simulate_prompt_answer("Don't Save");
+    assert!(cx.platform().has_pending_prompt(),);
+    cx.platform().simulate_prompt_answer("Don't Save");
     cx.run_until_parked();
 
     let workspace_a = open_task.await.unwrap();
@@ -1567,7 +1591,7 @@ async fn test_open_project_closes_empty_workspace_but_not_non_empty_ones(cx: &mu
         .unwrap();
     cx.run_until_parked();
 
-    assert!(!cx.has_pending_prompt());
+    assert!(!cx.platform().has_pending_prompt());
     assert_ne!(workspace_b, workspace_a);
     window
         .read_with(cx, |mw, _cx| {
@@ -1597,8 +1621,9 @@ async fn test_close_workspace_with_remote_neighbor_does_not_create_local_workspa
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
     let project_a = Project::test(fs, ["/root_a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -1666,8 +1691,9 @@ async fn test_remove_project_group_with_remote_neighbor_does_not_create_local_wo
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
     let project_a = Project::test(fs, ["/root_a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |mw, cx| {
         mw.open_sidebar(cx);
@@ -1737,10 +1763,11 @@ async fn test_nearest_retained_workspace(cx: &mut TestAppContext) {
     let key_c = project_c.read_with(cx, |project, cx| project.project_group_key(cx));
     let key_d = project_d.read_with(cx, |project, cx| project.project_group_key(cx));
 
-    let (multi_workspace, cx) = setup_multi_workspace(
+    let (multi_workspace, mut cx) = setup_multi_workspace(
         &[project_a_1, project_a_2, project_b, project_c, project_d],
         cx,
     );
+    let cx = &mut cx;
 
     multi_workspace.update(cx, |multi_workspace, cx| {
         assert_eq!(
@@ -1862,7 +1889,9 @@ async fn test_nearest_retained_workspace_skips_disconnected_workspace(cx: &mut T
     let project_a = Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = Project::test(fs, ["/project-b".as_ref()], cx).await;
     let key_a = project_a.read_with(cx, |project, cx| project.project_group_key(cx));
-    let (multi_workspace, cx) = setup_multi_workspace(&[project_a.clone(), project_b.clone()], cx);
+    let (multi_workspace, mut cx) =
+        setup_multi_workspace(&[project_a.clone(), project_b.clone()], cx);
+    let cx = &mut cx;
 
     project_b.update(cx, |project, cx| {
         project.mark_as_collab_for_testing();

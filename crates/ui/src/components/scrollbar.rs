@@ -1791,7 +1791,7 @@ mod tests {
             assert_eq!(state.show_state, VisibilityState::Visible);
         });
 
-        cx.executor().advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
+        cx.advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
         state.read_with(cx, |state, _| {
             assert_eq!(state.show_state, VisibilityState::for_autohide());
         });
@@ -1803,7 +1803,7 @@ mod tests {
         state.update(cx, |state, cx| state.schedule_auto_hide(cx));
 
         cx.update(|cx| cx.set_global(TestScrollbarSetting(ShowScrollbar::Always)));
-        cx.executor().advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
+        cx.advance_clock(SCROLLBAR_HIDE_DELAY_INTERVAL);
         state.read_with(cx, |state, _| {
             assert_eq!(state.show_state, VisibilityState::Visible);
         });
@@ -1938,12 +1938,13 @@ mod tests {
             }
         }
 
-        let (view, cx) = cx.add_window_view(|_, _| BorderedScrollbarView {
+        let (view, mut cx) = cx.add_window_view(|_, _| BorderedScrollbarView {
             scroll_handle: ScrollHandle::new(),
             theme: custom_theme,
         });
+        let cx = &mut cx;
         view.update(cx, |_, cx| cx.notify());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.update(|window, _| {
             let border_colors = window

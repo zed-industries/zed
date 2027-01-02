@@ -12228,7 +12228,7 @@ mod tests {
             })
             .expect("repository exists");
         assert!(fetches.lock().is_empty());
-        cx.executor().advance_clock(Duration::from_secs(15));
+        cx.advance_clock(Duration::from_secs(15));
         cx.run_until_parked();
         assert!(fetches.lock().is_empty(), "no remotes to fetch");
 
@@ -12348,7 +12348,7 @@ mod tests {
                 .update(cx, |project, cx| project.git_scans_complete(cx))
                 .await;
             cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(15));
+            cx.advance_clock(Duration::from_secs(15));
             cx.run_until_parked();
 
             let mut fetched_remotes = fetches
@@ -14167,7 +14167,7 @@ mod tests {
     #[gpui::test]
     async fn test_rescan_after_global_config_write(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             util::path!("/project"),
             json!({
@@ -14222,7 +14222,7 @@ mod tests {
     #[gpui::test]
     async fn test_open_commit_buffer_when_repository_fails_to_open(cx: &mut TestAppContext) {
         init_test(cx);
-        let fs = FakeFs::new(cx.background_executor.clone());
+        let fs = FakeFs::new(cx.background_executor().clone());
         fs.insert_tree(
             util::path!("/project"),
             json!({

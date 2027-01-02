@@ -16,8 +16,9 @@ use extension_host::ExtensionStore;
 use filter::{FilterData, FilteredServer};
 use futures::{FutureExt, StreamExt as _, channel::oneshot, future::Shared};
 use gpui::{
-    Action, AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity, Window,
+    Action, AnyElement, App, ClipboardItem, ClipboardKind, Context, DismissEvent, Entity,
+    EventEmitter, FocusHandle, Focusable, PromptLevel, Subscription, Task, TaskExt, WeakEntity,
+    Window,
 };
 use log::{debug, info};
 use open_path_prompt::OpenPathDelegate;
@@ -2843,7 +2844,10 @@ impl RemoteServerProjects {
                     connection_string: SharedString,
                     cx: &mut App,
                 ) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(connection_string.to_string()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(connection_string.to_string()),
+                    );
                     workspace
                         .update(cx, |this, cx| {
                             struct SshServerAddressCopiedToClipboard;
@@ -3222,8 +3226,9 @@ mod tests {
     #[gpui::test]
     async fn test_dev_container_waits_for_worktree_trust(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             open_restricted_workspace(&app_state, &[path!("/untrusted-dev-container")], cx).await;
+        let cx = &mut cx;
 
         cx.dispatch_action(OpenDevContainer);
         assert_eq!(open_modal(&workspace, cx), Some(OpenModal::Security));
@@ -3258,12 +3263,13 @@ mod tests {
     #[gpui::test]
     async fn test_dev_container_checks_trust_of_the_started_directory(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
-        let (workspace, cx) = open_restricted_workspace(
+        let (workspace, mut cx) = open_restricted_workspace(
             &app_state,
             &[path!("/trusted-root"), path!("/untrusted-root")],
             cx,
         )
         .await;
+        let cx = &mut cx;
         let worktree_ids = workspace.update(cx, |workspace, cx| {
             let project = workspace.project().read(cx);
             let worktree_store = project.worktree_store();
@@ -3327,10 +3333,11 @@ mod tests {
         fs.insert_file(&config_path, Vec::new()).await;
 
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         workspace.update_in(cx, |workspace, window, cx| {
@@ -3339,22 +3346,22 @@ mod tests {
                 RemoteServerProjects::new(false, fs.clone(), window, weak, cx)
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Settle the initial picker refresh before discovery changes its item count.
         fs.insert_file(&config_path, b"Host alpha beta\n".to_vec())
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-alpha").is_some());
         assert!(cx.debug_bounds("remote-server-beta").is_some());
 
         fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-alpha").is_none());
         assert!(cx.debug_bounds("remote-server-beta").is_some());
 
         fs.insert_file(&config_path, Vec::new()).await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-beta").is_none());
     }
 
@@ -3369,10 +3376,11 @@ mod tests {
         fs.insert_file(&config_path, b"Host beta\n".to_vec()).await;
 
         let project = Project::test(fs.clone(), [], cx).await;
-        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+        let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
             let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
             MultiWorkspace::new(workspace, window, cx)
         });
+        let cx = &mut cx;
         let workspace =
             multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
         let modal = workspace.update_in(cx, |workspace, window, cx| {
@@ -3384,25 +3392,25 @@ mod tests {
                 .active_modal::<RemoteServerProjects>(cx)
                 .expect("remote projects modal is open")
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         modal.update_in(cx, |modal, window, cx| {
             modal.default_picker.update(cx, |picker, cx| {
                 picker.set_query("be", window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-beta").is_some());
 
         fs.insert_file(&config_path, b"Host alpha beta berry\n".to_vec())
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-alpha").is_none());
         assert!(cx.debug_bounds("remote-server-beta").is_some());
         assert!(cx.debug_bounds("remote-server-berry").is_some());
 
         fs.insert_file(&config_path, b"Host alpha berry\n".to_vec())
             .await;
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("remote-server-alpha").is_none());
         assert!(cx.debug_bounds("remote-server-beta").is_none());
         assert!(cx.debug_bounds("remote-server-berry").is_some());
@@ -3433,8 +3441,9 @@ mod tests {
         cx.run_until_parked();
 
         let project = Project::test(fs.clone(), [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let cx = &mut cx;
 
         let modal = workspace.update_in(cx, |_workspace, window, cx| {
             let weak = cx.weak_entity();
@@ -3482,8 +3491,9 @@ mod tests {
 
         // A freshly connected remote project has no worktrees yet.
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let (workspace, cx) =
+        let (workspace, mut cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
 
         let modal = workspace.update_in(cx, |_workspace, window, cx| {
             let weak = cx.weak_entity();
@@ -3532,11 +3542,11 @@ mod tests {
         OtherRemoteServers,
     }
 
-    async fn open_restricted_workspace<'a>(
+    async fn open_restricted_workspace(
         app_state: &Arc<AppState>,
         roots: &[&str],
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<Workspace>, &'a mut VisualTestContext) {
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, VisualTestContext) {
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             trusted_worktrees::init(DbTrustedPaths::default(), cx);
@@ -3565,8 +3575,9 @@ mod tests {
         .await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace =
-            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        let workspace = multi_workspace.read_with(&cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        });
         cx.run_until_parked();
         (workspace, cx)
     }

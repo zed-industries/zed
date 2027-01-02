@@ -107,8 +107,9 @@ use {
     futures::FutureExt as _,
     git_ui::project_diff::ProjectDiff,
     gpui::{
-        App, AppContext as _, Bounds, Entity, KeyBinding, Modifiers, Render, VisualTestAppContext,
-        WindowBounds, WindowHandle, WindowOptions, point, px, size,
+        App, AppContext as _, Bounds, Entity, KeyBinding, Modifiers, Render,
+        TestBackgroundExecutorExt as _, VisualTestAppContext, WindowBounds, WindowHandle,
+        WindowOptions, point, px, size,
     },
     image::RgbaImage,
     project::{AgentId, Project},
@@ -160,6 +161,39 @@ mod constants {
 
 #[cfg(target_os = "macos")]
 use constants::*;
+
+/// Runs the app until `task` completes, including foreground tasks it waits for.
+///
+/// Filesystem work finishes on threads the test scheduler doesn't control, so this polls
+/// while advancing the simulated clock at roughly the pace of real time.
+///
+/// # Panics
+///
+/// Panics if `task` doesn't complete in time.
+#[cfg(target_os = "macos")]
+fn wait_for_task<R>(task: impl Future<Output = R>, cx: &VisualTestAppContext) -> R {
+    const POLL_INTERVAL: Duration = Duration::from_millis(1);
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    let executor = cx.application_handle().background_executor();
+    executor.allow_parking();
+    let mut task = std::pin::pin!(task);
+    let started_at = std::time::Instant::now();
+    let output = loop {
+        cx.run_until_parked();
+        if let Some(output) = task.as_mut().now_or_never() {
+            break output;
+        }
+        assert!(
+            started_at.elapsed() < TIMEOUT,
+            "timed out waiting for a task"
+        );
+        std::thread::sleep(POLL_INTERVAL);
+        cx.advance_clock(POLL_INTERVAL);
+    };
+    executor.forbid_parking();
+    output
+}
 
 #[cfg(target_os = "macos")]
 fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> {
@@ -312,13 +346,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         })
         .context("Failed to start adding worktree")?;
 
-    // Use block_test to wait for the worktree task
-    // block_test runs both foreground and background tasks, which is needed because
-    // worktree creation spawns foreground tasks via cx.spawn
-    // Allow parking since filesystem operations happen outside the test dispatcher
-    cx.background_executor.allow_parking();
-    let worktree_result = cx.foreground_executor.block_test(add_worktree_task);
-    cx.background_executor.forbid_parking();
+    let worktree_result = wait_for_task(add_worktree_task, &cx);
     worktree_result.context("Failed to add worktree")?;
 
     cx.run_until_parked();
@@ -330,12 +358,8 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         })
         .context("Failed to get workspace handle")?;
 
-    cx.background_executor.allow_parking();
-    let panel = cx
-        .foreground_executor
-        .block_test(ProjectPanel::load(weak_workspace, async_window_cx))
+    let panel = wait_for_task(ProjectPanel::load(weak_workspace, async_window_cx), &cx)
         .context("Failed to load project panel")?;
-    cx.background_executor.forbid_parking();
 
     workspace_window
         .update(&mut cx, |workspace, window, cx| {
@@ -372,9 +396,7 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
         .flatten();
 
     if let Some(task) = open_file_task {
-        cx.background_executor.allow_parking();
-        let block_result = cx.foreground_executor.block_test(task);
-        cx.background_executor.forbid_parking();
+        let block_result = wait_for_task(task, &cx);
         if let Ok(item) = block_result {
             workspace_window
                 .update(&mut cx, |workspace, window, cx| {
@@ -1098,9 +1120,7 @@ fn run_breakpoint_hover_visual_tests(
         })
         .context("Failed to start adding worktree")?;
 
-    cx.background_executor.allow_parking();
-    let worktree_result = cx.foreground_executor.block_test(add_worktree_task);
-    cx.background_executor.forbid_parking();
+    let worktree_result = wait_for_task(add_worktree_task, cx);
     worktree_result.context("Failed to add worktree")?;
 
     cx.run_until_parked();
@@ -1123,9 +1143,7 @@ fn run_breakpoint_hover_visual_tests(
         .flatten();
 
     if let Some(task) = open_file_task {
-        cx.background_executor.allow_parking();
-        cx.foreground_executor.block_test(task).log_err();
-        cx.background_executor.forbid_parking();
+        wait_for_task(task, cx).log_err();
     }
 
     cx.run_until_parked();
@@ -1169,7 +1187,7 @@ fn run_breakpoint_hover_visual_tests(
 
     // Step 1: Initial draw to register mouse listeners
     cx.update_window(workspace_window.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })?;
     cx.run_until_parked();
 
@@ -1187,7 +1205,7 @@ fn run_breakpoint_hover_visual_tests(
 
     // Step 4: Draw again to pick up the indicator state change
     cx.update_window(workspace_window.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })?;
     cx.run_until_parked();
 
@@ -1201,7 +1219,7 @@ fn run_breakpoint_hover_visual_tests(
 
     // Step 6: Final draw
     cx.update_window(workspace_window.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })?;
     cx.run_until_parked();
 
@@ -1227,7 +1245,7 @@ fn run_breakpoint_hover_visual_tests(
 
     // Draw to register the button's tooltip hover listener
     cx.update_window(workspace_window.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })?;
     cx.run_until_parked();
 
@@ -1245,7 +1263,7 @@ fn run_breakpoint_hover_visual_tests(
 
     // Draw to render the tooltip
     cx.update_window(workspace_window.into(), |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })?;
     cx.run_until_parked();
 
@@ -1559,11 +1577,7 @@ import { AiPaneTabContext } from 'context';
         project.find_or_create_worktree(&project_path, true, cx)
     });
 
-    cx.background_executor.allow_parking();
-    cx.foreground_executor
-        .block_test(add_worktree_task)
-        .log_err();
-    cx.background_executor.forbid_parking();
+    wait_for_task(add_worktree_task, cx).log_err();
 
     cx.run_until_parked();
 
@@ -1692,9 +1706,7 @@ import { AiPaneTabContext } from 'context';
         .flatten();
 
     if let Some(task) = open_file_task {
-        cx.background_executor.allow_parking();
-        cx.foreground_executor.block_test(task).log_err();
-        cx.background_executor.forbid_parking();
+        wait_for_task(task, cx).log_err();
     }
 
     // Wait for file to open
@@ -2048,12 +2060,7 @@ fn run_agent_thread_view_test(
         project.find_or_create_worktree(&project_path, true, cx)
     });
 
-    cx.background_executor.allow_parking();
-    let (worktree, _) = cx
-        .foreground_executor
-        .block_test(add_worktree_task)
-        .context("Failed to add worktree")?;
-    cx.background_executor.forbid_parking();
+    let (worktree, _) = wait_for_task(add_worktree_task, cx).context("Failed to add worktree")?;
 
     cx.run_until_parked();
 
@@ -2079,9 +2086,7 @@ fn run_agent_thread_view_test(
             .run(ToolInput::resolved(input), event_stream, cx)
     });
 
-    cx.background_executor.allow_parking();
-    let run_result = cx.foreground_executor.block_test(run_task);
-    cx.background_executor.forbid_parking();
+    let run_result = wait_for_task(run_task, cx);
     run_result.map_err(|e| match e {
         language_model::LanguageModelToolResultContent::Text(text) => {
             anyhow::anyhow!("ReadFileTool failed: {text}")
@@ -2164,12 +2169,8 @@ fn run_agent_thread_view_test(
         })
         .context("Failed to get workspace handle")?;
 
-    cx.background_executor.allow_parking();
-    let panel = cx
-        .foreground_executor
-        .block_test(AgentPanel::load(weak_workspace, async_window_cx))
+    let panel = wait_for_task(AgentPanel::load(weak_workspace, async_window_cx), cx)
         .context("Failed to load AgentPanel")?;
-    cx.background_executor.forbid_parking();
 
     cx.update_window(workspace_window.into(), |_, _window, cx| {
         workspace_window
@@ -2210,9 +2211,7 @@ fn run_agent_thread_view_test(
         thread.send(vec!["Show me the Zed logo".into()], cx)
     });
 
-    cx.background_executor.allow_parking();
-    let send_result = cx.foreground_executor.block_test(send_future);
-    cx.background_executor.forbid_parking();
+    let send_result = wait_for_task(send_future, cx);
     send_result.context("Failed to send message")?;
 
     cx.run_until_parked();
@@ -2463,7 +2462,7 @@ fn run_tool_permissions_visual_tests(
 
     // Refresh and redraw so the "Test Your Rules" input is present
     cx.update_window(settings_window, |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })
     .log_err();
     cx.run_until_parked();
@@ -2492,7 +2491,7 @@ fn run_tool_permissions_visual_tests(
 
     // Refresh and redraw
     cx.update_window(settings_window, |_, window, cx| {
-        window.draw(cx).clear(cx);
+        window.draw(cx);
     })
     .log_err();
     cx.run_until_parked();
@@ -2650,11 +2649,7 @@ fn run_multi_workspace_sidebar_visual_tests(
         })
         .context("Failed to start adding worktree 1")?;
 
-    cx.background_executor.allow_parking();
-    cx.foreground_executor
-        .block_test(add_worktree1_task)
-        .context("Failed to add worktree 1")?;
-    cx.background_executor.forbid_parking();
+    wait_for_task(add_worktree1_task, cx).context("Failed to add worktree 1")?;
 
     cx.run_until_parked();
 
@@ -2669,11 +2664,7 @@ fn run_multi_workspace_sidebar_visual_tests(
         })
         .context("Failed to start adding worktree 2")?;
 
-    cx.background_executor.allow_parking();
-    cx.foreground_executor
-        .block_test(add_worktree2_task)
-        .context("Failed to add worktree 2")?;
-    cx.background_executor.forbid_parking();
+    wait_for_task(add_worktree2_task, cx).context("Failed to add worktree 2")?;
 
     cx.run_until_parked();
 
@@ -2772,13 +2763,9 @@ fn run_multi_workspace_sidebar_visual_tests(
         })
         .context("Failed to create test threads")?;
 
-    cx.background_executor.allow_parking();
     for task in save_tasks {
-        cx.foreground_executor
-            .block_test(task)
-            .context("Failed to save test thread")?;
+        wait_for_task(task, cx).context("Failed to save test thread")?;
     }
-    cx.background_executor.forbid_parking();
 
     cx.run_until_parked();
 
@@ -3365,11 +3352,7 @@ fn create_project_with_worktree(
         })
     });
 
-    cx.background_executor.allow_parking();
-    cx.foreground_executor
-        .block_test(add_task)
-        .context("Failed to add worktree")?;
-    cx.background_executor.forbid_parking();
+    wait_for_task(add_task, cx).context("Failed to add worktree")?;
 
     cx.run_until_parked();
     Ok(project)
@@ -3583,11 +3566,8 @@ fn run_sidebar_duplicate_project_names_visual_tests(
                 project.find_or_create_worktree(&baz_zed, true, cx)
             })
         });
-        cx.background_executor.allow_parking();
-        cx.foreground_executor
-            .block_test(add_second_worktree)
+        wait_for_task(add_second_worktree, cx)
             .context("Failed to add second worktree to project 3")?;
-        cx.background_executor.forbid_parking();
         cx.run_until_parked();
 
         let window = open_sidebar_test_window(vec![project1, project2, project3], &app_state, cx)?;

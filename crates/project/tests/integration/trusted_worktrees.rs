@@ -41,7 +41,7 @@ async fn test_differently_cased_db_trusted_parent_path(cx: &mut TestAppContext) 
     use util::{paths::SanitizedPath, test::TempTree};
 
     init_test(cx);
-    cx.executor().allow_parking();
+    cx.driver().allow_parking();
 
     let dir = TempTree::new(json!({ "Dev": { "one": {}, "two": {} } }));
     let root = SanitizedPath::new(dir.path()).as_path().to_path_buf();
@@ -140,7 +140,7 @@ async fn test_differently_cased_db_trusted_path_on_mapped_drive(cx: &mut TestApp
     }
 
     init_test(cx);
-    cx.executor().allow_parking();
+    cx.driver().allow_parking();
 
     let dir = TempTree::new(json!({ "Project": {} }));
     let Some(drive) = MappedDrive::new(SanitizedPath::new(dir.path()).as_path()) else {
@@ -179,7 +179,7 @@ async fn test_differently_cased_db_trusted_path_longer_than_max_path(cx: &mut Te
     use util::{paths::SanitizedPath, test::TempTree};
 
     init_test(cx);
-    cx.executor().allow_parking();
+    cx.driver().allow_parking();
 
     let dir = TempTree::new(json!({}));
     let root = dir.path().join("review");
@@ -293,7 +293,7 @@ async fn test_differently_cased_db_trusted_path_under_unlistable_parent(cx: &mut
     }
 
     init_test(cx);
-    cx.executor().allow_parking();
+    cx.driver().allow_parking();
 
     let dir = TempTree::new(json!({ "Private": { "Project": {} } }));
     let root = SanitizedPath::new(dir.path()).as_path().to_path_buf();
@@ -424,7 +424,7 @@ async fn test_db_trusted_path_in_case_sensitive_directory(cx: &mut TestAppContex
     use util::{command::new_command, paths::SanitizedPath, test::TempTree};
 
     init_test(cx);
-    cx.executor().allow_parking();
+    cx.driver().allow_parking();
 
     let dir = TempTree::new(json!({ "case-test": {} }));
     let root = SanitizedPath::new(dir.path()).as_path().join("case-test");

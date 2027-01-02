@@ -938,7 +938,8 @@ impl Editor {
                 .to_pixels(text_layout_details.rem_size);
             let on_screen = match text_layout_details
                 .text_system
-                .em_advance(font_id, font_size)
+                .advance(font_id, font_size, 'm')
+                .map(|advance| advance.width)
                 .log_err()
             {
                 Some(em_advance) => {

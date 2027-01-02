@@ -755,16 +755,17 @@ mod tests {
         );
 
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         cx.focus(&workspace);
         cx.update(|window, cx| {
             window.dispatch_action(project_diff::Diff.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let uncommitted_item = workspace.update(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
@@ -773,7 +774,7 @@ mod tests {
         workspace.update_in(cx, |workspace, window, cx| {
             StagedDiff::deploy_at(workspace, None, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update(cx, |workspace, cx| {
             let staged_diff = workspace.active_item_as::<StagedDiff>(cx).unwrap();
@@ -856,15 +857,16 @@ mod tests {
             .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         workspace.update_in(cx, |workspace, window, cx| {
             StagedDiff::deploy_at(workspace, None, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         let editor = workspace.update(cx, |workspace, cx| {
             let staged_diff = workspace.active_item_as::<StagedDiff>(cx).unwrap();
@@ -900,7 +902,7 @@ mod tests {
         cx.update(|window, cx| {
             window.dispatch_action(git::ToggleStaged.boxed_clone(), cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // The hunk is optimistically suppressed from the staged view, and the
         // index write has landed.
@@ -921,7 +923,7 @@ mod tests {
         );
 
         fs.unpause_events_and_flush();
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Once the write is reconciled, the staged view remains empty.
         editor.read_with(cx, |editor, cx| {
@@ -982,8 +984,9 @@ mod tests {
         );
 
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
         cx.run_until_parked();
 

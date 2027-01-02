@@ -15,7 +15,7 @@ use std::{
 use futures::{FutureExt, StreamExt};
 
 use fs::*;
-use gpui::{BackgroundExecutor, Task, TestAppContext};
+use gpui::{BackgroundExecutor, Task, TestAppContext, TestBackgroundExecutorExt as _};
 use serde_json::json;
 use tempfile::TempDir;
 use util::path;
@@ -824,18 +824,17 @@ async fn test_fake_fs_copy_and_remove_semantics(executor: BackgroundExecutor) {
 #[gpui::test]
 async fn test_realfs_file_locks(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let executor = cx.executor();
     let temp_dir = TempDir::new().unwrap();
-    let fs = RealFs::new(None, executor.clone());
-    assert_file_lock_semantics(temp_dir.path(), fs, &executor).await;
+    let fs = RealFs::new(None, cx.executor());
+    assert_file_lock_semantics(temp_dir.path(), fs, cx).await;
 }
 
 #[gpui::test]
-async fn test_fake_fs_file_locks(executor: BackgroundExecutor) {
-    let fs = FakeFs::new(executor.clone());
+async fn test_fake_fs_file_locks(cx: &mut TestAppContext) {
+    let fs = FakeFs::new(cx.executor());
     let root = Path::new(path!("/root"));
     fs.create_dir(root).await.unwrap();
-    assert_file_lock_semantics(root, fs, &executor).await;
+    assert_file_lock_semantics(root, fs, cx).await;
 }
 
 #[gpui::test]
@@ -854,7 +853,7 @@ async fn test_realfs_lock_waiters_leave_threads_for_file_operations(cx: &mut Tes
     let waiters = (0..512)
         .map(|_| spawn_lock_file(&fs, &lock_path, FileLockKind::Shared, &executor))
         .collect::<Vec<_>>();
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     // The holder of a lock must still be able to use the file system to finish its work.
     fs.create_file(&temp_dir.path().join("file"), CreateOptions::default())
@@ -875,7 +874,7 @@ fn spawn_lock_file(
     executor.spawn(async move { fs.lock_file(&path, kind).await.unwrap() })
 }
 
-async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &BackgroundExecutor) {
+async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, cx: &TestAppContext) {
     let lock_path = root.join("file.lock");
 
     let shared = fs
@@ -897,7 +896,7 @@ async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &Bac
     );
 
     let acquired = Arc::new(AtomicBool::new(false));
-    let exclusive = executor.spawn({
+    let exclusive = cx.background_executor().spawn({
         let fs = fs.clone();
         let lock_path = lock_path.clone();
         let acquired = acquired.clone();
@@ -911,7 +910,7 @@ async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &Bac
         }
     });
     drop(shared);
-    executor.run_until_parked();
+    cx.run_until_parked();
     assert!(
         !acquired.load(Ordering::SeqCst),
         "an exclusive lock waits for every shared lock to be released"
@@ -926,8 +925,13 @@ async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &Bac
         "a shared lock conflicts with an exclusive one"
     );
 
-    let cancelled = spawn_lock_file(&fs, &lock_path, FileLockKind::Exclusive, executor);
-    executor.run_until_parked();
+    let cancelled = spawn_lock_file(
+        &fs,
+        &lock_path,
+        FileLockKind::Exclusive,
+        cx.background_executor(),
+    );
+    cx.run_until_parked();
     drop(cancelled);
     drop(exclusive);
     assert!(
@@ -947,8 +951,13 @@ async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &Bac
         .lock_file(&lock_path, FileLockKind::Exclusive)
         .await
         .unwrap();
-    let waiter = spawn_lock_file(&fs, &lock_path, FileLockKind::Exclusive, executor);
-    executor.run_until_parked();
+    let waiter = spawn_lock_file(
+        &fs,
+        &lock_path,
+        FileLockKind::Exclusive,
+        cx.background_executor(),
+    );
+    cx.run_until_parked();
     fs.remove_file(&lock_path, RemoveOptions::default())
         .await
         .unwrap();
@@ -963,8 +972,13 @@ async fn assert_file_lock_semantics(root: &Path, fs: Arc<dyn Fs>, executor: &Bac
         .lock_file(&lock_path, FileLockKind::Exclusive)
         .await
         .unwrap();
-    let waiter = spawn_lock_file(&fs, &lock_path, FileLockKind::Exclusive, executor);
-    executor.run_until_parked();
+    let waiter = spawn_lock_file(
+        &fs,
+        &lock_path,
+        FileLockKind::Exclusive,
+        cx.background_executor(),
+    );
+    cx.run_until_parked();
     fs.remove_file(&lock_path, RemoveOptions::default())
         .await
         .unwrap();
@@ -1710,7 +1724,7 @@ async fn test_realfs_watch_stress_reports_missed_paths(
 
 #[gpui::test]
 async fn restore_can_be_retried_after_collision(cx: &mut TestAppContext) {
-    let fs = FakeFs::new(cx.background_executor.clone());
+    let fs = FakeFs::new(cx.background_executor().clone());
     let path = path!("/root/a.txt");
     let remove_options = RemoveOptions::default();
     fs.insert_tree(path!("/root"), json!({ "a.txt": "original"}))

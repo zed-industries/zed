@@ -6,7 +6,7 @@ use editor::{
     actions::{DeleteToPreviousWordStart, SelectAll, SplitSelectionIntoLines},
 };
 use gpui::{
-    App, AppContext as _, BenchAppContext, BorrowAppContext as _, Focusable as _, UpdateGlobal as _,
+    App, AppContext as _, BenchAppContext, Focusable as _, GlobalContext as _, UpdateGlobal as _,
 };
 use indoc::{formatdoc, indoc};
 use language::{Buffer, Capability, DiskState, File, LocalFile, Rope};

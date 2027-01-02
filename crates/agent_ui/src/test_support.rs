@@ -280,8 +280,7 @@ pub fn type_draft_prompt(panel: &Entity<AgentPanel>, text: &str, cx: &mut Visual
     cx.run_until_parked();
     // Drain the debounced draft-prompt persist task so the kvp write has
     // landed by the time we return.
-    cx.executor()
-        .advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
+    cx.advance_clock(crate::conversation_view::DRAFT_PROMPT_PERSIST_DEBOUNCE * 2);
     cx.run_until_parked();
 }
 

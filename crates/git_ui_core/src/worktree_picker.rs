@@ -2902,7 +2902,7 @@ mod tests {
         );
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -3288,16 +3288,16 @@ mod tests {
         assert!(deleting_worktree_paths(&worktree_picker, &mut cx).contains(&worktree_path));
 
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
         assert!(
             !deleting_worktree_paths(&worktree_picker, &mut cx).contains(&worktree_path),
             "pending delete state should clear while waiting for force-delete confirmation"
         );
 
-        cx.simulate_prompt_answer("Force Delete");
+        cx.platform().simulate_prompt_answer("Force Delete");
         cx.run_until_parked();
 
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         assert!(deleting_worktree_paths(&worktree_picker, &mut cx).is_empty());
         assert!(!picker_contains_worktree(
             &worktree_picker,
@@ -3335,13 +3335,13 @@ mod tests {
         assert!(pending_paths.contains(&worktree_path));
 
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        assert!(cx.platform().has_pending_prompt());
         assert!(deleting_worktree_paths(&worktree_picker, &mut cx).is_empty());
 
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
         cx.run_until_parked();
 
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         assert!(picker_contains_worktree(
             &worktree_picker,
             &worktree_path,
@@ -3398,7 +3398,7 @@ mod tests {
 
         cx.run_until_parked();
 
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         assert!(deleting_worktree_paths(&worktree_picker, &mut cx).is_empty());
         assert!(!picker_contains_worktree(
             &worktree_picker,
@@ -3434,7 +3434,7 @@ mod tests {
         );
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -3464,7 +3464,7 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let window_handle =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -3533,7 +3533,7 @@ mod tests {
         );
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let repository = project.read_with(cx, |project, cx| {
             project.repositories(cx).values().next().unwrap().clone()
@@ -3555,7 +3555,7 @@ mod tests {
         .unwrap();
 
         let worktree_project = Project::test(fs.clone(), [worktree_path.as_path()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let main_group_key = project.read_with(cx, |project, cx| project.project_group_key(cx));
         let worktree_group_key =
@@ -3890,7 +3890,7 @@ mod tests {
             );
         }
         let two_repositories = Project::test(fs.clone(), [a.as_path(), b.as_path()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         for (repository_path, linked_path) in [(&a, &linked_a), (&b, &linked_b)] {
             let repository = two_repositories.read_with(cx, |project, cx| {
                 project
@@ -3999,7 +3999,7 @@ mod tests {
         more_linked_worktrees
             .update(cx, |project, cx| project.git_scans_complete(cx))
             .await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         let added_workspace = window_handle
             .update(&mut window_cx, |multi_workspace, window, cx| {
                 let added_workspace =
@@ -5138,7 +5138,7 @@ mod tests {
             if picker_rows(&worktree_picker, &mut cx) == expected_rows {
                 break;
             }
-            cx.background_executor
+            cx.background_executor()
                 .timer(std::time::Duration::from_millis(50))
                 .await;
         }
@@ -5159,7 +5159,7 @@ mod tests {
             if window_root_paths(&cx) == vec![vec![source_path.clone()]] {
                 break;
             }
-            cx.background_executor
+            cx.background_executor()
                 .timer(std::time::Duration::from_millis(50))
                 .await;
         }
@@ -5194,17 +5194,17 @@ mod tests {
             format!("git: {}", checkout_path.display()),
             "closed: beta (Some(\"topic\"))".to_string(),
         ];
-        let started = cx.background_executor.now();
+        let started = cx.background_executor().now();
         for _ in 0..200 {
             cx.run_until_parked();
             if picker_rows(&worktree_picker, &mut cx) == expected_rows {
                 break;
             }
-            cx.background_executor
+            cx.background_executor()
                 .timer(std::time::Duration::from_millis(50))
                 .await;
         }
-        let elapsed = cx.background_executor.now() - started;
+        let elapsed = cx.background_executor().now() - started;
         let arrival = if elapsed < SOURCE_CHECKOUT_WAIT {
             "before the source row wait ends"
         } else if elapsed < Duration::from_secs(5) {
@@ -5431,7 +5431,7 @@ mod tests {
                 .update(cx, |project, cx| project.git_scans_complete(cx))
                 .await;
         }
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
         assert_eq!(
             project.read_with(cx, |project, cx| project.project_group_key(cx)),
             open_project.read_with(cx, |project, cx| project.project_group_key(cx)),

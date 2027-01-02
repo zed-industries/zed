@@ -8,7 +8,7 @@ use extension::{
 };
 use extension_host::wasm_host::WasmHost;
 use fs::{Fs, RealFs};
-use gpui::{AppContext as _, TestAppContext, TestDispatcher};
+use gpui::{AppContext as _, TestAppContext, TestBackgroundExecutorExt as _};
 use http_client::{FakeHttpClient, Response};
 
 use reqwest_client::ReqwestClient;
@@ -47,8 +47,7 @@ fn extension_benchmarks(c: &mut Criterion) {
 
 fn init() -> TestAppContext {
     const SEED: u64 = 9999;
-    let dispatcher = TestDispatcher::new(SEED);
-    let cx = TestAppContext::build(dispatcher, None);
+    let cx = TestAppContext::builder().with_seed(SEED).build();
     cx.executor().allow_parking();
     cx.update(|cx| {
         let store = SettingsStore::test(cx);

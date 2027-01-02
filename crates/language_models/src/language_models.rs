@@ -310,7 +310,7 @@ mod tests {
     use anyhow::Result;
     use clock::FakeSystemClock;
     use feature_flags::FeatureFlagAppExt as _;
-    use gpui::{AppContext as _, AsyncApp, BorrowAppContext as _};
+    use gpui::{AppContext as _, AsyncApp, GlobalContext as _};
     use http_client::FakeHttpClient;
     use language_model::IconOrSvg;
     use release_channel::AppVersion;

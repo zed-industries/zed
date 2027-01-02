@@ -13,11 +13,11 @@ use db::kvp::KeyValueStore;
 use editor::{Editor, EditorElement, EditorStyle};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings, match_strings_sync};
 use gpui::{
-    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, DismissEvent, Div,
-    Empty, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, KeyContext, MouseButton,
-    MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy, SharedString, Subscription, Task,
-    TextStyle, UniformListScrollHandle, WeakEntity, Window, actions, anchored, canvas, deferred,
-    div, fill, point, prelude::*, px, size, uniform_list,
+    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem, ClipboardKind,
+    DismissEvent, Div, Empty, Entity, EventEmitter, FocusHandle, Focusable, FontStyle, KeyContext,
+    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy, SharedString,
+    Subscription, Task, TextStyle, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
+    canvas, deferred, div, fill, point, prelude::*, px, size, uniform_list,
 };
 
 use menu::{Cancel, Confirm, SecondaryConfirm, SelectNext, SelectPrevious};
@@ -159,7 +159,10 @@ pub fn init(cx: &mut App) {
                 cx.spawn(async move |workspace, cx| {
                     let room_id = romo_id_fut.await.context("Failed to get livekit room")?;
                     workspace.update(cx, |workspace, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(room_id));
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(room_id),
+                        );
                         workspace.show_toast(
                             workspace::Toast::new(
                                 NotificationId::unique::<RoomIdCopiedToast>(),
@@ -2610,7 +2613,7 @@ impl CollabPanel {
             return;
         };
         let item = ClipboardItem::new_string(channel.link(cx));
-        cx.write_to_clipboard(item)
+        cx.write_clipboard(ClipboardKind::Standard, item)
     }
 
     fn copy_channel_notes_link(&mut self, channel_id: ChannelId, cx: &mut Context<Self>) {
@@ -2619,7 +2622,7 @@ impl CollabPanel {
             return;
         };
         let item = ClipboardItem::new_string(channel.notes_link(None, cx));
-        cx.write_to_clipboard(item)
+        cx.write_clipboard(ClipboardKind::Standard, item)
     }
 
     fn render_disabled_by_organization(&mut self, _cx: &mut Context<Self>) -> Div {

@@ -704,14 +704,14 @@ mod tests {
             }
         });
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         let err = request_task.await.expect_err("timed-out request must fail");
         assert!(
             err.to_string().contains("Context server request timeout"),
             "unexpected error: {err}"
         );
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let first_raw = sent_rx.try_recv().expect("outbound request sent");
         let first_msg: serde_json::Value = serde_json::from_str(&first_raw).unwrap();
@@ -778,7 +778,7 @@ mod tests {
             }
         });
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         let err = match request_task.await {
             Ok(_) => panic!("timed-out initialize handshake must fail"),
             Err(err) => err,
@@ -788,7 +788,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let first_raw = sent_rx
             .try_recv()
@@ -829,7 +829,7 @@ mod tests {
                 .await
         });
 
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         let err = match init_task.await {
             Ok(_) => panic!("timed-out protocol initialize must fail"),
             Err(err) => err,
@@ -839,7 +839,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let first_raw = sent_rx
             .try_recv()

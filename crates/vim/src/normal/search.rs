@@ -1443,6 +1443,7 @@ mod test {
             "ˇaa aa aa"
         })
         .await;
+        cx.run_until_parked_with_frame();
 
         cx.simulate_shared_keystrokes("/ a a").await;
         cx.simulate_shared_keystrokes("enter").await;
@@ -1698,7 +1699,7 @@ mod test {
             a
              "
         });
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         cx.run_until_parked();
 
         cx.simulate_shared_keystrokes("/ a enter").await;
@@ -1764,17 +1765,17 @@ mod test {
 
         // Move cursor to line 2
         cx.simulate_keystrokes("j");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_state("hello world\nˇfoo bar\nhello again\n", Mode::Normal);
 
         // Open search and type a query that matches line 3
         cx.simulate_keystrokes("/ a g a i n");
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Simulate the editor gaining focus while search is still open
         // This represents the user clicking in the editor
         cx.update_editor(|_, window, cx| cx.focus_self(window));
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Now dismiss the search bar directly
         cx.workspace(|workspace, window, cx| {
@@ -1789,7 +1790,7 @@ mod test {
                 });
             }
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         // Cursor should NOT be restored to line 2 (row 1) where search was opened.
         // Since the user "clicked" in the editor (by focusing it), prior_selections

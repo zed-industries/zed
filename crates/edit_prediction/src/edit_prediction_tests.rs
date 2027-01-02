@@ -178,8 +178,7 @@ async fn test_refresh_prediction_from_buffer_honors_debounce_duration(cx: &mut T
     // The configured debounce duration should prevent the request from being sent immediately.
     assert_no_predict_request_ready(&mut requests.predict_v4);
 
-    cx.background_executor
-        .advance_clock(Duration::from_millis(150));
+    cx.advance_clock(Duration::from_millis(150));
     cx.run_until_parked();
 
     let (_request, respond_tx) = requests.predict_v4.next().await.unwrap();
@@ -378,8 +377,7 @@ async fn test_zeta_request_sends_settled_body_when_data_collection_is_disabled(
 
     prediction_task.await.unwrap().unwrap();
     cx.run_until_parked();
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let settled_request = requests
@@ -584,7 +582,7 @@ async fn test_edit_history_getter_pause_splits_last_event(cx: &mut TestAppContex
     });
 
     // Simulate a pause longer than the grouping threshold (e.g. 500ms).
-    cx.executor().advance_clock(LAST_CHANGE_GROUPING_TIME * 2);
+    cx.advance_clock(LAST_CHANGE_GROUPING_TIME * 2);
     cx.run_until_parked();
 
     // Second burst: append " are you?" immediately after "How" on the same line.
@@ -1486,8 +1484,7 @@ async fn test_empty_prediction(cx: &mut TestAppContext) {
             e2e_latency_ms: Some(0),
         }]
     );
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let settled_request = requests
@@ -2193,15 +2190,13 @@ async fn test_cloud_timeout_backs_off_zeta_requests(cx: &mut TestAppContext) {
             cx,
         );
     });
-    cx.background_executor
-        .advance_clock(EditPredictionStore::THROTTLE_TIMEOUT);
-    cx.background_executor.run_until_parked();
+    cx.advance_clock(EditPredictionStore::THROTTLE_TIMEOUT);
+    cx.run_until_parked();
     cx.run_until_parked();
     assert_no_predict_request_ready(&mut requests.predict);
 
-    cx.background_executor
-        .advance_clock(REQUEST_TIMEOUT_BACKOFF);
-    cx.background_executor.run_until_parked();
+    cx.advance_clock(REQUEST_TIMEOUT_BACKOFF);
+    cx.run_until_parked();
     cx.run_until_parked();
 
     ep_store.update(cx, |ep_store, cx| {
@@ -2434,7 +2429,7 @@ async fn test_rejections_flushing(cx: &mut TestAppContext) {
         );
     });
 
-    cx.executor().advance_clock(REJECT_REQUEST_DEBOUNCE);
+    cx.advance_clock(REJECT_REQUEST_DEBOUNCE);
     cx.run_until_parked();
 
     let (reject_request, respond_tx) = requests.reject.next().await.unwrap();
@@ -2487,7 +2482,7 @@ async fn test_rejections_flushing(cx: &mut TestAppContext) {
     assert_eq!(reject_request.rejections[49].request_id, "batch-49");
 
     // Remaining items are debounced with the next batch
-    cx.executor().advance_clock(Duration::from_secs(15));
+    cx.advance_clock(Duration::from_secs(15));
     cx.run_until_parked();
 
     let (reject_request, respond_tx) = requests.reject.next().await.unwrap();
@@ -2509,7 +2504,7 @@ async fn test_rejections_flushing(cx: &mut TestAppContext) {
         );
     });
 
-    cx.executor().advance_clock(REJECT_REQUEST_DEBOUNCE);
+    cx.advance_clock(REJECT_REQUEST_DEBOUNCE);
     cx.run_until_parked();
 
     let (reject_request, _respond_tx) = requests.reject.next().await.unwrap();
@@ -2530,7 +2525,7 @@ async fn test_rejections_flushing(cx: &mut TestAppContext) {
         );
     });
 
-    cx.executor().advance_clock(REJECT_REQUEST_DEBOUNCE);
+    cx.advance_clock(REJECT_REQUEST_DEBOUNCE);
     cx.run_until_parked();
 
     // Retry should include both the failed item and the new one
@@ -3595,7 +3590,7 @@ async fn run_edit_prediction(
     ep_store.update(cx, |ep_store, cx| {
         ep_store.register_buffer(buffer, &project, cx)
     });
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
     let prediction_task = ep_store.update(cx, |ep_store, cx| {
         ep_store.request_prediction(
             &project,
@@ -3925,7 +3920,7 @@ async fn test_unauthenticated_without_custom_url_blocks_prediction_impl(cx: &mut
     ep_store.update(cx, |ep_store, cx| {
         ep_store.register_buffer(&buffer, &project, cx)
     });
-    cx.background_executor.run_until_parked();
+    cx.run_until_parked();
 
     let completion_task = ep_store.update(cx, |ep_store, cx| {
         ep_store.set_edit_prediction_model(EditPredictionModel::Zeta);
@@ -4138,8 +4133,7 @@ async fn test_edit_prediction_settled(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
 
-        cx.executor()
-            .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 2);
+        cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 2);
         cx.run_until_parked();
         assert!(
             settled_events.lock().is_empty(),
@@ -4154,8 +4148,7 @@ async fn test_edit_prediction_settled(cx: &mut TestAppContext) {
     // Advance a small amount so B's quiescence window starts later than A's,
     // but not so much that A settles (A's last edit was at the start of
     // iteration 3, and it needs a full Q to settle).
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 4);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 4);
     cx.run_until_parked();
     assert!(settled_events.lock().is_empty());
 
@@ -4201,8 +4194,7 @@ async fn test_edit_prediction_settled(cx: &mut TestAppContext) {
     // (Q/4 since we already advanced Q/4 in phase 3 on top of the loop's
     // 3*Q/2). At that point A has been quiet for Q and settles, but B was
     // enqueued only Q/4 ago and stays pending.
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 4);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE / 4);
     cx.run_until_parked();
 
     {
@@ -4218,8 +4210,7 @@ async fn test_edit_prediction_settled(cx: &mut TestAppContext) {
     // --- Phase 5: let more time pass for region B to settle ---
     // B's last edit was Q/4 before A settled. The worker rescheduled to
     // B's last_edit_at + Q, which is 3Q/4 from now.
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE * 3 / 4);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE * 3 / 4);
     cx.run_until_parked();
 
     {
@@ -4456,7 +4447,7 @@ async fn test_edit_prediction_settled_sends_sample_data_after_quiescence(cx: &mu
             .can_collect_data = false;
     });
 
-    cx.executor().advance_clock(LAST_CHANGE_GROUPING_TIME * 2);
+    cx.advance_clock(LAST_CHANGE_GROUPING_TIME * 2);
     cx.run_until_parked();
 
     for (ix, row) in [2, 20, 30, 40, 50].into_iter().enumerate() {
@@ -4468,8 +4459,7 @@ async fn test_edit_prediction_settled_sends_sample_data_after_quiescence(cx: &mu
         cx.run_until_parked();
     }
 
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let mut settled_by_id = std::collections::HashMap::new();
@@ -4634,8 +4624,7 @@ async fn test_edit_prediction_settled_sample_data_requires_observing_all_events_
     )
     .await;
 
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let mut settled_by_id = std::collections::HashMap::new();
@@ -4714,8 +4703,7 @@ async fn test_edit_prediction_settled_drops_sample_when_buffer_release_finalized
         cx,
     )
     .await;
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let request = requests
@@ -4763,8 +4751,7 @@ async fn test_edit_prediction_settled_drops_future_events_when_their_oss_status_
     });
     cx.run_until_parked();
 
-    cx.executor()
-        .advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
+    cx.advance_clock(EDIT_PREDICTION_SETTLED_QUIESCENCE);
     cx.run_until_parked();
 
     let settled_request = requests

@@ -221,6 +221,7 @@ pub fn init(cx: &mut App) {
                     directories: true,
                     multiple: false,
                     prompt: None,
+                    starting_directory: None,
                 },
                 DirectoryLister::Local(
                     workspace.project().clone(),
@@ -2037,6 +2038,7 @@ fn open_local_project(
                 directories: true,
                 multiple: true,
                 prompt: None,
+                starting_directory: None,
             },
             if create_new_window {
                 OpenPathPromptMode::NewWindow
@@ -2515,17 +2517,14 @@ mod tests {
     }
 
     fn draw(cx: &mut VisualTestContext) {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
     }
 
     fn build_picker(
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<Picker<RecentProjectsDelegate>>,
-        &mut VisualTestContext,
-    ) {
+    ) -> (Entity<Picker<RecentProjectsDelegate>>, VisualTestContext) {
         init_test(cx);
-        let (picker, cx) = cx.add_window_view(|window, cx| {
+        let (picker, mut cx) = cx.add_window_view(|window, cx| {
             let mut delegate = RecentProjectsDelegate::new(
                 WeakEntity::new_invalid(),
                 false,
@@ -2540,7 +2539,7 @@ mod tests {
                 .show_scrollbar(true)
                 .max_height(Rems::from_pixels(px(240.0), window))
         });
-        draw(cx);
+        draw(&mut cx);
         (picker, cx)
     }
 
@@ -2715,7 +2714,8 @@ mod tests {
     #[gpui::test]
     fn deleting_top_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = FIRST_RECENT_PROJECT;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         let scroll_top = scroll_to_and_select(&picker, cx, target);
         assert!(
             scroll_top > 0,
@@ -2734,7 +2734,8 @@ mod tests {
     #[gpui::test]
     fn deleting_middle_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = FIRST_RECENT_PROJECT + RECENT_PROJECT_COUNT / 2;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         let scroll_top = scroll_to_and_select(&picker, cx, target);
         assert!(
             scroll_top > 0,
@@ -2751,7 +2752,8 @@ mod tests {
     #[gpui::test]
     fn deleting_last_recent_project_preserves_scroll_position(cx: &mut TestAppContext) {
         let target = LAST_RECENT_PROJECT;
-        let (picker, cx) = build_picker(cx);
+        let (picker, mut cx) = build_picker(cx);
+        let cx = &mut cx;
         scroll_to_and_select(&picker, cx, target);
 
         picker.update(cx, |picker, _| {
@@ -2763,6 +2765,7 @@ mod tests {
         });
 
         delete_recent_project_in_picker(&picker, cx, target);
+        cx.run_until_parked_with_frame();
         assert_pinned_to_bottom(&picker, cx, "after delete");
 
         draw(cx);

@@ -630,8 +630,8 @@ fi
             fs::write(&probe_output, "probe-timeout").unwrap();
             let mut launch = std::pin::pin!(spec.command(&connection_path, &executor));
             assert!(futures::poll!(&mut launch).is_pending());
-            executor.advance_clock(PythonEnvKernelSpecification::PROBE_TIMEOUT);
-            executor.run_until_parked();
+            cx.advance_clock(PythonEnvKernelSpecification::PROBE_TIMEOUT);
+            cx.run_until_parked();
             let command = futures::FutureExt::now_or_never(launch)
                 .expect("kernel launch should resume at the probe deadline")
                 .unwrap();

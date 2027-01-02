@@ -18,7 +18,10 @@ use editor::{
     ActiveDebugLine, Editor, EditorMode, MultiBuffer,
     actions::{self},
 };
-use gpui::{AppContext, BackgroundExecutor, TestAppContext, UpdateGlobal, VisualTestContext, px};
+use gpui::{
+    AppContext, BackgroundExecutor, TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal,
+    VisualTestContext, px,
+};
 use project::{
     FakeFs, Project,
     debugger::session::{ThreadId, ThreadStatus},
@@ -233,7 +236,7 @@ async fn test_we_can_only_have_one_panel_per_debug_session(
         })
     });
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert we have a debug panel item before the session has stopped
     workspace
@@ -258,7 +261,7 @@ async fn test_we_can_only_have_one_panel_per_debug_session(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // assert we added a debug panel item
     workspace
@@ -292,7 +295,7 @@ async fn test_we_can_only_have_one_panel_per_debug_session(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     workspace
         .update(cx, |workspace, _window, cx| {
@@ -1483,7 +1486,7 @@ async fn test_send_breakpoints_when_editor_has_been_saved(
         .await
         .unwrap();
 
-    let (editor, cx) = cx.add_window_view(|window, cx| {
+    let (editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(buffer, cx),
@@ -1492,6 +1495,7 @@ async fn test_send_breakpoints_when_editor_has_been_saved(
             cx,
         )
     });
+    let cx = &mut cx;
 
     client.on_request::<Launch, _>(move |_, _| Ok(()));
 
@@ -1653,7 +1657,7 @@ async fn test_unsetting_breakpoints_on_clear_breakpoint_action(
         .await
         .unwrap();
 
-    let (first_editor, cx) = cx.add_window_view(|window, cx| {
+    let (first_editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(first, cx),
@@ -1662,8 +1666,9 @@ async fn test_unsetting_breakpoints_on_clear_breakpoint_action(
             cx,
         )
     });
+    let cx = &mut cx;
 
-    let (second_editor, cx) = cx.add_window_view(|window, cx| {
+    let (second_editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(second, cx),
@@ -1672,6 +1677,7 @@ async fn test_unsetting_breakpoints_on_clear_breakpoint_action(
             cx,
         )
     });
+    let cx = &mut cx;
 
     first_editor.update_in(cx, |editor, window, cx| {
         editor.move_down(&zed_actions::editor::MoveDown, window, cx);
@@ -1876,7 +1882,7 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
         .await
         .unwrap();
 
-    let (main_editor, cx) = cx.add_window_view(|window, cx| {
+    let (main_editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(main_buffer, cx),
@@ -1885,8 +1891,9 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
             cx,
         )
     });
+    let cx = &mut cx;
 
-    let (second_editor, cx) = cx.add_window_view(|window, cx| {
+    let (second_editor, mut cx) = cx.add_window_view(|window, cx| {
         Editor::new(
             EditorMode::full(),
             MultiBuffer::build_from_buffer(second_buffer, cx),
@@ -1895,6 +1902,7 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
             cx,
         )
     });
+    let cx = &mut cx;
 
     let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
     let client = session.update(cx, |session, _| session.adapter_client().unwrap());
@@ -1956,7 +1964,7 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     main_editor.update_in(cx, |editor, window, cx| {
         let active_debug_lines: Vec<_> = editor.highlighted_rows::<ActiveDebugLine>(cx).collect();
@@ -2031,7 +2039,7 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     second_editor.update_in(cx, |editor, window, cx| {
         let active_debug_lines: Vec<_> = editor.highlighted_rows::<ActiveDebugLine>(cx).collect();
@@ -2071,7 +2079,7 @@ async fn test_active_debug_line_setting(executor: BackgroundExecutor, cx: &mut T
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     second_editor.update(cx, |editor, cx| {
         let active_debug_lines: Vec<_> = editor.highlighted_rows::<ActiveDebugLine>(cx).collect();
@@ -2151,7 +2159,7 @@ async fn test_debug_adapters_shutdown_on_app_quit(
         Ok(())
     });
 
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     workspace
         .update(cx, |workspace, _, cx| {
@@ -2167,7 +2175,7 @@ async fn test_debug_adapters_shutdown_on_app_quit(
 
     cx.update(|_, cx| cx.defer(|cx| cx.shutdown()));
 
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     assert!(
         disconnect_request_received.load(Ordering::SeqCst),
@@ -2223,7 +2231,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         .unwrap();
     open_main.await.unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Split pane A to the right, creating pane B
     let pane_b = workspace
@@ -2234,7 +2242,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         })
         .unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Open main.rs in pane B
     let weak_pane_b = pane_b.downgrade();
@@ -2253,7 +2261,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         .unwrap();
     open_main_in_b.await.unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Also open second.rs in pane B as an inactive tab
     let weak_pane_b = pane_b.downgrade();
@@ -2272,7 +2280,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         .unwrap();
     open_second_in_b.await.unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Switch pane B back to main.rs so second.rs is inactive there
     let weak_pane_b = pane_b.downgrade();
@@ -2291,7 +2299,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         .unwrap();
     reactivate_main_in_b.await.unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Now open second.rs in pane A, making main.rs an inactive tab there
     let weak_pane_a = pane_a.downgrade();
@@ -2310,7 +2318,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         .unwrap();
     open_second.await.unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Layout:
     //   Pane A: second.rs (active), main.rs (inactive tab)
@@ -2405,7 +2413,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // After first breakpoint stop on main.rs:
     // Pane A should still have second.rs as its active item because
@@ -2512,7 +2520,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Pane B should now have second.rs as the active tab with the debug line,
     // because pane B was the last pane that had the debug line (persistent debug pane).
@@ -2575,7 +2583,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         })
         .unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Move the active item (second.rs with debug line) from pane B to pane C
     workspace
@@ -2584,7 +2592,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         })
         .unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Verify pane C now has second.rs as active item
     workspace
@@ -2645,7 +2653,7 @@ async fn test_breakpoint_jumps_only_in_proper_split_view(
         }))
         .await;
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Pane C should now have main.rs as the active tab with the debug line,
     // because pane C is where the debug line was moved to from pane B.
@@ -2791,7 +2799,7 @@ async fn test_adapter_shutdown_with_child_sessions_on_app_quit(
         Ok(())
     });
 
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     project.update(cx, |project, cx| {
         let store = project.dap_store().read(cx);
@@ -2801,7 +2809,7 @@ async fn test_adapter_shutdown_with_child_sessions_on_app_quit(
 
     cx.update(|_, cx| cx.defer(|cx| cx.shutdown()));
 
-    executor.run_until_parked();
+    cx.run_until_parked();
 
     let parent_disconnect_check = parent_disconnect_called.clone();
     let child_disconnect_check = child_disconnect_called.clone();

@@ -14,9 +14,9 @@ use db::{
 use editor::display_map::{is_invisible, replacement};
 use editor::{Anchor, ClipboardSelection, Editor, MultiBuffer, ToPoint as EditorToPoint};
 use gpui::{
-    Action, App, AppContext, BorrowAppContext, ClipboardEntry, ClipboardItem, DismissEvent, Entity,
-    EntityId, Global, HighlightStyle, StyledText, Subscription, Task, TaskExt, TextStyle,
-    WeakEntity,
+    Action, App, AppContext, ClipboardEntry, ClipboardItem, ClipboardKind, DismissEvent, Entity,
+    EntityId, Global, GlobalContext, HighlightStyle, StyledText, Subscription, Task, TaskExt,
+    TextStyle, WeakEntity,
 };
 use language::{Buffer, BufferEvent, BufferId, Chunk, LanguageAwareStyling, Point};
 
@@ -853,14 +853,14 @@ impl VimGlobals {
                     '_' | ':' | '.' | '%' | '#' | '=' | '/' => {}
                     '+' => {
                         self.registers.insert('"', content.clone());
-                        cx.write_to_clipboard(content.into());
+                        cx.write_clipboard(ClipboardKind::Standard, content.into());
                     }
                     '*' => {
                         self.registers.insert('"', content.clone());
                         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-                        cx.write_to_primary(content.into());
+                        cx.write_clipboard(ClipboardKind::Primary, content.into());
                         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-                        cx.write_to_clipboard(content.into());
+                        cx.write_clipboard(ClipboardKind::Standard, content.into());
                     }
                     '"' => {
                         self.registers.insert('"', content.clone());
@@ -878,9 +878,12 @@ impl VimGlobals {
                 || setting == UseSystemClipboard::OnYank && is_yank
             {
                 self.last_yank.replace(content.text.clone());
-                cx.write_to_clipboard(content.clone().into());
+                cx.write_clipboard(ClipboardKind::Standard, content.clone().into());
             } else {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                if let Some(text) = cx
+                    .read_clipboard(ClipboardKind::Standard)
+                    .and_then(|i| i.text())
+                {
                     self.last_yank.replace(text.into());
                 }
             }
@@ -915,25 +918,31 @@ impl VimGlobals {
         let Some(register) = register.filter(|reg| *reg != '"') else {
             let setting = VimSettings::get_global(cx).use_system_clipboard;
             return match setting {
-                UseSystemClipboard::Always => cx.read_from_clipboard().map(|item| item.into()),
-                UseSystemClipboard::OnYank if self.system_clipboard_is_newer(cx) => {
-                    cx.read_from_clipboard().map(|item| item.into())
-                }
+                UseSystemClipboard::Always => cx
+                    .read_clipboard(ClipboardKind::Standard)
+                    .map(|item| item.into()),
+                UseSystemClipboard::OnYank if self.system_clipboard_is_newer(cx) => cx
+                    .read_clipboard(ClipboardKind::Standard)
+                    .map(|item| item.into()),
                 _ => self.registers.get(&'"').cloned(),
             };
         };
         let lower = register.to_lowercase().next().unwrap_or(register);
         match lower {
             '_' | ':' | '.' | '#' | '=' => None,
-            '+' => cx.read_from_clipboard().map(|item| item.into()),
+            '+' => cx
+                .read_clipboard(ClipboardKind::Standard)
+                .map(|item| item.into()),
             '*' => {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 {
-                    cx.read_from_primary().map(|item| item.into())
+                    cx.read_clipboard(ClipboardKind::Primary)
+                        .map(|item| item.into())
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
                 {
-                    cx.read_from_clipboard().map(|item| item.into())
+                    cx.read_clipboard(ClipboardKind::Standard)
+                        .map(|item| item.into())
                 }
             }
             '%' => editor.and_then(|editor| {
@@ -957,13 +966,12 @@ impl VimGlobals {
     }
 
     fn system_clipboard_is_newer(&self, cx: &App) -> bool {
-        cx.read_from_clipboard().is_some_and(|item| {
-            match (item.text().as_deref(), &self.last_yank) {
+        cx.read_clipboard(ClipboardKind::Standard)
+            .is_some_and(|item| match (item.text().as_deref(), &self.last_yank) {
                 (Some(new), Some(last)) => last.as_ref() != new,
                 (Some(_), None) => true,
                 (None, _) => false,
-            }
-        })
+            })
     }
 
     pub fn observe_action(&mut self, action: Box<dyn Action>) {

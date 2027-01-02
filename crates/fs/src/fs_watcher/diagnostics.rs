@@ -277,7 +277,7 @@ mod tests {
     fn watcher(kind: OsWatcherKind, cx: &TestAppContext) -> Arc<OsWatcher> {
         OsWatcher::with_backend(
             kind,
-            cx.background_executor.clone(),
+            cx.background_executor().clone(),
             Some(Box::new(Backend)),
         )
     }

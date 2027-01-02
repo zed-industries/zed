@@ -2045,7 +2045,7 @@ fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use project::{FakeFs, Project, ProjectItem as _};
     use serde_json::json;
     use settings::SettingsStore;
@@ -2183,7 +2183,7 @@ mod tests {
         // schedules a new frame on every render, which makes `run_until_parked`
         // spin forever in tests. The editor entity is created inside an empty
         // window instead; we are testing execution behavior, not rendering.
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
 
         // Launching a kernel probes real TCP ports on localhost, which the
         // deterministic test scheduler cannot drive.
@@ -2343,7 +2343,7 @@ mod tests {
 
         // Rendering the notebook animates the kernel status icon, which makes
         // `run_until_parked` spin forever; only the editor entity is needed here.
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let notebook_editor = cx.update(|window, cx| {
             cx.new(|cx| NotebookEditor::new(project.clone(), notebook_item, window, cx))
         });

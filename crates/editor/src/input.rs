@@ -1,4 +1,5 @@
 use super::*;
+use gpui::ClipboardKind;
 
 const ORDERED_LIST_MAX_MARKER_LEN: usize = 16;
 
@@ -1199,7 +1200,7 @@ impl Editor {
                 });
             }
             let item = this.cut_common(false, window, cx);
-            cx.write_to_clipboard(item);
+            cx.write_clipboard(ClipboardKind::Standard, item);
         });
     }
 

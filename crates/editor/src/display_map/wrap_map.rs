@@ -1524,7 +1524,7 @@ mod tests {
         test::test_font,
     };
     use futures::stream::StreamExt;
-    use gpui::{LineFragment, px, test::observe};
+    use gpui::{LineFragment, TestBackgroundExecutorExt as _, px, test::observe};
     use rand::prelude::*;
     use settings::SettingsStore;
     use std::{cmp, env, num::NonZeroU32};
@@ -1805,7 +1805,7 @@ mod tests {
         // todo this test is flaky
         init_test(cx);
 
-        cx.background_executor.set_block_on_ticks(0..=50);
+        cx.background_executor().set_block_on_ticks(0..=50);
         let operations = env::var("OPERATIONS")
             .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
             .unwrap_or(10);

@@ -54,9 +54,10 @@ use vte::ansi::{Attr, Handler, Processor, StdSyncHandler};
 pub use vte::ansi::{Color, NamedColor, Rgb};
 
 use gpui::{
-    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, Context, EventEmitter, Hsla,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window, actions, black, px,
+    App, AppContext as _, BackgroundExecutor, Bounds, ClipboardItem, ClipboardKind, Context,
+    EventEmitter, Hsla, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point as GpuiPoint, Rgba, ScrollEvent, Size, Task, TouchPhase, Window,
+    actions, black, px,
 };
 
 #[cfg(not(windows))]
@@ -1427,7 +1428,9 @@ impl TerminalBuilder {
                     let mut events = Vec::new();
 
                     #[cfg(any(test, feature = "test-support"))]
-                    let mut timer = cx.background_executor().simulate_random_delay().fuse();
+                    let mut timer =
+                        gpui::TestBackgroundExecutorExt::simulate_random_delay(cx.background_executor())
+                            .fuse();
                     #[cfg(not(any(test, feature = "test-support")))]
                     let mut timer = cx
                         .background_executor()
@@ -1668,11 +1671,14 @@ impl Terminal {
                 cx.emit(Event::BreadcrumbsChanged);
             }
             TerminalBackendEvent::ClipboardStore(data) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(data))
+                cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(data))
             }
             TerminalBackendEvent::ClipboardLoad(format) => {
                 self.write_to_pty(
-                    match &cx.read_from_clipboard().and_then(|item| item.text()) {
+                    match &cx
+                        .read_clipboard(ClipboardKind::Standard)
+                        .and_then(|item| item.text())
+                    {
                         // The terminal only supports pasting strings, not images.
                         Some(text) => format(text),
                         _ => format(""),
@@ -1779,7 +1785,10 @@ impl Terminal {
                     if let Some(selection_head) = update_selection_to_vi_cursor(term) {
                         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                         if let Some(selection_text) = selection_text(term) {
-                            cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                            cx.write_clipboard(
+                                ClipboardKind::Primary,
+                                ClipboardItem::new_string(selection_text),
+                            );
                         }
 
                         self.selection_head = Some(selection_head);
@@ -1793,7 +1802,10 @@ impl Terminal {
 
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 if let Some(selection_text) = selection_text(term) {
-                    cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                    cx.write_clipboard(
+                        ClipboardKind::Primary,
+                        ClipboardItem::new_string(selection_text),
+                    );
                 }
 
                 if let Some(selection) = selection {
@@ -1812,7 +1824,10 @@ impl Terminal {
                 if update_term_selection(term, point, side) {
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     if let Some(selection_text) = selection_text(term) {
-                        cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                        cx.write_clipboard(
+                            ClipboardKind::Primary,
+                            ClipboardItem::new_string(selection_text),
+                        );
                     }
 
                     self.selection_head = Some(point);
@@ -1823,7 +1838,7 @@ impl Terminal {
             InternalEvent::Copy(keep_selection) => {
                 trace!("Copying selection: keep_selection={keep_selection:?}");
                 if let Some(txt) = selection_text(term) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                    cx.write_clipboard(ClipboardKind::Standard, ClipboardItem::new_string(txt));
                     if !keep_selection.unwrap_or_else(|| {
                         let settings = TerminalSettings::get_global(cx);
                         settings.keep_selection_on_copy
@@ -2822,7 +2837,7 @@ impl Terminal {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                 MouseButton::Middle => {
                     if mode == MouseInputMode::ReportToTerminal
-                        && let Some(item) = cx.read_from_primary()
+                        && let Some(item) = cx.read_clipboard(ClipboardKind::Primary)
                     {
                         let text = item.text().unwrap_or_default();
                         self.paste(&text);
@@ -2962,7 +2977,11 @@ impl Terminal {
             TouchPhase::Moved => {
                 let old_offset = (self.scroll_px / line_height) as i32;
 
-                self.scroll_px += e.delta.pixel_delta(line_height).y * scroll_multiplier;
+                self.scroll_px += e
+                    .delta
+                    .pixel_delta(line_height, self.last_content.terminal_bounds.bounds.size)
+                    .y
+                    * scroll_multiplier;
 
                 let new_offset = (self.scroll_px / line_height) as i32;
 
@@ -3741,8 +3760,8 @@ mod tests {
     };
     use collections::HashMap;
     use gpui::{
-        ClipboardItem, Entity, Pixels, ScrollDelta, TestAppContext, VisualContext,
-        VisualTestContext, bounds, point, size,
+        ClipboardItem, ClipboardKind, Entity, Pixels, ScrollDelta, TestAppContext,
+        TestBackgroundExecutorExt as _, VisualTestContext, WindowContext, bounds, point, size,
     };
     use parking_lot::Mutex;
     use rand::{Rng, distr, rngs::StdRng};
@@ -4050,10 +4069,10 @@ mod tests {
         terminal
     }
 
-    fn init_terminal_test_with_window<'a>(
-        cx: &'a mut TestAppContext,
+    fn init_terminal_test_with_window(
+        cx: &mut TestAppContext,
         initial_content: &[u8],
-    ) -> (Entity<Terminal>, &'a mut VisualTestContext) {
+    ) -> (Entity<Terminal>, VisualTestContext) {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -4061,7 +4080,7 @@ mod tests {
 
         cx.executor().allow_parking();
 
-        let window = cx.add_empty_window();
+        let mut window = cx.add_empty_window();
         let builder = window.update(|window, cx| {
             TerminalBuilder::new_display_only(
                 SettingsCursorShape::default(),
@@ -4074,7 +4093,7 @@ mod tests {
         });
         let terminal = window.new(|cx| builder.subscribe(cx));
 
-        terminal.update(window, |term, cx| {
+        terminal.update(&mut window, |term, cx| {
             term.write_output(initial_content, cx);
         });
 
@@ -4177,7 +4196,10 @@ mod tests {
     async fn test_local_selection_does_not_paste_primary_selection(cx: &mut TestAppContext) {
         let terminal = init_terminal_test(cx, b"hello world\r\n");
         terminal.update(cx, |terminal, cx| {
-            cx.write_to_primary(ClipboardItem::new_string("primary selection".into()));
+            cx.write_clipboard(
+                ClipboardKind::Primary,
+                ClipboardItem::new_string("primary selection".into()),
+            );
             let event = MouseDownEvent {
                 button: MouseButton::Middle,
                 position: point(px(50.), px(10.)),
@@ -4208,7 +4230,8 @@ mod tests {
         for line in 0..80 {
             output.extend_from_slice(format!("scrollback line {line}\r\n").as_bytes());
         }
-        let (terminal, cx) = init_terminal_test_with_window(cx, &output);
+        let (terminal, mut cx) = init_terminal_test_with_window(cx, &output);
+        let cx = &mut cx;
         cx.run_until_parked();
 
         cx.update_window_entity(&terminal, |terminal, window, cx| {
@@ -5138,7 +5161,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_selection_text_is_built_on_demand(cx: &mut TestAppContext) {
-        let (terminal, cx) = init_terminal_test_with_window(cx, b"one two");
+        let (terminal, mut cx) = init_terminal_test_with_window(cx, b"one two");
+        let cx = &mut cx;
         terminal.update_in(cx, |terminal, window, cx| {
             assert_eq!(terminal.selection_text(), None);
             let range = Range::new(Point::new(0, 0), Point::new(0, 2));
@@ -5156,7 +5180,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_replace_display_output_discards_superseded_resizes(cx: &mut TestAppContext) {
-        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        let (terminal, mut cx) = init_terminal_test_with_window(cx, b"");
+        let cx = &mut cx;
         terminal.update_in(cx, |terminal, window, cx| {
             let wide = TerminalBounds::new(
                 px(20.),
@@ -5283,7 +5308,10 @@ mod tests {
         cx.update(|cx| {
             let settings_store = settings::SettingsStore::test(cx);
             cx.set_global(settings_store);
-            cx.write_to_clipboard(ClipboardItem::new_string("original".to_string()));
+            cx.write_clipboard(
+                ClipboardKind::Standard,
+                ClipboardItem::new_string("original".to_string()),
+            );
         });
 
         let terminal = cx.new(|cx| {
@@ -5303,7 +5331,10 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let clipboard_text = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        let clipboard_text = cx.update(|cx| {
+            cx.read_clipboard(ClipboardKind::Standard)
+                .and_then(|item| item.text())
+        });
         assert_eq!(clipboard_text.as_deref(), Some("original"));
     }
 
@@ -5314,9 +5345,9 @@ mod tests {
         };
         use crate::*;
         use gpui::{
-            BorrowAppContext as _, Context, Entity, Modifiers, MouseButton, MouseDownEvent,
-            MouseMoveEvent, MouseUpEvent, Pixels, Subscription, TestAppContext, VisualContext,
-            VisualTestContext, point,
+            Context, Entity, GlobalContext as _, Modifiers, MouseButton, MouseDownEvent,
+            MouseMoveEvent, MouseUpEvent, Pixels, Subscription, TestAppContext, VisualTestContext,
+            WindowContext, point,
         };
         use std::ops::RangeInclusive;
         use util::default;
@@ -5760,13 +5791,17 @@ mod tests {
                     pressed_button,
                     modifiers,
                 };
-                self.window.simulate_mouse_move(position, self.cx);
+                self.window.dispatch_mouse_move(position, self.cx);
                 self.unthrottle();
                 self.terminal
                     .mouse_move(&move_event, MouseInputMode::ReportToTerminal, self.cx);
             }
 
             fn try_modifiers_change(&mut self, modifiers: Modifiers) {
+                #[expect(
+                    deprecated,
+                    reason = "this runs inside the window update that a simulated event needs"
+                )]
                 self.window.set_modifiers(modifiers);
                 self.unthrottle();
                 self.terminal.try_modifiers_change(
@@ -5806,10 +5841,18 @@ mod tests {
             }
 
             fn set_window_secondary_key(&mut self) {
+                #[expect(
+                    deprecated,
+                    reason = "this runs inside the window update that a simulated event needs"
+                )]
                 self.window.set_modifiers(Modifiers::secondary_key(self.cx));
             }
 
             fn clear_window_secondary_key(&mut self) {
+                #[expect(
+                    deprecated,
+                    reason = "this runs inside the window update that a simulated event needs"
+                )]
                 self.window.set_modifiers(default());
             }
         }
@@ -5920,27 +5963,39 @@ mod tests {
 
         async fn init_ctrl_hover_hyperlink_test_with_window(
             cx: &mut TestAppContext,
-        ) -> (TestEntities, HoveredWord, &mut VisualTestContext) {
-            let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        ) -> (TestEntities, HoveredWord, VisualTestContext) {
+            let (terminal, mut cx) = init_terminal_test_with_window(cx, b"");
             let test_view = cx.new_window_entity(|window, cx| TestView::new(&terminal, window, cx));
             let test_entities = TestEntities::new(&terminal, &test_view);
             let expected_hovered_word: HoveredWord = (ZED_DEV_STR, (0, 6)..=(0, 21), 0).into();
-            update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
-                // Set initial expected hovered word
-                cx.write_output_lines(OUTPUT_ZED_DEV, 1);
-                Some(Expected(Wakeups(2), Notifies(0)))
-            });
-            update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
-                cx.assert_display_offset(0);
-                cx.assert_visible_lines_match(vec![OUTPUT_ZED_DEV]);
-                cx.set_window_secondary_key();
-                cx.ctrl_mouse_move_to(ZED_DEV_PT);
-                Some(Expected(Wakeups(0), Notifies(2)))
-            });
-            update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
-                cx.assert_hovered_word(Some(&expected_hovered_word));
-                None
-            });
+            update_test_entities(
+                &test_entities,
+                &mut cx,
+                |cx: &mut HyperlinkVisualTestContext| {
+                    // Set initial expected hovered word
+                    cx.write_output_lines(OUTPUT_ZED_DEV, 1);
+                    Some(Expected(Wakeups(2), Notifies(0)))
+                },
+            );
+            update_test_entities(
+                &test_entities,
+                &mut cx,
+                |cx: &mut HyperlinkVisualTestContext| {
+                    cx.assert_display_offset(0);
+                    cx.assert_visible_lines_match(vec![OUTPUT_ZED_DEV]);
+                    cx.set_window_secondary_key();
+                    cx.ctrl_mouse_move_to(ZED_DEV_PT);
+                    Some(Expected(Wakeups(0), Notifies(2)))
+                },
+            );
+            update_test_entities(
+                &test_entities,
+                &mut cx,
+                |cx: &mut HyperlinkVisualTestContext| {
+                    cx.assert_hovered_word(Some(&expected_hovered_word));
+                    None
+                },
+            );
             (test_entities, expected_hovered_word, cx)
         }
 
@@ -5951,8 +6006,9 @@ mod tests {
 
         #[gpui::test]
         async fn test_ctrl_hover_in_mouse_mode(cx: &mut TestAppContext) {
-            let (test_entities, hovered_word, cx) =
+            let (test_entities, hovered_word, mut cx) =
                 init_ctrl_hover_hyperlink_test_with_window(cx).await;
+            let cx = &mut cx;
             let steps: [(fn(&mut HyperlinkVisualTestContext), Option<HoveredWord>); 8] = [
                 (
                     |cx| cx.terminal.write_output(b"\x1b[?1002h", cx.cx),
@@ -6008,8 +6064,9 @@ mod tests {
 
         #[gpui::test]
         async fn test_ctrl_hover_with_changing_content(cx: &mut TestAppContext) {
-            let (test_entities, mut expected_hovered_word, cx) =
+            let (test_entities, mut expected_hovered_word, mut cx) =
                 init_ctrl_hover_hyperlink_test_with_window(cx).await;
+            let cx = &mut cx;
             update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
                 cx.write_output_lines(OUTPUT_ZED_DEV, 1);
                 Some(Expected(Wakeups(2), Notifies(0)))
@@ -6128,8 +6185,9 @@ mod tests {
 
         #[gpui::test]
         async fn test_ctrl_hover_with_changing_bounds(cx: &mut TestAppContext) {
-            let (test_entities, mut expected_hovered_word, cx) =
+            let (test_entities, mut expected_hovered_word, mut cx) =
                 init_ctrl_hover_hyperlink_test_with_window(cx).await;
+            let cx = &mut cx;
             update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
                 cx.set_size_and_sync(TerminalBounds::new(
                     px(5.0),
@@ -6159,8 +6217,9 @@ mod tests {
 
         #[gpui::test]
         async fn test_ctrl_hover_with_modifier_change_only(cx: &mut TestAppContext) {
-            let (test_entities, mut expected_hovered_word, cx) =
+            let (test_entities, mut expected_hovered_word, mut cx) =
                 init_ctrl_hover_hyperlink_test_with_window(cx).await;
+            let cx = &mut cx;
             for _ in 0..10 {
                 update_test_entities(&test_entities, cx, |cx: &mut HyperlinkVisualTestContext| {
                     cx.try_modifiers_change(default());
@@ -6199,7 +6258,7 @@ mod tests {
             if content.contains(expected) {
                 return;
             }
-            cx.background_executor
+            cx.background_executor()
                 .timer(Duration::from_millis(10))
                 .await;
         }
@@ -6224,7 +6283,7 @@ mod tests {
             if command_name.as_deref() == Some(expected) {
                 return;
             }
-            cx.background_executor
+            cx.background_executor()
                 .timer(Duration::from_millis(10))
                 .await;
         }
@@ -6353,15 +6412,16 @@ mod tests {
 
     mod perf {
         use super::{super::*, init_terminal_test_with_window};
-        use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualContext, point};
+        use gpui::{ScrollDelta, ScrollEvent, TestAppContext, WindowContext, point};
         use util::default;
         use util_macros::perf;
 
         #[perf]
         #[gpui::test]
         async fn scroll_long_line_benchmark(cx: &mut TestAppContext) {
-            let (terminal, cx) =
+            let (terminal, mut cx) =
                 init_terminal_test_with_window(cx, "long line ".repeat(1000).as_bytes());
+            let cx = &mut cx;
             let wobble = point(FIND_HYPERLINK_THROTTLE_PX, px(0.0));
             let mut scroll_by = |lines: i32| {
                 cx.update_window_entity(&terminal, |terminal, window, cx| {
@@ -6461,15 +6521,13 @@ mod tests {
     }
 
     fn make_display_only_terminal() -> Terminal {
-        let dispatcher = gpui::TestDispatcher::new(rand::random());
-        let executor =
-            gpui::ForegroundExecutor::new(std::sync::Arc::new(dispatcher)).background_executor();
+        let cx = TestAppContext::single();
         TerminalBuilder::new_display_only(
             SettingsCursorShape::default(),
             AlternateScroll::On,
             None,
             0,
-            &executor,
+            cx.background_executor(),
             PathStyle::local(),
         )
         .terminal

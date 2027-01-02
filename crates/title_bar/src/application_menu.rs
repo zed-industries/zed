@@ -159,12 +159,17 @@ impl ApplicationMenu {
                                 } => menu
                                     .action_checked_with_disabled(name, action, checked, disabled),
                                 MenuItem::Submenu(_) => menu,
+                                #[expect(
+                                    deprecated,
+                                    reason = "the variant still exists for one GPUI release"
+                                )]
                                 MenuItem::SystemMenu(_) => {
                                     // A system menu doesn't make sense in this context, so ignore it
                                     menu
                                 }
                             })
                     }
+                    #[expect(deprecated, reason = "the variant still exists for one GPUI release")]
                     MenuItem::SystemMenu(_) => {
                         // A system menu doesn't make sense in this context, so ignore it
                         menu
@@ -394,6 +399,7 @@ mod tests {
         Menu {
             name: name.to_string().into(),
             disabled: false,
+            role: None,
             items: vec![MenuItem::Action {
                 name: item_name.to_string().into(),
                 action: OpenApplicationMenu(String::new()).boxed_clone(),
@@ -439,6 +445,7 @@ mod tests {
             name: "View".into(),
             items,
             disabled: false,
+            role: None,
         }
     }
 
@@ -461,7 +468,8 @@ mod tests {
             cx.set_menus(vec![view_menu(true)]);
         });
 
-        let (app_menu, cx) = cx.add_window_view(|window, cx| ApplicationMenu::new(window, cx));
+        let (app_menu, mut cx) = cx.add_window_view(|window, cx| ApplicationMenu::new(window, cx));
+        let cx = &mut cx;
         let view_handle = cx.update(|window, cx| {
             let view_handle = app_menu.read_with(cx, |app_menu, _| {
                 menu_entry(&app_menu.entries, "View").handle.clone()
@@ -535,7 +543,8 @@ mod tests {
             ]);
         });
 
-        let (app_menu, cx) = cx.add_window_view(|window, cx| ApplicationMenu::new(window, cx));
+        let (app_menu, mut cx) = cx.add_window_view(|window, cx| ApplicationMenu::new(window, cx));
+        let cx = &mut cx;
 
         let zed_handle = cx.update(|window, cx| {
             let zed_handle = app_menu.read_with(cx, |app_menu, _| {
@@ -544,7 +553,7 @@ mod tests {
             zed_handle.show(window, cx);
             zed_handle
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(zed_handle.is_deployed());
 
         cx.update(|window, cx| {
@@ -554,7 +563,7 @@ mod tests {
             zed_handle.hide(cx);
             view_handle.show(window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         assert!(!zed_handle.is_deployed());
 
         assert!(app_menu.read_with(cx, |app_menu, _| {
@@ -564,7 +573,7 @@ mod tests {
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |_, _| {});
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(app_menu.read_with(cx, |app_menu, _| {
             menu_entry(&app_menu.entries, "View").handle.is_deployed()

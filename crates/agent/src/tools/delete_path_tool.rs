@@ -293,7 +293,7 @@ mod tests {
         fs.insert_tree(&skill_dir, json!({ "SKILL.md": "content" }))
             .await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -356,7 +356,7 @@ mod tests {
         fs.create_dir(skill_file.parent().unwrap()).await.unwrap();
         fs.insert_file(&skill_file, b"notes".to_vec()).await;
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -400,7 +400,7 @@ mod tests {
         let skills_dir = agent_skills::global_skills_dir();
         fs.create_dir(&skills_dir).await.unwrap();
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -458,7 +458,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -532,7 +532,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -592,7 +592,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));
@@ -681,7 +681,7 @@ mod tests {
         .unwrap();
 
         let project = Project::test(fs.clone(), [path!("/root/project").as_ref()], cx).await;
-        cx.executor().run_until_parked();
+        cx.run_until_parked();
 
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
         let tool = Arc::new(DeletePathTool::new(project, action_log));

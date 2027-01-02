@@ -768,10 +768,7 @@ mod tests {
     use worktree::{PathChange, ProjectEntryId, WorktreeId};
 
     #[gpui::test]
-    async fn test_telemetry_flush_on_max_queue_size(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_telemetry_flush_on_max_queue_size(cx: &mut TestAppContext) {
         init_test(cx);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
@@ -837,7 +834,7 @@ mod tests {
         });
 
         // Run the spawned flush task to completion
-        executor.run_until_parked();
+        cx.run_until_parked();
 
         cx.update(|_cx| {
             assert!(is_empty_state(&telemetry));
@@ -845,10 +842,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_telemetry_flush_on_flush_interval(
-        executor: BackgroundExecutor,
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_telemetry_flush_on_flush_interval(cx: &mut TestAppContext) {
         init_test(cx);
         let clock = Arc::new(FakeSystemClock::new());
         let http = FakeHttpClient::with_200_response();
@@ -856,7 +850,7 @@ mod tests {
         let installation_id = Some("installation_id".to_string());
         let session_id = "session_id".to_string();
 
-        cx.update(|cx| {
+        let telemetry = cx.update(|cx| {
             let telemetry = Telemetry::new(clock.clone(), http, cx);
             telemetry.state.lock().max_queue_size = 4;
             telemetry.start(system_id, installation_id, session_id, cx);
@@ -882,18 +876,20 @@ mod tests {
                 Some(first_date_time)
             );
 
-            let duration = Duration::from_millis(1);
-
-            // Test 1 millisecond before the flush interval limit is met
-            executor.advance_clock(FLUSH_INTERVAL - duration);
-
-            assert!(!is_empty_state(&telemetry));
-
-            // Test the exact moment the flush interval limit is met
-            executor.advance_clock(duration);
-
-            assert!(is_empty_state(&telemetry));
+            telemetry
         });
+
+        let duration = Duration::from_millis(1);
+
+        // Test 1 millisecond before the flush interval limit is met
+        cx.advance_clock(FLUSH_INTERVAL - duration);
+
+        assert!(!is_empty_state(&telemetry));
+
+        // Test the exact moment the flush interval limit is met
+        cx.advance_clock(duration);
+
+        assert!(is_empty_state(&telemetry));
     }
 
     #[gpui::test]

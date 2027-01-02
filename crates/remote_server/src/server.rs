@@ -1436,7 +1436,7 @@ mod tests {
     #[cfg(unix)]
     mod unix {
         use super::*;
-        use gpui::TestAppContext;
+        use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
         use proto::EnvelopedMessage as _;
 
         // Windows did not reproduce socket backpressure.

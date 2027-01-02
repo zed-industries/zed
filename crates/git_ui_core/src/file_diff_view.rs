@@ -466,7 +466,7 @@ impl Render for FileDiffStyleToolbar {
 mod tests {
     use super::*;
     use editor::test::editor_test_context::assert_state_with_diff;
-    use gpui::BorrowAppContext;
+    use gpui::GlobalContext;
     use gpui::TestAppContext;
     use language::{Language, LanguageConfig};
     use project::{FakeFs, Fs, Project};
@@ -505,8 +505,9 @@ mod tests {
 
         let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let diff_view = workspace
@@ -560,7 +561,7 @@ mod tests {
         .unwrap();
 
         // The diff now reflects the changes to the new file
-        cx.executor().advance_clock(RECALCULATE_DIFF_DEBOUNCE);
+        cx.advance_clock(RECALCULATE_DIFF_DEBOUNCE);
         assert_state_with_diff(
             &diff_view.read_with(cx, |diff_view, cx| {
                 diff_view.editor.read(cx).rhs_editor().clone()
@@ -597,7 +598,7 @@ mod tests {
         .unwrap();
 
         // The diff now reflects the changes to the new file
-        cx.executor().advance_clock(RECALCULATE_DIFF_DEBOUNCE);
+        cx.advance_clock(RECALCULATE_DIFF_DEBOUNCE);
         assert_state_with_diff(
             &diff_view.read_with(cx, |diff_view, cx| {
                 diff_view.editor.read(cx).rhs_editor().clone()
@@ -682,8 +683,9 @@ mod tests {
         .await;
 
         let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let diff_view = workspace
@@ -753,8 +755,9 @@ mod tests {
 
         let project = Project::test(fs.clone(), ["/test".as_ref()], cx).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
         let diff_view = workspace

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use fs::Fs;
 use futures::StreamExt as _;
-use gpui::{App, BorrowAppContext, Global, SharedString, Task};
+use gpui::{App, Global, GlobalContext, SharedString, Task};
 use settings::watch_config_file;
 
 /// In-memory state of the user-global `AGENTS.md` file.
@@ -163,7 +163,7 @@ async fn probe_read_error(fs: &dyn Fs, path: &std::path::Path) -> Option<SharedS
 mod tests {
     use super::*;
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, TestBackgroundExecutorExt as _};
     use std::cell::RefCell;
     use std::rc::Rc;
 

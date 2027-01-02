@@ -6,11 +6,11 @@ use collections::HashMap;
 use file_icons::FileIcons;
 use git::status::FileStatus;
 use gpui::{
-    Action, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem, ContentMask,
-    CursorStyle, DefiniteLength, Entity, Focusable as _, Hitbox, HitboxBehavior, Hsla, IntoElement,
-    Length, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels,
-    ShapedLine, SharedString, Styled, TextAlign, Window, WindowBackgroundAppearance, div, fill,
-    linear_color_stop, linear_gradient, point, px, size,
+    Action, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem, ClipboardKind,
+    ContentMask, CursorStyle, DefiniteLength, Entity, Focusable as _, Hitbox, HitboxBehavior, Hsla,
+    IntoElement, Length, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    Pixels, ShapedLine, SharedString, Styled, TextAlign, Window, WindowBackgroundAppearance, div,
+    fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use language::language_settings::ShowWhitespaceSetting;
 use multi_buffer::{Anchor, ExcerptBoundaryInfo, MultiBuffer};
@@ -1051,9 +1051,12 @@ pub(crate) fn render_buffer_header(
                                 "Copy Path",
                                 Some(Box::new(zed_actions::workspace::CopyPath)),
                                 window.handler_for(&editor, move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        abs_path.to_string_lossy().into_owned(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(
+                                            abs_path.to_string_lossy().into_owned(),
+                                        ),
+                                    );
                                 }),
                             )
                         })
@@ -1062,9 +1065,12 @@ pub(crate) fn render_buffer_header(
                                 "Copy Relative Path",
                                 Some(Box::new(zed_actions::workspace::CopyRelativePath)),
                                 window.handler_for(&editor, move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        relative_path.display(path_style).to_string(),
-                                    ));
+                                    cx.write_clipboard(
+                                        ClipboardKind::Standard,
+                                        ClipboardItem::new_string(
+                                            relative_path.display(path_style).to_string(),
+                                        ),
+                                    );
                                 }),
                             )
                         })

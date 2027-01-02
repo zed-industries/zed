@@ -7,7 +7,7 @@ use collections::{BTreeMap, HashMap};
 use editor::Bias;
 use fs::{FakeFs, Fs as _};
 use git::status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode};
-use gpui::{BackgroundExecutor, Entity, TaskExt, TestAppContext};
+use gpui::{Entity, TaskExt, TestAppContext, TestBackgroundExecutorExt as _};
 use language::{
     FakeLspAdapter, Language, LanguageConfig, LanguageMatcher, PointUtf16, range_to_lsp,
 };
@@ -34,12 +34,8 @@ use util::{
 };
 
 #[gpui::test(iterations = 100, on_failure = "crate::save_randomized_test_plan")]
-async fn test_random_project_collaboration(
-    cx: &mut TestAppContext,
-    executor: BackgroundExecutor,
-    rng: StdRng,
-) {
-    run_randomized_test::<ProjectCollaborationTest>(cx, executor, rng).await;
+async fn test_random_project_collaboration(cx: &mut TestAppContext, rng: StdRng) {
+    run_randomized_test::<ProjectCollaborationTest>(cx, rng).await;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

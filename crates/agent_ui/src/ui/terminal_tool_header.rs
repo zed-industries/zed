@@ -296,17 +296,19 @@ mod tests {
         }
 
         crate::test_support::init_test(cx);
-        let (header, cx) = cx.add_window_view(|_, _| Header {
+        let (header, mut cx) = cx.add_window_view(|_, _| Header {
             stoppable: false,
             stops: 0,
         });
-        cx.run_until_parked();
+        let cx = &mut cx;
+        cx.run_until_parked_with_frame();
         assert!(cx.debug_bounds("ICON-Stop").is_none());
 
         header.update(cx, |header, cx| {
             header.stoppable = true;
             cx.notify();
         });
+        cx.run_until_parked_with_frame();
         let stop = cx
             .debug_bounds("ICON-Stop")
             .expect("owned process Stop control");

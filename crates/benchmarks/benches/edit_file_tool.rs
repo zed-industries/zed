@@ -1,10 +1,4 @@
-use std::{
-    any::Any,
-    future::Future,
-    path::Path,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::{any::Any, path::Path, sync::Arc};
 
 use action_log::ActionLog;
 use agent::{
@@ -18,10 +12,9 @@ use benchmarks::bench_utils::{
 };
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use editor::{Editor, EditorStyle};
-use futures::{StreamExt as _, pin_mut, task::noop_waker};
+use futures::StreamExt as _;
 use gpui::{
-    AnyWindowHandle, AppContext as _, BackgroundExecutor, Entity, Focusable as _, TestAppContext,
-    UpdateGlobal as _,
+    AnyWindowHandle, AppContext as _, Entity, Focusable as _, TestAppContext, UpdateGlobal as _,
 };
 use language::{FakeLspAdapter, rust_lang};
 use language_model::LanguageModelRegistry;
@@ -87,7 +80,7 @@ impl Drop for BenchmarkHarness {
                     .ok();
             }
             cx.update(|_| {});
-            cx.executor().run_until_parked();
+            cx.run_until_parked();
             cx.quit();
         }
     }
@@ -130,13 +123,13 @@ fn edit_file_tool_streaming(c: &mut Criterion) {
 
 fn setup_harness(fixture: EditFixture) -> BenchmarkHarness {
     let mut cx = init_context();
-    let executor = cx.executor();
-    let parts = block_on_executor(
-        &executor,
-        setup_editor_and_tool(&mut cx, fixture.old_file_text.clone()),
-    );
+    let driver = cx.driver().clone();
+    let parts = driver.block_on(setup_editor_and_tool(
+        &mut cx,
+        fixture.old_file_text.clone(),
+    ));
     // Let the LSP handshake, initial parse, and first layout settle before timing.
-    cx.executor().run_until_parked();
+    cx.run_until_parked();
 
     let partial_payloads = streamed_partial_payloads(&fixture.edits);
     let final_payload = json!({
@@ -352,27 +345,7 @@ fn run_streamed_edit(harness: &mut BenchmarkHarness) -> EditFileToolOutput {
             .run(input, event_stream, cx)
     });
 
-    let executor = harness
-        .cx
-        .as_ref()
-        .expect("benchmark harness should have a cx")
-        .executor();
-    block_on_executor(&executor, task).unwrap()
-}
-
-fn block_on_executor<R>(executor: &BackgroundExecutor, future: impl Future<Output = R>) -> R {
-    pin_mut!(future);
-    let waker = noop_waker();
-    let mut task_context = Context::from_waker(&waker);
-
-    for _ in 0..10_000 {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut task_context) {
-            return output;
-        }
-        executor.run_until_parked();
-    }
-
-    panic!("future did not complete while running edit_file_tool benchmark");
+    cx.driver().block_on(task).unwrap()
 }
 
 /// Builds the streamed partial payloads for a (possibly multi-edit) session,

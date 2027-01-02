@@ -843,7 +843,9 @@ impl lsp::Host for WasmState {}
 mod npm_tests {
     use super::*;
     use crate::{capability_granter::CapabilityGranter, wasm_host::WasmHost};
-    use gpui::{AppContext as _, Task, TestAppContext, UpdateGlobal as _};
+    use gpui::{
+        AppContext as _, Task, TestAppContext, TestBackgroundExecutorExt as _, UpdateGlobal as _,
+    };
     use managed_resources::{
         ExecutionBillRoot, ManagedResourceStore, ResourcePermission, ResourcePermissionRequest,
     };

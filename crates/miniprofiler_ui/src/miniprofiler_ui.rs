@@ -7,12 +7,12 @@ use std::{
 
 use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Div, Entity, Global, Hsla, InteractiveElement,
-    ParentElement as _, ProfilingCollector, Render, SerializedLocation, SerializedTaskTiming,
-    SerializedThreadTaskTimings, SharedString, StatefulInteractiveElement, Styled, Task,
-    TaskExt as _, TasksIncluded, ThreadTimingsDelta, TitlebarOptions, UniformListScrollHandle,
-    WeakEntity, WindowBounds, WindowOptions, div, prelude::FluentBuilder, profiler, px, relative,
-    size, uniform_list,
+    App, AppContext, ClipboardItem, ClipboardKind, Context, Div, Entity, Global, Hsla,
+    InteractiveElement, ParentElement as _, ProfilingCollector, Render, SerializedLocation,
+    SerializedTaskTiming, SerializedThreadTaskTimings, SharedString, StatefulInteractiveElement,
+    Styled, Task, TaskExt as _, TasksIncluded, ThreadTimingsDelta, TitlebarOptions,
+    UniformListScrollHandle, WeakEntity, WindowBounds, WindowOptions, div, prelude::FluentBuilder,
+    profiler, px, relative, size, uniform_list,
 };
 use rpc::{AnyProtoClient, proto};
 use settings::{RegisterSetting, Settings, SettingsContent, SettingsStore};
@@ -501,7 +501,10 @@ impl ProfilerWindow {
                     .child(div().text_ellipsis().child(label.clone()))
                     .tooltip(Tooltip::text(label.clone()))
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(label.to_string()))
+                        cx.write_clipboard(
+                            ClipboardKind::Standard,
+                            ClipboardItem::new_string(label.to_string()),
+                        )
                     }),
             )
             .child(

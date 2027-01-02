@@ -443,7 +443,7 @@ async fn get_cached_server_binary(container_dir: PathBuf) -> Option<LanguageServ
 #[cfg(test)]
 mod tests {
     use super::{CLspAdapter, LspAdapter};
-    use gpui::{AppContext as _, BorrowAppContext, Hsla, TestAppContext};
+    use gpui::{AppContext as _, GlobalContext, Hsla, TestAppContext};
     use indoc::indoc;
     use language::{AutoindentMode, Buffer, CodeLabel, HighlightId, Language};
     use pretty_assertions::assert_eq;

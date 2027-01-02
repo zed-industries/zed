@@ -1144,13 +1144,14 @@ mod tests {
                 let uri = params.text_document_position.text_document.uri;
                 Ok(Some(references(uri, &[(1, 8, 11), (2, 14, 17)])))
             });
+        cx.run_until_parked_with_frame();
 
         let screen_coord = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .unwrap();
         let modifiers = cx.read(gpui::Modifiers::secondary_key);
         cx.simulate_click(screen_coord, modifiers);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
 
         assert!(
             active_picker(&mut cx).is_some(),
@@ -1198,7 +1199,7 @@ mod tests {
             cx.update_workspace(|workspace, _, cx| assert_eq!(workspace.items(cx).count(), 1));
             assert_eq!(requests.load(Ordering::SeqCst), 2);
             cx.update(|window, _| window.remove_window());
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
     }
 
@@ -1210,12 +1211,12 @@ mod tests {
             .update_workspace(Editor::new_in_workspace)
             .await
             .expect("tab");
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.update(|window, cx| window.draw(cx));
         cx.update_workspace(|workspace, _, cx| {
             assert_eq!(workspace.active_item_as::<Editor>(cx), Some(other.clone()));
         });
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         cx.update_workspace(|workspace, _, cx| {
             assert_eq!(workspace.active_item_as::<Editor>(cx), Some(other));
         });
@@ -1231,8 +1232,8 @@ mod tests {
         cx.set_selections_state(&moved);
         assert!(active_picker(&mut cx).is_none());
         cx.assert_editor_state(&moved);
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(&moved);
         let modal = active_picker(&mut cx).expect("locations picker");
         cx.update(|window, cx| {
@@ -1243,10 +1244,10 @@ mod tests {
                 picker.delegate.confirm(false, window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(&SOURCE.replace('ˇ', "").replace("main", "«mainˇ»"));
         cx.dispatch_action(workspace::ReopenLastPicker);
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let modal = active_picker(&mut cx).expect("reopened locations picker");
         cx.update(|window, cx| {
             modal.read(cx).picker.clone().update(cx, |picker, cx| {
@@ -1254,7 +1255,7 @@ mod tests {
                 picker.delegate.confirm(false, window, cx);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.assert_editor_state(&SOURCE.replace('ˇ', "").replace("= abc", "= «abcˇ»"));
         cx.dispatch_action(workspace::pane::GoToOlderTag);
         cx.assert_editor_state(&SOURCE.replace('ˇ', "").replace("main", "mainˇ"));
@@ -1394,6 +1395,7 @@ mod tests {
                 })
             });
         }
+        cx.run_until_parked_with_frame();
         let position = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");
@@ -1458,9 +1460,9 @@ mod tests {
         );
         cx.simulate_click(position, modifiers);
         if pending {
-            cx.executor().advance_clock(delay);
+            cx.advance_clock(delay);
         }
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         if !disabled && hover != Some(shift) {
             expected_requests.push((shift, query));
         }
@@ -1520,7 +1522,7 @@ mod tests {
             assert_eq!(actual_ranges, expected_ranges);
         });
         cx.update(|window, _| window.remove_window());
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     }
 
     async fn cmd_click_request(
@@ -1567,6 +1569,7 @@ mod tests {
                 }
             }
         });
+        cx.run_until_parked_with_frame();
         let position = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");

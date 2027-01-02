@@ -1,8 +1,8 @@
 use collections::HashMap;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClipboardItem, Context, Entity, ImageSource,
-    ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent, ScrollHandle, Size,
-    Stateful, Task, Window, img, pulsating_between, size,
+    Animation, AnimationExt, AnyElement, App, ClipboardItem, ClipboardKind, Context, Entity,
+    ImageSource, ParsedSvg, RenderImage, SMOOTH_SVG_SCALE_FACTOR, ScrollDelta, ScrollEvent,
+    ScrollHandle, Size, Stateful, Task, Window, img, pulsating_between, size,
 };
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -467,6 +467,7 @@ fn mermaid_display_size(base_size: Size<Pixels>, display_scale: f32) -> Size<Pix
 fn mermaid_zoom_ticks(delta: ScrollDelta) -> f32 {
     match delta {
         ScrollDelta::Lines(lines) => lines.y,
+        ScrollDelta::Pages(pages) => pages.y,
         ScrollDelta::Pixels(pixels) => f32::from(pixels.y) / PIXELS_PER_ZOOM_TICK,
     }
     .clamp(-1.0, 1.0)
@@ -865,7 +866,10 @@ fn render_mermaid_copy_button(
                 let id = id.clone();
                 markdown.update(cx, |this, cx| {
                     this.copied_code_blocks.insert(id.clone());
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(code.clone()),
+                    );
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         cx.update(|cx| {
@@ -990,7 +994,8 @@ mod tests {
 
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(markdown.to_string().into(), None, None, options, cx)
         });
@@ -1358,7 +1363,7 @@ mod tests {
         markdown.update(cx, |markdown, cx| {
             markdown.set_mermaid_zoom_level(source_offset, 1.5, cx)
         });
-        cx.executor().advance_clock(half_debounce);
+        cx.advance_clock(half_debounce);
         cx.run_until_parked();
         markdown.read_with(cx, |markdown, _| {
             let cached = markdown.mermaid_state.cache.get(&contents).unwrap();
@@ -1372,7 +1377,7 @@ mod tests {
         markdown.update(cx, |markdown, cx| {
             markdown.set_mermaid_zoom_level(source_offset, 2.0, cx)
         });
-        cx.executor().advance_clock(half_debounce);
+        cx.advance_clock(half_debounce);
         cx.run_until_parked();
         markdown.read_with(cx, |markdown, _| {
             let cached = markdown.mermaid_state.cache.get(&contents).unwrap();
@@ -1382,8 +1387,7 @@ mod tests {
             );
         });
 
-        cx.executor()
-            .advance_clock(half_debounce + Duration::from_millis(1));
+        cx.advance_clock(half_debounce + Duration::from_millis(1));
         cx.run_until_parked();
         markdown.read_with(cx, |markdown, _| {
             let cached = markdown.mermaid_state.cache.get(&contents).unwrap();
@@ -1697,7 +1701,8 @@ mod tests {
 
         ensure_theme_initialized(cx);
 
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
                 "```mermaid\ngraph TD;\n```".into(),
@@ -1758,7 +1763,7 @@ mod tests {
     #[gpui::test]
     fn test_search_autoscroll_waits_for_mermaid_render(cx: &mut TestAppContext) {
         ensure_theme_initialized(cx);
-        let cx = cx.add_empty_window();
+        let cx = &mut cx.add_empty_window();
         let source = "héllo\n\n```mermaid\nflowchart TD\nA --> B\n```\n\nneedle";
         let source_index = source.find("needle").expect("search target should exist");
         let markdown = cx.new(|cx| {
@@ -1868,7 +1873,8 @@ mod tests {
         }
         ensure_theme_initialized(cx);
         let source = "é\n\n```mermaid\ngraph TD\nA --> B\nC --> D\n```\n\n😀";
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (_, mut cx) = cx.add_window_view(|_, _| TestWindow);
+        let cx = &mut cx;
         let markdown = cx.new(|cx| {
             Markdown::new_with_options(
                 source.into(),

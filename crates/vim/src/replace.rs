@@ -8,7 +8,7 @@ use editor::{
     Anchor, Bias, Editor, EditorSnapshot, HighlightKey, SelectionEffects, ToOffset, ToPoint,
     display_map::ToDisplayPoint,
 };
-use gpui::{ClipboardEntry, Context, Window, actions};
+use gpui::{ClipboardEntry, ClipboardKind, Context, Window, actions};
 use language::{Point, SelectionGoal};
 use std::ops::Range;
 use std::sync::Arc;
@@ -282,7 +282,7 @@ impl Vim {
     /// Pastes the clipboard contents, replacing the same number of characters
     /// as the clipboard's contents.
     pub fn paste_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let clipboard_text = cx.read_from_clipboard().and_then(|item| {
+        let clipboard_text = cx.read_clipboard(ClipboardKind::Standard).and_then(|item| {
             item.entries().iter().find_map(|entry| match entry {
                 ClipboardEntry::String(text) => Some(text.text().to_string()),
                 _ => None,
@@ -298,7 +298,7 @@ impl Vim {
 
 #[cfg(test)]
 mod test {
-    use gpui::ClipboardItem;
+    use gpui::{ClipboardItem, ClipboardKind, Platform as _};
     use indoc::indoc;
 
     use crate::{
@@ -544,7 +544,10 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
 
         cx.set_state(indoc! {"ˇ123"}, Mode::Replace);
-        cx.write_to_clipboard(ClipboardItem::new_string("456".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("456".to_string()),
+        );
         cx.dispatch_action(editor::actions::Paste);
         cx.assert_state(indoc! {"45ˇ6"}, Mode::Replace);
 
@@ -552,7 +555,10 @@ mod test {
         // length, nothing sould be replace and cursor should remain in the same
         // position.
         cx.set_state(indoc! {"ˇ123"}, Mode::Replace);
-        cx.write_to_clipboard(ClipboardItem::new_string("4567".to_string()));
+        cx.platform().write_clipboard(
+            ClipboardKind::Standard,
+            ClipboardItem::new_string("4567".to_string()),
+        );
         cx.dispatch_action(editor::actions::Paste);
         cx.assert_state(indoc! {"ˇ123"}, Mode::Replace);
     }

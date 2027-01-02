@@ -41,9 +41,9 @@ packages = ["webrtc-sys", "wasmtime-c-api-impl"]
 hosts = ["x86_64-unknown-linux-gnu"]
 
 [tools.gpui-shaders-d3d11]
-version = "db270063d381"
-url = "https://github.com/zed-industries/gpui/releases/download/shaders-d3d11-db270063d381/gpui-shaders-windows-d3d11.tar.gz"
-sha256 = "517e2ecefd285b5917f67728807d420261b6cb19eafe1b4e462955d929ea0f64"
+version = "ec6faff93a4b"
+url = "https://github.com/zed-industries/gpui/releases/download/shaders-d3d11-ec6faff93a4b/gpui-shaders-windows-d3d11.tar.gz"
+sha256 = "32410334dfa5c2f86c14381688a5f315970dcc0f678306bc911b641748a84793"
 path = "."
 env = "GPUI_SHADERS_DIR"
 packages = ["gpui_renderer_d3d11"]

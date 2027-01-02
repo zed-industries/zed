@@ -42,7 +42,11 @@ impl ModalContainerProperties {
         let font_id = window.text_system().resolve_font(&style.font());
         let font_size = style.font_size.to_pixels(window.rem_size());
 
-        if let Ok(em_width) = window.text_system().em_width(font_id, font_size) {
+        if let Ok(bounds) = window
+            .text_system()
+            .typographic_bounds(font_id, font_size, 'm')
+        {
+            let em_width = bounds.size.width;
             modal_width =
                 f32::from(preferred_char_width as f32 * em_width + px(container_padding * 2.0));
         }

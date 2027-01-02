@@ -10,7 +10,7 @@ pub(crate) fn semantic_token_rules() -> SemanticTokenRules {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, BorrowAppContext, TestAppContext};
+    use gpui::{AppContext as _, GlobalContext, TestAppContext};
     use indoc::indoc;
     use language::{AutoindentMode, Buffer};
     use settings::SettingsStore;

@@ -1510,6 +1510,7 @@ pub fn npm_command_env(node_binary: &Path) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+
     use std::{
         env, fs,
         path::{Path, PathBuf},
@@ -1622,7 +1623,7 @@ mod tests {
 
         // Node acquisition resets its cache, so isolate the global data directory
         // from the user's installation and from other tests in this process.
-        cx.executor().allow_parking();
+        cx.driver().allow_parking();
         if env::var_os("ZED_BUILTIN_NODE_TEST_CHILD").is_none() {
             let output = smol::process::Command::new(env::current_exe().expect("test executable"))
                 .args([

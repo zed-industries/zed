@@ -426,7 +426,7 @@ impl TitleBar {
                             });
 
                         let key_binding = KeyBinding::for_action(&ShowCallStats, cx);
-                        let has_key_binding = key_binding.has_binding(window);
+                        let has_key_binding = key_binding.has_binding(window, cx);
 
                         let stat_row = |label: &'static str, value: String| {
                             h_flex()

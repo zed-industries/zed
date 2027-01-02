@@ -282,8 +282,9 @@ async fn test_workspace_menu_uses_bare_repository_worktree_name(cx: &mut TestApp
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
     });
@@ -400,8 +401,9 @@ async fn test_delta_checkout_subfolders_are_named_after_their_checkout(cx: &mut 
             .await;
     }
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let workspace_b = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(project_review, window, cx);
         multi_workspace.test_add_workspace(project_b, window, cx)
@@ -547,8 +549,9 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
             .await;
         projects.push(project);
     }
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(projects[0].clone(), window, cx));
+    let cx = &mut cx;
     let sibling_workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
     let mut workspaces = vec![sibling_workspace.clone()];
@@ -644,7 +647,7 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
          group; a base other than the group's own repository is named"
     );
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let open_worktree_roots = group_workspaces
         .iter()
         .map(|workspace| {
@@ -665,7 +668,7 @@ async fn test_project_menu_of_a_group_with_delta_checkouts(cx: &mut TestAppConte
     let menu_handle = project_menu_handle(&sidebar, &project_group_keys[0], cx);
     let is_menu_open_after_open_worktree =
         confirm_project_menu_row(&menu_handle, 1 + inactive_worktree_row, cx);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         (
             is_menu_open_after_open_worktree,
@@ -731,8 +734,9 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
             .await;
         projects.push(project);
     }
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(projects[0].clone(), window, cx));
+    let cx = &mut cx;
     let checkout_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(projects[1].clone(), window, cx)
     });
@@ -750,7 +754,7 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
         multi_workspace.activate(other_workspace.clone(), None, window, cx);
     });
     let sidebar = setup_sidebar(&multi_workspace, cx);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let project_group_key =
         checkout_workspace.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
@@ -775,7 +779,7 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
             WorktreePicker::new_modal(project, workspace_handle, None, window, cx)
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let stale_picker = checkout_workspace.read_with(cx, |workspace, cx| {
         workspace
             .active_modal::<WorktreePicker>(cx)
@@ -783,7 +787,7 @@ async fn test_project_menu_opens_the_worktree_picker_of_its_group(cx: &mut TestA
     });
     let menu_handle = project_menu_handle(&sidebar, &project_group_key, cx);
     let is_menu_open = confirm_project_menu_row(&menu_handle, 5, cx);
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         (
             is_menu_open,
@@ -914,8 +918,9 @@ async fn test_key_change_keeps_the_group_of_closed_rows_that_stay_listed(cx: &mu
         .await;
     let other_project =
         project::Project::test(fs.clone(), [Path::new(util::path!("/other"))], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let checkout_workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
@@ -1055,7 +1060,7 @@ fn setup_sidebar(
     multi_workspace.update_in(cx, |mw, window, cx| {
         mw.toggle_sidebar(window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     sidebar
 }
 
@@ -1069,7 +1074,7 @@ fn setup_sidebar_closed(
     multi_workspace.update(cx, |mw, cx| {
         mw.register_sidebar(sidebar.clone(), cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     sidebar
 }
 
@@ -1100,7 +1105,7 @@ async fn save_n_test_threads(
             cx,
         )
     }
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 async fn save_test_thread_metadata(
@@ -1266,7 +1271,7 @@ fn save_thread_metadata(
         };
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 fn save_thread_metadata_with_main_paths(
@@ -1354,7 +1359,7 @@ fn focus_sidebar(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) {
     sidebar.update_in(cx, |_, window, cx| {
         cx.focus_self(window);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 fn start_thread_rename(sidebar: &Entity<Sidebar>, thread_id: ThreadId, cx: &mut VisualTestContext) {
@@ -1511,8 +1516,9 @@ fn visible_entries_as_strings(
 #[gpui::test]
 async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext) {
     let (_, project) = init_multi_project_test(&["/my-project"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for panel_alpha in [0.0, 0.4] {
@@ -1539,8 +1545,9 @@ async fn test_sidebar_background_with_transparent_panel(cx: &mut TestAppContext)
 async fn test_import_threads_action_opens_import_modal_from_workspace(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
 
@@ -1567,8 +1574,9 @@ async fn test_import_threads_action_cancels_open_thread_switcher(cx: &mut TestAp
         .insert_tree("/project-b", serde_json::json!({ "src": {} }))
         .await;
     let project_b = project::Project::test(fs, ["/project-b".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace_a = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
     let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -1621,8 +1629,9 @@ async fn test_import_threads_action_cancels_open_thread_switcher(cx: &mut TestAp
 async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     save_n_test_threads(1, &project, cx).await;
 
@@ -1639,6 +1648,7 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
             cx.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
             let hover =
                 cx.update(|_, cx| u32::from(Rgba::from(cx.theme().colors().ghost_element_hover)));
+            cx.run_until_parked_with_frame();
             assert_eq!(
                 sidebar_painted_background_at(row_bounds.center(), cx),
                 hover
@@ -1667,7 +1677,7 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
         };
         window.focus(&archive.focus_handle(cx), cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     for (archived, selector) in [(false, "ICON-Archive"), (true, "ICON-Trash")] {
         if archived {
@@ -1677,9 +1687,10 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
                     store.archive(thread_id, None, cx);
                 });
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
         }
         cx.dispatch_action(SelectFirst);
+        cx.run_until_parked_with_frame();
         let row_bounds = cx.update(|window, cx| {
             window
                 .painted_quads()
@@ -1699,8 +1710,9 @@ async fn test_sidebar_action_hover_contrasts_with_row(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_thread_metadata_update_preserves_sticky_header_measurements(cx: &mut TestAppContext) {
     let (fs, project_a) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     add_test_project("/project-b", &fs, &multi_workspace, cx).await;
 
@@ -1784,8 +1796,9 @@ async fn test_thread_status_update_does_not_reset_list_measurements(cx: &mut Tes
     // `ListState`. Resetting throws away measured item bounds for one frame, which makes the
     // sticky project header flicker between its pushed-off and fully-on-screen positions.
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(2, &project, cx).await;
@@ -1813,8 +1826,9 @@ async fn test_thread_status_update_does_not_reset_list_measurements(cx: &mut Tes
 #[gpui::test]
 async fn test_collapse_changes_entry_shape(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(2, &project, cx).await;
@@ -1846,8 +1860,9 @@ async fn test_collapse_changes_entry_shape(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_serialization_round_trip(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(3, &project, cx).await;
@@ -1887,8 +1902,9 @@ async fn test_serialization_round_trip(cx: &mut TestAppContext) {
 async fn test_width_reset_returns_configured_default(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     cx.update(|cx| set_threads_sidebar_default_width(360.0, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     assert_eq!(
@@ -1918,8 +1934,9 @@ async fn test_width_reset_returns_configured_default(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_width_setting_overrides_manual_resize(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     cx.update(|_window, cx| set_threads_sidebar_default_width(360.0, cx));
@@ -1970,8 +1987,9 @@ async fn test_width_setting_overrides_manual_resize(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
 
     for (state, expected, width_set_by_user) in [
         (r#"{"width":null}"#, 360.0, false),
@@ -2015,8 +2033,9 @@ async fn test_restored_width_preserves_legacy_resizes(cx: &mut TestAppContext) {
 async fn test_configured_width_is_clamped_into_range(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     cx.update(|cx| set_threads_sidebar_default_width(5000.0, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
 
     let wide_sidebar =
         cx.update(|window, cx| cx.new(|cx| Sidebar::new(multi_workspace.clone(), window, cx)));
@@ -2052,8 +2071,9 @@ async fn test_configured_width_is_clamped_into_range(cx: &mut TestAppContext) {
 async fn test_only_a_user_chosen_width_is_persisted(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
     cx.update(|cx| set_threads_sidebar_default_width(360.0, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Serialization runs on many triggers besides resizing, so a sidebar the
@@ -2117,8 +2137,9 @@ async fn test_only_a_user_chosen_width_is_persisted(cx: &mut TestAppContext) {
 async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppContext) {
     // A regression test to ensure that restoring a serialized archive view does not panic.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.update(|_window, cx| {
         AgentRegistryStore::init_test_global(cx, vec![]);
@@ -2150,8 +2171,9 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
 #[gpui::test]
 async fn test_entities_released_on_window_close(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let weak_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().downgrade());
@@ -2171,8 +2193,9 @@ async fn test_entities_released_on_window_close(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_single_workspace_no_threads(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let (_sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     assert_eq!(
@@ -2184,8 +2207,9 @@ async fn test_single_workspace_no_threads(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_single_workspace_with_saved_threads(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -2226,8 +2250,9 @@ async fn test_single_workspace_with_saved_threads(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_workspace_lifecycle(cx: &mut TestAppContext) {
     let project = init_test_project("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Single workspace with a thread
@@ -2273,8 +2298,9 @@ async fn test_workspace_lifecycle(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_collapse_and_expand_group(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(1, &project, cx).await;
@@ -2329,8 +2355,9 @@ async fn test_collapse_state_survives_worktree_key_change(cx: &mut TestAppContex
     // The sidebar's collapsed/expanded state is keyed by ProjectGroupKey, so
     // UI state must survive the key change.
     let (_fs, project) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(2, &project, cx).await;
@@ -2377,8 +2404,9 @@ async fn test_collapse_state_survives_worktree_key_change(cx: &mut TestAppContex
 #[gpui::test]
 async fn test_neighboring_activatable_entry_stays_within_project(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
@@ -2453,8 +2481,9 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
     use workspace::ProjectGroup;
 
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -2681,8 +2710,9 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_keyboard_select_next_and_previous(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(3, &project, cx).await;
@@ -2740,8 +2770,9 @@ async fn test_keyboard_select_next_and_previous(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_keyboard_select_first_and_last(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(3, &project, cx).await;
@@ -2762,8 +2793,9 @@ async fn test_keyboard_select_first_and_last(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_refocus_sidebar_with_no_selection_focuses_search(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -2772,7 +2804,7 @@ async fn test_refocus_sidebar_with_no_selection_focuses_search(cx: &mut TestAppC
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.focus_handle(cx).focus(window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     sidebar.update_in(cx, |sidebar, window, cx| {
         assert!(!sidebar.focus_handle.is_focused(window));
         assert!(!sidebar.filter_editor.read(cx).is_focused(window));
@@ -2790,8 +2822,9 @@ async fn test_refocus_sidebar_with_no_selection_focuses_search(cx: &mut TestAppC
 #[gpui::test]
 async fn test_refocus_sidebar_with_selection_preserves_it(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -2817,8 +2850,9 @@ async fn test_refocus_sidebar_with_selection_preserves_it(cx: &mut TestAppContex
 #[gpui::test]
 async fn test_leaving_sidebar_after_previous_focus_target_is_removed(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar_closed(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -2879,26 +2913,27 @@ async fn test_leaving_sidebar_after_previous_focus_target_is_removed(cx: &mut Te
 #[gpui::test]
 async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     setup_sidebar_closed(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
     });
     let window_handle = cx.update(|window, _| window.window_handle());
-    cx.simulate_window_decorations_change(
-        window_handle,
-        Decorations::Client {
+    cx.platform()
+        .window(window_handle)
+        .expect("window should be open")
+        .simulate_decorations_change(Decorations::Client {
             tiling: Tiling::default(),
-        },
-    );
+        });
     let title_bar = cx.new(|cx| {
         PlatformTitleBar::new("title-bar", cx).with_multi_workspace(multi_workspace.downgrade())
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.set_titlebar_item(AnyView::from(title_bar), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         window_corners(cx),
         WindowCorners {
@@ -2913,7 +2948,7 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.clear_titlebar_item(window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         window_corners(cx),
         WindowCorners {
@@ -2930,7 +2965,7 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
             settings.status_bar.get_or_insert_default().show = Some(false);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         window_corners(cx),
         WindowCorners {
@@ -2945,7 +2980,7 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.toggle_sidebar(window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         window_corners(cx),
         WindowCorners {
@@ -2963,7 +2998,7 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
         AgentSettings::override_global(settings, cx);
     });
     multi_workspace.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(
         window_corners(cx),
         WindowCorners {
@@ -2981,8 +3016,9 @@ async fn test_window_frame_corners_follow_content(cx: &mut TestAppContext) {
 async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let thread_list = header_search_offsets("sidebar-header-search", cx);
@@ -3000,8 +3036,9 @@ async fn test_headers_follow_title_bar_visibility(cx: &mut TestAppContext) {
 async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     cx.update(|cx| AgentRegistryStore::init_test_global(cx, Vec::new()));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
@@ -3062,7 +3099,10 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
         .cartesian_product([1., 2.])
         {
             cx.simulate_scale_factor_change(scale_factor);
-            cx.simulate_window_decorations_change(window_handle, decorations);
+            cx.platform()
+                .window(window_handle)
+                .expect("window should be open")
+                .simulate_decorations_change(decorations);
             for (visibility, fullscreen, title_bar_visible) in [
                 (TitleBarVisibility::Always, false, true),
                 (TitleBarVisibility::Never, false, false),
@@ -3094,7 +3134,7 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
                     }
                     cx.refresh_windows();
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
 
                 let header = cx
                     .debug_bounds(header_selector)
@@ -3129,8 +3169,9 @@ async fn test_header_alignment_with_title_bar_and_tabs(cx: &mut TestAppContext) 
 #[gpui::test]
 async fn test_keyboard_confirm_on_project_header_toggles_collapse(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(1, &project, cx).await;
@@ -3181,8 +3222,9 @@ async fn test_keyboard_confirm_on_project_header_toggles_collapse(cx: &mut TestA
 #[gpui::test]
 async fn test_keyboard_expand_and_collapse_selected_entry(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(1, &project, cx).await;
@@ -3236,8 +3278,9 @@ async fn test_keyboard_expand_and_collapse_selected_entry(cx: &mut TestAppContex
 #[gpui::test]
 async fn test_keyboard_collapse_from_child_selects_parent(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(1, &project, cx).await;
@@ -3276,8 +3319,9 @@ async fn test_keyboard_collapse_from_child_selects_parent(cx: &mut TestAppContex
 #[gpui::test]
 async fn test_keyboard_navigation_on_empty_list(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/empty-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // An empty project has only the header (no auto-created draft).
@@ -3315,8 +3359,9 @@ async fn test_new_entry_noops_without_open_project(cx: &mut TestAppContext) {
     cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
     let project = project::Project::test(fs, [], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -3347,8 +3392,9 @@ async fn test_new_entry_noops_without_open_project(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_selection_clamps_after_entry_removal(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_n_test_threads(1, &project, cx).await;
@@ -3420,8 +3466,9 @@ fn setup_sidebar_with_agent_panel(
 #[gpui::test]
 async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -3484,8 +3531,9 @@ async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAp
 #[gpui::test]
 async fn test_closing_last_agent_panel_terminal_restores_empty_header(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     assert_project_header_has_threads(&sidebar, "my-project", false, cx);
@@ -3555,8 +3603,9 @@ async fn test_agent_panel_terminal_metadata_remains_visible_after_panel_is_remov
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -3609,8 +3658,9 @@ async fn test_terminal_metadata_is_deduped_across_project_groups(cx: &mut TestAp
 
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let workspace_a = multi_workspace.read_with(cx, |multi_workspace, _cx| {
         multi_workspace.workspace().clone()
@@ -3707,8 +3757,9 @@ async fn test_agent_panel_terminal_shows_project_and_linked_worktree(cx: &mut Te
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
@@ -3800,8 +3851,9 @@ async fn test_terminal_close_event_on_archived_linked_worktree_removes_workspace
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
@@ -3975,8 +4027,9 @@ async fn test_terminal_close_event_deletes_empty_draft_when_linked_worktree_has_
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar(&multi_workspace, cx);
     let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
@@ -4099,8 +4152,9 @@ async fn test_terminal_close_event_keeps_linked_worktree_workspace_with_live_edi
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar(&multi_workspace, cx);
     let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
@@ -4293,8 +4347,9 @@ async fn test_archive_selected_draft_archives_linked_worktree_after_last_draft(
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let worktree_workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(worktree_project.clone(), window, cx)
@@ -4508,8 +4563,9 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -4616,8 +4672,9 @@ async fn test_archive_selected_draft_archives_closed_linked_worktree(cx: &mut Te
 #[gpui::test]
 async fn test_terminal_close_event_closes_sidebar_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -4659,8 +4716,9 @@ async fn test_terminal_close_event_closes_sidebar_terminal(cx: &mut TestAppConte
 #[gpui::test]
 async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let build_terminal_id = panel
         .update_in(cx, |panel, window, cx| {
@@ -4699,8 +4757,9 @@ async fn test_terminal_close_event_activates_neighbor(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let build_terminal_id = panel
@@ -4751,8 +4810,9 @@ async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestApp
 #[gpui::test]
 async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let build_terminal_id = panel
@@ -4827,8 +4887,9 @@ async fn test_thread_switcher_includes_terminal_metadata_for_open_project_group(
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -4951,8 +5012,9 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -5132,9 +5194,10 @@ async fn test_thread_switcher_opens_closed_linked_worktree_thread_in_its_worktre
     sibling_project
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         MultiWorkspace::test_new(sibling_project.clone(), window, cx)
     });
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
@@ -5228,8 +5291,9 @@ async fn test_archive_selected_terminal_archives_closed_linked_worktree(cx: &mut
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -5403,8 +5467,9 @@ async fn test_archive_selected_thread_archives_closed_linked_worktree(cx: &mut T
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let worktree_session_id = acp::SessionId::new(Arc::from("worktree-thread"));
@@ -5549,8 +5614,9 @@ async fn test_archive_thread_with_deleted_closed_linked_worktree(cx: &mut TestAp
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let main_workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
@@ -5654,8 +5720,9 @@ async fn test_archive_selected_thread_deletes_empty_draft_when_linked_worktree_h
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let worktree_session_id = acp::SessionId::new(Arc::from("external-worktree-thread"));
@@ -5744,8 +5811,9 @@ async fn test_archive_selected_thread_closes_selected_agent_panel_terminal(
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -5790,8 +5858,9 @@ async fn test_archive_selected_thread_closes_selected_agent_panel_terminal(
 #[gpui::test]
 async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let build_terminal_id = panel
         .update_in(cx, |panel, window, cx| {
@@ -5845,8 +5914,9 @@ async fn test_closing_active_agent_panel_terminal_activates_neighbor(cx: &mut Te
 #[gpui::test]
 async fn test_parallel_threads_shown_with_live_status(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Open thread A and keep it generating.
@@ -5898,8 +5968,9 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let connection = StubAgentConnection::new().with_supports_load_session(true);
@@ -5963,8 +6034,9 @@ async fn test_subagent_permission_request_marks_parent_sidebar_thread_waiting(
 #[gpui::test]
 async fn test_elicitation_marks_sidebar_thread_waiting_until_responded(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     open_thread_with_connection(&panel, StubAgentConnection::new(), cx);
@@ -6047,8 +6119,9 @@ async fn test_elicitation_marks_sidebar_thread_waiting_until_responded(cx: &mut 
 #[gpui::test]
 async fn test_background_thread_completion_triggers_notification(cx: &mut TestAppContext) {
     let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Open thread on workspace A and keep it generating.
@@ -6108,14 +6181,15 @@ fn type_in_search(sidebar: &Entity<Sidebar>, query: &str, cx: &mut gpui::VisualT
             editor.set_text(query, window, cx);
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 #[gpui::test]
 async fn test_search_narrows_visible_threads_to_matches(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for (id, title, hour) in [
@@ -6171,8 +6245,9 @@ async fn test_search_matches_regardless_of_case(cx: &mut TestAppContext) {
     // Scenario: A user remembers a thread title but not the exact casing.
     // Search should match case-insensitively so they can still find it.
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -6214,8 +6289,9 @@ async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
     // Scenario: A user searches, finds what they need, then presses Escape
     // in the search field to hand keyboard control back to the thread list.
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for (id, title, hour) in [("t-1", "Alpha thread", 2), ("t-2", "Beta thread", 1)] {
@@ -6285,8 +6361,9 @@ async fn test_escape_from_search_focuses_first_thread(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_search_only_shows_workspace_headers_with_matches(cx: &mut TestAppContext) {
     let project_a = init_test_project("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for (id, title, hour) in [
@@ -6375,8 +6452,9 @@ async fn test_search_only_shows_workspace_headers_with_matches(cx: &mut TestAppC
 #[gpui::test]
 async fn test_search_matches_workspace_name(cx: &mut TestAppContext) {
     let project_a = init_test_project("/alpha-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for (id, title, hour) in [
@@ -6490,8 +6568,9 @@ async fn test_search_matches_workspace_name(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_search_finds_threads_inside_collapsed_groups(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -6537,8 +6616,9 @@ async fn test_search_finds_threads_inside_collapsed_groups(cx: &mut TestAppConte
 #[gpui::test]
 async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     for (id, title, hour) in [
@@ -6601,8 +6681,9 @@ async fn test_search_then_keyboard_navigate_and_confirm(cx: &mut TestAppContext)
 #[gpui::test]
 async fn test_confirm_on_historical_thread_activates_workspace(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     multi_workspace.update_in(cx, |mw, window, cx| {
@@ -6671,8 +6752,9 @@ async fn test_confirm_on_historical_thread_preserves_historical_timestamp_and_or
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let newer_session_id = acp::SessionId::new(Arc::from("newer-historical-thread"));
@@ -6785,8 +6867,9 @@ async fn test_confirm_on_historical_thread_in_new_project_group_opens_real_threa
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let project_b_key = project_b.read_with(cx, |project, cx| project.project_group_key(cx));
@@ -6967,11 +7050,7 @@ impl SidebarClickFixture {
     }
 
     fn click(&self, entry_index: usize, cx: &mut gpui::VisualTestContext) {
-        cx.draw(
-            gpui::point(px(0.), px(0.)),
-            gpui::size(px(400.), px(400.)),
-            |_, _| self.sidebar.clone().into_any_element(),
-        );
+        cx.update(|window, cx| window.draw(cx));
         let entry_bounds = self.sidebar.read_with(cx, |sidebar, _cx| {
             sidebar
                 .list_state
@@ -6986,8 +7065,9 @@ impl SidebarClickFixture {
 #[gpui::test]
 async fn test_keyboard_confirm_on_terminal_preserves_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let fixture = SidebarClickFixture::new(&multi_workspace, cx);
     let terminal_id = fixture.insert_terminal("Terminal A", cx);
     let other_terminal_id = fixture.insert_terminal("Terminal B", cx);
@@ -7028,8 +7108,9 @@ async fn test_keyboard_confirm_on_terminal_preserves_selection(cx: &mut TestAppC
 #[gpui::test]
 async fn test_keyboard_confirm_on_thread_preserves_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let fixture = SidebarClickFixture::new(&multi_workspace, cx);
     let session_id = acp::SessionId::new(Arc::from("thread-a"));
     save_thread_metadata(
@@ -7056,8 +7137,9 @@ async fn test_keyboard_confirm_on_thread_preserves_selection(cx: &mut TestAppCon
 #[gpui::test]
 async fn test_clicking_different_terminal_clears_sidebar_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let fixture = SidebarClickFixture::new(&multi_workspace, cx);
     let terminal_a_id = fixture.insert_terminal("Terminal A", cx);
     let terminal_b_id = fixture.insert_terminal("Terminal B", cx);
@@ -7104,8 +7186,9 @@ async fn test_clicking_different_terminal_clears_sidebar_selection(cx: &mut Test
 #[gpui::test]
 async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let fixture = SidebarClickFixture::new(&multi_workspace, cx);
     let terminal_id = fixture.insert_terminal("Terminal A", cx);
     let terminal_index = fixture.terminal_index(terminal_id, cx);
@@ -7145,8 +7228,9 @@ async fn test_clicking_active_terminal_clears_sidebar_selection(cx: &mut TestApp
 #[gpui::test]
 async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let fixture = SidebarClickFixture::new(&multi_workspace, cx);
     let thread_a_session_id = acp::SessionId::new(Arc::from("thread-a"));
     let thread_b_session_id = acp::SessionId::new(Arc::from("thread-b"));
@@ -7201,8 +7285,9 @@ async fn test_clicking_different_thread_clears_sidebar_selection(cx: &mut TestAp
 #[gpui::test]
 async fn test_thread_title_update_propagates_to_sidebar(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let connection = StubAgentConnection::new();
@@ -7257,8 +7342,9 @@ async fn test_unopened_thread_title_sync_preserves_newer_edits_and_local_fallbac
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let session_id = acp::SessionId::new("saved/external");
     save_named_thread_metadata("saved/external", "Original", &project, cx).await;
@@ -7378,8 +7464,9 @@ async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut Test
             registry.set_thread_summary_model(Some(model.clone()), cx)
         });
     });
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let session_id = acp::SessionId::new("saved/native");
     save_named_thread_metadata("saved/native", "Original", &project, cx).await;
@@ -7425,8 +7512,9 @@ async fn test_sidebar_title_edit_cancels_saved_thread_regeneration(cx: &mut Test
 #[gpui::test]
 async fn test_empty_sidebar_title_edit_restores_agent_title(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let connection = StubAgentConnection::new();
     open_thread_with_connection(&panel, connection.clone(), cx);
@@ -7457,8 +7545,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
     cx: &mut TestAppContext,
 ) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let connection = StubAgentConnection::new().with_supports_set_title(false);
@@ -7586,8 +7675,9 @@ async fn test_rename_thread_from_sidebar_keeps_title_override_for_unsupported_ag
 #[gpui::test]
 async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let connection = StubAgentConnection::new();
@@ -7638,8 +7728,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
 #[gpui::test]
 async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let terminal_id = panel
@@ -7704,8 +7795,9 @@ async fn test_rename_selected_thread_action_renames_terminal(cx: &mut TestAppCon
 #[gpui::test]
 async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
     let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Save a thread so it appears in the list.
@@ -7917,8 +8009,9 @@ async fn test_focused_thread_tracks_user_intent(cx: &mut TestAppContext) {
 async fn test_new_thread_button_works_after_adding_folder(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/project-a", cx).await;
     let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Start a thread and send a message so it has history.
@@ -8016,8 +8109,9 @@ async fn test_draft_title_updates_from_editor_text(cx: &mut TestAppContext) {
     // editor) and after it has been evicted (source: kvp draft prompt
     // store, the same path used when drafts are restored from disk).
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8092,8 +8186,9 @@ async fn test_draft_title_updates_from_editor_text(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_thread_switcher_includes_parked_draft(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8146,8 +8241,9 @@ async fn test_plus_button_reuses_empty_draft(cx: &mut TestAppContext) {
     // Clicking `+` when an empty draft is already active should focus it
     // instead of creating and parking a new one.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8209,8 +8305,9 @@ async fn test_plus_button_parks_nonempty_draft(cx: &mut TestAppContext) {
     // current draft (surface it as a sidebar row) and create a new empty
     // draft as active.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8327,8 +8424,9 @@ async fn test_remove_draft_deletes_metadata_row(cx: &mut TestAppContext) {
     // The close-draft button deletes the metadata row and the kvp draft prompt,
     // and the draft disappears from the sidebar.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8393,8 +8491,9 @@ async fn test_sending_message_from_draft_promotes_in_place(cx: &mut TestAppConte
     // Sending a message from a draft should keep the same ThreadId, set the
     // session_id on its metadata row, and clear the `draft_thread` pointer.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (_sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -8448,8 +8547,9 @@ async fn test_cmd_n_shows_new_thread_entry(cx: &mut TestAppContext) {
     // the sidebar should surface a "New {agent} Thread" placeholder row
     // that mirrors the active empty draft.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Create a non-empty thread (has messages).
@@ -8557,8 +8657,9 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -8684,8 +8785,9 @@ async fn test_only_actively_viewed_empty_draft_is_visible_in_sidebar(cx: &mut Te
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, main_panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     // `mw.workspace()` returns the *currently active* workspace, so we
     // capture the main one here before adding the worktree workspace
@@ -8864,8 +8966,9 @@ async fn test_search_matches_worktree_name(cx: &mut TestAppContext) {
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_named_thread_metadata("main-t", "Unrelated Thread", &project, cx).await;
@@ -8900,8 +9003,9 @@ async fn test_git_worktree_added_live_updates_sidebar(cx: &mut TestAppContext) {
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save a thread against a worktree path with the correct main
@@ -9003,8 +9107,9 @@ async fn test_two_worktree_workspaces_absorbed_when_main_added(cx: &mut TestAppC
     project_b.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
     // Open both worktrees as workspaces — no main repo yet.
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     multi_workspace.update_in(cx, |mw, window, cx| {
         mw.test_add_workspace(project_b.clone(), window, cx);
     });
@@ -9118,8 +9223,9 @@ async fn test_threadless_workspace_shows_new_thread_with_worktree_chip(cx: &mut 
     let project_b = project::Project::test(fs.clone(), ["/wt-feature-b".as_ref()], cx).await;
     project_b.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     multi_workspace.update_in(cx, |mw, window, cx| {
         mw.test_add_workspace(project_b.clone(), window, cx);
     });
@@ -9198,8 +9304,9 @@ async fn test_multi_worktree_thread_shows_multiple_chips(cx: &mut TestAppContext
     .await;
     project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save a thread under the same paths as the workspace roots.
@@ -9273,8 +9380,9 @@ async fn test_same_named_worktree_chips_are_deduplicated(cx: &mut TestAppContext
     .await;
     project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Thread with roots in both repos' "olivetti" worktrees.
@@ -9345,8 +9453,9 @@ async fn test_absorbed_worktree_running_thread_shows_live_status(cx: &mut TestAp
         .await;
 
     // Create the MultiWorkspace with both projects.
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -9442,8 +9551,9 @@ async fn test_absorbed_worktree_completion_triggers_notification(cx: &mut TestAp
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -9530,8 +9640,9 @@ async fn test_clicking_worktree_thread_opens_workspace_when_none_exists(cx: &mut
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save a thread for the worktree path (no workspace for it).
@@ -9626,8 +9737,9 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_named_thread_metadata("thread-wt", "WT Thread", &worktree_project, cx).await;
@@ -9774,8 +9886,9 @@ async fn test_clicking_absorbed_worktree_thread_activates_worktree_workspace(
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -9943,8 +10056,9 @@ async fn test_sidebar_keeps_multi_root_thread_with_stale_main_paths(cx: &mut Tes
     .await;
     project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspaces().next().unwrap().clone());
     let _panel = add_agent_panel(&workspace, cx);
@@ -10033,8 +10147,9 @@ async fn test_activate_archived_thread_with_saved_paths_activates_matching_works
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -10108,8 +10223,9 @@ async fn test_activate_archived_thread_cwd_fallback_with_matching_workspace(
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -10178,8 +10294,9 @@ async fn test_activate_archived_thread_no_paths_no_cwd_uses_active_workspace(
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -10241,8 +10358,9 @@ async fn test_activate_archived_thread_saved_paths_opens_new_workspace(cx: &mut 
 
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -10580,8 +10698,9 @@ async fn test_archive_thread_uses_next_threads_own_workspace(cx: &mut TestAppCon
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -10763,8 +10882,9 @@ async fn test_archive_last_worktree_thread_removes_workspace(cx: &mut TestAppCon
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let main_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
@@ -10961,9 +11081,9 @@ async fn test_restore_worktree_when_branch_has_moved(cx: &mut TestAppContext) {
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, _cx) =
+    let (multi_workspace, mut _cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-    multi_workspace.update_in(_cx, |mw, window, cx| {
+    multi_workspace.update_in(&mut _cx, |mw, window, cx| {
         mw.test_add_workspace(worktree_project.clone(), window, cx)
     });
 
@@ -11075,9 +11195,9 @@ async fn test_restore_worktree_when_branch_has_not_moved(cx: &mut TestAppContext
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, _cx) =
+    let (multi_workspace, mut _cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-    multi_workspace.update_in(_cx, |mw, window, cx| {
+    multi_workspace.update_in(&mut _cx, |mw, window, cx| {
         mw.test_add_workspace(worktree_project.clone(), window, cx)
     });
 
@@ -11173,9 +11293,9 @@ async fn test_restore_worktree_when_branch_does_not_exist(cx: &mut TestAppContex
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, _cx) =
+    let (multi_workspace, mut _cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
-    multi_workspace.update_in(_cx, |mw, window, cx| {
+    multi_workspace.update_in(&mut _cx, |mw, window, cx| {
         mw.test_add_workspace(worktree_project.clone(), window, cx)
     });
 
@@ -11280,8 +11400,9 @@ async fn test_restore_worktree_thread_uses_main_repo_project_group_key(cx: &mut 
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let worktree_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -11426,8 +11547,9 @@ async fn test_archive_last_worktree_thread_not_blocked_by_remote_thread_at_same_
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let _worktree_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -11615,8 +11737,9 @@ async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut Test
         cx,
     );
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_only.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     let multi_root_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
         mw.test_add_workspace(multi_root.clone(), window, cx)
@@ -11650,8 +11773,9 @@ fn thread_id_for(session_id: &acp::SessionId, cx: &mut TestAppContext) -> Thread
 #[gpui::test]
 async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let switcher_ids =
@@ -11752,7 +11876,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // All three have last_accessed_at, so they sort by access time.
     // A was accessed most recently (it's the currently viewed thread),
@@ -11768,13 +11892,13 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, _window, cx| {
         sidebar.dismiss_thread_switcher(cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // ── 2. Confirm on Thread C: it becomes most-recently-accessed ──────
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Cycle twice to land on Thread C (index 2).
     sidebar.read_with(cx, |sidebar, cx| {
@@ -11788,7 +11912,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
             .unwrap()
             .update(cx, |s, cx| s.select_next(&menu::SelectNext, window, cx));
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(switcher_selected_id(&sidebar, cx), thread_id_c);
 
     assert!(sidebar.update(cx, |sidebar, _cx| sidebar.thread_last_accessed.is_empty()));
@@ -11799,7 +11923,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
         let focus = switcher.focus_handle(cx);
         focus.dispatch_action(&menu::Confirm, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Switcher should be dismissed after confirm.
     sidebar.read_with(cx, |sidebar, _cx| {
@@ -11826,7 +11950,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert_eq!(
         switcher_ids(&sidebar, cx),
@@ -11839,7 +11963,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
         let focus = switcher.focus_handle(cx);
         focus.dispatch_action(&menu::Confirm, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     sidebar.update(cx, |sidebar, _cx| {
         let last_accessed = sidebar
@@ -11859,7 +11983,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     assert_eq!(
         switcher_ids(&sidebar, cx),
@@ -11872,7 +11996,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
             switcher.select_next(&menu::SelectNext, window, cx)
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Confirm on Thread B.
     sidebar.update_in(cx, |sidebar, window, cx| {
@@ -11880,7 +12004,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
         let focus = switcher.focus_handle(cx);
         focus.dispatch_action(&menu::Confirm, window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     sidebar.update(cx, |sidebar, _cx| {
         let last_accessed = sidebar
@@ -11913,7 +12037,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Historical Thread has no last_accessed_at and no last_message_sent_or_queued,
     // so it falls to tier 3 (sorted by created_at). It should appear after all
@@ -11935,7 +12059,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, _window, cx| {
         sidebar.dismiss_thread_switcher(cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // ── 4. Add another historical thread with older created_at ─────────
     save_thread_metadata(
@@ -11951,7 +12075,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Both historical threads have no access or message times. They should
     // appear after accessed threads, sorted by created_at (newest first).
@@ -11972,14 +12096,15 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     sidebar.update_in(cx, |sidebar, _window, cx| {
         sidebar.dismiss_thread_switcher(cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 #[gpui::test]
 async fn test_thread_switcher_menu_navigation_wraps_without_confirming(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Opened oldest first, so the switcher lists them as A, B, C.
@@ -12033,14 +12158,14 @@ async fn test_thread_switcher_menu_navigation_wraps_without_confirming(cx: &mut 
                 .focus_handle(cx)
                 .dispatch_action(action, window, cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
     };
 
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     assert_eq!(selected_session_id(cx), session_id_b);
 
     dispatch_to_switcher(&menu::SelectNext, cx);
@@ -12088,8 +12213,9 @@ async fn test_thread_switcher_menu_navigation_wraps_without_confirming(cx: &mut 
 #[gpui::test]
 async fn test_archive_thread_keeps_metadata_but_hides_from_sidebar(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -12142,8 +12268,9 @@ async fn test_archive_thread_keeps_metadata_but_hides_from_sidebar(cx: &mut Test
 #[gpui::test]
 async fn test_archive_thread_drops_retained_conversation_view(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -12202,8 +12329,9 @@ async fn test_archive_thread_active_entry_management(cx: &mut TestAppContext) {
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -12288,8 +12416,9 @@ async fn test_unarchive_only_shows_restored_thread(cx: &mut TestAppContext) {
     // then unarchive. Only the restored thread should appear — no
     // leftover drafts or previously-serialized threads.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -12374,8 +12503,9 @@ async fn test_unarchive_first_thread_in_group_does_not_create_spurious_draft(
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -12469,8 +12599,9 @@ async fn test_unarchive_into_new_workspace_does_not_create_duplicate_real_thread
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -12610,8 +12741,9 @@ async fn test_unarchive_into_existing_workspace_replaces_draft(cx: &mut TestAppC
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
     let project = project::Project::test(fs.clone(), ["/my-project".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -12684,8 +12816,9 @@ async fn test_unarchive_into_inactive_existing_workspace_does_not_leave_active_d
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -12806,8 +12939,9 @@ async fn test_removing_last_project_with_open_file_releases_workspace(cx: &mut T
     let project = project::Project::test(filesystem, ["/project-a".as_ref()], cx).await;
     let weak_project = project.downgrade();
     let key = project.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
@@ -12844,7 +12978,7 @@ async fn test_removing_last_project_with_open_file_releases_workspace(cx: &mut T
         .expect("remove project");
     assert!(removed);
     cx.run_until_parked();
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.update(|window, cx| window.draw(cx));
     cx.run_until_parked();
     assert!(
         weak_workspace.upgrade().is_none(),
@@ -12873,8 +13007,9 @@ async fn test_removing_project_preserves_replacement_active_thread(cx: &mut Test
     let project_a = project::Project::test(filesystem.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(filesystem, ["/project-b".as_ref()], cx).await;
     let key = project_b.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace_a =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
@@ -12926,8 +13061,9 @@ async fn test_removing_project_releases_active_thread_workspace(cx: &mut TestApp
     let project_b = project::Project::test(filesystem, ["/project-b".as_ref()], cx).await;
     let weak_project = project_b.downgrade();
     let key = project_b.read_with(cx, |project, cx| ProjectGroupKey::from_project(project, cx));
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace = multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.test_add_workspace(project_b, window, cx)
@@ -12982,8 +13118,9 @@ async fn test_unarchive_after_removing_parent_project_group_restores_real_thread
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -13117,8 +13254,9 @@ async fn test_unarchive_does_not_create_duplicate_real_thread_metadata(cx: &mut 
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
     let project = project::Project::test(fs.clone(), ["/my-project".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
     cx.run_until_parked();
 
@@ -13224,8 +13362,9 @@ async fn test_switch_to_workspace_with_archived_thread_shows_no_active_entry(
     let project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
@@ -13277,8 +13416,9 @@ async fn test_switch_to_workspace_with_archived_thread_shows_no_active_entry(
 #[gpui::test]
 async fn test_archived_threads_excluded_from_sidebar_entries(cx: &mut TestAppContext) {
     let project = init_test_project("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     save_thread_metadata(
@@ -13399,8 +13539,9 @@ async fn test_archive_last_thread_on_linked_worktree_does_not_create_new_thread_
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -13570,8 +13711,9 @@ async fn test_archive_last_thread_on_linked_worktree_with_no_siblings_leaves_gro
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -13701,8 +13843,9 @@ async fn test_unarchive_linked_worktree_thread_into_project_group_shows_only_res
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let main_workspace =
@@ -13870,8 +14013,9 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut 
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -14020,9 +14164,10 @@ async fn test_linked_worktree_workspace_shows_main_worktree_threads(cx: &mut Tes
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         MultiWorkspace::test_new(worktree_project.clone(), window, cx)
     });
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save a thread against the MAIN repo path.
@@ -14088,8 +14233,9 @@ async fn add_test_project(
 async fn test_workspace_lifecycle_retains_projects_when_sidebar_is_closed(cx: &mut TestAppContext) {
     let (fs, project_a) =
         init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar_closed(&multi_workspace, cx);
 
     let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -14124,8 +14270,9 @@ async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppCo
         cx,
     )
     .await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     let _sidebar = setup_sidebar(&multi_workspace, cx);
     assert!(multi_workspace.read_with(cx, |mw, _| mw.sidebar_open()));
     let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -14173,8 +14320,9 @@ async fn test_workspaces_remain_retained_after_sidebar_closes(cx: &mut TestAppCo
 async fn test_sidebar_opening_keeps_existing_retained_workspaces(cx: &mut TestAppContext) {
     let (fs, project_a) =
         init_multi_project_test(&["/project-a", "/project-b", "/project-c"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+    let cx = &mut cx;
     setup_sidebar_closed(&multi_workspace, cx);
 
     let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -14259,9 +14407,10 @@ async fn test_legacy_thread_with_canonical_path_opens_main_repo_workspace(cx: &m
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         MultiWorkspace::test_new(worktree_project.clone(), window, cx)
     });
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save a legacy thread: folder_paths = main repo, main_worktree_paths = empty.
@@ -14371,8 +14520,9 @@ async fn test_linked_worktree_workspace_reachable_after_adding_unrelated_project
         project::Project::test(fs.clone() as Arc<dyn fs::Fs>, ["/my-project".as_ref()], cx).await;
     project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Step 1: Create a linked worktree for the main project.
@@ -14492,8 +14642,9 @@ async fn test_startup_failed_restoration_shows_no_draft(cx: &mut TestAppContext)
     // Empty project groups no longer auto-create drafts via reconciliation.
     // A fresh startup with no restorable thread should show only the header.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, _panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     let _workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
@@ -14511,8 +14662,9 @@ async fn test_startup_successful_restoration_no_spurious_draft(cx: &mut TestAppC
     // Rule 5: When the app starts and the AgentPanel successfully loads
     // a thread, no spurious draft should appear.
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Create and send a message to make a real thread.
@@ -14542,8 +14694,9 @@ async fn test_project_header_click_restores_last_viewed(cx: &mut TestAppContext)
     // user was last looking at in that group, not create new drafts
     // or jump to the first entry.
     let project_a = init_test_project_with_agent_panel("/project-a", cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let (sidebar, panel_a) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
 
     // Create two threads in project-a.
@@ -14655,8 +14808,9 @@ async fn test_activating_workspace_with_draft_does_not_create_extras(cx: &mut Te
 
     let project_a =
         project::Project::test(fs.clone() as Arc<dyn Fs>, ["/project-a".as_ref()], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
     let _panel_a = add_agent_panel(&workspace_a, cx);
@@ -14801,8 +14955,9 @@ async fn test_unused_legacy_delta_headers_follow_their_threads(cx: &mut TestAppC
             .await;
         open_checkout_projects.push(open_checkout_project);
     }
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let cx = &mut cx;
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         for open_checkout_project in open_checkout_projects {
             multi_workspace.test_add_workspace(open_checkout_project, window, cx);
@@ -14977,8 +15132,9 @@ async fn test_delta_checkout_groups_with_its_source(cx: &mut TestAppContext) {
     let first_project = project::Project::test(fs.clone(), [first_checkout_path], cx).await;
     let second_project = project::Project::test(fs.clone(), [second_checkout_path], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(source_project, window, cx));
+    let cx = &mut cx;
     multi_workspace.update_in(cx, |multi_workspace, window, cx| {
         multi_workspace.retain_active_workspace(cx);
         multi_workspace.test_add_workspace(first_project, window, cx);
@@ -15122,8 +15278,9 @@ async fn test_non_archive_thread_paths_migrate_on_worktree_add_and_remove(cx: &m
     // worktree paths updated when a folder is added to or removed from the
     // project.
     let (_fs, project) = init_multi_project_test(&["/project-a", "/project-b"], cx).await;
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Save two threads directly into the metadata store (not via the agent
@@ -15294,8 +15451,9 @@ async fn test_worktree_add_only_regroups_threads_for_changed_workspace(cx: &mut 
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     multi_workspace.update_in(cx, |mw, window, cx| {
         mw.test_add_workspace(worktree_project.clone(), window, cx);
@@ -15443,8 +15601,9 @@ async fn test_linked_worktree_workspace_reachable_after_adding_worktree_to_proje
     // Re-scan so the main project discovers the linked worktree.
     project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Open the linked worktree as its own workspace.
@@ -16418,8 +16577,9 @@ mod property_test {
                 .await;
         project.update(cx, |p, cx| p.git_scans_complete(cx)).await;
 
-        let (multi_workspace, cx) =
+        let (multi_workspace, mut cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut cx;
         let sidebar = setup_sidebar(&multi_workspace, cx);
 
         let mut state = TestState::new(fs);
@@ -16547,7 +16707,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         })
         .await
         .expect("should open remote worktree");
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Verify the project is remote.
     project.read_with(cx, |project, cx| {
@@ -16561,11 +16721,12 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
 
     // Create MultiWorkspace with the remote project.
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Save a thread for the main remote workspace (folder_paths match
     // the open workspace, so it will be classified as Open).
@@ -16579,7 +16740,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         &project,
         cx,
     );
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     // Save a thread whose folder_paths point to a linked worktree path
     // that doesn't have an open workspace ("/project-wt-1"), but whose
@@ -16613,7 +16774,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         };
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata, cx));
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, _window, _cx| {
@@ -16666,7 +16827,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
             });
         });
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let (server_session_2, connect_guard_2) =
         remote::RemoteClient::fake_server_with_opts(&original_opts, cx, server_cx);
@@ -16696,7 +16857,7 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
     })
     .unwrap();
 
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 
     let new_workspace = multi_workspace.read_with(cx, |mw, _| {
         assert_eq!(
@@ -16724,10 +16885,10 @@ async fn test_remote_project_integration_does_not_briefly_render_as_separate_pro
         )
         .await;
 
-    server_cx.run_until_parked();
-    cx.run_until_parked();
-    server_cx.run_until_parked();
-    cx.run_until_parked();
+    server_cx.run_until_parked_with_frame();
+    cx.run_until_parked_with_frame();
+    server_cx.run_until_parked_with_frame();
+    cx.run_until_parked_with_frame();
 
     let entries_after_update = visible_entries_as_strings(&sidebar, cx);
     let group_after_update = new_workspace.read_with(cx, |workspace, cx| {
@@ -16837,8 +16998,9 @@ async fn test_archive_removes_worktree_even_when_workspace_paths_diverge(cx: &mu
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(main_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     multi_workspace.update_in(cx, |mw, window, cx| {
@@ -16997,8 +17159,9 @@ async fn test_archive_mixed_workspace_closes_only_archived_worktree_items(cx: &m
         .update(cx, |p, cx| p.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) = cx
+    let (multi_workspace, mut cx) = cx
         .add_window_view(|window, cx| MultiWorkspace::test_new(mixed_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // Open editor items in both worktrees so we can verify which ones
@@ -17223,8 +17386,9 @@ async fn test_discard_mixed_workspace_draft_closes_only_archived_worktree_items(
         .update(cx, |project, cx| project.git_scans_complete(cx))
         .await;
 
-    let (multi_workspace, cx) = cx
+    let (multi_workspace, mut cx) = cx
         .add_window_view(|window, cx| MultiWorkspace::test_new(mixed_project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
     let workspace =
         multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
@@ -17656,8 +17820,9 @@ async fn test_remote_archive_thread_with_active_connection(
 
     cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     // The worktree thread's (main_worktree_path, folder_path) pair points
@@ -17811,9 +17976,10 @@ async fn test_remote_linked_worktree_workspace_to_remove_uses_remote_connection(
 
     cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
 
-    let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+    let (multi_workspace, mut cx) = cx.add_window_view(|window, cx| {
         MultiWorkspace::test_new(worktree_project.clone(), window, cx)
     });
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let worktree_session_id = acp::SessionId::new(Arc::from("remote-worktree-thread"));
@@ -17955,8 +18121,9 @@ async fn test_remote_archive_thread_with_disconnected_remote(
 
     cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
     let thread_id = acp::SessionId::new(Arc::from("remote-thread"));
@@ -18020,8 +18187,9 @@ async fn test_collab_guest_move_thread_paths_is_noop(cx: &mut TestAppContext) {
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
     let project = project::Project::test(fs, ["/project-a".as_ref()], cx).await;
 
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let cx = &mut cx;
 
     // Set up the sidebar while the project is local. This registers the
     // WorktreePathsChanged subscription for the project.
@@ -18130,8 +18298,9 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
 
     // The multi-workspace starts with the main-paths workspace of group A
     // as the initially active workspace.
-    let (multi_workspace, cx) = cx
+    let (multi_workspace, mut cx) = cx
         .add_window_view(|window, cx| MultiWorkspace::test_new(main_project_a.clone(), window, cx));
+    let cx = &mut cx;
 
     let sidebar = setup_sidebar(&multi_workspace, cx);
 
@@ -18282,8 +18451,9 @@ async fn test_find_or_create_workspace_returns_the_created_remote_workspace(
     server_cx.update(|cx| {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
     });
-    let (multi_workspace, cx) =
+    let (multi_workspace, mut cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(local_project, window, cx));
+    let cx = &mut cx;
     let local_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
 
     let server_fs = FakeFs::new(server_cx.executor());
@@ -18372,7 +18542,7 @@ fn set_sidebar_test_panel_alpha(alpha: f32, cx: &mut VisualTestContext) {
         theme::GlobalTheme::update_theme(cx, Arc::new(theme));
         window.refresh();
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
 }
 
 fn assert_sidebar_action_hover(
@@ -18381,6 +18551,7 @@ fn assert_sidebar_action_hover(
     cx: &mut VisualTestContext,
 ) {
     cx.simulate_mouse_move(row_bounds.center(), None, Modifiers::default());
+    cx.run_until_parked_with_frame();
     let button_bounds = cx.debug_bounds(selector).expect("visible row action");
     assert_eq!(
         row_bounds.intersect(&button_bounds),
@@ -18388,6 +18559,7 @@ fn assert_sidebar_action_hover(
         "{selector}: action must belong to the row"
     );
     cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
+    cx.run_until_parked_with_frame();
     let background = sidebar_painted_background_at(button_bounds.center(), cx);
     assert_ne!(
         background,
@@ -18542,7 +18714,7 @@ fn header_search_offsets(
                 settings.title_bar.get_or_insert_default().show = Some(visibility);
             });
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         cx.debug_bounds(selector)
             .expect("header search is rendered")
             .left()
@@ -18550,10 +18722,10 @@ fn header_search_offsets(
     let shown = offset(TitleBarVisibility::Always, cx);
     let hidden = offset(TitleBarVisibility::Never, cx);
     cx.update(|window, _| window.toggle_fullscreen());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     let fullscreen = offset(TitleBarVisibility::Always, cx);
     cx.update(|window, _| window.toggle_fullscreen());
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     HeaderSearchOffsets {
         shown,
         hidden,
@@ -18593,8 +18765,8 @@ fn project_menu_handle(
 
 fn simulate_frames(cx: &mut gpui::VisualTestContext) {
     for _ in 0..2 {
-        cx.update(|window, cx| window.simulate_next_frame(cx));
-        cx.run_until_parked();
+        cx.update(|window, cx| window.run_next_frame_callbacks(cx));
+        cx.run_until_parked_with_frame();
     }
 }
 
@@ -18680,7 +18852,7 @@ fn confirm_project_menu_row(
         menu_handle.hide(cx);
         menu_handle.show(window, cx);
     });
-    cx.run_until_parked();
+    cx.run_until_parked_with_frame();
     simulate_frames(cx);
     cx.dispatch_action(SelectFirst);
     for _ in 0..row {

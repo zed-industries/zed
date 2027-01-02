@@ -2749,13 +2749,13 @@ mod test {
         // conflict!
         cx.simulate_keystrokes("i @ escape");
         cx.simulate_keystrokes(": w enter");
-        cx.simulate_prompt_answer("Cancel");
+        cx.platform().simulate_prompt_answer("Cancel");
 
         assert_eq!(fs.load(path).await.unwrap().replace("\r\n", "\n"), "oops\n");
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         cx.simulate_keystrokes(": w !");
         cx.simulate_keystrokes("enter");
-        assert!(!cx.has_pending_prompt());
+        assert!(!cx.platform().has_pending_prompt());
         assert_eq!(fs.load(path).await.unwrap().replace("\r\n", "\n"), "@@\n");
     }
 
@@ -2999,7 +2999,7 @@ mod test {
         cx.simulate_keystrokes(": w space dir/file.rs");
         cx.simulate_keystrokes("enter");
 
-        cx.simulate_prompt_answer("Replace");
+        cx.platform().simulate_prompt_answer("Replace");
         cx.run_until_parked();
 
         cx.workspace(|workspace, _, cx| {
@@ -3115,7 +3115,7 @@ mod test {
                     cx,
                 );
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             let expected = if normal_command {
                 "match 新\n前置\nmatch α!\nkeep β\n😀match γ!\nlast δ\n"
@@ -3129,7 +3129,7 @@ mod test {
             cx.update_buffer(|buffer, cx| {
                 buffer.edit([(Point::new(0, 0)..Point::new(2, 0), "")], None, cx);
             });
-            cx.run_until_parked();
+            cx.run_until_parked_with_frame();
 
             let expected = if normal_command {
                 "keep β\nmatch γ!\nlast δ\n"
@@ -3172,7 +3172,7 @@ mod test {
                         editor.unfold_ranges(&[fold_range], true, false, cx);
                     }
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
 
                 let expected = if normal_command {
                     "header\nhidden α\nhidden β\nmatch γ!\nkeep δ\nmatch ε!\nlast\n"
@@ -3225,12 +3225,12 @@ mod test {
                     editor
                 });
                 cx.editor = editor;
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
                 start_matching_lines(&mut cx, normal_command);
                 cx.update_multibuffer(|multibuffer, cx| {
                     multibuffer.remove_excerpts(PathKey::sorted(0), cx);
                 });
-                cx.run_until_parked();
+                cx.run_until_parked_with_frame();
 
                 let expected = if normal_command && keep_match {
                     "keep\nmatch survives!\nlast\n"
@@ -3766,6 +3766,7 @@ mod test {
 
     fn start_matching_lines(cx: &mut VimTestContext, normal_command: bool) {
         let vim = cx.editor(|editor, _, _| editor.addon::<VimAddon>().unwrap().entity.clone());
+        cx.run_until_parked_with_frame();
         cx.update(|window, cx| {
             vim.update(cx, |vim, cx| {
                 OnMatchingLines {

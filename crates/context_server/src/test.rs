@@ -1,7 +1,7 @@
 use anyhow::Context as _;
 use collections::HashMap;
 use futures::{FutureExt, Stream, StreamExt as _, future::BoxFuture, lock::Mutex};
-use gpui::BackgroundExecutor;
+use gpui::{BackgroundExecutor, TestBackgroundExecutorExt as _};
 use std::{pin::Pin, sync::Arc};
 
 use crate::{

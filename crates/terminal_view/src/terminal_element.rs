@@ -1230,8 +1230,9 @@ impl Element for TerminalElement {
                     let text_system = window.text_system();
                     let font_id = text_system.resolve_font(&text_style.font());
                     let cell_width = text_system
-                        .em_advance(font_id, font_pixels)
-                        .unwrap_or_else(|_| text_system.em_layout_width(font_id, font_pixels))
+                        .advance(font_id, font_pixels, 'm')
+                        .map(|advance| advance.width)
+                        .unwrap_or_else(|_| text_system.layout_width(font_id, font_pixels, 'm'))
                         .max(px(1.));
                     gutter = cell_width;
 
@@ -2936,7 +2937,7 @@ mod tests {
         terminal.update(&mut cx, |terminal, cx| {
             terminal.write_output(b" ab\r\t\n\x1b[41m ab\x1b[0m\r\t", cx);
         });
-        cx.run_until_parked();
+        cx.run_until_parked_with_frame();
         let cells = terminal.read_with(&cx, |terminal, _| terminal.last_content().cells.clone());
         let (_, runs, _) = cx.update(|_, cx| {
             TerminalElement::layout_grid(cells.iter(), 0, &TextStyle::default(), None, 0., cx)

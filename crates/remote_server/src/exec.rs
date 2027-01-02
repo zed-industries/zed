@@ -703,8 +703,7 @@ mod tests {
         let socket_path = directory.path().join("exec").join("sock");
         let (listener, _) = bind_exec_socket(socket_path.clone())?;
         let staged_commands = Arc::new(StagedCommands::default());
-        let executor = gpui::ForegroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()))
-            .background_executor();
+        let executor = Arc::new(gpui::ThreadedDispatcher::new()).background_executor();
         let _server = executor.spawn({
             let staged_commands = staged_commands.clone();
             let executor = executor.clone();

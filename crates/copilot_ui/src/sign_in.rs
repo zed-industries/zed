@@ -5,9 +5,9 @@ use copilot::{
 };
 use copilot_chat::{CopilotChat, CopilotChatStatus, DeviceFlow};
 use gpui::{
-    App, ClipboardItem, Context, DismissEvent, Element, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render, Styled,
-    Subscription, TaskExt, Window, WindowBounds, WindowOptions, div, point,
+    App, ClipboardItem, ClipboardKind, Context, DismissEvent, Element, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseDownEvent, ParentElement, Render,
+    Styled, Subscription, TaskExt, Window, WindowBounds, WindowOptions, div, point,
 };
 use project::project_settings::ProjectSettings;
 use release_channel::ReleaseChannel;
@@ -252,7 +252,7 @@ impl CopilotCodeVerification {
 
     fn render_device_code(data: &PromptUserDeviceFlow, cx: &mut Context<Self>) -> impl IntoElement {
         let copied = cx
-            .read_from_clipboard()
+            .read_clipboard(ClipboardKind::Standard)
             .map(|item| item.text().as_ref() == Some(&data.user_code))
             .unwrap_or(false);
 
@@ -271,7 +271,10 @@ impl CopilotCodeVerification {
             .on_click({
                 let user_code = data.user_code.clone();
                 move |_, window, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(user_code.clone()));
+                    cx.write_clipboard(
+                        ClipboardKind::Standard,
+                        ClipboardItem::new_string(user_code.clone()),
+                    );
                     window.refresh();
                 }
             })
@@ -579,7 +582,7 @@ impl CopilotChatCodeVerification {
 
     fn render_device_code(user_code: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let copied = cx
-            .read_from_clipboard()
+            .read_clipboard(ClipboardKind::Standard)
             .map(|item| item.text().as_deref() == Some(user_code))
             .unwrap_or(false);
         let user_code = user_code.to_owned();
@@ -597,7 +600,10 @@ impl CopilotChatCodeVerification {
                     .child(Label::new(if copied { "Copied!" } else { "Copy" })),
             )
             .on_click(move |_, window, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(user_code.clone()));
+                cx.write_clipboard(
+                    ClipboardKind::Standard,
+                    ClipboardItem::new_string(user_code.clone()),
+                );
                 window.refresh();
             })
     }

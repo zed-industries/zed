@@ -348,8 +348,7 @@ mod tests {
             });
 
         cx.set_state("ˇfn main() {\n    println!(\"hello\");\n}\n");
-        cx.executor()
-            .advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
+        cx.advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT * 2);
         cx.run_until_parked();
         update_test_language_settings(&mut cx.cx.cx, &|settings| {
             settings.defaults.document_folding_ranges = Some(DocumentFoldingRanges::Off);
