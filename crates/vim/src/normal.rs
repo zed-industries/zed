@@ -626,6 +626,16 @@ impl Vim {
                     s.move_cursors_with(&mut |map, cursor, goal| {
                         motion
                             .move_point(map, cursor, goal, times, &text_layout_details)
+                            .or_else(|| match motion {
+                                // A start-of-line motion also succeeds when it cannot move
+                                // the cursor any further (the cursor may already sit at
+                                // the start of the line, e.g. on an empty line). Its goal
+                                // reset to `None` must still be applied, otherwise
+                                // vertical motions keep snapping back to the previously
+                                // desired column. Failing motions keep the old goal.
+                                Motion::StartOfLine { .. } => Some((cursor, SelectionGoal::None)),
+                                _ => None,
+                            })
                             .unwrap_or((cursor, goal))
                     })
                 },
