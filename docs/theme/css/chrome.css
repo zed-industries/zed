@@ -233,12 +233,17 @@ a > .hljs {
 
 /* Inline code */
 
+/* book.js adds `.hljs` to inline code after load; style plain `code` the same way
+   so the padding is present on first paint instead of reflowing text later.
+   Header code is excluded because book.js skips it. */
+:not(pre):not(.header) > code,
 :not(pre) > .hljs {
   display: inline;
   padding: 0.1em 0.3em;
   border-radius: 3px;
 }
 
+:not(pre):not(a):not(.header) > code,
 :not(pre):not(a) > .hljs {
   color: var(--inline-code-color);
   overflow-x: initial;
@@ -324,6 +329,8 @@ pre > .playground {
 pre > code {
   display: block;
   padding: 1rem;
+  /* Matches `.hljs` so long lines don't gain a scrollbar when highlighting runs. */
+  overflow-x: auto;
 }
 
 /* TODO: ACE editors overlap their buttons because ACE does absolute
@@ -432,9 +439,23 @@ ul#searchresults span.teaser em {
 
 /* Sidebar */
 
+/* The sidebar follows the page content in the DOM, so on long pages it can
+   arrive after the content has painted. Reserve its column up front so the
+   content doesn't jump sideways when it lands. */
+@media only screen and (min-width: 781px) {
+  .page-wrapper {
+    position: relative;
+    padding-inline-start: var(--sidebar-width);
+  }
+
+  .sidebar {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+  }
+}
+
 .sidebar {
-  position: relative;
-  order: 0;
   width: var(--sidebar-width);
   flex-shrink: 0;
   display: flex;
@@ -639,9 +660,14 @@ ul#searchresults span.teaser em {
   transform: rotate(90deg);
 }
 
-.chapter li.section-spacer {
-  height: 1.5rem;
-  list-style: none;
+/* Space between sections, except after a collapsed one (its trailing items are
+   hidden). Done in CSS so the sidebar doesn't move when scripts run. */
+.chapter li.part-title ~ li.part-title {
+  margin-block-start: 1.5rem;
+}
+
+.chapter li.section-hidden + li.part-title {
+  margin-block-start: 0;
 }
 
 .chapter li.section-hidden {

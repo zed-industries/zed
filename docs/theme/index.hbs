@@ -44,6 +44,10 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="theme-color" content="#ffffff">
 
+        <link rel="preconnect" href="https://cdn.zed.dev" crossorigin>
+        <!-- Body text is most of the page, so fetch its font before the stylesheet discovers it. -->
+        <link rel="preload" href="https://cdn.zed.dev/fonts/iAWriterQuattroV.woff2" as="font" type="font/woff2" crossorigin>
+
         <link rel="shortcut icon" href="{{ path_to_root }}favicon.png">
         <link rel="stylesheet" href="{{ path_to_root }}css/variables.css">
         <link rel="stylesheet" href="{{ path_to_root }}css/general.css">
@@ -94,7 +98,7 @@
         <header class="header-bar">
             <div class="left-container">
                 <a href="/" class="logo-nav">
-                    <img src="https://zed.dev/logo_icon.webp" class="icon-logo-img" alt="Zed Industries" style="height: 26px;">
+                    <img src="https://zed.dev/logo_icon.webp" class="icon-logo-img" alt="Zed Industries" width="26" height="26">
                 </a>
                 <button id="sidebar-toggle" class="icon-button ib-hidden-desktop" type="button" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="sidebar" aria-expanded="false">
                     <i class="fa fa-bars"></i>
@@ -125,10 +129,6 @@
                         <li><button type="button" class="theme" id="dark">Dark</button></li>
                     </ul>
                 </div>
-
-                <button id="copy-markdown-toggle" class="icon-button ib-hidden-mobile" type="button" title="Copy Page as Markdown" aria-label="Copy page as markdown">
-                    <i class="fa fa-copy"></i>
-                </button>
 
                 <a class="download-button" href="https://zed.dev/download" title="Download Zed" aria-label="Download Zed">
                     Download
@@ -166,7 +166,26 @@
             <div class="page">
                 <div id="content" class="content">
                     <main>
+                        <!-- Rendered in the template (not inserted by script) so the title never moves once painted. -->
+                        <div class="page-actions">
+                            <button id="copy-markdown-toggle" class="page-action page-action-icon" type="button" title="Copy Page as Markdown" aria-label="Copy page as markdown">
+                                <i class="fa fa-copy"></i>
+                            </button>
+                        </div>
                       {{{ content }}}
+                        <!-- Pick the platform's keybinding while parsing, before the page can paint the combined `mac|linux` text. -->
+                        <script>
+                            (function() {
+                                var platform = navigator.platform;
+                                var isMac = /^(Mac|iPhone|iPad|iPod)/.test(platform);
+                                var keybindings = document.querySelectorAll('kbd');
+                                for (var i = 0; i < keybindings.length; i++) {
+                                    var parts = keybindings[i].textContent.split('|');
+                                    keybindings[i].textContent = isMac ? parts[0] : (parts[1] || parts[0]);
+                                    keybindings[i].classList.add('keybinding');
+                                }
+                            })();
+                        </script>
                         <div class="footer-buttons">
                             {{#previous}}
                             <a rel="prev" href="{{ path_to_root }}{{link}}" class="footer-button" title="{{title}}">
@@ -187,6 +206,8 @@
                                     src="https://zed.dev/logo_icon.webp"
                                     class="footer-logo"
                                     alt="Zed Industries"
+                                    width="16"
+                                    height="16"
                                 />
                             </a>
                             <span class="footer-separator">•</span>
@@ -309,7 +330,7 @@
                 })();
             </script>
 
-            <!-- Insert section spacers and apply collapsed state before scroll restoration to prevent layout shift/flicker -->
+            <!-- Apply collapsed state before scroll restoration to prevent flicker. Section spacing is pure CSS (see chrome.css). -->
             <script>
                 (function() {
                     var chapterList = document.querySelector('#sidebar ol.chapter');
@@ -323,47 +344,18 @@
                         }
                     } catch (e) {}
 
-                    var partTitles = chapterList.querySelectorAll('li.part-title');
-                    var previousPartTitle = null;
-
-                    partTitles.forEach(function(partTitle, index) {
+                    chapterList.querySelectorAll('li.part-title').forEach(function(partTitle) {
                         partTitle._sectionName = partTitle.textContent.trim();
 
-                        // Insert a spacer before this part-title (except for the first one)
-                        if (index > 0) {
-                            var spacer = document.createElement('li');
-                            spacer.className = 'section-spacer';
-                            partTitle.parentNode.insertBefore(spacer, partTitle);
-
-                            if (previousPartTitle) {
-                                previousPartTitle._spacerAfter = spacer;
-                            }
-                        }
-
-                        var isCollapsed = collapsedSections.includes(partTitle._sectionName);
-                        if (isCollapsed) {
-                            // Hide all siblings until next part-title
+                        if (collapsedSections.includes(partTitle._sectionName)) {
                             var sibling = partTitle.nextElementSibling;
                             while (sibling && !sibling.classList.contains('part-title')) {
                                 sibling.classList.add('section-hidden');
                                 sibling = sibling.nextElementSibling;
                             }
-                            // Hide the spacer after this section (will be set on next iteration)
                             partTitle._isCollapsed = true;
                         }
-
-                        // If previous section was collapsed, hide its spacer
-                        if (previousPartTitle && previousPartTitle._isCollapsed && previousPartTitle._spacerAfter) {
-                            previousPartTitle._spacerAfter.classList.add('section-hidden');
-                        }
-
-                        previousPartTitle = partTitle;
                     });
-
-                    // Handle the last section's spacer if it was collapsed
-                    if (previousPartTitle && previousPartTitle._isCollapsed && previousPartTitle._spacerAfter) {
-                        previousPartTitle._spacerAfter.classList.add('section-hidden');
-                    }
                 })();
             </script>
 

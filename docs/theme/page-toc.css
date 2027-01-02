@@ -77,3 +77,16 @@
     display: none;
   }
 }
+
+/* The TOC column follows the page content in the DOM. Reserve it with a grid
+   track so the content doesn't shift sideways when the TOC is parsed. */
+@media only screen and (min-width: 1201px) {
+  .content {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 200px;
+  }
+
+  .content:has(> .toc-container.no-toc) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
