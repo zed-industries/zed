@@ -2862,18 +2862,24 @@ impl GitStore {
             }
         }
 
-        for id in removed_ids {
-            if self.active_repo_id == Some(id) {
-                self.active_repo_id = None;
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
-            }
-            self.display_diffs.remove(&id);
-            self.repositories.remove(&id);
+        let is_active_repo_removed = removed_ids
+            .iter()
+            .any(|id| self.active_repo_id == Some(*id));
+
+        for id in &removed_ids {
+            self.display_diffs.remove(id);
+            self.repositories.remove(id);
             if let Some(updates_tx) = updates_tx.as_ref() {
                 updates_tx
-                    .unbounded_send(DownstreamUpdate::RemoveRepository(id))
+                    .unbounded_send(DownstreamUpdate::RemoveRepository(*id))
                     .ok();
             }
+        }
+
+        if is_active_repo_removed {
+            self.select_fallback_active_repository(cx);
+        }
+        for id in removed_ids {
             cx.emit(GitStoreEvent::RepositoryRemoved(id));
         }
     }
