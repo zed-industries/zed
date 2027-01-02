@@ -4,7 +4,10 @@ use settings::{
     AudioInputDeviceName, AudioOutputDeviceName, EditPredictionDataCollectionChoice,
     LanguageSettingsContent, SemanticTokens, SettingsContent,
 };
-use std::sync::{Arc, OnceLock};
+use std::{
+    any::Any,
+    sync::{Arc, OnceLock},
+};
 use strum::{EnumMessage, IntoDiscriminant as _, VariantArray};
 use theme::SystemAppearance;
 use ui::IntoElement;
@@ -1190,18 +1193,21 @@ fn appearance_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent_ui_font_family"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_ui_font_family
-                            .as_ref()
-                            .or(settings_content.theme.ui_font_family.as_ref())
-                    },
+                    pick: |settings_content| settings_content.theme.agent_ui_font_family.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_ui_font_family = value;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    fallback_picker: Some(|settings_content| {
+                        settings_content
+                            .theme
+                            .ui_font_family
+                            .as_ref()
+                            .map(|value| value as &dyn Any)
+                    }),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1210,18 +1216,21 @@ fn appearance_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent_ui_font_size"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_ui_font_size
-                            .as_ref()
-                            .or(settings_content.theme.ui_font_size.as_ref())
-                    },
+                    pick: |settings_content| settings_content.theme.agent_ui_font_size.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_ui_font_size = value;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    fallback_picker: Some(|settings_content| {
+                        settings_content
+                            .theme
+                            .ui_font_size
+                            .as_ref()
+                            .map(|value| value as &dyn Any)
+                    }),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1231,17 +1240,22 @@ fn appearance_page() -> SettingsPage {
                     organization_override: None,
                     json_path: Some("agent_buffer_font_family"),
                     pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_buffer_font_family
-                            .as_ref()
-                            .or(settings_content.theme.buffer_font_family.as_ref())
+                        settings_content.theme.agent_buffer_font_family.as_ref()
                     },
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_buffer_font_family = value;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    fallback_picker: Some(|settings_content| {
+                        settings_content
+                            .theme
+                            .buffer_font_family
+                            .as_ref()
+                            .map(|value| value as &dyn Any)
+                    }),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1250,18 +1264,21 @@ fn appearance_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("agent_buffer_font_size"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .agent_buffer_font_size
-                            .as_ref()
-                            .or(settings_content.theme.buffer_font_size.as_ref())
-                    },
+                    pick: |settings_content| settings_content.theme.agent_buffer_font_size.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.theme.agent_buffer_font_size = value;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    fallback_picker: Some(|settings_content| {
+                        settings_content
+                            .theme
+                            .buffer_font_size
+                            .as_ref()
+                            .map(|value| value as &dyn Any)
+                    }),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]
@@ -1376,18 +1393,21 @@ fn appearance_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("mermaid_font_family"),
-                    pick: |settings_content| {
-                        settings_content
-                            .theme
-                            .mermaid_font_family
-                            .as_ref()
-                            .or(settings_content.theme.ui_font_family.as_ref())
-                    },
+                    pick: |settings_content| settings_content.theme.mermaid_font_family.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.theme.mermaid_font_family = value;
                     },
                 }),
-                metadata: None,
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    fallback_picker: Some(|settings_content| {
+                        settings_content
+                            .theme
+                            .ui_font_family
+                            .as_ref()
+                            .map(|font| font as &dyn Any)
+                    }),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]
@@ -11895,6 +11915,119 @@ fn write_helix_mode_inner(settings: &mut SettingsContent, value: Option<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn test_inherited_font_settings_reset_only_explicit_overrides(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{SettingsUiFile, font_setting_value};
+        use fs::{FakeFs, Fs};
+        use settings::{FontFamilyName, FontSize, SettingsFile, SettingsStore};
+
+        let page = appearance_page();
+        let find_setting = |path| {
+            page.items
+                .iter()
+                .find_map(|item| match item {
+                    SettingsPageItem::SettingItem(item) if item.field.json_path() == Some(path) => {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+                .expect("font setting")
+        };
+        let agent_family = find_setting("agent_ui_font_family");
+        let agent_buffer_family = find_setting("agent_buffer_font_family");
+        let mermaid_family = find_setting("mermaid_font_family");
+        let agent_size = find_setting("agent_buffer_font_size");
+        let agent_ui_size = find_setting("agent_ui_font_size");
+        let user = SettingsUiFile::User;
+        let reset_action = |item: &SettingItem, cx: &App| {
+            let (source, _) = item.field.file_set_in(user.clone(), cx);
+            item.field.reset_to_default_fn(
+                &user,
+                &source,
+                item.metadata
+                    .as_deref()
+                    .is_some_and(|metadata| metadata.fallback_picker.is_some()),
+                cx,
+            )
+        };
+        let set_font_settings = |cx: &mut App, text| {
+            let mut store = SettingsStore::new(cx, &settings::default_settings());
+            store
+                .set_user_settings(text, cx)
+                .expect("valid user settings");
+            cx.set_global(store);
+        };
+
+        cx.update(|cx| {
+            set_font_settings(
+                cx,
+                r#"{
+                    "ui_font_family": "UI Font",
+                    "ui_font_size": 18,
+                    "buffer_font_family": "Buffer Font",
+                    "buffer_font_size": 24
+                }"#,
+            );
+            let store = cx.global::<SettingsStore>();
+            for (item, expected) in [
+                (agent_family, "UI Font"),
+                (agent_buffer_family, "Buffer Font"),
+                (mermaid_family, "UI Font"),
+            ] {
+                assert!(reset_action(item, cx).is_none());
+                assert_eq!(item.field.file_set_in(user.clone(), cx).0, SettingsFile::Default);
+                let field = item.field.as_any().downcast_ref::<SettingField<FontFamilyName>>().expect("font family field");
+                let displayed = font_setting_value(field, store, &user, item.metadata.as_deref());
+                assert_eq!(displayed.map(|font| font.0.as_ref()), Some(expected));
+            }
+            for (item, expected) in [(agent_size, 12.0), (agent_ui_size, 18.0)] {
+                let field = item.field.as_any().downcast_ref::<SettingField<FontSize>>().expect("font size field");
+                assert_eq!(font_setting_value(field, store, &user, item.metadata.as_deref()).map(|size| size.0), Some(expected));
+                assert!(reset_action(item, cx).is_none());
+            }
+
+            set_font_settings(
+                cx,
+                r#"{ "ui_font_family": "Custom Font", "agent_ui_font_family": "Custom Font", "agent_buffer_font_size": 12 }"#,
+            );
+            assert!(reset_action(agent_family, cx).is_some());
+            assert!(reset_action(agent_size, cx).is_some());
+            assert!(reset_action(mermaid_family, cx).is_none());
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let settings_path = paths::settings_file();
+        fs.create_dir(settings_path.parent().expect("settings directory"))
+            .await
+            .expect("create settings directory");
+        let explicit_settings =
+            r#"{ "ui_font_family": "Custom Font", "agent_ui_font_family": "Different Font" }"#;
+        fs.insert_file(settings_path, explicit_settings.as_bytes().to_vec())
+            .await;
+        cx.update(|cx| {
+            set_font_settings(cx, explicit_settings);
+            <dyn Fs>::set_global(fs.clone(), cx);
+        });
+
+        let window = cx.add_window(|_, _| gpui::EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                let reset = reset_action(agent_family, cx).expect("explicit override can be reset");
+                reset(window, cx);
+            })
+            .expect("test window");
+        cx.run_until_parked();
+
+        let updated = fs.load(settings_path).await.expect("read user settings");
+        let updated: serde_json::Value =
+            serde_json::from_str(&updated).expect("valid user settings");
+        assert_eq!(updated["ui_font_family"], "Custom Font");
+        assert!(updated.get("agent_ui_font_family").is_none());
+        cx.read(|cx| assert!(reset_action(agent_family, cx).is_none()));
+    }
 
     #[test]
     fn test_write_vim_helix_mode() {

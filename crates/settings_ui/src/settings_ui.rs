@@ -181,6 +181,7 @@ trait AnySettingField {
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
+        has_fallback_picker: bool,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>>;
 
@@ -213,6 +214,7 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
         &self,
         current_file: &SettingsUiFile,
         file_set_in: &settings::SettingsFile,
+        has_fallback_picker: bool,
         cx: &App,
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>> {
         if file_set_in == &settings::SettingsFile::Default {
@@ -228,7 +230,7 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
             .get_content_for_file(file_set_in.clone())
             .map_or(None, this.pick)
             == default_value;
-        if is_default {
+        if !has_fallback_picker && is_default {
             return None;
         }
         let current_file = current_file.clone();
@@ -240,7 +242,7 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
                 .get_value_up_to_file(current_file.to_settings(), this.pick)
                 .0
                 != settings::SettingsFile::Default;
-            let value_to_set = if is_set_somewhere_other_than_default {
+            let value_to_set = if !has_fallback_picker && is_set_somewhere_other_than_default {
                 default_value.cloned()
             } else {
                 None
@@ -435,8 +437,11 @@ impl Focusable for NonFocusableHandle {
     }
 }
 
+type FallbackPicker = for<'a> fn(&'a SettingsContent) -> Option<&'a dyn Any>;
+
 #[derive(Default)]
 struct SettingsFieldMetadata {
+    fallback_picker: Option<FallbackPicker>,
     placeholder: Option<&'static str>,
     should_do_titlecase: Option<bool>,
     display_confirm_button: bool,
@@ -1202,7 +1207,13 @@ impl SettingsPageItem {
                     renderers.get(&AnySettingField::type_id(setting_item.field.as_ref()));
                 let field_renderer_or_warning =
                     field_renderer.ok_or("NO RENDERER").and_then(|renderer| {
-                        if cfg!(debug_assertions) && !found {
+                        if cfg!(debug_assertions)
+                            && !found
+                            && !setting_item
+                                .metadata
+                                .as_deref()
+                                .is_some_and(|metadata| metadata.fallback_picker.is_some())
+                        {
                             Err("NO DEFAULT")
                         } else {
                             Ok(renderer)
@@ -1538,9 +1549,15 @@ fn render_settings_item(
     let reset_fn = if sub_field {
         None
     } else {
-        setting_item
-            .field
-            .reset_to_default_fn(&file, &found_in_file, cx)
+        setting_item.field.reset_to_default_fn(
+            &file,
+            &found_in_file,
+            setting_item
+                .metadata
+                .as_deref()
+                .is_some_and(|metadata| metadata.fallback_picker.is_some()),
+            cx,
+        )
     };
 
     let modified_in = file_set_in
@@ -5142,17 +5159,35 @@ fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
         .into_any_element()
 }
 
+fn font_setting_value<'a, T: 'static>(
+    field: &SettingField<T>,
+    store: &'a SettingsStore,
+    file: &SettingsUiFile,
+    metadata: Option<&SettingsFieldMetadata>,
+) -> Option<&'a T> {
+    let file = file.to_settings();
+    store
+        .get_value_from_file(file.clone(), field.pick)
+        .1
+        .or_else(|| {
+            let picker = metadata?.fallback_picker?;
+            store.get_value_from_file(file, picker).1?.downcast_ref()
+        })
+}
+
 fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
     field: SettingField<T>,
     file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
+    metadata: Option<&SettingsFieldMetadata>,
     title: &'static str,
     description: &'static str,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
-    let value = value.copied().unwrap_or_else(T::min_value);
+    let store = SettingsStore::global(cx);
+    let value = font_setting_value(&field, store, &file, metadata)
+        .copied()
+        .unwrap_or_else(T::min_value);
 
     let id = field
         .json_path
@@ -5268,15 +5303,14 @@ fn wire_picker_trigger_a11y<M: gpui::ManagedView>(
 fn render_font_picker(
     field: SettingField<settings::FontFamilyName>,
     file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
+    metadata: Option<&SettingsFieldMetadata>,
     title: &'static str,
     description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let current_value = SettingsStore::global(cx)
-        .get_value_from_file(file.to_settings(), field.pick)
-        .1
+    let store = SettingsStore::global(cx);
+    let current_value = font_setting_value(&field, store, &file, metadata)
         .cloned()
         .map_or_else(
             || SharedString::default(),
