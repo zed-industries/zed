@@ -537,6 +537,15 @@ pub struct MoveItemToPaneInDirection {
     pub clone: bool,
 }
 
+/// Moves an item to a new window sharing the same project.
+#[derive(Clone, Deserialize, PartialEq, JsonSchema, Default, Action)]
+#[action(namespace = workspace)]
+#[serde(deny_unknown_fields)]
+pub struct MoveItemToNewWindow {
+    #[serde(default)]
+    pub clone: bool,
+}
+
 /// Creates a new file in a split of the desired direction.
 #[derive(Clone, Deserialize, PartialEq, JsonSchema, Action)]
 #[action(namespace = workspace)]
@@ -6039,6 +6048,130 @@ impl Workspace {
         )
     }
 
+    fn move_active_item_to_new_window(
+        &mut self,
+        action: &MoveItemToNewWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active_item) = self.active_pane.read(cx).active_item() else {
+            return;
+        };
+        let pane = self.active_pane.clone();
+        self.move_item_to_new_window(&pane, active_item.item_id(), action.clone, window, cx)
+            .detach_and_log_err(cx);
+    }
+
+    pub fn move_item_to_new_window(
+        &mut self,
+        source_pane: &Entity<Pane>,
+        item_id: EntityId,
+        clone: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let Some(item) = source_pane
+            .read(cx)
+            .items()
+            .find(|item| item.item_id() == item_id)
+        else {
+            return Task::ready(Ok(()));
+        };
+
+        let can_split = item.can_split(cx);
+        let should_clone = clone && can_split;
+
+        let total_items: usize = self
+            .center
+            .panes()
+            .iter()
+            .map(|pane| pane.read(cx).items_len())
+            .sum();
+        if !should_clone && total_items < 2 {
+            return Task::ready(Ok(()));
+        }
+
+        let project = self.project.clone();
+        let app_state = self.app_state.clone();
+        let source_pane = source_pane.downgrade();
+        let source_window = window.window_handle();
+        let item_handle = item.boxed_clone();
+        let window_bounds_override = window_bounds_env_override();
+
+        cx.spawn(async move |_this, cx| {
+            let new_window_handle = cx
+                .update(|cx| {
+                    let mut options = (app_state.build_window_options)(None, cx);
+                    options.window_bounds = window_bounds_override.map(WindowBounds::Windowed);
+                    cx.open_window(options, move |window, cx| {
+                        let workspace = cx.new(|cx| {
+                            let workspace =
+                                Workspace::new(Default::default(), project, app_state, window, cx);
+                            for dock in workspace.all_docks() {
+                                dock.update(cx, |dock, cx| {
+                                    dock.set_suppress_starts_open(true);
+                                    dock.set_open(false, window, cx);
+                                });
+                            }
+                            workspace
+                        });
+                        cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+                    })
+                })
+                .await?;
+
+            let new_workspace = new_window_handle
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())?;
+            let new_window: gpui::AnyWindowHandle = new_window_handle.into();
+
+            let item_for_new_window = if can_split {
+                let clone_task = new_window.update(cx, |_, window, cx| {
+                    let new_workspace_id = new_workspace.read(cx).database_id();
+                    item_handle.clone_on_split(new_workspace_id, window, cx)
+                })?;
+
+                let Some(cloned_item) = clone_task.await else {
+                    new_window
+                        .update(cx, |_, window, _| window.remove_window())
+                        .log_err();
+                    return Ok(());
+                };
+                cloned_item
+            } else {
+                item_handle
+            };
+
+            if !should_clone {
+                if let Some(source_pane) = source_pane.upgrade() {
+                    source_window
+                        .update(cx, |_, source_window, cx| {
+                            source_pane.update(cx, |pane, cx| {
+                                pane.remove_item(item_id, false, true, source_window, cx);
+                            });
+                        })
+                        .log_err();
+                }
+            }
+
+            new_window.update(cx, |_, window, cx| {
+                let destination_pane = new_workspace.read(cx).active_pane().clone();
+                destination_pane.update(cx, |target_pane, cx| {
+                    target_pane.add_item(
+                        item_for_new_window,
+                        true,
+                        true,
+                        Some(target_pane.items_len()),
+                        window,
+                        cx,
+                    );
+                });
+                window.activate_window();
+            })?;
+
+            Ok(())
+        })
+    }
+
     pub fn activate_next_pane(&mut self, window: &mut Window, cx: &mut App) {
         let panes = self.center.panes();
         if let Some(ix) = panes.iter().position(|pane| **pane == self.active_pane) {
@@ -8591,6 +8724,7 @@ impl Workspace {
             .on_action(cx.listener(Self::follow_next_collaborator))
             .on_action(cx.listener(Self::activate_pane_at_index))
             .on_action(cx.listener(Self::move_item_to_pane_at_index))
+            .on_action(cx.listener(Self::move_active_item_to_new_window))
             .on_action(cx.listener(Self::move_focused_panel_to_next_position))
             .on_action(cx.listener(Self::reopen_last_picker))
             .on_action(cx.listener(Self::toggle_edit_predictions_all_files))
@@ -22382,5 +22516,420 @@ mod tests {
         fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
             self.zoomed = zoomed;
         }
+    }
+
+    struct NonSplittableTestItem {
+        focus_handle: FocusHandle,
+    }
+
+    impl NonSplittableTestItem {
+        fn new(cx: &mut Context<Self>) -> Self {
+            Self {
+                focus_handle: cx.focus_handle(),
+            }
+        }
+    }
+
+    impl EventEmitter<ItemEvent> for NonSplittableTestItem {}
+
+    impl Focusable for NonSplittableTestItem {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for NonSplittableTestItem {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle(cx))
+        }
+    }
+
+    impl Item for NonSplittableTestItem {
+        type Event = ItemEvent;
+
+        fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+            "non-splittable".into()
+        }
+    }
+
+    #[gpui::test]
+    async fn test_move_item_to_new_window_splittable_and_single_tab_guard(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source_window = cx.window_handle();
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let item1 = cx.new(|cx| TestItem::new(cx).with_label("tab1"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item1.clone()), None, true, window, cx);
+        });
+
+        // Single-tab guard: moving the only tab should not open a new window.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.move_active_item_to_new_window(
+                &MoveItemToNewWindow { clone: false },
+                window,
+                cx,
+            );
+        });
+        cx.executor().run_until_parked();
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane().read(cx).items_len(), 1);
+        });
+
+        // Add a second tab and move it to a new window.
+        let item2 = cx.new(|cx| TestItem::new(cx).with_label("tab2"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item2.clone()), None, true, window, cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.move_active_item_to_new_window(
+                &MoveItemToNewWindow { clone: false },
+                window,
+                cx,
+            );
+        });
+        cx.executor().run_until_parked();
+
+        let windows = cx.update(|_, cx| cx.windows());
+        assert_eq!(windows.len(), 2);
+
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(pane.active_item().unwrap().item_id(), item1.entity_id());
+        });
+
+        let new_window = windows
+            .into_iter()
+            .find(|window| *window != source_window.into())
+            .expect("expected a new window to be opened")
+            .downcast::<MultiWorkspace>()
+            .expect("new window should be a MultiWorkspace");
+
+        cx.update(|_, cx| {
+            let new_workspace = new_window
+                .read(cx)
+                .expect("new window should exist")
+                .workspace()
+                .clone();
+            let new_workspace = new_workspace.read(cx);
+            assert_eq!(new_workspace.project(), &project);
+            let pane = new_workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            let moved_item = pane
+                .active_item()
+                .unwrap()
+                .downcast::<TestItem>()
+                .expect("moved item should be a TestItem");
+            assert_eq!(moved_item.read(cx).label, "tab2");
+            assert_ne!(moved_item.entity_id(), item2.entity_id());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_move_item_to_new_window_non_splittable_and_clone_guard(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source_window = cx.window_handle();
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let item1 = cx.new(|cx| TestItem::new(cx).with_label("tab1"));
+        let non_splittable = cx.new(NonSplittableTestItem::new);
+        let non_splittable_id = non_splittable.entity_id();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item1.clone()), None, true, window, cx);
+            workspace.add_item_to_active_pane(
+                Box::new(non_splittable.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+
+        let source_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let move_task = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.move_item_to_new_window(&source_pane, non_splittable_id, false, window, cx)
+        });
+        cx.executor().run_until_parked();
+        move_task.await.unwrap();
+
+        let windows = cx.update(|_, cx| cx.windows());
+        assert_eq!(windows.len(), 2);
+
+        workspace.read_with(cx, |workspace, cx| {
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(pane.active_item().unwrap().item_id(), item1.entity_id());
+        });
+
+        let new_window = windows
+            .into_iter()
+            .find(|window| *window != source_window.into())
+            .expect("expected a new window to be opened")
+            .downcast::<MultiWorkspace>()
+            .expect("new window should be a MultiWorkspace");
+
+        let new_workspace = cx.update(|_, cx| {
+            let new_workspace = new_window
+                .read(cx)
+                .expect("new window should exist")
+                .workspace()
+                .clone();
+            let pane = new_workspace.read(cx).active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(pane.active_item().unwrap().item_id(), non_splittable_id);
+            new_workspace
+        });
+
+        // Attempting to clone a non-splittable item when it is the only item should not open a
+        // third window or duplicate the entity across windows.
+        let new_pane = new_workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let clone_task = cx.update(|_, cx| {
+            new_window
+                .update(cx, |_, window, cx| {
+                    new_workspace.update(cx, |workspace, cx| {
+                        workspace.move_item_to_new_window(
+                            &new_pane,
+                            non_splittable_id,
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap()
+        });
+        cx.executor().run_until_parked();
+        clone_task.await.unwrap();
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), 2);
+    }
+
+    #[gpui::test]
+    async fn test_move_item_to_new_window_from_split_pane_closes_empty_pane(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source_window = cx.window_handle();
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let item1 = cx.new(|cx| TestItem::new(cx).with_label("left"));
+        let item2 = cx.new(|cx| TestItem::new(cx).with_label("right"));
+        let right_pane = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item1.clone()), None, true, window, cx);
+            let left_pane = workspace.active_pane().clone();
+            let right_pane = workspace.split_pane(left_pane, SplitDirection::Right, window, cx);
+            right_pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(item2.clone()), true, true, None, window, cx);
+            });
+            right_pane
+        });
+
+        let move_task = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.move_item_to_new_window(
+                &right_pane,
+                item2.entity_id(),
+                false,
+                window,
+                cx,
+            )
+        });
+        cx.executor().run_until_parked();
+        move_task.await.unwrap();
+
+        let windows = cx.update(|_, cx| cx.windows());
+        assert_eq!(windows.len(), 2);
+
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.center.panes().len(), 1);
+            let pane = workspace.active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            assert_eq!(pane.active_item().unwrap().item_id(), item1.entity_id());
+        });
+
+        let new_window = windows
+            .into_iter()
+            .find(|window| *window != source_window.into())
+            .expect("expected a new window to be opened")
+            .downcast::<MultiWorkspace>()
+            .expect("new window should be a MultiWorkspace");
+
+        cx.update(|_, cx| {
+            let new_workspace = new_window
+                .read(cx)
+                .expect("new window should exist")
+                .workspace()
+                .clone();
+            let pane = new_workspace.read(cx).active_pane().read(cx);
+            assert_eq!(pane.items_len(), 1);
+            let moved_item = pane
+                .active_item()
+                .unwrap()
+                .downcast::<TestItem>()
+                .expect("moved item should be a TestItem");
+            assert_eq!(moved_item.read(cx).label, "right");
+        });
+    }
+
+    struct StartsOpenTestPanel {
+        position: DockPosition,
+        focus_handle: FocusHandle,
+        zoomed: bool,
+    }
+
+    impl StartsOpenTestPanel {
+        fn new(position: DockPosition, cx: &mut Context<Self>) -> Self {
+            Self {
+                position,
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            }
+        }
+    }
+
+    impl EventEmitter<PanelEvent> for StartsOpenTestPanel {}
+
+    impl Focusable for StartsOpenTestPanel {
+        fn focus_handle(&self, _: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for StartsOpenTestPanel {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("starts-open-test-panel")
+                .track_focus(&self.focus_handle(cx))
+        }
+    }
+
+    impl Panel for StartsOpenTestPanel {
+        fn persistent_name() -> &'static str {
+            "StartsOpenTestPanel"
+        }
+
+        fn panel_key() -> &'static str {
+            "StartsOpenTestPanel"
+        }
+
+        fn position(&self, _: &Window, _: &App) -> DockPosition {
+            self.position
+        }
+
+        fn position_is_valid(&self, _: DockPosition) -> bool {
+            true
+        }
+
+        fn set_position(&mut self, position: DockPosition, _: &mut Window, _: &mut Context<Self>) {
+            self.position = position;
+        }
+
+        fn default_size(&self, _: &Window, _: &App) -> Pixels {
+            px(300.)
+        }
+
+        fn icon(&self, _: &Window, _: &App) -> Option<ui::IconName> {
+            Some(ui::IconName::FileTree)
+        }
+
+        fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+            Some("Starts Open Test Panel")
+        }
+
+        fn toggle_action(&self) -> Box<dyn Action> {
+            ToggleSecondTestPanel.boxed_clone()
+        }
+
+        fn activation_priority(&self) -> u32 {
+            100
+        }
+
+        fn starts_open(&self, _: &Window, _: &App) -> bool {
+            true
+        }
+
+        fn is_zoomed(&self, _: &Window, _: &App) -> bool {
+            self.zoomed
+        }
+
+        fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
+            self.zoomed = zoomed;
+        }
+    }
+
+    #[gpui::test]
+    async fn test_move_item_to_new_window_keeps_docks_closed(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source_window = cx.window_handle();
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let item1 = cx.new(|cx| TestItem::new(cx).with_label("tab1"));
+        let item2 = cx.new(|cx| TestItem::new(cx).with_label("tab2"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let source_panel = cx.new(|cx| StartsOpenTestPanel::new(DockPosition::Left, cx));
+            workspace.add_panel(source_panel, window, cx);
+            assert!(workspace.left_dock().read(cx).is_open());
+
+            workspace.add_item_to_active_pane(Box::new(item1.clone()), None, true, window, cx);
+            workspace.add_item_to_active_pane(Box::new(item2.clone()), None, true, window, cx);
+            workspace.move_active_item_to_new_window(
+                &MoveItemToNewWindow { clone: false },
+                window,
+                cx,
+            );
+        });
+        cx.executor().run_until_parked();
+
+        let windows = cx.update(|_, cx| cx.windows());
+        assert_eq!(windows.len(), 2);
+
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.left_dock().read(cx).is_open());
+        });
+
+        let new_window = windows
+            .into_iter()
+            .find(|window| *window != source_window.into())
+            .expect("expected a new window to be opened")
+            .downcast::<MultiWorkspace>()
+            .expect("new window should be a MultiWorkspace");
+
+        new_window
+            .update(cx, |multi_workspace, window, cx| {
+                let new_workspace = multi_workspace.workspace().clone();
+                new_workspace.update(cx, |new_workspace, cx| {
+                    let new_panel = cx.new(|cx| StartsOpenTestPanel::new(DockPosition::Left, cx));
+                    new_workspace.add_panel(new_panel, window, cx);
+                    for dock in new_workspace.all_docks() {
+                        assert!(!dock.read(cx).is_open());
+                    }
+                });
+            })
+            .unwrap();
     }
 }
