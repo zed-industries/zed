@@ -216,6 +216,12 @@ pub(crate) fn git_task_context(
         .file_name()
         .and_then(|name| name.to_str())
         .map(ToString::to_string);
+    let repository_branch = repository
+        .as_ref()?
+        .upgrade()?
+        .read(cx)
+        .branch
+        .as_ref();
     let mut task_variables = TaskVariables::from_iter([
         (VariableName::GitSha, commit_sha.to_string()),
         (VariableName::GitShaShort, commit_sha.display_short()),
@@ -227,6 +233,9 @@ pub(crate) fn git_task_context(
 
     if let Some(repository_name) = repository_name {
         task_variables.insert(VariableName::GitRepositoryName, repository_name);
+    }
+    if let Some(repository_branch) = repository_branch {
+        task_variables.insert(VariableName::GitRepositoryBranch, repository_branch.name().to_string());
     }
     if let Some(ref_name) = ref_name {
         task_variables.insert(VariableName::GitRef, ref_name.to_string());

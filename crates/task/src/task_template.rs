@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn test_git_variables_resolution() {
         let task = TaskTemplate {
-            label: "Show $ZED_GIT_SHA_SHORT in $ZED_GIT_REPOSITORY_NAME".to_string(),
+            label: "Show $ZED_GIT_SHA_SHORT in $ZED_GIT_REPOSITORY_NAME on $ZED_GIT_REPOSITORY_BRANCH".to_string(),
             command: "git".to_string(),
             args: vec!["show".to_string(), "$ZED_GIT_SHA".to_string()],
             cwd: Some("$ZED_GIT_REPOSITORY_PATH".to_string()),
@@ -1163,6 +1163,7 @@ mod tests {
         let sha_short = "0123456".to_string();
         let repo_name = "zed".to_string();
         let repo_path = format!("/Users/example/{repo_name}");
+        let repo_branch = "main".to_string();
 
         let context = TaskContext {
             task_variables: TaskVariables::from_iter([
@@ -1170,6 +1171,7 @@ mod tests {
                 (VariableName::GitShaShort, sha_short.clone()),
                 (VariableName::GitRepositoryName, repo_name.clone()),
                 (VariableName::GitRepositoryPath, repo_path.clone()),
+                (VariableName::GitRepositoryBranch, repo_branch.clone()),
             ]),
             ..TaskContext::default()
         };
@@ -1177,7 +1179,7 @@ mod tests {
         let task = task.resolve_task(TEST_ID_BASE, &context).unwrap();
         assert_eq!(
             task.resolved_label,
-            format!("Show {sha_short} in {repo_name}")
+            format!("Show {sha_short} in {repo_name} on {repo_branch}")
         );
         assert_eq!(task.resolved.command, Some("git".to_string()));
         assert_eq!(task.resolved.args, vec!["show".to_string(), sha.clone()]);
@@ -1191,6 +1193,7 @@ mod tests {
                 VariableName::GitShaShort,
                 VariableName::GitRepositoryName,
                 VariableName::GitRepositoryPath,
+                VariableName::GitRepositoryBranch,
             ],
         );
     }

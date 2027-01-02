@@ -192,6 +192,8 @@ pub enum VariableName {
     GitRepositoryName,
     /// Absolute path of the Git repository associated with the task context.
     GitRepositoryPath,
+    /// Name of the current branch in the Git repository associated with the task context.
+    GitRepositoryBranch,
     /// Name of the Git ref (branch, remote ref, or tag) associated with the task context.
     GitRef,
     /// Custom variable, provided by the plugin or other external source.
@@ -234,6 +236,7 @@ impl FromStr for VariableName {
             "GIT_SHA_SHORT" => Self::GitShaShort,
             "GIT_REPOSITORY_NAME" => Self::GitRepositoryName,
             "GIT_REPOSITORY_PATH" => Self::GitRepositoryPath,
+            "GIT_REPOSITORY_BRANCH" => Self::GitRepositoryBranch,
             "GIT_REF" => Self::GitRef,
             _ => {
                 if let Some(custom_name) =
@@ -275,6 +278,7 @@ impl std::fmt::Display for VariableName {
             Self::GitShaShort => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_SHA_SHORT"),
             Self::GitRepositoryName => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REPOSITORY_NAME"),
             Self::GitRepositoryPath => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REPOSITORY_PATH"),
+            Self::GitRepositoryBranch => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REPOSITORY_BRANCH"),
             Self::GitRef => write!(f, "{ZED_VARIABLE_NAME_PREFIX}GIT_REF"),
             Self::Custom(s) => write!(
                 f,
