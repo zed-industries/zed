@@ -277,6 +277,9 @@ impl MarkdownElement {
                     .px_2()
                     .py_1()
                     .h_full()
+                    .when_some(self.style.table_min_column_width, |this, width| {
+                        this.min_w(width)
+                    })
                     .when(cell.is_header, |this| this.bg(header_background))
                     .when(!cell.is_header && row_index % 2 == 1, |this| {
                         this.bg(alternating_row_background)
