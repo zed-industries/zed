@@ -105,7 +105,7 @@ use util::paths::PathStyle;
 use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_path::RelPath};
 use workspace::SERIALIZATION_THROTTLE_TIME;
 use workspace::{
-    DraggedSelection, Item, ModalView, SelectedEntry, Workspace,
+    ActivatePaneDown, ActivatePaneUp, DraggedSelection, Item, ModalView, SelectedEntry, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
     notifications::{DetachAndPromptErr, NotificationId, NotifyTaskExt},
 };
@@ -2894,6 +2894,41 @@ impl GitPanel {
             window.focus(&editor.focus_handle(cx), cx);
         });
         cx.notify();
+    }
+
+    // The commit editor sits below the list, so vertical pane navigation moves
+    // between them first and only reaches the workspace from the outer edges.
+    fn activate_pane_down(
+        &mut self,
+        _: &ActivatePaneDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab == GitPanelTab::Changes
+            && self.is_list_focused(window)
+            && self.active_repository.is_some()
+            && !self.commit_editor_layout.is_collapsed()
+        {
+            self.focus_editor(&FocusEditor, window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn activate_pane_up(
+        &mut self,
+        _: &ActivatePaneUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An expanded commit editor hides the list, leaving nothing to move to.
+        if self.commit_editor.focus_handle(cx).is_focused(window)
+            && !self.commit_editor_layout.is_expanded()
+        {
+            self.focus_changes_list(&FocusChanges, window, cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     fn select_first_entry_if_none(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10273,6 +10308,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::view_staged_changes))
             .on_action(cx.listener(Self::focus_changes_list))
             .on_action(cx.listener(Self::focus_editor))
+            .on_action(cx.listener(Self::activate_pane_down))
+            .on_action(cx.listener(Self::activate_pane_up))
             .on_action(cx.listener(Self::expand_commit_editor))
             .on_action(cx.listener(Self::toggle_commit_editor))
             .when(has_write_access && has_co_authors, |git_panel| {

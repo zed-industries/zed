@@ -3438,3 +3438,38 @@ async fn test_project_search_opens_in_normal_mode(cx: &mut gpui::TestAppContext)
         assert_eq!(vim_mode, Some(Mode::Normal));
     });
 }
+
+#[gpui::test]
+async fn test_pane_navigation_within_git_panel(cx: &mut gpui::TestAppContext) {
+    let mut cx = VimTestContext::new(cx, true).await;
+    cx.update(|_, cx| language_model::init(cx));
+    let fs = cx.workspace(|workspace, _, cx| workspace.project().read(cx).fs().clone());
+    fs.create_dir(&editor::test::editor_lsp_test_context::EditorLspTestContext::root_path().join(".git"))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_workspace(|workspace, window, cx| {
+        let git_panel = git_ui::git_panel::GitPanel::new_test(workspace, window, cx);
+        workspace.add_panel(git_panel, window, cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.dispatch_action(zed_actions::git_panel::ToggleFocus);
+    cx.run_until_parked();
+
+    let focused_contexts = |cx: &mut VimTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            format!("{:?}", window.context_stack())
+        })
+    };
+
+    cx.simulate_keystrokes("ctrl-w j");
+    let contexts = focused_contexts(&mut cx);
+    assert!(contexts.contains("CommitEditor"), "{contexts}");
+
+    cx.simulate_keystrokes("ctrl-w k");
+    let contexts = focused_contexts(&mut cx);
+    assert!(contexts.contains("ChangesList"), "{contexts}");
+}
