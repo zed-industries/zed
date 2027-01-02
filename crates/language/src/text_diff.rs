@@ -32,10 +32,7 @@ pub fn unified_diff_with_context(
     new_start_line: u32,
     context_lines: u32,
 ) -> String {
-    // The builder appends its own line terminators, so tokenize without them.
-    let mut input = InternedInput::default();
-    input.update_before(old_text.lines());
-    input.update_after(new_text.lines());
+    let input = InternedInput::new(lines(old_text), lines(new_text));
     let diff = Diff::compute(Algorithm::Histogram, &input);
     let mut builder =
         OffsetUnifiedDiffBuilder::new(&input, old_start_line, new_start_line, context_lines);
@@ -91,7 +88,11 @@ impl<'a> OffsetUnifiedDiffBuilder<'a> {
 
     fn print_tokens(&mut self, tokens: &[Token], prefix: char) {
         for &token in tokens {
-            writeln!(&mut self.buffer, "{prefix}{}", self.interner[token]).unwrap();
+            let line = self.interner[token];
+            write!(&mut self.buffer, "{prefix}{line}").unwrap();
+            if !line.ends_with('\n') {
+                self.buffer.push_str("\n\\ No newline at end of file\n");
+            }
         }
     }
 
@@ -496,6 +497,43 @@ mod tests {
             apply_reversed_diff_patch(new_text, &patch).unwrap(),
             old_text
         );
+    }
+
+    #[test]
+    fn test_unified_diff_final_newline_changes() {
+        let diff = unified_diff("alpha", "alpha\n");
+        assert_eq!(
+            diff,
+            "@@ -1,1 +1,1 @@\n-alpha\n\\ No newline at end of file\n+alpha\n"
+        );
+
+        let diff = unified_diff("alpha\n", "alpha");
+        assert_eq!(
+            diff,
+            "@@ -1,1 +1,1 @@\n-alpha\n+alpha\n\\ No newline at end of file\n"
+        );
+    }
+
+    #[test]
+    fn test_unified_diff_unterminated_lines_roundtrip() {
+        for (old_text, new_text) in [
+            ("alpha", "alpha\n"),
+            ("alpha\n", "alpha"),
+            ("alpha", "beta"),
+            ("alpha\nomega", "beta\nomega"),
+            ("", "alpha"),
+            ("alpha", ""),
+            ("é\n", "é"),
+            ("alpha\r\nomega", "alpha\r\nbeta"),
+            ("alpha\r\n", "alpha\n"),
+        ] {
+            let patch = unified_diff(old_text, new_text);
+            assert_eq!(apply_diff_patch(old_text, &patch).unwrap(), new_text);
+            assert_eq!(
+                apply_reversed_diff_patch(new_text, &patch).unwrap(),
+                old_text
+            );
+        }
     }
 
     #[test]
