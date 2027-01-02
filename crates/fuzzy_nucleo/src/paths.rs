@@ -171,11 +171,55 @@ fn get_tail_proximity_bonus(matched_chars: &[u32], haystack_len: u32) -> f64 {
     (1.0 / (1.0 + mean_trailing)) * TAIL_REWARD_SCALE
 }
 
+struct ScoreCutoff {
+    limit: usize,
+    scores: Vec<f64>,
+}
+
+impl ScoreCutoff {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            scores: Vec::new(),
+        }
+    }
+
+    fn rejects(&mut self, score: f64, matches: &[PathMatch]) -> bool {
+        if matches.len() < self.limit {
+            return false;
+        }
+
+        if self.scores.is_empty() {
+            self.scores.extend(matches.iter().map(|m| m.score));
+            self.refresh();
+        }
+
+        match score.total_cmp(&self.scores[self.limit - 1]) {
+            Ordering::Less => true,
+            Ordering::Equal => false,
+            Ordering::Greater => {
+                self.scores.push(score);
+                if self.scores.len() == self.limit.saturating_mul(2) {
+                    self.refresh();
+                }
+                false
+            }
+        }
+    }
+
+    fn refresh(&mut self) {
+        self.scores
+            .select_nth_unstable_by(self.limit - 1, |a, b| b.total_cmp(a));
+        self.scores.truncate(self.limit);
+    }
+}
+
 fn path_match_helper<'a>(
     matcher: &mut nucleo::Matcher,
     query: &Query,
     candidates: impl Iterator<Item = PathMatchCandidate<'a>>,
     results: &mut Vec<PathMatch>,
+    cutoff: &mut ScoreCutoff,
     worktree_id: usize,
     path_prefix: &Arc<RelPath>,
     root_is_file: bool,
@@ -234,6 +278,10 @@ fn path_match_helper<'a>(
         let positive =
             (score as f64 + filename_bonus + tail_proximity_bonus) * case_penalty(case_mismatches);
         let adjusted_score = positive - length_penalty;
+        if cutoff.rejects(adjusted_score, results) {
+            continue;
+        }
+
         let positions = positions_from_sorted(&candidate_buf, &matched_chars);
 
         results.push(PathMatch {
@@ -292,6 +340,7 @@ pub fn match_fixed_path_set(
         &query,
         candidates.into_iter(),
         &mut results,
+        &mut ScoreCutoff::new(max_results),
         worktree_id,
         &path_prefix,
         root_is_file,
@@ -347,6 +396,7 @@ pub async fn match_path_sets<Set: for<'a> PathMatchCandidateSet<'a> + 'static>(
         config,
         cancel_flag,
         move |range, matcher, results, cancel_flag| {
+            let mut cutoff = ScoreCutoff::new(max_results);
             let mut tree_start = 0;
             for candidate_set in &candidate_sets {
                 let tree_end = tree_start + candidate_set.len();
@@ -361,6 +411,7 @@ pub async fn match_path_sets<Set: for<'a> PathMatchCandidateSet<'a> + 'static>(
                         &query,
                         candidates,
                         results,
+                        &mut cutoff,
                         candidate_set.id(),
                         &candidate_set.prefix(),
                         candidate_set.root_is_file(),
@@ -428,6 +479,36 @@ mod tests {
                 PathMatchCandidate::new(RelPath::from_unix_str(path).unwrap(), false, None)
             })
             .collect()
+    }
+
+    #[test]
+    fn test_limited_path_matches_keep_late_ties() {
+        let paths = [
+            "src/deep/aaa.rs",
+            "src/deep/bbb.rs",
+            "src/a.rs",
+            "src/b.rs",
+            "src/nested/longer.rs",
+            "src/c.rs",
+            "src/d.rs",
+        ];
+        let search = |max_results| {
+            match_fixed_path_set(
+                candidates(&paths),
+                0,
+                None,
+                "src",
+                PathMatchOptions {
+                    max_results,
+                    ..Default::default()
+                },
+                PathStyle::Unix,
+            )
+        };
+        let all = search(MaxResults::All);
+        let limited = search(MaxResults::limit::<2>());
+        assert_eq!(limited, all[..2]);
+        assert_eq!(limited[0].path.as_unix_str(), "src/d.rs");
     }
 
     #[test]
