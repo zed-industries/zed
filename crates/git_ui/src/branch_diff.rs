@@ -1093,6 +1093,90 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_conflict_view_reconciles_merge_abort_once(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "conflict.txt": "<<<<<<< ours\nleft\n=======\nright\n>>>>>>> theirs\n",
+            }),
+        )
+        .await;
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state
+                .refs
+                .insert("MERGE_HEAD".into(), "conflict-head".into());
+        })
+        .unwrap();
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[(
+                "conflict.txt",
+                FileStatus::Unmerged(UnmergedStatus {
+                    first_head: UnmergedStatusCode::Updated,
+                    second_head: UnmergedStatusCode::Updated,
+                }),
+            )],
+        );
+        fs.set_merge_base_content_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("conflict.txt", "base\n".to_string())],
+        );
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let branch_diff = cx
+            .update(|window, cx| {
+                BranchDiff::new_with_default_branch(project.clone(), workspace, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/conflict.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let diff = branch_diff.read_with(cx, |branch_diff, _| branch_diff.diff.clone());
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.conflict_block_count(buffer_id, cx)),
+            1
+        );
+
+        cx.update(|_, cx| {
+            fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+                state.refs.insert("HEAD".into(), "head-1".into());
+                state.refs.remove("MERGE_HEAD");
+            })
+            .unwrap();
+            fs.set_status_for_repo(
+                path!("/project/.git").as_ref(),
+                &[(
+                    "conflict.txt",
+                    FileStatus::Tracked(TrackedStatus {
+                        index_status: git::status::StatusCode::Modified,
+                        worktree_status: git::status::StatusCode::Modified,
+                    }),
+                )],
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.conflict_block_count(buffer_id, cx)),
+            0
+        );
+    }
+
+    #[gpui::test]
     async fn test_branch_diff(cx: &mut TestAppContext) {
         init_test(cx);
 

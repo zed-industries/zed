@@ -421,6 +421,7 @@ impl DiffMultibuffer {
         main_buffer: Entity<Buffer>,
         diff: Entity<BufferDiff>,
         conflict_set: Option<Entity<ConflictSet>>,
+        update_conflict_view: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<BufferId> {
@@ -441,6 +442,7 @@ impl DiffMultibuffer {
                         main_buffer.clone(),
                         diff.clone(),
                         conflict_set.clone(),
+                        true,
                         window,
                         cx,
                     );
@@ -465,6 +467,7 @@ impl DiffMultibuffer {
                         main_buffer.clone(),
                         diff.clone(),
                         conflict_set.clone(),
+                        false,
                         window,
                         cx,
                     )
@@ -518,7 +521,7 @@ impl DiffMultibuffer {
                 diff,
                 cx,
             );
-            if let Some(conflict_set) = conflict_set {
+            if update_conflict_view && let Some(conflict_set) = conflict_set {
                 editor.rhs_editor().update(cx, |editor, cx| {
                     conflict_view::buffer_ranges_updated(editor, conflict_set, cx);
                 });
@@ -579,6 +582,7 @@ impl DiffMultibuffer {
         main_buffer: Entity<Buffer>,
         diff: Entity<BufferDiff>,
         conflict_set: Option<Entity<ConflictSet>>,
+        update_conflict_view: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -593,6 +597,7 @@ impl DiffMultibuffer {
             main_buffer,
             diff,
             conflict_set,
+            update_conflict_view,
             window,
             cx,
         );
@@ -691,6 +696,7 @@ impl DiffMultibuffer {
                             loaded_buffer.main_buffer,
                             loaded_buffer.diff,
                             loaded_buffer.conflict_set,
+                            true,
                             window,
                             cx,
                         ) {
@@ -870,6 +876,14 @@ impl DiffMultibuffer {
             }
         }
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conflict_block_count(&self, buffer_id: BufferId, cx: &App) -> usize {
+        let rhs_editor = self.editor.read(cx).rhs_editor();
+        rhs_editor.read_with(cx, |editor, cx| {
+            conflict_view::conflict_block_count(editor, buffer_id, cx)
+        })
     }
 }
 
