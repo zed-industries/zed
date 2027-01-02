@@ -1,4 +1,6 @@
-use gpui::{BorderStyle, ClickEvent, Corners, Edges, Hsla, Role, Toggled, canvas, quad};
+use gpui::{
+    BorderStyle, ClickEvent, Corners, Edges, FocusHandle, Hsla, Role, Toggled, canvas, quad,
+};
 
 use crate::{Checkbox, ToggleState, prelude::*};
 
@@ -21,6 +23,7 @@ pub struct ChoiceCard {
     description: Option<SharedString>,
     is_selected: bool,
     invalid: bool,
+    focus_handle: Option<FocusHandle>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
 }
 
@@ -58,8 +61,16 @@ impl ChoiceCard {
             description: None,
             is_selected,
             invalid: false,
+            focus_handle: None,
             on_click: None,
         }
+    }
+
+    /// Tracks focus using an explicit focus handle so callers can programmatically
+    /// focus this card and query whether it is focused.
+    pub fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.focus_handle = Some(focus_handle.clone());
+        self
     }
 
     /// Secondary text shown below the label and announced by assistive technology.
@@ -135,8 +146,12 @@ impl ChoiceCard {
 }
 
 impl RenderOnce for ChoiceCard {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = cx.theme().colors();
+        let is_focused = self
+            .focus_handle
+            .as_ref()
+            .is_some_and(|focus_handle| focus_handle.is_focused(window));
         let border_color = if self.invalid {
             Color::Error.color(cx)
         } else {
@@ -198,14 +213,27 @@ impl RenderOnce for ChoiceCard {
             .gap_1p5()
             .rounded_sm()
             .border_1()
-            .border_color(border_color.opacity(0.5))
-            .bg(background)
+            .border_color(if is_focused {
+                focused_border_color
+            } else {
+                border_color.opacity(0.5)
+            })
+            .bg(if is_focused {
+                hover_background
+            } else {
+                background
+            })
             .px_2()
             .py_1()
             .hover(move |this| this.bg(hover_background))
             .focus_visible(move |this| this.border_color(focused_border_color))
             .when_some(self.on_click, |this, on_click| {
-                this.tab_index(0).cursor_pointer().on_click(on_click)
+                this.tab_index(0)
+                    .when_some(self.focus_handle, |this, focus_handle| {
+                        this.track_focus(&focus_handle)
+                    })
+                    .cursor_pointer()
+                    .on_click(on_click)
             })
             .child(indicator)
             .child(

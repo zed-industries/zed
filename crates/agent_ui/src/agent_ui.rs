@@ -327,6 +327,8 @@ actions!(
         AllowAlways,
         /// Reject this operation only this time.
         RejectOnce,
+        /// Focuses the next pending input request (elicitation) from the agent.
+        FocusElicitation,
         /// Follows the agent's suggestions.
         Follow,
         /// Resets the trial upsell notification.

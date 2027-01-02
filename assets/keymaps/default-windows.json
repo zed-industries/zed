@@ -223,6 +223,7 @@
       "shift-alt-c": "agent::OpenSettings",
       "shift-alt-i": "agent::ToggleOptionsMenu",
       "ctrl-shift-alt-n": "agent::ToggleNewThreadMenu",
+      "shift-alt-e": "agent::FocusElicitation",
       "ctrl-shift-e": "project_panel::ToggleFocus",
       "ctrl-tab": "agents_sidebar::ToggleThreadSwitcher",
       "ctrl-shift-tab": ["agents_sidebar::ToggleThreadSwitcher", { "select_last": true }],
@@ -263,6 +264,7 @@
       "shift-alt-a": "agent::AllowOnce",
       "ctrl-alt-a": "agent::OpenPermissionDropdown",
       "shift-alt-x": "agent::RejectOnce",
+      "shift-alt-e": "agent::FocusElicitation",
       "pageup": "agent::ScrollOutputPageUp",
       "pagedown": "agent::ScrollOutputPageDown",
       "home": "agent::ScrollOutputToTop",
@@ -341,6 +343,7 @@
       "ctrl-'": "agent::CycleThinkingEffort",
       "ctrl-alt-.": "agent::ToggleFastMode",
       "ctrl-alt-]": "agent::CycleResponseSpeed",
+      "shift-alt-e": "agent::FocusElicitation",
     },
   },
   {
@@ -384,12 +387,48 @@
     },
   },
   {
-    "context": "Elicitation || (Elicitation > Editor)",
+    "context": "Elicitation",
     "use_key_equivalents": true,
     "bindings": {
       "enter": "menu::Confirm",
+      "ctrl-enter": "menu::SecondaryConfirm",
+      "shift-enter": null,
+      "escape": "menu::Cancel",
       "tab": "menu::SelectNext",
       "shift-tab": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "up": "menu::SelectPrevious",
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
+      "shift-alt-e": "agent::FocusElicitation",
+    },
+  },
+  {
+    "context": "Elicitation > Editor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "enter": "menu::Confirm",
+      "ctrl-enter": "menu::SecondaryConfirm",
+      "shift-enter": null,
+      "escape": "menu::Cancel",
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "shift-alt-e": "agent::FocusElicitation",
+    },
+  },
+  {
+    "context": "Elicitation > Editor && mode == auto_height",
+    "use_key_equivalents": true,
+    "bindings": {
+      "shift-enter": "editor::Newline",
+    },
+  },
+  {
+    "context": "ElicitationActions",
+    "use_key_equivalents": true,
+    "bindings": {
+      "left": "menu::SelectParent",
+      "right": "menu::SelectChild",
     },
   },
   {
