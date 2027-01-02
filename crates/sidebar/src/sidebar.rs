@@ -42,7 +42,7 @@ use menu::{
 use notifications::status_toast::StatusToast;
 use platform_title_bar::{SidebarWindowControls, TitleBarSettings, apply_title_bar_insets};
 use project::project_settings::ProjectSettings;
-use project::{AgentId, AgentRegistryStore, Event as ProjectEvent, WorktreeId};
+use project::{AgentRegistryStore, AgentServerStore, Event as ProjectEvent, WorktreeId};
 use recent_projects::sidebar_recent_projects::SidebarRecentProjects;
 use remote::RemoteConnectionOptions;
 use ui::utils::platform_title_bar_height;
@@ -182,26 +182,36 @@ impl ActiveEntry {
         matches!(self, ActiveEntry::Terminal { terminal_id: active_terminal_id, .. } if *active_terminal_id == terminal_id)
     }
 
+    fn matches_thread(&self, metadata: &ThreadMetadata) -> bool {
+        let ActiveEntry::Thread {
+            thread_id,
+            session_id,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        *thread_id == metadata.thread_id
+            || session_id
+                .as_ref()
+                .zip(metadata.session_id.as_ref())
+                .is_some_and(|(a, b)| a == b)
+    }
+
+    fn matches_switcher_entry(&self, entry: &ThreadSwitcherEntry) -> bool {
+        match entry {
+            ThreadSwitcherEntry::Thread(thread) => self.matches_thread(&thread.metadata),
+            ThreadSwitcherEntry::Terminal(terminal) => {
+                self.is_active_terminal(terminal.metadata.terminal_id)
+            }
+        }
+    }
+
     fn matches_entry(&self, entry: &ListEntry) -> bool {
-        match (self, entry) {
-            (
-                ActiveEntry::Thread {
-                    thread_id,
-                    session_id,
-                    ..
-                },
-                ListEntry::Thread(thread),
-            ) => {
-                *thread_id == thread.metadata.thread_id
-                    || session_id
-                        .as_ref()
-                        .zip(thread.metadata.session_id.as_ref())
-                        .is_some_and(|(a, b)| a == b)
-            }
-            (ActiveEntry::Terminal { terminal_id, .. }, ListEntry::Terminal(terminal)) => {
-                *terminal_id == terminal.metadata.terminal_id
-            }
-            _ => false,
+        match entry {
+            ListEntry::Thread(thread) => self.matches_thread(&thread.metadata),
+            ListEntry::Terminal(terminal) => self.is_active_terminal(terminal.metadata.terminal_id),
+            ListEntry::ProjectHeader { .. } => false,
         }
     }
 }
@@ -368,11 +378,45 @@ struct TerminalEntry {
 }
 
 impl ThreadEntry {
-    /// Updates this thread entry with active thread information.
-    ///
-    /// The existing [`ThreadEntry`] was likely deserialized from the database
-    /// but if we have a correspond thread already loaded we want to apply the
-    /// live information.
+    fn from_metadata(
+        row: &ThreadMetadata,
+        workspace: ThreadEntryWorkspace,
+        visible_empty_draft: Option<ThreadId>,
+        agent_servers: Option<&AgentServerStore>,
+        branches: &HashMap<PathBuf, SharedString>,
+        cx: &App,
+    ) -> Option<Self> {
+        let mut metadata = row.clone();
+        let draft = if row.is_draft() {
+            let (label, kind) = draft_display_label_for_thread_metadata(row, &workspace, cx)?;
+            if kind == DraftKind::Empty && Some(row.thread_id) != visible_empty_draft {
+                return None;
+            }
+            metadata.title = Some(label);
+            Some(kind)
+        } else {
+            None
+        };
+        let icon = match Agent::from(row.agent_id.clone()) {
+            Agent::Custom { .. } => IconName::Terminal,
+            _ => IconName::ZedAgent,
+        };
+        Some(Self {
+            metadata,
+            icon,
+            icon_from_external_svg: agent_servers.and_then(|store| store.agent_icon(&row.agent_id)),
+            status: AgentThreadStatus::default(),
+            workspace,
+            is_live: false,
+            is_background: false,
+            is_title_generating: false,
+            draft,
+            highlight_positions: Vec::new(),
+            worktrees: worktree_info_from_thread_paths(&row.worktree_paths, branches),
+            diff_stats: DiffStats::default(),
+        })
+    }
+
     fn apply_active_info(&mut self, info: &ActiveThreadInfo) {
         self.metadata.title = Some(info.title.clone());
         self.status = info.status;
@@ -492,6 +536,62 @@ impl From<TerminalEntry> for ListEntry {
     }
 }
 
+struct ProjectEntries {
+    collapsed_notification_ids: HashSet<ThreadId>,
+    show_rows: bool,
+    key: ProjectGroupKey,
+    label: SharedString,
+    threads: Vec<ThreadEntry>,
+    terminals: Vec<TerminalEntry>,
+    has_open_workspace: bool,
+    has_running_threads: bool,
+    waiting_thread_count: usize,
+    is_active: bool,
+    has_threads: bool,
+}
+
+impl ProjectEntries {
+    fn filter(&mut self, query: &str) -> Option<Vec<usize>> {
+        let positions = fuzzy_match_positions(query, &self.label).unwrap_or_default();
+        let matches =
+            |title: &str, highlights: &mut Vec<usize>, worktrees: &mut [ThreadItemWorktreeInfo]| {
+                *highlights = fuzzy_match_positions(query, title).unwrap_or_default();
+                let mut matched = !positions.is_empty() || !highlights.is_empty();
+                for worktree in worktrees {
+                    if let Some(name) = &worktree.worktree_name
+                        && let Some(indices) = fuzzy_match_positions(query, name)
+                    {
+                        worktree.highlight_positions = indices;
+                        matched = true;
+                    }
+                }
+                matched
+            };
+        self.threads.retain_mut(|thread| {
+            matches(
+                thread.metadata.display_title().as_ref(),
+                &mut thread.highlight_positions,
+                &mut thread.worktrees,
+            )
+        });
+        self.terminals.retain_mut(|terminal| {
+            matches(
+                terminal.metadata.display_title().as_ref(),
+                &mut terminal.highlight_positions,
+                &mut terminal.worktrees,
+            )
+        });
+        (!positions.is_empty() || !self.threads.is_empty() || !self.terminals.is_empty())
+            .then_some(positions)
+    }
+}
+
+struct CollectedEntries {
+    projects: Vec<ProjectEntries>,
+    notified_threads: HashSet<ThreadId>,
+    live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)>,
+}
+
 #[derive(Default)]
 struct SidebarContents {
     entries: Vec<ListEntry>,
@@ -521,10 +621,6 @@ enum EntryShape {
 impl SidebarContents {
     fn is_thread_notified(&self, thread_id: &agent_ui::ThreadId) -> bool {
         self.notified_threads.contains(thread_id)
-    }
-
-    fn is_terminal_notified(&self, terminal_id: TerminalId) -> bool {
-        self.notified_terminals.contains(&terminal_id)
     }
 }
 
@@ -950,7 +1046,7 @@ pub struct Sidebar {
     thread_last_accessed: HashMap<ThreadId, DateTime<Utc>>,
     terminal_last_accessed: HashMap<TerminalId, DateTime<Utc>>,
     thread_switcher: Option<Entity<ThreadSwitcher>>,
-    _thread_switcher_subscriptions: Vec<gpui::Subscription>,
+    _thread_switcher_subscription: Option<gpui::Subscription>,
     pending_thread_activation: Option<agent_ui::ThreadId>,
     /// Persists live thread statuses across rebuilds so that Running→Completed
     /// transitions can be detected even when the group is collapsed (and
@@ -1132,7 +1228,7 @@ impl Sidebar {
             thread_last_accessed: HashMap::new(),
             terminal_last_accessed: HashMap::new(),
             thread_switcher: None,
-            _thread_switcher_subscriptions: Vec::new(),
+            _thread_switcher_subscription: None,
             pending_thread_activation: None,
             live_thread_statuses: HashMap::new(),
             draft_kinds: HashMap::new(),
@@ -1577,70 +1673,50 @@ impl Sidebar {
         .detach_and_log_err(cx);
     }
 
-    /// Rebuilds the sidebar contents from current workspace and thread state.
-    ///
-    /// Iterates [`MultiWorkspace::project_group_keys`] to determine project
-    /// groups, then populates thread entries from the metadata store and
-    /// merges live thread info from active agent panels.
-    ///
-    /// Aim for a single forward pass over workspaces and threads plus an
-    /// O(T log T) sort. Avoid adding extra scans over the data.
-    ///
-    /// Properties:
-    ///
-    /// - Should always show every workspace in the multiworkspace
-    ///     - If you have no threads, and two workspaces for the worktree and the main workspace, make sure at least one is shown
-    /// - Should always show every thread, associated with each workspace in the multiworkspace
-    /// - After every build_contents, our "active" state should exactly match the current workspace's, current agent panel's current thread.
-    fn rebuild_contents(&mut self, cx: &App) {
-        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
-            return;
-        };
-        let mw = multi_workspace.read(cx);
+    fn collect_entries(
+        &self,
+        mw: &MultiWorkspace,
+        include_collapsed: bool,
+        mut notified_threads: HashSet<ThreadId>,
+        cx: &App,
+    ) -> CollectedEntries {
         let workspaces: Vec<_> = mw.workspaces().cloned().collect();
-        let active_workspace = Some(mw.workspace().clone());
-
-        let agent_server_store = workspaces
-            .first()
-            .map(|ws| ws.read(cx).project().read(cx).agent_server_store().clone());
-
-        let query = self.filter_editor.read(cx).text(cx);
-
-        let previous = mem::take(&mut self.contents);
+        let active_workspace = mw.workspace();
+        let visible_empty_draft = active_workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .and_then(|panel| panel.read(cx).active_thread_id(cx))
+            .filter(|_| self.pending_thread_activation.is_none());
+        let agent_servers = workspaces.first().map(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .agent_server_store()
+                .read(cx)
+        });
 
         let old_statuses = &self.live_thread_statuses;
-
-        let mut entries = Vec::new();
-        let mut notified_threads = previous.notified_threads;
-        let mut notified_terminals: HashSet<TerminalId> = HashSet::new();
+        let mut projects = Vec::new();
         let mut new_live_statuses: HashMap<acp::SessionId, (AgentThreadStatus, ThreadId)> =
             HashMap::new();
-        let mut current_session_ids: HashSet<acp::SessionId> = HashSet::new();
-        let mut current_thread_ids: HashSet<agent_ui::ThreadId> = HashSet::new();
-        let mut current_terminal_ids: HashSet<TerminalId> = HashSet::new();
-        let mut project_header_indices: Vec<usize> = Vec::new();
         let mut seen_thread_ids: HashSet<agent_ui::ThreadId> = HashSet::new();
         let mut seen_terminal_ids: HashSet<TerminalId> = HashSet::new();
 
-        let has_open_projects = workspaces
-            .iter()
-            .any(|ws| !workspace_path_list(ws, cx).paths().is_empty());
-
-        let resolve_agent_icon = |agent_id: &AgentId| -> (IconName, Option<SharedString>) {
-            let agent = Agent::from(agent_id.clone());
-            let icon = match agent {
-                Agent::NativeAgent => IconName::ZedAgent,
-                Agent::Custom { .. } => IconName::Terminal,
-
-                _ => IconName::ZedAgent,
-            };
-            let icon_from_external_svg = agent_server_store
-                .as_ref()
-                .and_then(|store| store.read(cx).agent_icon(&agent_id));
-            (icon, icon_from_external_svg)
-        };
-
-        let groups = mw.project_groups(cx);
+        let mut groups = mw.project_groups(cx);
+        // The thread switcher also uses these entries before opening the sidebar pins the workspace.
+        if !mw.active_workspace_is_retained() {
+            let key = active_workspace.read(cx).project_group_key(cx);
+            if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+                group.workspaces.push(active_workspace.clone());
+            } else {
+                groups.push(workspace::ProjectGroup {
+                    key,
+                    workspaces: vec![active_workspace.clone()],
+                    expanded: true,
+                });
+            }
+        }
         let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
@@ -1691,6 +1767,9 @@ impl Sidebar {
 
         for group in &groups {
             let group_key = &group.key;
+            if group_key.path_list().paths().is_empty() {
+                continue;
+            }
             let group_workspaces = &group.workspaces;
 
             let workspace_by_path_list: HashMap<PathList, &Entity<Workspace>> = group_workspaces
@@ -1708,332 +1787,118 @@ impl Sidebar {
             };
             let linked_worktree_path_lists =
                 linked_worktree_path_lists_for_workspaces(group_workspaces, cx);
-            let make_terminal_entry =
-                |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
-                    let worktrees =
-                        worktree_info_from_thread_paths(&metadata.worktree_paths, &branch_by_path);
-                    let has_notification =
-                        live_notified_terminal_ids.contains(&metadata.terminal_id);
-                    TerminalEntry {
-                        metadata,
-                        workspace,
-                        worktrees,
-                        has_notification,
-                        highlight_positions: Vec::new(),
-                    }
-                };
-
-            let mut terminals = Vec::new();
-            let terminal_store = TerminalThreadMetadataStore::global(cx);
+            // Older entries can be indexed only by their checkout path, even
+            // when that checkout belongs to another main worktree.
+            let checkout_paths = workspace_by_path_list
+                .keys()
+                .filter(|paths| !paths.paths().is_empty() && *paths != group_key.path_list())
+                .chain(linked_worktree_path_lists.iter());
             let group_host = group_key.host();
-            let mut push_terminal_metadata =
-                |metadata: TerminalThreadMetadata, workspace: ThreadEntryWorkspace| {
-                    if !seen_terminal_ids.insert(metadata.terminal_id) {
-                        return;
-                    }
-                    terminals.push(make_terminal_entry(metadata, workspace));
-                };
-            for row in terminal_store
-                .read(cx)
+            let terminal_store = TerminalThreadMetadataStore::global(cx).read(cx);
+            let terminals = terminal_store
                 .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                .cloned()
-            {
-                let workspace = resolve_workspace(row.folder_paths());
-                push_terminal_metadata(row, workspace);
-            }
-            for row in terminal_store
-                .read(cx)
-                .entries_for_path(group_key.path_list(), group_host)
-                .cloned()
-            {
-                let workspace = resolve_workspace(row.folder_paths());
-                push_terminal_metadata(row, workspace);
-            }
-            for ws in group_workspaces {
-                let ws_paths = workspace_path_list(ws, cx);
-                if ws_paths.paths().is_empty() {
-                    continue;
-                }
-                for row in terminal_store
-                    .read(cx)
-                    .entries_for_path(&ws_paths, group_host)
-                    .cloned()
-                {
-                    push_terminal_metadata(row, ThreadEntryWorkspace::Open(ws.clone()));
-                }
-            }
-            for worktree_path_list in &linked_worktree_path_lists {
-                for row in terminal_store
-                    .read(cx)
-                    .entries_for_path(worktree_path_list, group_host)
-                    .cloned()
-                {
-                    push_terminal_metadata(
-                        row,
-                        ThreadEntryWorkspace::Closed {
-                            folder_paths: worktree_path_list.clone(),
-                            project_group_key: group_key.clone(),
-                        },
-                    );
-                }
-            }
-            current_terminal_ids.extend(
-                terminals
-                    .iter()
-                    .map(|terminal| terminal.metadata.terminal_id),
-            );
-            notified_terminals.extend(terminals.iter().filter_map(|terminal| {
-                terminal
-                    .has_notification
-                    .then_some(terminal.metadata.terminal_id)
-            }));
-            if group_key.path_list().paths().is_empty() {
-                continue;
-            }
+                .chain(terminal_store.entries_for_path(group_key.path_list(), group_host))
+                .chain(
+                    checkout_paths
+                        .clone()
+                        .flat_map(|paths| terminal_store.entries_for_path(paths, group_host)),
+                )
+                .filter(|row| seen_terminal_ids.insert(row.terminal_id))
+                .map(|row| TerminalEntry {
+                    metadata: row.clone(),
+                    workspace: resolve_workspace(row.folder_paths()),
+                    worktrees: worktree_info_from_thread_paths(
+                        &row.worktree_paths,
+                        &branch_by_path,
+                    ),
+                    has_notification: live_notified_terminal_ids.contains(&row.terminal_id),
+                    highlight_positions: Vec::new(),
+                })
+                .collect::<Vec<_>>();
 
             let label = group_key.display_name(&path_detail_map);
 
-            let is_collapsed = self.is_group_collapsed(group_key, cx);
-            let should_load_threads = !is_collapsed || !query.is_empty();
+            let should_load_threads = include_collapsed || group.expanded;
 
-            let is_active = active_workspace
-                .as_ref()
-                .is_some_and(|active| group_workspaces.contains(active));
-
-            // Collect live thread infos from all workspaces in this group.
+            let is_active = group_workspaces.contains(active_workspace);
+            let mut has_running_threads = false;
+            let mut waiting_thread_count = 0;
             let live_infos = group_workspaces
                 .iter()
-                .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
-
-            let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
-            let mut has_running_threads = false;
-            let mut waiting_thread_count: usize = 0;
-            let group_host = group_key.host();
-
-            if should_load_threads {
-                let thread_store = ThreadMetadataStore::global(cx);
-
-                let make_thread_entry =
-                    |row: ThreadMetadata, workspace: ThreadEntryWorkspace| -> Arc<ThreadEntry> {
-                        let (icon, icon_from_external_svg) = resolve_agent_icon(&row.agent_id);
-                        let worktrees =
-                            worktree_info_from_thread_paths(&row.worktree_paths, &branch_by_path);
-                        // Start drafts as `WithContent`; the post-processing
-                        // pass below downgrades them to `Empty` if no draft
-                        // label can be derived.
-                        let draft = row.is_draft().then_some(DraftKind::WithContent);
-                        Arc::new(ThreadEntry {
-                            metadata: row,
-                            icon,
-                            icon_from_external_svg,
-                            status: AgentThreadStatus::default(),
-                            workspace,
-                            is_live: false,
-                            is_background: false,
-                            is_title_generating: false,
-                            draft,
-                            highlight_positions: Vec::new(),
-                            worktrees,
-                            diff_stats: DiffStats::default(),
-                        })
-                    };
-
-                // Main code path: one query per group via main_worktree_paths.
-                // The main_worktree_paths column is set on all new threads and
-                // points to the group's canonical paths regardless of which
-                // linked worktree the thread was opened in.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                    .cloned()
-                {
-                    if !seen_thread_ids.insert(row.thread_id) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(row.folder_paths());
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Legacy threads did not have `main_worktree_paths` populated, so they
-                // must be queried by their `folder_paths`.
-
-                // Load any legacy threads for the main worktrees of this project group.
-                for row in thread_store
-                    .read(cx)
-                    .entries_for_path(group_key.path_list(), group_host)
-                    .cloned()
-                {
-                    if !seen_thread_ids.insert(row.thread_id) {
-                        continue;
-                    }
-                    let workspace = resolve_workspace(row.folder_paths());
-                    threads.push(make_thread_entry(row, workspace));
-                }
-
-                // Also surface any thread whose `folder_paths` equals
-                // one of this group's open workspaces' root paths.
-                // The three lookups above can all miss when the
-                // thread's stored `main_worktree_paths` disagree with
-                // the group key (for example, a stale row whose main
-                // paths equal its folder paths for a linked-worktree
-                // workspace). The thread will be rewritten into the
-                // correct shape the next time `handle_conversation_event`
-                // fires, but until then the sidebar should still show
-                // it under the group whose workspace it actually
-                // belongs to.
-                for ws in group_workspaces {
-                    let ws_paths = workspace_path_list(ws, cx);
-                    if ws_paths.paths().is_empty() {
-                        continue;
-                    }
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(&ws_paths, group_host)
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Open(ws.clone()),
-                        ));
-                    }
-                }
-
-                // Load any legacy threads for any single linked worktree of this project group.
-                for worktree_path_list in &linked_worktree_path_lists {
-                    for row in thread_store
-                        .read(cx)
-                        .entries_for_path(worktree_path_list, group_host)
-                        .cloned()
-                    {
-                        if !seen_thread_ids.insert(row.thread_id) {
-                            continue;
-                        }
-                        threads.push(make_thread_entry(
-                            row,
-                            ThreadEntryWorkspace::Closed {
-                                folder_paths: worktree_path_list.clone(),
-                                project_group_key: group_key.clone(),
-                            },
-                        ));
-                    }
-                }
-
-                for thread in &mut threads {
-                    if thread.draft.is_none() {
-                        continue;
-                    }
-                    if let Some((label, kind)) = draft_display_label_for_thread_metadata(
-                        &thread.metadata,
-                        &thread.workspace,
-                        cx,
-                    ) {
-                        let thread = Arc::make_mut(thread);
-                        thread.metadata.title = Some(label);
-                        thread.draft = Some(kind);
-                    }
-                }
-                threads.retain(|thread| thread.draft.is_none() || thread.metadata.title.is_some());
-
-                // Keep empty drafts only while their thread is active; preserve
-                // drafts with content because they hold user-typed state.
-                let pending_activation = self.pending_thread_activation;
-                let active_panel_thread_id = active_workspace
-                    .as_ref()
-                    .and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx))
-                    .and_then(|panel| panel.read(cx).active_thread_id(cx));
-                threads.retain(|thread| {
-                    if thread.draft != Some(DraftKind::Empty) {
-                        return true;
-                    }
-                    if pending_activation.is_some() {
-                        return false;
-                    }
-                    Some(thread.metadata.thread_id) == active_panel_thread_id
-                });
-
-                // Build a lookup from live_infos and compute running/waiting
-                // counts in a single pass.
-                let mut live_info_by_session: HashMap<acp::SessionId, ActiveThreadInfo> =
-                    HashMap::new();
-                for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
+                .flat_map(|workspace| all_thread_infos_for_workspace(workspace, cx))
+                .inspect(|info| {
+                    has_running_threads |= info.status == AgentThreadStatus::Running;
                     if info.status == AgentThreadStatus::WaitingForConfirmation {
                         waiting_thread_count += 1;
                     }
-                    live_info_by_session.insert(info.session_id.clone(), info);
-                }
-
-                // Merge live info into threads and update notification state
-                // in a single pass.
-                for thread in &mut threads {
-                    if let Some(session_id) = thread.metadata.session_id.clone() {
-                        if let Some(info) = live_info_by_session.get(&session_id) {
-                            let status = info.status;
-                            let thread_id = thread.metadata.thread_id;
-                            Arc::make_mut(thread).apply_active_info(info);
-                            new_live_statuses.insert(session_id, (status, thread_id));
-                        }
+                });
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            let rows = store
+                .entries_for_main_worktree_path(group_key.path_list(), group_host)
+                .chain(store.entries_for_path(group_key.path_list(), group_host))
+                .chain(checkout_paths.flat_map(|paths| store.entries_for_path(paths, group_host)));
+            let mut threads = Vec::new();
+            let mut collapsed_notification_ids = HashSet::new();
+            let mut has_stored_thread_rows = false;
+            if should_load_threads {
+                let live_info_by_session: HashMap<_, _> = live_infos
+                    .map(|info| (info.session_id.clone(), info))
+                    .collect();
+                for row in rows {
+                    if !seen_thread_ids.insert(row.thread_id) {
+                        continue;
                     }
-
-                    let session_id = &thread.metadata.session_id;
-                    let is_active_thread = self.active_entry.as_ref().is_some_and(|entry| {
-                        entry.is_active_thread(&thread.metadata.thread_id)
-                            && active_workspace
-                                .as_ref()
-                                .is_some_and(|active| active == entry.workspace())
-                    });
+                    let Some(mut thread) = ThreadEntry::from_metadata(
+                        row,
+                        resolve_workspace(row.folder_paths()),
+                        visible_empty_draft,
+                        agent_servers,
+                        &branch_by_path,
+                        cx,
+                    ) else {
+                        continue;
+                    };
+                    if let Some(session_id) = &row.session_id
+                        && let Some(info) = live_info_by_session.get(session_id)
+                    {
+                        thread.apply_active_info(info);
+                        new_live_statuses.insert(session_id.clone(), (info.status, row.thread_id));
+                    }
+                    let is_active_thread = self.thread_switcher.is_none()
+                        && self.active_entry.as_ref().is_some_and(|entry| {
+                            entry.is_active_thread(&row.thread_id)
+                                && active_workspace == entry.workspace()
+                        });
 
                     if thread.status == AgentThreadStatus::Completed
                         && !is_active_thread
-                        && session_id
+                        && row
+                            .session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
                             .is_some_and(|(s, _)| *s == AgentThreadStatus::Running)
                     {
-                        notified_threads.insert(thread.metadata.thread_id);
+                        notified_threads.insert(row.thread_id);
                     }
 
                     if is_active_thread && !thread.is_background {
-                        notified_threads.remove(&thread.metadata.thread_id);
+                        notified_threads.remove(&row.thread_id);
                     }
+                    threads.push(thread);
                 }
-
-                threads.sort_by(|a, b| {
-                    let a_time = Self::thread_display_time(&a.metadata);
-                    let b_time = Self::thread_display_time(&b.metadata);
-                    b_time.cmp(&a_time)
-                });
             } else {
                 for info in live_infos {
-                    if info.status == AgentThreadStatus::Running {
-                        has_running_threads = true;
-                    }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
-                        waiting_thread_count += 1;
-                    }
-                    // Resolve the thread_id for this session so we can
-                    // track its status and detect transitions even while
-                    // the group is collapsed.
-                    let thread_id = old_statuses
-                        .get(&info.session_id)
-                        .map(|(_, tid)| *tid)
-                        .or_else(|| {
-                            ThreadMetadataStore::global(cx)
-                                .read(cx)
-                                .entry_by_session(&info.session_id)
-                                .map(|m| m.thread_id)
-                        });
+                    let previous = old_statuses.get(&info.session_id);
+                    let thread_id = previous.map(|(_, thread_id)| *thread_id).or_else(|| {
+                        store
+                            .entry_by_session(&info.session_id)
+                            .map(|row| row.thread_id)
+                    });
 
                     if let Some(thread_id) = thread_id {
-                        let old_status = old_statuses.get(&info.session_id).map(|(s, _)| *s);
                         new_live_statuses.insert(info.session_id.clone(), (info.status, thread_id));
                         if info.status == AgentThreadStatus::Completed
-                            && old_status == Some(AgentThreadStatus::Running)
+                            && matches!(previous, Some((AgentThreadStatus::Running, _)))
                         {
                             notified_threads.insert(thread_id);
                         }
@@ -2041,179 +1906,136 @@ impl Sidebar {
                 }
 
                 if is_active
+                    && self.thread_switcher.is_none()
                     && let Some(ActiveEntry::Thread { thread_id, .. }) = self.active_entry.as_ref()
                 {
                     notified_threads.remove(thread_id);
                 }
-            }
-
-            let has_visible_rows = !threads.is_empty() || !terminals.is_empty();
-            let has_stored_thread_rows = !should_load_threads && !has_visible_rows && {
-                let store = ThreadMetadataStore::global(cx).read(cx);
-                store
-                    .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                    .any(|metadata| {
-                        let workspace = resolve_workspace(metadata.folder_paths());
-                        thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
-                    })
-                    || store
-                        .entries_for_path(group_key.path_list(), group_host)
-                        .any(|metadata| {
-                            let workspace = resolve_workspace(metadata.folder_paths());
-                            thread_metadata_would_render_sidebar_row(metadata, &workspace, cx)
-                        })
-            };
-            let has_threads = has_visible_rows || has_stored_thread_rows;
-
-            if !query.is_empty() {
-                let workspace_highlight_positions =
-                    fuzzy_match_positions(&query, &label).unwrap_or_default();
-                let workspace_matched = !workspace_highlight_positions.is_empty();
-
-                let mut matched_threads: Vec<Arc<ThreadEntry>> = Vec::new();
-                for mut thread in threads {
-                    let mut worktree_matched = false;
-                    {
-                        let thread = Arc::make_mut(&mut thread);
-                        let title = thread.metadata.display_title();
-                        if let Some(positions) = fuzzy_match_positions(&query, title.as_ref()) {
-                            thread.highlight_positions = positions;
+                if !notified_threads.is_empty() || terminals.is_empty() {
+                    for row in rows {
+                        if notified_threads.contains(&row.thread_id) {
+                            collapsed_notification_ids.insert(row.thread_id);
                         }
-                        for worktree in &mut thread.worktrees {
-                            let Some(name) = worktree.worktree_name.as_ref() else {
-                                continue;
-                            };
-                            if let Some(positions) = fuzzy_match_positions(&query, name) {
-                                worktree.highlight_positions = positions;
-                                worktree_matched = true;
+                        if !has_stored_thread_rows && terminals.is_empty() {
+                            let workspace = resolve_workspace(row.folder_paths());
+                            has_stored_thread_rows =
+                                thread_metadata_would_render_sidebar_row(row, &workspace, cx);
+                            if has_stored_thread_rows && notified_threads.is_empty() {
+                                break;
                             }
                         }
                     }
-                    if workspace_matched
-                        || !thread.highlight_positions.is_empty()
-                        || worktree_matched
-                    {
-                        matched_threads.push(thread);
-                    }
                 }
+            }
 
-                let mut matched_terminals: Vec<TerminalEntry> = Vec::new();
-                for mut terminal in terminals {
-                    let mut terminal_matched = false;
-                    let terminal_title = terminal.metadata.display_title();
-                    if let Some(positions) = fuzzy_match_positions(&query, terminal_title.as_ref())
-                    {
-                        terminal.highlight_positions = positions;
-                        terminal_matched = true;
-                    }
-                    let mut worktree_matched = false;
-                    for worktree in &mut terminal.worktrees {
-                        let Some(name) = worktree.worktree_name.as_ref() else {
-                            continue;
-                        };
-                        if let Some(positions) = fuzzy_match_positions(&query, name) {
-                            worktree.highlight_positions = positions;
-                            worktree_matched = true;
-                        }
-                    }
-                    if workspace_matched || terminal_matched || worktree_matched {
-                        matched_terminals.push(terminal);
-                    }
-                }
+            let has_threads =
+                !threads.is_empty() || !terminals.is_empty() || has_stored_thread_rows;
 
-                if matched_threads.is_empty() && matched_terminals.is_empty() && !workspace_matched
-                {
-                    continue;
-                }
+            projects.push(ProjectEntries {
+                show_rows: should_load_threads,
+                collapsed_notification_ids,
+                key: group_key.clone(),
+                label,
+                threads,
+                terminals,
+                has_open_workspace: !group_workspaces.is_empty(),
+                has_running_threads,
+                waiting_thread_count,
+                is_active,
+                has_threads,
+            });
+        }
 
-                // Check for notifications: threads that completed while not active.
-                let has_thread_notifications = matched_threads
+        CollectedEntries {
+            projects,
+            notified_threads,
+            live_statuses: new_live_statuses,
+        }
+    }
+
+    fn rebuild_contents(&mut self, cx: &App) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let multi_workspace = multi_workspace.read(cx);
+        let has_open_projects = multi_workspace
+            .workspaces()
+            .any(|workspace| !workspace_path_list(workspace, cx).paths().is_empty());
+        let query = self.filter_editor.read(cx).text(cx);
+        let notifications = mem::take(&mut self.contents.notified_threads);
+        let CollectedEntries {
+            projects,
+            mut notified_threads,
+            live_statuses,
+        } = self.collect_entries(multi_workspace, !query.is_empty(), notifications, cx);
+        let mut notified_terminals = HashSet::new();
+        let mut entries = Vec::new();
+        let mut project_header_indices = Vec::new();
+        let mut current_thread_ids = HashSet::new();
+        let mut current_terminal_ids = HashSet::new();
+
+        for mut project in projects {
+            current_thread_ids.extend(
+                project
+                    .threads
                     .iter()
-                    .any(|t| notified_threads.contains(&t.metadata.thread_id));
-                let has_terminal_notifications = matched_terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
-
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
-                    key: group_key.clone(),
-                    label,
-                    highlight_positions: workspace_highlight_positions,
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
-                    is_active,
-                    has_threads,
-                });
-
-                Self::push_entries_by_display_time(
-                    &mut entries,
-                    matched_terminals,
-                    matched_threads,
-                    &mut current_session_ids,
-                    &mut current_thread_ids,
-                );
+                    .map(|thread| thread.metadata.thread_id),
+            );
+            for terminal in &project.terminals {
+                current_terminal_ids.insert(terminal.metadata.terminal_id);
+                if terminal.has_notification {
+                    notified_terminals.insert(terminal.metadata.terminal_id);
+                }
+            }
+            let highlight_positions = if query.is_empty() {
+                Vec::new()
             } else {
-                let has_terminal_notifications = terminals
-                    .iter()
-                    .any(|t| notified_terminals.contains(&t.metadata.terminal_id));
-
-                // When collapsed, threads aren't loaded into `threads`, so we
-                // query the store for thread IDs to check notifications and
-                // to prevent the retain below from purging them.
-                let has_thread_notifications = if threads.is_empty() && !notified_threads.is_empty()
-                {
-                    let thread_store = ThreadMetadataStore::global(cx);
-                    let store = thread_store.read(cx);
-                    let group_thread_ids = store
-                        .entries_for_main_worktree_path(group_key.path_list(), group_host)
-                        .chain(store.entries_for_path(group_key.path_list(), group_host))
-                        .map(|m| m.thread_id)
-                        .collect::<HashSet<_>>();
-                    current_thread_ids.extend(group_thread_ids.iter());
-                    group_thread_ids
-                        .iter()
-                        .any(|id| notified_threads.contains(id))
-                } else {
-                    threads
-                        .iter()
-                        .any(|t| notified_threads.contains(&t.metadata.thread_id))
-                };
-
-                project_header_indices.push(entries.len());
-                entries.push(ListEntry::ProjectHeader {
-                    key: group_key.clone(),
-                    label,
-                    highlight_positions: Vec::new(),
-                    has_running_threads,
-                    waiting_thread_count,
-                    has_notifications: has_thread_notifications || has_terminal_notifications,
-                    is_active,
-                    has_threads,
-                });
-
-                if is_collapsed {
+                let Some(positions) = project.filter(&query) else {
                     continue;
-                }
-
+                };
+                positions
+            };
+            let has_notifications = !project.collapsed_notification_ids.is_empty()
+                || project
+                    .threads
+                    .iter()
+                    .any(|thread| notified_threads.contains(&thread.metadata.thread_id))
+                || project
+                    .terminals
+                    .iter()
+                    .any(|terminal| terminal.has_notification);
+            current_thread_ids.extend(project.collapsed_notification_ids);
+            project_header_indices.push(entries.len());
+            entries.push(ListEntry::ProjectHeader {
+                key: project.key,
+                label: project.label,
+                highlight_positions,
+                has_running_threads: project.has_running_threads,
+                waiting_thread_count: project.waiting_thread_count,
+                has_notifications,
+                is_active: project.is_active,
+                has_threads: project.has_threads,
+            });
+            if project.show_rows {
                 Self::push_entries_by_display_time(
                     &mut entries,
-                    terminals,
-                    threads,
-                    &mut current_session_ids,
-                    &mut current_thread_ids,
+                    project.terminals,
+                    project.threads,
                 );
             }
         }
 
         notified_threads.retain(|id| current_thread_ids.contains(id));
 
+        // Hidden threads still participate in the switcher. Check only accessed IDs
+        // so retaining their timestamps doesn't require expanding every project.
+        let store = ThreadMetadataStore::global(cx).read(cx);
         self.thread_last_accessed
-            .retain(|id, _| current_thread_ids.contains(id));
+            .retain(|id, _| store.entry(*id).is_some_and(|thread| !thread.archived));
         self.terminal_last_accessed
             .retain(|id, _| current_terminal_ids.contains(id));
 
-        self.live_thread_statuses = new_live_statuses;
+        self.live_thread_statuses = live_statuses;
 
         self.contents = SidebarContents {
             entries,
@@ -6098,9 +5920,7 @@ impl Sidebar {
     fn push_entries_by_display_time(
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
-        threads: Vec<Arc<ThreadEntry>>,
-        current_session_ids: &mut HashSet<acp::SessionId>,
-        current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
+        threads: Vec<ThreadEntry>,
     ) {
         fn display_time(entry: &ListEntry) -> DateTime<Utc> {
             match entry {
@@ -6116,18 +5936,10 @@ impl Sidebar {
         let row_entries = terminals
             .into_iter()
             .map(ListEntry::Terminal)
-            .chain(threads.into_iter().map(ListEntry::Thread))
+            .chain(threads.into_iter().map(Arc::new).map(ListEntry::Thread))
             .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
 
-        for entry in row_entries {
-            if let ListEntry::Thread(thread) = &entry {
-                if let Some(session_id) = &thread.metadata.session_id {
-                    current_session_ids.insert(session_id.clone());
-                }
-                current_thread_ids.insert(thread.metadata.thread_id);
-            }
-            entries.push(entry);
-        }
+        entries.extend(row_entries);
     }
 
     /// The sort order used by the ctrl-tab switcher
@@ -6150,88 +5962,77 @@ impl Sidebar {
                 .unwrap_or(entry.metadata.created_at),
         };
 
-        // .reverse() = most recent first
-        sort_time(left).cmp(&sort_time(right)).reverse()
+        sort_time(right)
+            .cmp(&sort_time(left))
+            .then_with(|| match (left, right) {
+                (ThreadSwitcherEntry::Thread(left), ThreadSwitcherEntry::Thread(right)) => {
+                    left.metadata.thread_id.cmp(&right.metadata.thread_id)
+                }
+                (ThreadSwitcherEntry::Terminal(left), ThreadSwitcherEntry::Terminal(right)) => {
+                    left.metadata.terminal_id.cmp(&right.metadata.terminal_id)
+                }
+                (ThreadSwitcherEntry::Terminal(_), ThreadSwitcherEntry::Thread(_)) => {
+                    Ordering::Less
+                }
+                (ThreadSwitcherEntry::Thread(_), ThreadSwitcherEntry::Terminal(_)) => {
+                    Ordering::Greater
+                }
+            })
     }
 
     fn mru_entries_for_switcher(&self, cx: &App) -> Vec<ThreadSwitcherEntry> {
-        let mut current_header_label: Option<SharedString> = None;
-        let mut current_header_key: Option<ProjectGroupKey> = None;
-        let mut entries: Vec<ThreadSwitcherEntry> = self
-            .contents
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                ListEntry::ProjectHeader { label, key, .. } => {
-                    current_header_label = Some(label.clone());
-                    current_header_key = Some(key.clone());
-                    None
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return Vec::new();
+        };
+        let collected = self.collect_entries(
+            multi_workspace.read(cx),
+            true,
+            self.contents.notified_threads.clone(),
+            cx,
+        );
+        let mut entries = Vec::new();
+        for project in collected.projects {
+            for terminal in project.terminals {
+                let timestamp = format_history_entry_timestamp(terminal.metadata.created_at).into();
+                entries.push(ThreadSwitcherEntry::Terminal(ThreadSwitcherTerminalEntry {
+                    metadata: terminal.metadata,
+                    workspace: terminal.workspace,
+                    project_name: Some(project.label.clone()),
+                    worktrees: terminal.worktrees,
+                    notified: terminal.has_notification,
+                    timestamp,
+                }));
+            }
+            for thread in project.threads {
+                if thread.draft == Some(DraftKind::Empty)
+                    || (!project.has_open_workspace
+                        && matches!(thread.workspace, ThreadEntryWorkspace::Closed { .. }))
+                {
+                    continue;
                 }
-                ListEntry::Thread(thread) => {
-                    if thread.draft == Some(DraftKind::Empty) {
-                        return None;
-                    }
-                    if let ThreadEntryWorkspace::Closed { .. } = &thread.workspace {
-                        let key = current_header_key.as_ref()?;
-                        let multi_workspace = self.multi_workspace.upgrade()?;
-                        multi_workspace
-                            .read(cx)
-                            .workspaces_for_project_group(key, cx)
-                            .next()?;
-                    }
-                    let workspace = thread.workspace.clone();
-                    let notified = self.contents.is_thread_notified(&thread.metadata.thread_id);
-                    let timestamp: SharedString =
-                        format_history_entry_timestamp(Self::thread_display_time(&thread.metadata))
-                            .into();
-                    Some(ThreadSwitcherEntry::Thread(ThreadSwitcherThreadEntry {
-                        title: thread.metadata.display_title(),
-                        icon: thread.icon,
-                        icon_from_external_svg: thread.icon_from_external_svg.clone(),
-                        status: thread.status,
-                        metadata: thread.metadata.clone(),
-                        workspace,
-                        project_name: current_header_label.clone(),
-                        worktrees: thread
-                            .worktrees
-                            .iter()
-                            .cloned()
-                            .map(|mut wt| {
-                                wt.highlight_positions = Vec::new();
-                                wt
-                            })
-                            .collect(),
-                        diff_stats: thread.diff_stats,
-                        is_draft: thread.draft.is_some(),
-                        is_title_generating: thread.is_title_generating,
-                        notified,
-                        timestamp,
-                    }))
-                }
-                ListEntry::Terminal(terminal) => {
-                    let timestamp: SharedString =
-                        format_history_entry_timestamp(terminal.metadata.created_at).into();
-                    Some(ThreadSwitcherEntry::Terminal(ThreadSwitcherTerminalEntry {
-                        metadata: terminal.metadata.clone(),
-                        workspace: terminal.workspace.clone(),
-                        project_name: current_header_label.clone(),
-                        worktrees: terminal
-                            .worktrees
-                            .iter()
-                            .cloned()
-                            .map(|mut wt| {
-                                wt.highlight_positions = Vec::new();
-                                wt
-                            })
-                            .collect(),
-                        notified: self
-                            .contents
-                            .is_terminal_notified(terminal.metadata.terminal_id),
-                        timestamp,
-                    }))
-                }
-            })
-            .collect();
+                let notified = collected
+                    .notified_threads
+                    .contains(&thread.metadata.thread_id);
+                let timestamp =
+                    format_history_entry_timestamp(Self::thread_display_time(&thread.metadata))
+                        .into();
+                entries.push(ThreadSwitcherEntry::Thread(ThreadSwitcherThreadEntry {
+                    title: thread.metadata.display_title(),
+                    icon: thread.icon,
+                    icon_from_external_svg: thread.icon_from_external_svg,
+                    status: thread.status,
+                    metadata: thread.metadata,
+                    workspace: thread.workspace,
+                    project_name: Some(project.label.clone()),
+                    worktrees: thread.worktrees,
+                    diff_stats: thread.diff_stats,
+                    is_draft: thread.draft.is_some(),
+                    is_title_generating: thread.is_title_generating,
+                    notified,
+                    timestamp,
+                }));
+            }
+        }
 
         entries.sort_by(|a, b| self.switcher_entry_cmp(a, b));
 
@@ -6240,10 +6041,10 @@ impl Sidebar {
 
     fn dismiss_thread_switcher(&mut self, cx: &mut Context<Self>) {
         self.thread_switcher = None;
-        self._thread_switcher_subscriptions.clear();
-        if let Some(mw) = self.multi_workspace.upgrade() {
-            mw.update(cx, |mw, cx| {
-                mw.set_sidebar_overlay(None, cx);
+        self._thread_switcher_subscription = None;
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.set_sidebar_overlay(None, cx);
             });
         }
     }
@@ -6263,43 +6064,54 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let workspace = match selection {
+            ThreadSwitcherSelection::Thread { workspace, .. }
+            | ThreadSwitcherSelection::Terminal { workspace, .. } => workspace,
+        };
+        let ThreadEntryWorkspace::Open(workspace) = workspace else {
+            return;
+        };
+        if let ThreadSwitcherSelection::Terminal { metadata, .. } = selection
+            && !workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .is_some_and(|panel| {
+                    let panel = panel.read(cx);
+                    // Restoring a missing terminal starts a shell, and activating an unread one clears its bell.
+                    panel.has_terminal(metadata.terminal_id)
+                        && !panel.terminal_has_notification(metadata.terminal_id)
+                })
+        {
+            return;
+        }
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+        let current = multi_workspace.read(cx);
+        // Activating another workspace would pin the transient one even on cancel.
+        if current.workspace() != workspace && !current.active_workspace_is_retained() {
+            return;
+        }
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.activate(workspace.clone(), None, window, cx);
+        });
         match selection {
-            ThreadSwitcherSelection::Thread {
-                metadata,
-                workspace,
-            } => {
-                if let ThreadEntryWorkspace::Open(workspace) = workspace {
-                    if let Some(multi_workspace) = self.multi_workspace.upgrade() {
-                        multi_workspace.update(cx, |multi_workspace, cx| {
-                            multi_workspace.activate(workspace.clone(), None, window, cx);
-                        });
-                    }
-                    self.active_entry = Some(ActiveEntry::Thread {
-                        thread_id: metadata.thread_id,
-                        session_id: metadata.session_id.clone(),
-                        workspace: workspace.clone(),
-                    });
-                    self.update_entries(cx);
-                    Self::load_agent_thread_in_workspace(workspace, metadata, false, window, cx);
-                }
+            ThreadSwitcherSelection::Thread { metadata, .. } => {
+                self.active_entry = Some(ActiveEntry::Thread {
+                    thread_id: metadata.thread_id,
+                    session_id: metadata.session_id.clone(),
+                    workspace: workspace.clone(),
+                });
+                self.update_entries(cx);
+                Self::load_agent_thread_in_workspace(workspace, metadata, false, window, cx);
             }
-            ThreadSwitcherSelection::Terminal {
-                metadata,
-                workspace,
-            } => {
-                if let ThreadEntryWorkspace::Open(workspace) = workspace {
-                    if let Some(multi_workspace) = self.multi_workspace.upgrade() {
-                        multi_workspace.update(cx, |multi_workspace, cx| {
-                            multi_workspace.activate(workspace.clone(), None, window, cx);
-                        });
-                    }
-                    self.active_entry = Some(ActiveEntry::Terminal {
-                        terminal_id: metadata.terminal_id,
-                        workspace: workspace.clone(),
-                    });
-                    self.update_entries(cx);
-                    Self::load_agent_terminal_in_workspace(workspace, metadata, false, window, cx);
-                }
+            ThreadSwitcherSelection::Terminal { metadata, .. } => {
+                self.active_entry = Some(ActiveEntry::Terminal {
+                    terminal_id: metadata.terminal_id,
+                    workspace: workspace.clone(),
+                });
+                self.update_entries(cx);
+                Self::load_agent_terminal_in_workspace(workspace, metadata, false, window, cx);
             }
         }
     }
@@ -6310,6 +6122,7 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_thread_switcher(cx);
         match selection {
             ThreadSwitcherSelection::Thread {
                 metadata,
@@ -6318,7 +6131,6 @@ impl Sidebar {
                 if let Some(multi_workspace) = self.multi_workspace.upgrade() {
                     multi_workspace.update(cx, |multi_workspace, cx| {
                         multi_workspace.activate(workspace.clone(), None, window, cx);
-                        multi_workspace.retain_active_workspace(cx);
                     });
                 }
                 self.record_thread_access(&metadata.thread_id);
@@ -6328,7 +6140,6 @@ impl Sidebar {
                     workspace: workspace.clone(),
                 });
                 self.update_entries(cx);
-                self.dismiss_thread_switcher(cx);
                 Self::load_agent_thread_in_workspace(workspace, metadata, true, window, cx);
             }
             ThreadSwitcherSelection::Thread {
@@ -6340,7 +6151,6 @@ impl Sidebar {
                     },
             } => {
                 self.record_thread_access(&metadata.thread_id);
-                self.dismiss_thread_switcher(cx);
                 self.open_workspace_and_activate_thread(
                     metadata.clone(),
                     folder_paths.clone(),
@@ -6353,9 +6163,71 @@ impl Sidebar {
                 metadata,
                 workspace,
             } => {
-                self.dismiss_thread_switcher(cx);
-                self.activate_terminal_entry(metadata.clone(), workspace.clone(), true, window, cx);
+                self.activate_terminal_entry(
+                    metadata.clone(),
+                    workspace.clone(),
+                    false,
+                    window,
+                    cx,
+                );
             }
+        }
+    }
+
+    fn restore_switcher_selection(
+        &mut self,
+        original_workspace: Option<&Entity<Workspace>>,
+        original_entry: Option<&ActiveEntry>,
+        original_focus: Option<&FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(multi_workspace) = self.multi_workspace.upgrade()
+            && let Some(workspace) = original_workspace
+            && multi_workspace.read(cx).workspace() != workspace
+        {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+            });
+        }
+        self.active_entry = original_entry.cloned();
+        self.update_entries(cx);
+        match original_entry {
+            Some(ActiveEntry::Thread {
+                thread_id,
+                workspace,
+                ..
+            }) => {
+                if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx)
+                    && panel.read(cx).ephemeral_draft_thread_id(cx) == Some(*thread_id)
+                {
+                    panel.update(cx, |panel, cx| {
+                        panel.activate_draft(false, AgentThreadSource::Sidebar, window, cx);
+                    });
+                } else if let Some(metadata) = ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(*thread_id)
+                    .filter(|entry| !entry.archived)
+                    .cloned()
+                {
+                    Self::load_agent_thread_in_workspace(workspace, &metadata, false, window, cx);
+                }
+            }
+            Some(ActiveEntry::Terminal {
+                terminal_id,
+                workspace,
+            }) => {
+                if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
+                    panel.update(cx, |panel, cx| {
+                        panel.activate_terminal(*terminal_id, false, window, cx);
+                    });
+                }
+            }
+            None => {}
+        }
+        self.dismiss_thread_switcher(cx);
+        if let Some(focus) = original_focus {
+            window.focus(focus, cx);
         }
     }
 
@@ -6377,40 +6249,34 @@ impl Sidebar {
         }
 
         let entries = self.mru_entries_for_switcher(cx);
-        if entries.len() < 2 {
-            return;
-        }
-
-        let weak_multi_workspace = self.multi_workspace.clone();
-
-        // Snapshot the active entry (thread or terminal) so dismissal can
-        // restore it.
-        let original_active_entry = self.active_entry.clone();
-        let original_metadata = match &original_active_entry {
-            Some(ActiveEntry::Thread { thread_id, .. }) => {
-                entries.iter().find_map(|entry| match entry {
-                    ThreadSwitcherEntry::Thread(entry)
-                        if *thread_id == entry.metadata.thread_id =>
-                    {
-                        Some(entry.metadata.clone())
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
+        let is_other_entry = |entry: &ThreadSwitcherEntry| {
+            self.active_entry
+                .as_ref()
+                .is_none_or(|active| !active.matches_switcher_entry(entry))
         };
-        let original_workspace = self
-            .multi_workspace
-            .upgrade()
-            .map(|mw| mw.read(cx).workspace().clone());
+        let selected_index = if select_last {
+            entries.iter().rposition(is_other_entry)
+        } else {
+            entries.iter().position(is_other_entry)
+        };
+        let Some(selected_index) = selected_index else {
+            return;
+        };
 
-        let thread_switcher = cx.new(|cx| ThreadSwitcher::new(entries, select_last, window, cx));
+        let original_focus = window.focused(cx);
+        let original_active_entry = self.active_entry.clone();
+        let original_workspace = self.active_workspace(cx);
 
-        let mut subscriptions = Vec::new();
+        let initial_preview = entries
+            .get(selected_index)
+            .map(ThreadSwitcherEntry::selection);
 
-        subscriptions.push(cx.subscribe_in(&thread_switcher, window, {
-            let thread_switcher = thread_switcher.clone();
-            move |this, _emitter, event: &ThreadSwitcherEvent, window, cx| match event {
+        let thread_switcher = cx.new(|cx| ThreadSwitcher::new(entries, selected_index, window, cx));
+
+        self._thread_switcher_subscription = Some(cx.subscribe_in(
+            &thread_switcher,
+            window,
+            move |this, thread_switcher, event: &ThreadSwitcherEvent, window, cx| match event {
                 ThreadSwitcherEvent::Preview(selection) => {
                     this.preview_switcher_selection(selection, window, cx);
                     let focus = thread_switcher.focus_handle(cx);
@@ -6420,82 +6286,26 @@ impl Sidebar {
                     this.confirm_switcher_selection(selection, window, cx);
                 }
                 ThreadSwitcherEvent::Dismissed => {
-                    if let Some(mw) = weak_multi_workspace.upgrade() {
-                        if let Some(original_ws) = &original_workspace {
-                            mw.update(cx, |mw, cx| {
-                                mw.activate(original_ws.clone(), None, window, cx);
-                            });
-                        }
-                    }
-                    match &original_active_entry {
-                        Some(ActiveEntry::Thread { .. }) => {
-                            if let (Some(metadata), Some(original_ws)) =
-                                (&original_metadata, &original_workspace)
-                            {
-                                this.active_entry = Some(ActiveEntry::Thread {
-                                    thread_id: metadata.thread_id,
-                                    session_id: metadata.session_id.clone(),
-                                    workspace: original_ws.clone(),
-                                });
-                                this.update_entries(cx);
-                                Self::load_agent_thread_in_workspace(
-                                    original_ws,
-                                    metadata,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
-                        Some(ActiveEntry::Terminal {
-                            terminal_id,
-                            workspace,
-                        }) => {
-                            let terminal_id = *terminal_id;
-                            let workspace = workspace.clone();
-                            this.active_entry = Some(ActiveEntry::Terminal {
-                                terminal_id,
-                                workspace: workspace.clone(),
-                            });
-                            this.update_entries(cx);
-                            workspace.update(cx, |workspace, cx| {
-                                if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.activate_terminal(terminal_id, false, window, cx);
-                                    });
-                                }
-                            });
-                        }
-                        None => {}
-                    }
-                    this.dismiss_thread_switcher(cx);
+                    this.restore_switcher_selection(
+                        original_workspace.as_ref(),
+                        original_active_entry.as_ref(),
+                        original_focus
+                            .as_ref()
+                            .filter(|_| thread_switcher.focus_handle(cx).is_focused(window)),
+                        window,
+                        cx,
+                    );
                 }
-            }
-        }));
-
-        subscriptions.push(cx.subscribe_in(
-            &thread_switcher,
-            window,
-            |this, _emitter, _event: &gpui::DismissEvent, _window, cx| {
-                this.dismiss_thread_switcher(cx);
             },
         ));
 
         let focus = thread_switcher.focus_handle(cx);
         let overlay_view = gpui::AnyView::from(thread_switcher.clone());
 
-        // Replay the initial preview that was emitted during construction
-        // before subscriptions were wired up.
-        let initial_preview = thread_switcher
-            .read(cx)
-            .selected_entry()
-            .map(ThreadSwitcherEntry::selection);
-
         self.thread_switcher = Some(thread_switcher);
-        self._thread_switcher_subscriptions = subscriptions;
-        if let Some(mw) = self.multi_workspace.upgrade() {
-            mw.update(cx, |mw, cx| {
-                mw.set_sidebar_overlay(Some(overlay_view), cx);
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.set_sidebar_overlay(Some(overlay_view), cx);
             });
         }
 

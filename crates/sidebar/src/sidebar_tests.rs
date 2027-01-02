@@ -4749,6 +4749,371 @@ async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_thread_switcher_tied_timestamps_have_stable_order(cx: &mut TestAppContext) {
+    let project = init_test_project("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let paths = PathList::new(&[PathBuf::from("/project")]);
+    for title in ["Alpha", "Beta"] {
+        save_thread_metadata_with_main_paths(
+            title,
+            title,
+            paths.clone(),
+            paths.clone(),
+            DateTime::<Utc>::UNIX_EPOCH,
+            cx,
+        );
+        save_terminal_metadata_with_main_paths(
+            title,
+            paths.clone(),
+            paths.clone(),
+            DateTime::<Utc>::UNIX_EPOCH,
+            cx,
+        );
+    }
+    sidebar.read_with(cx, |sidebar, cx| {
+        let mut entries = sidebar.mru_entries_for_switcher(cx);
+        let ids = |entries: &[ThreadSwitcherEntry]| {
+            entries
+                .iter()
+                .map(|entry| (entry.thread_id(), entry.terminal_id()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entries.len(), 4);
+        let expected = ids(&entries);
+        entries.reverse();
+        entries.sort_by(|a, b| sidebar.switcher_entry_cmp(a, b));
+        assert_eq!(ids(&entries), expected);
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_preview_skips_stopped_terminal(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let running = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Running", true, window, cx)
+        })
+        .expect("running terminal");
+    let paths = PathList::new(&[PathBuf::from("/project")]);
+    save_terminal_metadata_with_main_paths(
+        "Stopped",
+        paths.clone(),
+        paths,
+        DateTime::<Utc>::UNIX_EPOCH,
+        cx,
+    );
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        let switcher = sidebar
+            .thread_switcher
+            .as_ref()
+            .expect("switcher should open");
+        let stopped = switcher
+            .read(cx)
+            .selected_entry()
+            .and_then(ThreadSwitcherEntry::terminal_id)
+            .expect("stopped terminal");
+        assert_ne!(stopped, running);
+        assert!(!panel.read(cx).has_terminal(stopped));
+        assert_eq!(panel.read(cx).active_terminal_id(), Some(running));
+        assert!(
+            !sidebar
+                .active_entry
+                .as_ref()
+                .is_some_and(|entry| entry.is_active_terminal(stopped))
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_preview_preserves_terminal_notification(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let (build, server) = panel.update_in(cx, |panel, window, cx| {
+        let build = panel
+            .insert_test_terminal("Build", true, window, cx)
+            .expect("build terminal");
+        let server = panel
+            .insert_test_terminal("Server", true, window, cx)
+            .expect("server terminal");
+        (build, server)
+    });
+    cx.run_until_parked();
+    panel.update(cx, |panel, cx| panel.emit_test_terminal_bell(build, cx));
+    cx.run_until_parked();
+    sidebar.update(cx, |sidebar, _| sidebar.record_terminal_access(server));
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, cx| {
+        let switcher = sidebar
+            .thread_switcher
+            .as_ref()
+            .expect("switcher should open");
+        assert_eq!(
+            switcher
+                .read(cx)
+                .selected_entry()
+                .and_then(ThreadSwitcherEntry::terminal_id),
+            Some(build)
+        );
+        assert!(sidebar.contents.notified_terminals.contains(&build));
+    });
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.notified_terminals.contains(&build))
+    });
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.active_terminal_id(), Some(build))
+    });
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.contents.notified_terminals.contains(&build))
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_preview_preserves_thread_notification(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_named_thread_metadata("alpha", "Alpha", &project, cx).await;
+    save_named_thread_metadata("beta", "Beta", &project, cx).await;
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    let selected = sidebar.update(cx, |sidebar, cx| {
+        let selected = sidebar
+            .mru_entries_for_switcher(cx)
+            .first()
+            .and_then(ThreadSwitcherEntry::thread_id)
+            .expect("first thread");
+        sidebar.contents.notified_threads.insert(selected);
+        selected
+    });
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    assert_eq!(active_thread_id(&panel, cx), selected);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.is_thread_notified(&selected))
+    });
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(sidebar.contents.is_thread_notified(&selected))
+    });
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(active_thread_id(&panel, cx), selected);
+    sidebar.read_with(cx, |sidebar, _| {
+        assert!(!sidebar.contents.is_thread_notified(&selected))
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_single_candidate(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    save_named_thread_metadata("alpha", "Alpha", &project, cx).await;
+    let alpha = thread_id_for(&acp::SessionId::new("alpha"), cx);
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    assert_eq!(active_thread_id(&panel, cx), alpha);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_none()));
+}
+
+#[gpui::test]
+async fn test_thread_switcher_before_opening_sidebar(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar_closed(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    cx.update(|_, cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            "keymaps/default-macos.json",
+            cx,
+        )
+        .expect("default macOS bindings");
+        cx.bind_keys(bindings);
+    });
+    for title in ["Alpha", "Beta", "Gamma"] {
+        save_named_thread_metadata(title, title, &project, cx).await;
+    }
+    agent_ui::test_support::open_draft_with_connection(&panel, StubAgentConnection::new(), cx);
+    let draft = active_thread_id(&panel, cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.focus_panel::<AgentPanel>(window, cx);
+    });
+    cx.run_until_parked();
+    let selected_index = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, cx| {
+            sidebar
+                .thread_switcher
+                .as_ref()
+                .expect("switcher should open")
+                .read(cx)
+                .selected_index()
+        })
+    };
+    cx.simulate_modifiers_change(gpui::Modifiers::control());
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(selected_index(cx), 0);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_none()));
+    assert_eq!(active_thread_id(&panel, cx), draft);
+    multi_workspace.read_with(cx, |workspace, _| {
+        assert!(!workspace.active_workspace_is_retained())
+    });
+
+    cx.simulate_modifiers_change(gpui::Modifiers::control());
+    cx.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(selected_index(cx), 2);
+    cx.simulate_modifiers_change(gpui::Modifiers::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_none()));
+    assert_ne!(active_thread_id(&panel, cx), draft);
+    multi_workspace.read_with(cx, |workspace, _| {
+        assert!(!workspace.sidebar_open());
+        assert!(!workspace.active_workspace_is_retained());
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_cancel_preserves_transient_workspace(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project-a", cx).await;
+    let fs = cx.update(|cx| <dyn fs::Fs>::global(cx));
+    fs.as_fake()
+        .insert_tree("/project-b", serde_json::json!({"src": {}}))
+        .await;
+    let other_project = project::Project::test(fs, ["/project-b".as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi_workspace, cx);
+    let original = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let other = multi_workspace.update_in(cx, |mw, window, cx| {
+        let other = cx.new(|cx| Workspace::test_new(other_project.clone(), window, cx));
+        mw.add(other.clone(), window, cx);
+        other
+    });
+    for title in ["Alpha", "Beta"] {
+        save_named_thread_metadata(title, title, &other_project, cx).await;
+    }
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
+    });
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_some()));
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, _| {
+        assert_eq!(mw.workspace(), &original);
+        assert!(!mw.active_workspace_is_retained());
+    });
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    multi_workspace.read_with(cx, |mw, _| assert_eq!(mw.workspace(), &other));
+}
+
+#[gpui::test]
+async fn test_thread_switcher_terminal_keeps_workspace_transient(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let sidebar = setup_sidebar_closed(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    let panel = add_agent_panel(&workspace, cx);
+    for title in ["Build", "Server"] {
+        panel
+            .update_in(cx, |panel, window, cx| {
+                panel.insert_test_terminal(title, true, window, cx)
+            })
+            .expect("test terminal should be inserted");
+    }
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        window.focus(&workspace.active_pane().focus_handle(cx), cx);
+    });
+    cx.dispatch_action(ToggleThreadSwitcher::default());
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_some()));
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    sidebar.read_with(cx, |sidebar, _| assert!(sidebar.thread_switcher.is_none()));
+    multi_workspace.read_with(cx, |workspace, _| {
+        assert!(!workspace.active_workspace_is_retained())
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_keeps_hidden_threads_in_recent_order(cx: &mut TestAppContext) {
+    let project = init_test_project("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    save_named_thread_metadata("thread-a", "Alpha", &project, cx).await;
+    save_named_thread_metadata("thread-b", "Beta", &project, cx).await;
+    let alpha = thread_id_for(&acp::SessionId::new("thread-a"), cx);
+    let beta = thread_id_for(&acp::SessionId::new("thread-b"), cx);
+    let assert_order = |cx: &mut VisualTestContext| {
+        sidebar.read_with(cx, |sidebar, cx| {
+            let entries = sidebar.mru_entries_for_switcher(cx);
+            let ids = entries
+                .iter()
+                .filter_map(ThreadSwitcherEntry::thread_id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [beta, alpha]);
+        });
+    };
+
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.record_thread_access(&beta);
+        sidebar.selection = Some(0);
+        cx.notify();
+    });
+    focus_sidebar(&sidebar, cx);
+    cx.dispatch_action(SelectParent);
+    cx.run_until_parked();
+    assert_eq!(visible_entries_as_strings(&sidebar, cx).len(), 1);
+    assert_order(cx);
+
+    type_in_search(&sidebar, "Alpha", cx);
+    assert_eq!(visible_entries_as_strings(&sidebar, cx).len(), 2);
+    assert_order(cx);
+}
+
+#[gpui::test]
 async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
@@ -4769,6 +5134,8 @@ async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestApp
 
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, window, cx| {
+        // The active terminal can be older than another entry in MRU order.
+        sidebar.record_terminal_access(build_terminal_id);
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
     cx.run_until_parked();
@@ -4796,10 +5163,19 @@ async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestApp
         (entry_terminal_ids, selected_terminal_id)
     });
 
+    assert_eq!(selected_terminal_id, build_terminal_id);
     assert_eq!(entry_terminal_ids.len(), 2);
     assert!(entry_terminal_ids.contains(&build_terminal_id));
     assert!(entry_terminal_ids.contains(&server_terminal_id));
 
+    cx.dispatch_action(Cancel);
+    cx.run_until_parked();
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.active_terminal_id()),
+        Some(server_terminal_id)
+    );
+    cx.dispatch_action(ToggleThreadSwitcher { select_last: true });
+    cx.run_until_parked();
     sidebar.update_in(cx, |sidebar, window, cx| {
         let switcher = sidebar
             .thread_switcher
@@ -5007,7 +5383,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
 
     focus_sidebar(&sidebar, cx);
     sidebar.update_in(cx, |sidebar, window, cx| {
-        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
+        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher { select_last: true }, window, cx);
     });
     cx.run_until_parked();
 
@@ -5019,7 +5395,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
         match switcher
             .read(cx)
             .selected_entry()
-            .expect("switcher should select the terminal row by default")
+            .expect("switcher should select the terminal row when switching backward")
         {
             ThreadSwitcherEntry::Terminal(entry) => {
                 assert_eq!(entry.metadata.terminal_id, terminal_id);
@@ -5040,7 +5416,7 @@ async fn test_thread_switcher_preserves_closed_terminal_linked_worktree_workspac
                 }
             }
             ThreadSwitcherEntry::Thread(_) => {
-                panic!("terminal row should be selected by default")
+                panic!("terminal row should be selected when switching backward")
             }
         }
     });
@@ -11764,10 +12140,7 @@ async fn test_thread_switcher_ordering(cx: &mut TestAppContext) {
     // First ctrl-tab selects the second entry (B).
     assert_eq!(switcher_selected_id(&sidebar, cx), thread_id_b);
 
-    // Dismiss the switcher without confirming.
-    sidebar.update_in(cx, |sidebar, _window, cx| {
-        sidebar.dismiss_thread_switcher(cx);
-    });
+    cx.dispatch_action(Cancel);
     cx.run_until_parked();
 
     // ── 2. Confirm on Thread C: it becomes most-recently-accessed ──────
@@ -13961,10 +14334,7 @@ async fn test_archive_thread_on_linked_worktree_selects_sibling_thread(cx: &mut 
     );
 }
 
-#[gpui::test]
-async fn test_linked_worktree_workspace_shows_main_worktree_threads(cx: &mut TestAppContext) {
-    // When only a linked worktree workspace is open (not the main repo),
-    // threads saved against the main repo should still appear in the sidebar.
+async fn setup_linked_worktree_fs(cx: &mut TestAppContext) -> Arc<FakeFs> {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
 
@@ -14009,7 +14379,53 @@ async fn test_linked_worktree_workspace_shows_main_worktree_threads(cx: &mut Tes
 
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
-    // Only open the linked worktree as a workspace — NOT the main repo.
+    fs
+}
+
+#[gpui::test]
+async fn test_thread_switcher_retains_legacy_worktree_access_when_collapsed(
+    cx: &mut TestAppContext,
+) {
+    let fs = setup_linked_worktree_fs(cx).await;
+    let project = project::Project::test(fs, ["/project".as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let sidebar = setup_sidebar(&multi_workspace, cx);
+    let paths = PathList::new(&[PathBuf::from("/wt-feature-a")]);
+    save_thread_metadata_with_main_paths(
+        "legacy",
+        "Legacy",
+        paths.clone(),
+        paths,
+        DateTime::<Utc>::UNIX_EPOCH,
+        cx,
+    );
+    save_named_thread_metadata("main", "Main", &project, cx).await;
+    let legacy = thread_id_for(&acp::SessionId::new("legacy"), cx);
+    sidebar.update(cx, |sidebar, cx| {
+        sidebar.record_thread_access(&legacy);
+        let key = multi_workspace
+            .read(cx)
+            .workspace()
+            .read(cx)
+            .project_group_key(cx);
+        sidebar.set_group_expanded(&key, false, cx);
+        sidebar.update_entries(cx);
+        assert!(sidebar.is_group_collapsed(&key, cx));
+        let entries = sidebar.mru_entries_for_switcher(cx);
+        assert_eq!(
+            entries.first().and_then(ThreadSwitcherEntry::thread_id),
+            Some(legacy)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_linked_worktree_workspace_shows_main_worktree_threads(cx: &mut TestAppContext) {
+    let fs = setup_linked_worktree_fs(cx).await;
     let worktree_project = project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
     worktree_project
         .update(cx, |p, cx| p.git_scans_complete(cx))

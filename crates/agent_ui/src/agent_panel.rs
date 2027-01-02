@@ -3444,6 +3444,12 @@ impl AgentPanel {
         self.terminals.contains_key(&terminal_id)
     }
 
+    pub fn terminal_has_notification(&self, terminal_id: TerminalId) -> bool {
+        self.terminals
+            .get(&terminal_id)
+            .is_some_and(|terminal| terminal.has_notification)
+    }
+
     pub fn rename_terminal(
         &mut self,
         terminal_id: TerminalId,
