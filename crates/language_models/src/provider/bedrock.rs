@@ -2433,7 +2433,7 @@ impl BedrockLanguageModelProvider {
                     false,
                     max_output_tokens,
                     mantle_default_reasoning_effort(config),
-                    config.supports_thinking(),
+                    config.supports_thinking().then_some(ReasoningEffort::None),
                     &PROVIDER_ID,
                 ) {
                     Ok(request) => request,
@@ -6610,7 +6610,7 @@ mod tests {
             false,
             Some(128_000),
             Some(ReasoningEffort::Medium),
-            false,
+            None,
             &PROVIDER_ID,
         )?;
 
