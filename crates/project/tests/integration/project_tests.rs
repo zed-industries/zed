@@ -7159,6 +7159,7 @@ async fn test_edits_from_lsp2_with_past_version(cx: &mut gpui::TestAppContext) {
             None,
             cx,
         );
+        buffer.edit([(Point::new(3, 6)..Point::new(3, 6), "::<T>")], None, cx);
         buffer.edit(
             [(
                 Point::new(6, 4)..Point::new(6, 4),
@@ -7174,7 +7175,7 @@ async fn test_edits_from_lsp2_with_past_version(cx: &mut gpui::TestAppContext) {
                 // above first function
                 fn a() {
                     // inside first function
-                    f1();
+                    f1::<T>();
                 }
                 fn b() {
                     // inside second function f2();
@@ -7192,10 +7193,11 @@ async fn test_edits_from_lsp2_with_past_version(cx: &mut gpui::TestAppContext) {
             lsp_store.as_local_mut().unwrap().edits_from_lsp(
                 &buffer,
                 vec![
-                    // replace body of first function
+                    // add a line above first function and replace its body
                     lsp::TextEdit {
                         range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(3, 0)),
                         new_text: "
+                            #[inline]
                             fn a() {
                                 f10();
                             }
@@ -7233,9 +7235,10 @@ async fn test_edits_from_lsp2_with_past_version(cx: &mut gpui::TestAppContext) {
             buffer.text(),
             "
                 // above first function
+                #[inline]
                 fn a() {
                     // inside first function
-                    f10();
+                    f10::<T>();
                 }
                 fn b() {
                     // inside second function f200();
