@@ -277,6 +277,7 @@ struct BackgroundRegion {
 }
 
 impl BackgroundRegion {
+    #[cfg(test)]
     fn new(line: i32, col: i32, color: Hsla) -> Self {
         BackgroundRegion {
             start_line: line,
@@ -448,13 +449,13 @@ impl TerminalElement {
         // Pre-allocate with estimated capacity to reduce reallocations
         let estimated_cells = grid.size_hint().0;
         let estimated_runs = estimated_cells / 10; // Estimate ~10 cells per run
-        let estimated_regions = estimated_cells / 20; // Estimate ~20 cells per background region
+        let estimated_rects = estimated_cells / 20; // Estimate ~20 cells per background rect
 
         let mut batched_runs = Vec::with_capacity(estimated_runs);
         let mut block_element_regions = Vec::new();
         let mut cell_count = 0;
 
-        let mut background_regions: Vec<BackgroundRegion> = Vec::with_capacity(estimated_regions);
+        let mut rects: Vec<LayoutRect> = Vec::with_capacity(estimated_rects);
         let mut current_batch: Option<BatchedTextRun> = None;
 
         // First pass: collect all cells and their backgrounds
@@ -478,21 +479,22 @@ impl TerminalElement {
                     mem::swap(&mut fg, &mut bg);
                 }
 
-                // Collect background regions (skip default background)
                 if !is_default_background_color(bg) {
                     let color = convert_color(&bg, theme);
                     let col = point.column as i32;
 
-                    // Try to extend the last region if it's on the same line with the same color
-                    if let Some(last_region) = background_regions.last_mut()
-                        && last_region.color == color
-                        && last_region.start_line == display_line
-                        && last_region.end_line == display_line
-                        && last_region.end_col + 1 == col
+                    if let Some(last_rect) = rects.last_mut()
+                        && last_rect.color == color
+                        && last_rect.point.line == display_line
+                        && last_rect.point.column + last_rect.num_of_cells as i32 == col
                     {
-                        last_region.end_col = col;
+                        last_rect.num_of_cells += 1;
                     } else {
-                        background_regions.push(BackgroundRegion::new(display_line, col, color));
+                        rects.push(LayoutRect::new(
+                            LayoutPoint::new(display_line, col),
+                            1,
+                            color,
+                        ));
                     }
                 }
                 // Skip wide character spacers - they're just placeholders for the second cell of wide characters
@@ -592,17 +594,6 @@ impl TerminalElement {
         if let Some(batch) = current_batch {
             batched_runs.push(batch);
         }
-
-        let rects = background_regions
-            .into_iter()
-            .map(|region| {
-                LayoutRect::new(
-                    LayoutPoint::new(region.start_line, region.start_col),
-                    (region.end_col - region.start_col + 1) as usize,
-                    region.color,
-                )
-            })
-            .collect::<Vec<_>>();
 
         let block_element_region_count = block_element_regions.len();
         let block_element_rects = Self::block_element_regions_to_rects(block_element_regions);
