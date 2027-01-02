@@ -196,6 +196,7 @@ impl FoldMapWriter<'_> {
             folds.push(Fold {
                 id: FoldId(post_inc(&mut self.0.next_fold_id.0)),
                 range: FoldRange(fold_range),
+                following_text: buffer.anchor_after(range.end),
                 placeholder: fold_text,
             });
 
@@ -233,20 +234,6 @@ impl FoldMapWriter<'_> {
         (self.0.snapshot.clone(), edits)
     }
 
-    /// Removes any folds with the given ranges.
-    #[ztracing::instrument(skip_all)]
-    pub(crate) fn remove_folds<T: ToOffset>(
-        &mut self,
-        ranges: impl IntoIterator<Item = Range<T>>,
-        type_id: TypeId,
-    ) -> (FoldSnapshot, Vec<FoldEdit>) {
-        self.remove_folds_with(
-            ranges,
-            |fold| fold.placeholder.type_tag == Some(type_id),
-            false,
-        )
-    }
-
     /// Removes any folds whose ranges intersect the given ranges.
     #[ztracing::instrument(skip_all)]
     pub(crate) fn unfold_intersecting<T: ToOffset>(
@@ -260,7 +247,7 @@ impl FoldMapWriter<'_> {
     /// Removes any folds that intersect the given ranges and for which the given predicate
     /// returns true.
     #[ztracing::instrument(skip_all)]
-    fn remove_folds_with<T: ToOffset>(
+    pub(crate) fn remove_folds_with<T: ToOffset>(
         &mut self,
         ranges: impl IntoIterator<Item = Range<T>>,
         should_unfold: impl Fn(&Fold) -> bool,
@@ -1306,7 +1293,42 @@ impl From<FoldId> for ElementId {
 pub struct Fold {
     pub id: FoldId,
     pub range: FoldRange,
+    following_text: Anchor,
     pub placeholder: FoldPlaceholder,
+}
+
+impl Fold {
+    /// Whether an edit replaced the text across one of this fold's edges while
+    /// some of the folded text remains, so the fold no longer covers what was
+    /// folded.
+    ///
+    /// Fully deleted folds don't count: they render nothing, and undoing the
+    /// deletion brings them back.
+    pub(crate) fn is_partially_overwritten(&self, buffer: &MultiBufferSnapshot) -> bool {
+        // Text replacing the first folded character ends up before the fold, but
+        // text replacing the last one ends up inside of it. The end is therefore
+        // only wrong when the text after the fold was replaced too, and not when
+        // e.g. outdenting deletes the indentation before a closing bracket.
+        let start_overwritten = anchored_text_was_deleted(&self.range.start, buffer);
+        let end_overwritten = anchored_text_was_deleted(&self.range.end, buffer)
+            && anchored_text_was_deleted(&self.following_text, buffer);
+
+        // Compare offsets, because `Anchor::cmp` still orders anchors in deleted
+        // text by their original positions.
+        (start_overwritten || end_overwritten)
+            && self.range.start.to_offset(buffer) < self.range.end.to_offset(buffer)
+    }
+}
+
+/// `Anchor::is_valid` doesn't work here, because it is also false for anchors
+/// outside of their excerpt, and excerpts can shrink without any text being
+/// deleted.
+fn anchored_text_was_deleted(anchor: &Anchor, buffer: &MultiBufferSnapshot) -> bool {
+    anchor.raw_text_anchor().is_some_and(|text_anchor| {
+        buffer
+            .buffer_for_id(text_anchor.buffer_id)
+            .is_some_and(|buffer_snapshot| !text_anchor.is_valid(buffer_snapshot))
+    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
