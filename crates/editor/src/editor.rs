@@ -185,10 +185,10 @@ use itertools::{Either, Itertools};
 use language::{
     AutoindentMode, BlockCommentConfig, BracketMatch, BracketPair, Buffer, BufferRow,
     BufferSnapshot, Capability, CharClassifier, CharKind, CharScopeContext, CodeLabel, CursorShape,
-    DiagnosticEntryRef, DiffOptions, EditPredictionsMode, EditPreview, HighlightedText, IndentKind,
-    IndentSize, Language, LanguageAwareStyling, LanguageName, LanguageRegistry, LanguageScope,
-    LocalFile, OffsetRangeExt, OutlineItem, Point, Selection, SelectionGoal, TextObject,
-    TransactionId, TreeSitterOptions, WordsQuery,
+    DiagnosticEntryRef, DiffOptions, DiskState, EditPredictionsMode, EditPreview, HighlightedText,
+    IndentKind, IndentSize, Language, LanguageAwareStyling, LanguageName, LanguageRegistry,
+    LanguageScope, LocalFile, OffsetRangeExt, OutlineItem, Point, Selection, SelectionGoal,
+    TextObject, TransactionId, TreeSitterOptions, WordsQuery,
     language_settings::{
         self, AllLanguageSettings, LanguageSettings, LspInsertMode, RewrapBehavior, SoftWrapIndent,
         WordsCompletionMode, all_language_settings,
@@ -2940,7 +2940,7 @@ impl Editor {
     pub fn target_file_abs_path(&self, cx: &mut Context<Self>) -> Option<PathBuf> {
         self.active_buffer(cx).and_then(|buffer| {
             let buffer = buffer.read(cx);
-            if let Some(project_path) = buffer.project_path(cx) {
+            if let Some(project_path) = Self::project_path_for_buffer(&buffer, cx) {
                 let project = self.project()?.read(cx);
                 project.absolute_path(&project_path, cx)
             } else {
@@ -2949,6 +2949,28 @@ impl Editor {
                     .and_then(|file| file.as_local().map(|file| file.abs_path(cx)))
             }
         })
+    }
+
+    fn project_path_for_buffer(buffer: &Buffer, cx: &App) -> Option<ProjectPath> {
+        buffer.project_path(cx).or_else(|| {
+            let file = buffer.file()?;
+            matches!(file.disk_state(), DiskState::Historic { .. }).then(|| ProjectPath {
+                worktree_id: file.worktree_id(cx),
+                path: file.path().clone(),
+            })
+        })
+    }
+
+    pub fn target_file_exists(&self, cx: &App) -> bool {
+        let project_path = self
+            .active_buffer(cx)
+            .and_then(|buffer| Self::project_path_for_buffer(&buffer.read(cx), cx));
+        let Some(project_path) = project_path else {
+            return self.target_file(cx).is_some();
+        };
+        self.project()
+            .and_then(|project| project.read(cx).entry_for_path(&project_path, cx))
+            .is_some_and(|entry| entry.is_file())
     }
 
     pub fn selection_menu_enabled(&self, cx: &App) -> bool {
@@ -6142,7 +6164,8 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if let Some(working_directory) = self.active_buffer(cx).and_then(|buffer| {
-            let project_path = buffer.read(cx).project_path(cx)?;
+            let buffer = buffer.read(cx);
+            let project_path = Self::project_path_for_buffer(&buffer, cx)?;
             let project = self.project()?.read(cx);
             let entry = project.entry_for_path(&project_path, cx)?;
             let parent = match &entry.canonical_path {
@@ -9085,7 +9108,9 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.target_file_abs_path(cx) {
+        if self.target_file_exists(cx)
+            && let Some(path) = self.target_file_abs_path(cx)
+        {
             if let Some(project) = self.project() {
                 project.update(cx, |project, cx| project.reveal_path(&path, cx));
             } else {

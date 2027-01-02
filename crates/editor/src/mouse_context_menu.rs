@@ -199,7 +199,7 @@ pub fn deploy_context_menu(
         }
 
         let focus = window.focused(cx);
-        let has_reveal_target = editor.target_file(cx).is_some();
+        let has_reveal_target = editor.target_file_exists(cx);
         let has_selections = editor
             .selections
             .all::<PointUtf16>(&display_map)
