@@ -43,6 +43,18 @@ const PULL_REQUEST_HINTS: &[PullRequestHint] = &[
         label: "View Merge Request",
         kind: PullRequestLinkKind::View,
     },
+    // Forgejo: "Create a new pull request for 'branch':"
+    PullRequestHint {
+        needle: "Create a new pull request",
+        label: "Create Pull Request",
+        kind: PullRequestLinkKind::Create,
+    },
+    // Forgejo: "Visit the existing pull request:"
+    PullRequestHint {
+        needle: "Visit the existing pull request",
+        label: "View Pull Request",
+        kind: PullRequestLinkKind::View,
+    },
 ];
 
 #[derive(Clone)]
@@ -353,6 +365,58 @@ mod tests {
                 kind: PullRequestLinkKind::Create,
             })
         );
+    }
+
+    #[test]
+    fn test_push_new_branch_forgejo_pull_request() {
+        let output = RemoteCommandOutput {
+            stdout: String::new(),
+            stderr: indoc! {"
+                Total 4 (delta 3), reused 0 (delta 0), pack-reused 0 (from 0)
+                remote:
+                remote: Create a new pull request for 'testing':
+                remote:   https://codeberg.org/example/testrepo/compare/main...testing
+                remote:
+                To ssh://codeberg.org/example/testrepo.git
+                   3f28037..ffff5c6  testing -> testing
+            "}
+            .to_string(),
+        };
+
+        assert_eq!(
+            extract_pull_request_link(&output),
+            Some(PullRequestLink {
+                label: "Create Pull Request",
+                url: "https://codeberg.org/example/testrepo/compare/main...testing".to_string(),
+                kind: PullRequestLinkKind::Create
+            })
+        );
+    }
+
+    #[test]
+    fn test_push_branch_forgejo_existing_pull_request() {
+        let output = RemoteCommandOutput {
+            stdout: String::new(),
+            stderr: indoc! {"
+                Total 4 (delta 2), reused 0 (delta 0), pack-reused 0 (from 0)
+                remote:
+                remote: Visit the existing pull request:
+                remote:   https://codeberg.org/example/testrepo/pulls/1337 merges into main
+                remote:
+                To ssh://codeberg.org/example/testrepo.git
+                   ffff5c6..881372d  testing -> testing
+            "}
+            .to_string(),
+        };
+
+        assert_eq!(
+            extract_pull_request_link(&output),
+            Some(PullRequestLink {
+                label: "View Pull Request",
+                url: "https://codeberg.org/example/testrepo/pulls/1337".to_string(),
+                kind: PullRequestLinkKind::View
+            })
+        )
     }
 
     #[test]
