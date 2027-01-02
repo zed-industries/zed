@@ -526,6 +526,10 @@ pub enum ContextServerSettingsContent {
         enabled: bool,
         /// The URL of the remote context server.
         url: String,
+        /// Version approved when installing from the MCP registry. The server key is
+        /// the registry ID; the URL is used directly without consulting the registry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registry_version: Option<String>,
         /// Optional headers to send.
         #[serde(skip_serializing_if = "HashMap::is_empty", default)]
         headers: HashMap<String, String>,
@@ -554,6 +558,38 @@ pub enum ContextServerSettingsContent {
         #[serde(default)]
         settings: serde_json::Value,
     },
+}
+
+impl ProjectSettingsContent {
+    /// Save a server from either configuration form. A rename or URL change
+    /// makes a registry installation a custom server, but must not re-enable it.
+    pub fn set_context_server(
+        &mut self,
+        original_id: Option<Arc<str>>,
+        id: Arc<str>,
+        mut server: ContextServerSettingsContent,
+    ) {
+        if let Some(original_id) = original_id
+            && let Some(ContextServerSettingsContent::Http {
+                url: original_url,
+                registry_version: Some(version),
+                enabled: original_enabled,
+                ..
+            }) = self.context_servers.remove(&original_id)
+            && let ContextServerSettingsContent::Http {
+                url,
+                registry_version,
+                enabled,
+                ..
+            } = &mut server
+        {
+            *enabled = original_enabled;
+            if id == original_id && *url == original_url {
+                *registry_version = Some(version);
+            }
+        }
+        self.context_servers.insert(id, server);
+    }
 }
 
 impl ContextServerSettingsContent {
@@ -1431,6 +1467,33 @@ mod tests {
             settings,
             read_only_files(&[SplicingVec::REST, "**/generated/**"])
         );
+    }
+
+    #[test]
+    fn editing_registry_http_settings_preserves_only_the_approved_identity() {
+        const ID: &str = "org.example/tools";
+        const URL: &str = "https://example.org/mcp";
+        for (id, url, expected_version) in [
+            (ID, URL, Some("2")),
+            ("renamed", URL, None),
+            (ID, "https://other.example.org/mcp", None),
+        ] {
+            let mut settings = ProjectSettingsContent::default();
+            let original = serde_json::from_value(serde_json::json!({
+                "url": URL, "registry_version": "2", "enabled": false
+            }))
+            .expect("registry entry");
+            settings.context_servers.insert(ID.into(), original);
+            let edit = serde_json::from_value(serde_json::json!({"url": url, "timeout": 120}))
+                .expect("updated HTTP settings");
+            settings.set_context_server(Some(ID.into()), id.into(), edit);
+            assert!(matches!(
+                settings.context_servers.get(id),
+                Some(ContextServerSettingsContent::Http {
+                    registry_version, enabled: false, timeout: Some(120), ..
+                }) if registry_version.as_deref() == expected_version
+            ));
+        }
     }
 
     #[test]

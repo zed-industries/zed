@@ -47,6 +47,7 @@ pub enum AiSettingItemSource {
     Extension,
     Custom,
     AcpRegistry,
+    McpRegistry,
 }
 
 impl AiSettingItemSource {
@@ -55,6 +56,7 @@ impl AiSettingItemSource {
             Self::Extension => IconName::ZedSrcExtension,
             Self::Custom => IconName::ZedSrcCustom,
             Self::AcpRegistry => IconName::AcpRegistry,
+            Self::McpRegistry => IconName::Server,
         }
     }
 
@@ -62,6 +64,7 @@ impl AiSettingItemSource {
         match self {
             Self::Extension => format!("{label} was installed from an extension."),
             Self::AcpRegistry => format!("{label} was installed from the ACP registry."),
+            Self::McpRegistry => format!("{label} was installed from the MCP registry."),
             Self::Custom => format!("{label} was configured manually."),
         }
     }
