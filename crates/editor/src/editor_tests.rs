@@ -44933,6 +44933,62 @@ async fn test_insert_snippet(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_insert_snippet_with_variables(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let mut cx = EditorTestContext::new(cx).await;
+
+    cx.set_state("let «valueˇ» = 1;");
+    cx.update_editor(|editor, window, cx| {
+        editor.insert_snippet_at_selections(
+            &InsertSnippet {
+                language: None,
+                name: None,
+                snippet: Some("dbg!(${TM_SELECTED_TEXT:$1})/* $TM_LINE_NUMBER */$0".to_string()),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state("let dbg!(value)/* 1 */ˇ = 1;");
+
+    // Unknown variables fall back to an editable placeholder showing the variable's name,
+    // rather than silently disappearing, so typos are visible and fixable.
+    cx.set_state("ˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.insert_snippet_at_selections(
+            &InsertSnippet {
+                language: None,
+                name: None,
+                snippet: Some("$UNKNOWN_VARIABLE $0".to_string()),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state("«UNKNOWN_VARIABLEˇ» ");
+
+    // Variables are resolved once, relative to the primary (most recently added)
+    // cursor, and the same resolved text is inserted at every cursor. This is a
+    // known limitation: e.g. `$TM_LINE_NUMBER` does not vary per cursor.
+    cx.set_state("first ˇ\nsecond ˇ\nthird ˇ");
+    cx.update_editor(|editor, window, cx| {
+        editor.insert_snippet_at_selections(
+            &InsertSnippet {
+                language: None,
+                name: None,
+                snippet: Some("${TM_LINE_NUMBER}:${TM_CURRENT_LINE}$0".to_string()),
+            },
+            window,
+            cx,
+        );
+    });
+    cx.assert_editor_state(
+        "first 3:third ˇ\nsecond 3:third ˇ\nthird 3:third ˇ",
+    );
+}
+
+#[gpui::test]
 async fn test_inlay_hints_request_timeout(cx: &mut TestAppContext) {
     use crate::inlays::inlay_hints::tests::{cached_hint_labels, init_test, visible_hint_labels};
     use settings::InlayHintSettingsContent;

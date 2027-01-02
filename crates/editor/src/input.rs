@@ -2238,9 +2238,9 @@ impl Editor {
             .map(|selection| selection.range())
             .collect_vec();
 
-        let snippet = if let Some(snippet_body) = &action.snippet {
+        let snippet_source = if let Some(snippet_body) = &action.snippet {
             if action.language.is_none() && action.name.is_none() {
-                Snippet::parse(snippet_body)?
+                snippet_body.clone()
             } else {
                 bail!("`snippet` is mutually exclusive with `language` and `name`")
             }
@@ -2252,11 +2252,24 @@ impl Editor {
                 .into_iter()
                 .find(|snippet| snippet.name == *name)
                 .context("snippet not found")?;
-            Snippet::parse(&snippet.body)?
+            snippet.body.clone()
         } else {
             // todo(andrew): open modal to select snippet
             bail!("`name` or `snippet` is required")
         };
+
+        // Variables (`$TM_SELECTED_TEXT`, `$TM_FILENAME`, etc.) are resolved relative to
+        // the primary cursor; with multiple cursors, the same resolved snippet is
+        // inserted at every cursor. This keeps the initial implementation simple;
+        // per-cursor variable resolution (and variables like `CURSOR_INDEX`/
+        // `CURSOR_NUMBER` that only make sense per-cursor) can be added later.
+        let multibuffer_snapshot = self.buffer.read(cx).snapshot(cx);
+        let primary_range = self
+            .selections
+            .newest::<MultiBufferOffset>(&self.display_snapshot(cx))
+            .range();
+        let snippet =
+            parse_snippet_with_variables(&snippet_source, &multibuffer_snapshot, primary_range, cx)?;
 
         self.insert_snippet(&insertion_ranges, snippet, window, cx)
     }

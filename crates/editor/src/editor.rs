@@ -11791,6 +11791,89 @@ impl Editor {
     }
 }
 
+/// Parses `source` as a snippet, resolving variables (e.g. `$TM_SELECTED_TEXT`,
+/// `$TM_FILENAME`) relative to `selection`. If `selection` doesn't fall inside a
+/// single buffer of the multibuffer, falls back to resolving only
+/// context-independent variables (date, time, random values).
+pub(crate) fn parse_snippet_with_variables(
+    source: &str,
+    snapshot: &MultiBufferSnapshot,
+    selection: Range<MultiBufferOffset>,
+    cx: &App,
+) -> Result<Snippet> {
+    let Some((buffer, start)) = snapshot.point_to_buffer_offset(selection.start) else {
+        return Snippet::parse(source);
+    };
+    let end = snapshot
+        .point_to_buffer_offset(selection.end)
+        .filter(|(end_buffer, _)| end_buffer.remote_id() == buffer.remote_id())
+        .map_or(start, |(_, end)| end);
+    let range = start.0..end.0;
+    Snippet::parse_with_variables(source, |name| {
+        resolve_snippet_variable(name, buffer, range.clone(), cx)
+    })
+}
+
+/// Resolves snippet variables against the buffer around `selection`. Returns
+/// `None` for names that are not snippet variables. Variables are always
+/// resolved relative to this one selection, even when inserting a snippet at
+/// multiple cursors.
+fn resolve_snippet_variable(
+    name: &str,
+    buffer: &BufferSnapshot,
+    selection: Range<usize>,
+    cx: &App,
+) -> Option<String> {
+    let file = buffer.file();
+    let file_path = || {
+        let file = file?;
+        Some(
+            file.file_system_abs_path(cx)
+                .unwrap_or_else(|| file.full_path(cx)),
+        )
+    };
+    let row = buffer.offset_to_point(selection.start).row;
+
+    let value: String = match name {
+        "TM_SELECTED_TEXT" => buffer.text_for_range(selection).collect(),
+        "TM_CURRENT_LINE" => buffer
+            .text_for_range(Point::new(row, 0)..Point::new(row, buffer.line_len(row)))
+            .collect(),
+        "TM_CURRENT_WORD" => {
+            let (range, kind) = buffer.surrounding_word(selection.start, None);
+            if kind == Some(CharKind::Word) {
+                buffer.text_for_range(range).collect()
+            } else {
+                String::new()
+            }
+        }
+        "TM_LINE_INDEX" => row.to_string(),
+        "TM_LINE_NUMBER" => (row + 1).to_string(),
+        "TM_FILENAME" => file
+            .map(|file| file.file_name(cx).to_string())
+            .unwrap_or_default(),
+        "TM_FILENAME_BASE" => file
+            .and_then(|file| Path::new(file.file_name(cx)).file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "TM_DIRECTORY" => file_path()
+            .and_then(|path| Some(path.parent()?.to_string_lossy().into_owned()))
+            .unwrap_or_default(),
+        "TM_FILEPATH" => file_path()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "RELATIVE_FILEPATH" => file
+            .map(|file| file.path().display(file.path_style(cx)).into_owned())
+            .unwrap_or_default(),
+        "CLIPBOARD" => cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default(),
+        _ => return snippet::resolve_builtin_variable(name),
+    };
+    Some(value)
+}
+
 fn process_completion_for_edit(
     completion: &Completion,
     intent: CompletionIntent,
@@ -11821,7 +11904,11 @@ fn process_completion_for_edit(
         {
             snippet_source = label;
         }
-        match Snippet::parse(&snippet_source).log_err() {
+        let cursor_offset = cursor_position.to_offset(&buffer_snapshot);
+        let parsed_snippet = Snippet::parse_with_variables(&snippet_source, |name| {
+            resolve_snippet_variable(name, &buffer_snapshot, cursor_offset..cursor_offset, cx)
+        });
+        match parsed_snippet.log_err() {
             Some(parsed_snippet) => (Some(parsed_snippet.clone()), parsed_snippet.text),
             None => (None, completion.new_text.clone()),
         }

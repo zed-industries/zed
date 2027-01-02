@@ -14,4 +14,7 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+chrono = { workspace = true, features = ["clock"] }
+rand = { workspace = true, features = ["thread_rng"] }
 smallvec.workspace = true
+uuid = { workspace = true, features = ["v4"] }
