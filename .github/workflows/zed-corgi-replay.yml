@@ -55,10 +55,25 @@ jobs:
           curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.148/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
           echo '3b7a35208fd35dbef1411bb72b60f0fda7e8caf913c535b563184d9905af7713  corgi.tar.gz' | sha256sum -c -
           tar -xf corgi.tar.gz corgi
+      - name: Build Corgi with multiarch header support
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          revision=9e06dd3bbb563ec672aa6c8ad1a0154bfae281c6
+          git init -q compiler
+          cd compiler
+          git fetch --depth=1 https://github.com/zed-industries/corgi.git "$revision"
+          git checkout --detach "$revision"
+          CORGI_STORE="$RUNNER_TEMP/bootstrap" "$RUNNER_TEMP/corgi" build --locked --bin corgi --release
+          cp target/release/corgi "$RUNNER_TEMP/corgi"
       - name: Replay a Rust change and an asset change
         shell: bash
         run: |
           args=(test --workspace --locked --no-incremental --force --timeout 300)
+          # Corgi prepends its host-only rustc to the test PATH. The nested
+          # Cargo invocation in the extension test needs the WASI toolchain.
+          RUSTC=$(rustup which rustc)
+          export RUSTC
           if [[ $POLICY == scratch ]]; then
             export CORGI_SCRATCH_DIR="$RUNNER_TEMP"
             args+=(--no-cache-binaries)
