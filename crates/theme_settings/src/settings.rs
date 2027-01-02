@@ -196,6 +196,12 @@ impl ThemeSelection {
             ThemeSelection::Dynamic { mode, .. } => Some(*mode),
         }
     }
+
+    /// Returns whether the selected theme follows the system appearance, as opposed to
+    /// being pinned to a fixed light or dark appearance.
+    pub fn follows_system_appearance(&self) -> bool {
+        self.mode() == Some(ThemeAppearanceMode::System)
+    }
 }
 
 /// Represents the selection of an icon theme, which can be either static or dynamic.
