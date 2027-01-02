@@ -13012,7 +13012,6 @@ mod tests {
             })
             .unwrap();
         let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
-        crate::test_support::set_stub_agent_connection(StubAgentConnection::new());
 
         let panel = workspace.update_in(cx, |workspace, window, cx| {
             cx.new(|cx| AgentPanel::new(workspace, window, cx))
