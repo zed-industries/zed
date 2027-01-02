@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use collections::HashMap;
-use futures::channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
+use futures::{
+    StreamExt as _, TryStreamExt as _,
+    channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
+};
 use gpui::{App, AppContext as _, AsyncApp, Task};
 use release_channel::{AppVersion, ReleaseChannel};
 use rpc::proto::Envelope;
@@ -332,11 +335,15 @@ impl WslRemoteConnection {
                     "failed to upload remote server via /mnt, falling back to wsl.exe stdin: {cp_err:#}"
                 );
                 delegate.set_status(Some("Streaming remote server into WSL"), cx);
-                self.stream_file_into_wsl(src_path, dst_path)
-                    .await
-                    .with_context(|| {
-                        format!("failed to stream file into WSL after /mnt copy failed: {cp_err:#}")
-                    })?;
+                Self::stream_file_into_wsl(
+                    &self.connection_options,
+                    src_path,
+                    &dst_path.display(PathStyle::Unix),
+                )
+                .await
+                .with_context(|| {
+                    format!("failed to stream file into WSL after /mnt copy failed: {cp_err:#}")
+                })?;
             }
         }
 
@@ -363,7 +370,22 @@ impl WslRemoteConnection {
         })
     }
 
-    async fn stream_file_into_wsl(&self, src_path: &Path, dst_path: &RelPath) -> Result<()> {
+    async fn copy_directory_via_wslpath_and_cp(options: &WslConnectionOptions, src_path: &Path, dst_path: &str) -> Result<()> {
+        let wsl_src = windows_path_to_wsl_path_impl(options, src_path).await?;
+        let mut command = wsl_command_impl(options, "cp", &["-r", &wsl_src, dst_path], true);
+        command.kill_on_drop(true);
+        run_wsl_command_impl(command).await.map_err(|e| {
+            anyhow!(
+                "failed to upload directory {} -> {}: {}",
+                src_path.display(),
+                dst_path,
+                e
+            )
+        })?;
+        Ok(())
+    }
+
+    async fn stream_file_into_wsl(options: &WslConnectionOptions, src_path: &Path, dst_path: &str) -> Result<()> {
         let mut file = fs::File::open(src_path).await.with_context(|| {
             format!(
                 "failed to open {} for streaming into WSL",
@@ -371,11 +393,10 @@ impl WslRemoteConnection {
             )
         })?;
 
-        let dst_posix = dst_path.display(PathStyle::Unix);
         let mut command = wsl_command_impl(
-            &self.connection_options,
+            options,
             "sh",
-            &["-c", "cat > \"$1\"", "zed-upload", dst_posix.as_ref()],
+            &["-c", r#"mkdir -p "${1%/*}" && cat > "$1""#, "zed-upload", dst_path],
             true,
         );
         command.kill_on_drop(true);
@@ -412,6 +433,19 @@ impl WslRemoteConnection {
         flush_result.context("failed to flush wsl.exe stdin")?;
 
         Ok(())
+    }
+
+    async fn stream_directory_into_wsl(options: &WslConnectionOptions, src_path: PathBuf, dst_path: String) -> Result<()> {
+        const MAX_CONCURRENT_UPLOADS: usize = 4;
+        let files = list_files_to_upload(src_path, dst_path).await?;
+        futures::stream::iter(files.into_iter().map(anyhow::Ok))
+            .try_for_each_concurrent(
+                MAX_CONCURRENT_UPLOADS,
+                |(local_path, remote_path)| async move {
+                    Self::stream_file_into_wsl(options, &local_path, &remote_path).await
+                },
+            )
+            .await
     }
 
     async fn extract_and_install(
@@ -535,23 +569,18 @@ impl RemoteConnection for WslRemoteConnection {
         cx.background_spawn({
             let options = self.connection_options.clone();
             async move {
-                let wsl_src = windows_path_to_wsl_path_impl(&options, &src_path).await?;
-                let mut command = wsl_command_impl(
-                    &options,
-                    "cp",
-                    &["-r", &wsl_src, &dest_path.to_string()],
-                    true,
-                );
-                command.kill_on_drop(true);
-                run_wsl_command_impl(command).await.map_err(|e| {
-                    anyhow!(
-                        "failed to upload directory {} -> {}: {}",
-                        src_path.display(),
-                        dest_path,
-                        e
-                    )
-                })?;
-
+                let dest_path = dest_path.to_string();
+                if let Err(cp_err) = Self::copy_directory_via_wslpath_and_cp(&options, &src_path, &dest_path).await
+                {
+                    log::warn!(
+                        "failed to upload directory via /mnt, falling back to wsl.exe stdin: {cp_err:#}"
+                    );
+                    Self::stream_directory_into_wsl(&options, src_path, dest_path)
+                        .await
+                        .with_context(|| {
+                            format!("failed to stream directory into WSL after /mnt copy failed: {cp_err:#}")
+                        })?;
+                }
                 Ok(())
             }
         })
@@ -767,6 +796,26 @@ async fn windows_path_to_wsl_path_impl(
 ) -> Result<String> {
     let source = sanitize_path(source).await?;
     run_wsl_command_with_output_impl(options, "wslpath", &["-u", &source]).await
+}
+
+async fn list_files_to_upload(src_path: PathBuf, dst_path: String) -> Result<Vec<(PathBuf, String)>> {
+    let mut files = Vec::new();
+    let mut pending = vec![(src_path, dst_path)];
+    while let Some((local_directory, remote_directory)) = pending.pop() {
+        let mut entries = fs::read_dir(&local_directory)
+            .await
+            .with_context(|| format!("failed to read {}", local_directory.display()))?;
+        while let Some(entry) = entries.next().await {
+            let entry = entry?;
+            let remote_path = format!("{remote_directory}/{}", entry.file_name().to_string_lossy());
+            if entry.file_type().await?.is_dir() {
+                pending.push((entry.path(), remote_path));
+            } else {
+                files.push((entry.path(), remote_path));
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// Converts a WSL/POSIX path to a Windows path using `wslpath -w`.
@@ -1040,6 +1089,36 @@ mod tests {
             ]
         );
         assert_eq!(template.env, HashMap::default());
+        Ok(())
+    }
+
+    #[test]
+    fn test_list_files_to_upload() -> Result<()> {
+        let extension = tempfile::tempdir()?;
+        let language = extension.path().join("languages").join("rust");
+        std::fs::create_dir_all(&language)?;
+        std::fs::write(extension.path().join("extension.toml"), "id = \"rust\"")?;
+        std::fs::write(language.join("config.toml"), "name = \"Rust\"")?;
+
+        let mut files = smol::block_on(list_files_to_upload(
+            extension.path().to_path_buf(),
+            String::from("/home/user/uploads/rust"),
+        ))?;
+        files.sort();
+
+        assert_eq!(
+            files,
+            [
+                (
+                    extension.path().join("extension.toml"),
+                    String::from("/home/user/uploads/rust/extension.toml"),
+                ),
+                (
+                    language.join("config.toml"),
+                    String::from("/home/user/uploads/rust/languages/rust/config.toml"),
+                ),
+            ]
+        );
         Ok(())
     }
 }
