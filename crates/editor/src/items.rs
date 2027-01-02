@@ -25,7 +25,7 @@ use language::{
     proto::serialize_anchor as serialize_text_anchor,
 };
 use lsp::DiagnosticSeverity;
-use multi_buffer::{BufferOffset, MultiBufferOffset, MultiBufferRow, PathKey};
+use multi_buffer::{BufferOffset, MultiBufferOffset, PathKey};
 use project::{
     File, Project, ProjectItem as _, ProjectPath,
     git_store::GitStore,
@@ -1683,39 +1683,109 @@ impl Editor {
     }
 }
 
-// Replace-all commonly expands several hits against the same line.
-#[derive(Default)]
-struct SearchHitContext {
-    row: Option<u32>,
-    text: String,
+impl Editor {
+    /// Like [`SearchableItem::replace_all`], but for matches that were found by searching whole
+    /// buffers instead of the excerpts in this editor.
+    pub fn replace_project_search_matches(
+        &mut self,
+        matches: &mut dyn Iterator<Item = &Range<Anchor>>,
+        query: &SearchQuery,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let searched_ranges = snapshot
+            .all_buffer_ids()
+            .filter_map(|buffer_id| snapshot.buffer_for_id(buffer_id))
+            .map(|buffer| (buffer, 0..buffer.len()));
+        self.replace_matches(matches, query, &snapshot, searched_ranges, window, cx);
+    }
+
+    fn replace_matches<'a>(
+        &mut self,
+        matches: &mut dyn Iterator<Item = &Range<Anchor>>,
+        query: &SearchQuery,
+        snapshot: &'a MultiBufferSnapshot,
+        searched_ranges: impl Iterator<Item = (&'a language::BufferSnapshot, Range<usize>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A regex might have replacement variables so we cannot apply
+        // the same replacement to all matches
+        let edits = if query.replacement_requires_context() {
+            regex_replacement_edits(matches, query, snapshot, searched_ranges)
+        } else if let Some(replacement) = query.replacement().map(Arc::<str>::from) {
+            matches.map(|m| (m.clone(), replacement.clone())).collect()
+        } else {
+            Vec::new()
+        };
+
+        if !edits.is_empty() {
+            self.transact(window, cx, |this, _, cx| {
+                this.edit(edits, cx);
+            });
+        }
+    }
+
+    fn search_ranges(&self, snapshot: &MultiBufferSnapshot) -> Vec<Range<Anchor>> {
+        let search_within_ranges = self
+            .background_highlights
+            .get(&HighlightKey::SearchWithinRange)
+            .map_or(vec![], |(_color, ranges)| ranges.to_vec());
+        if search_within_ranges.is_empty() {
+            vec![
+                snapshot.anchor_before(MultiBufferOffset(0))..snapshot.anchor_after(snapshot.len()),
+            ]
+        } else {
+            search_within_ranges
+        }
+    }
 }
 
-impl SearchHitContext {
-    fn for_hit(
-        &mut self,
-        snapshot: &MultiBufferSnapshot,
-        hit: &Range<Anchor>,
-    ) -> (&str, Range<usize>) {
-        let start = hit.start.to_point(snapshot);
-        let end = hit.end.to_point(snapshot);
-        let range = if start.row == end.row {
-            if self.row != Some(start.row) {
-                self.text.clear();
-                self.text.extend(snapshot.text_for_range(
-                    Point::new(start.row, 0)
-                        ..Point::new(start.row, snapshot.line_len(MultiBufferRow(start.row))),
-                ));
-                self.row = Some(start.row);
-            }
-            start.column as usize..end.column as usize
-        } else {
-            self.row = None;
-            self.text.clear();
-            self.text.extend(snapshot.text_for_range(start..end));
-            0..self.text.len()
+/// Returns the edits that replace what `query` (still) matches in each of the `matches`.
+///
+/// The `searched_ranges` are the pieces of text that were searched one by one. Lookaround could
+/// inspect all of the piece that a match was found in, but nothing outside of it.
+fn regex_replacement_edits<'a>(
+    matches: &mut dyn Iterator<Item = &Range<Anchor>>,
+    query: &SearchQuery,
+    snapshot: &MultiBufferSnapshot,
+    searched_ranges: impl Iterator<Item = (&'a language::BufferSnapshot, Range<usize>)>,
+) -> Vec<(Range<Anchor>, Arc<str>)> {
+    let hits_by_buffer = matches
+        // Deleted hunks are searched as well, but can't be edited.
+        .filter(|hit| hit.start.diff_base_anchor().is_none())
+        .filter_map(|hit| {
+            let (buffer, range) = snapshot.anchor_range_to_buffer_anchor_range(hit.clone())?;
+            Some((buffer.remote_id(), range.to_offset(buffer)))
+        })
+        // The range of an empty match is inverted once text was inserted at its position.
+        .filter(|(_, range)| range.start <= range.end)
+        .into_group_map();
+
+    let mut edits = Vec::new();
+    for (buffer, searched_range) in searched_ranges {
+        let Some(hits) = hits_by_buffer.get(&buffer.remote_id()) else {
+            continue;
         };
-        (&self.text, range)
+        let first = hits.partition_point(|hit| hit.start < searched_range.start);
+        let last = hits.partition_point(|hit| hit.end <= searched_range.end);
+        let Some(hits) = hits.get(first..last).filter(|hits| !hits.is_empty()) else {
+            continue;
+        };
+        let offset = searched_range.start;
+        let text = buffer.text_for_range(searched_range).collect::<String>();
+        let hits = hits.iter().map(|hit| hit.start - offset..hit.end - offset);
+        for (range, replacement) in query.replacements_for(&text, hits) {
+            let range = buffer.anchor_range_inside(offset + range.start..offset + range.end);
+            if let Some(range) = snapshot.anchor_range_in_buffer(range) {
+                edits.push((range, replacement.into()));
+            }
+        }
     }
+    // An empty match at the boundary of two ranges is found in both of them.
+    edits.dedup_by(|(range, _), (previous_range, _)| range == previous_range);
+    edits
 }
 
 impl SearchableItem for Editor {
@@ -1917,26 +1987,11 @@ impl SearchableItem for Editor {
         &mut self,
         identifier: &Self::Match,
         query: &SearchQuery,
-        _token: SearchToken,
+        token: SearchToken,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let replacement = if query.replacement_requires_context() {
-            let snapshot = self.buffer.read(cx).snapshot(cx);
-            let mut context = SearchHitContext::default();
-            let (line, hit) = context.for_hit(&snapshot, identifier);
-            query
-                .replacement_for(line, hit)
-                .map(|replacement| Arc::<str>::from(&*replacement))
-        } else {
-            query.replacement().map(Arc::<str>::from)
-        };
-
-        if let Some(replacement) = replacement {
-            self.transact(window, cx, |this, _, cx| {
-                this.edit([(identifier.clone(), replacement)], cx);
-            });
-        }
+        self.replace_all(&mut std::iter::once(identifier), query, token, window, cx);
     }
     fn replace_all(
         &mut self,
@@ -1947,29 +2002,13 @@ impl SearchableItem for Editor {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.buffer.read(cx).snapshot(cx);
-        let mut edits = vec![];
-
-        // A regex might have replacement variables so we cannot apply
-        // the same replacement to all matches
-        if query.replacement_requires_context() {
-            let mut context = SearchHitContext::default();
-            edits = matches
-                .filter_map(|m| {
-                    let (line, hit) = context.for_hit(&snapshot, m);
-                    query
-                        .replacement_for(line, hit)
-                        .map(|replacement| (m.clone(), Arc::from(&*replacement)))
-                })
-                .collect();
-        } else if let Some(replacement) = query.replacement().map(Arc::<str>::from) {
-            edits = matches.map(|m| (m.clone(), replacement.clone())).collect();
-        }
-
-        if !edits.is_empty() {
-            self.transact(window, cx, |this, _, cx| {
-                this.edit(edits, cx);
-            });
-        }
+        let searched_ranges = self
+            .search_ranges(&snapshot)
+            .into_iter()
+            .flat_map(|range| snapshot.range_to_buffer_ranges_with_deleted_hunks(range))
+            .filter(|(_, _, deleted_hunk_anchor)| deleted_hunk_anchor.is_none())
+            .map(|(buffer, range, _)| (buffer, range.to_offset(buffer)));
+        self.replace_matches(matches, query, &snapshot, searched_ranges, window, cx);
     }
 
     /// Takes the current cursor position and finds the next match in the
@@ -2036,24 +2075,14 @@ impl SearchableItem for Editor {
         cx: &mut Context<Self>,
     ) -> Task<Vec<Range<Anchor>>> {
         let buffer = self.buffer().read(cx).snapshot(cx);
-        let search_within_ranges = self
-            .background_highlights
-            .get(&HighlightKey::SearchWithinRange)
-            .map_or(vec![], |(_color, ranges)| {
-                ranges.iter().cloned().collect::<Vec<_>>()
-            });
+        let search_ranges = self.search_ranges(&buffer);
 
         let executor = cx.background_executor().clone();
         cx.background_spawn(async move {
             let mut ranges = Vec::new();
 
-            let search_within_ranges = if search_within_ranges.is_empty() {
-                vec![buffer.anchor_before(MultiBufferOffset(0))..buffer.anchor_after(buffer.len())]
-            } else {
-                search_within_ranges
-            };
             let num_cpus = executor.num_cpus();
-            for range in search_within_ranges {
+            for range in search_ranges {
                 for (search_buffer, search_range, deleted_hunk_anchor) in
                     buffer.range_to_buffer_ranges_with_deleted_hunks(range)
                 {

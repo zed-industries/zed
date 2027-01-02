@@ -2218,6 +2218,22 @@ impl SearchableItem for SplittableEditor {
         });
     }
 
+    fn replace_all(
+        &mut self,
+        matches: &mut dyn Iterator<Item = &Self::Match>,
+        query: &project::search::SearchQuery,
+        token: SearchToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.editor_for_token(token) else {
+            return;
+        };
+        target.update(cx, |editor, cx| {
+            editor.replace_all(matches, query, token, window, cx);
+        });
+    }
+
     fn find_matches(
         &mut self,
         query: Arc<project::search::SearchQuery>,
@@ -2782,6 +2798,72 @@ mod tests {
         let initial_font_size = buffer_font_size(cx);
         zoom_scroll(position, 1., cx);
         assert_eq!(buffer_font_size(cx), initial_font_size);
+    }
+
+    #[gpui::test]
+    async fn test_replace_all_in_unified_diff(cx: &mut gpui::TestAppContext) {
+        use project::search::SearchQuery;
+        use rope::Point;
+        use workspace::searchable::SearchableItem as _;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Unified).await;
+
+        for (pattern, replacement, expected_text) in [
+            // Replacing one match must not affect whether the next one matches.
+            (r"(?<=a)a", "b", "abbb\nkept\nadded\n"),
+            // Every hunk is searched on its own, so an empty match between two of them is found twice.
+            (r"^", "> ", "> aaaa\n> kept\n> added\n> "),
+            (r"^(?=\w)", "> ", "> aaaa\n> kept\n> added\n"),
+            // Deleted lines are searched as well, but can't be edited.
+            (r".*\n?", "[$0]", "[aaaa\n][kept\n][added\n]"),
+        ] {
+            let (buffer, diff) =
+                buffer_with_diff("aaaa\ndeleted\nkept\n", "aaaa\nkept\nadded\n", cx);
+            editor.update(cx, |editor, cx| {
+                editor.update_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    vec![Point::zero()..buffer.read(cx).max_point()],
+                    0,
+                    diff,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(
+                    editor.rhs_editor().read(cx).text(cx),
+                    "aaaa\ndeleted\nkept\nadded\n"
+                );
+            });
+
+            let query = SearchQuery::regex(
+                pattern,
+                false,
+                false,
+                false,
+                false,
+                Default::default(),
+                Default::default(),
+                false,
+                None,
+            )
+            .unwrap()
+            .with_replacement(replacement.to_string());
+            let (matches, token) = editor
+                .update_in(cx, |editor, window, cx| {
+                    editor.find_matches_with_token(Arc::new(query.clone()), window, cx)
+                })
+                .await;
+            editor.update_in(cx, |editor, window, cx| {
+                editor.replace_all(&mut matches.iter(), &query, token, window, cx)
+            });
+            assert_eq!(
+                buffer.read_with(cx, |buffer, _| buffer.text()),
+                expected_text,
+                "replacing {pattern:?} with {replacement:?}"
+            );
+        }
     }
 
     #[gpui::test]
