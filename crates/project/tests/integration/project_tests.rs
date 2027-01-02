@@ -16575,6 +16575,128 @@ async fn test_format_code_actions_skip_resolve_from_non_matching_registration(
 }
 
 #[gpui::test]
+async fn test_code_actions_on_format_skip_covered_kinds_and_run_in_order(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({ "a.ts": "a" })).await;
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    language_registry.add(typescript_lang());
+    let mut fake_language_servers = language_registry.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            ..FakeLspAdapter::default()
+        },
+    );
+
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .unwrap();
+    let fake_server = fake_language_servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let requested_kinds = Arc::new(Mutex::new(Vec::new()));
+    let _code_action_requests = fake_server
+        .set_request_handler::<lsp::request::CodeActionRequest, _, _>({
+            let requested_kinds = requested_kinds.clone();
+            move |params, _| {
+                requested_kinds
+                    .lock()
+                    .extend(params.context.only.unwrap_or_default());
+                async move { Ok(None) }
+            }
+        });
+
+    let cases: [(&str, &[(&str, bool)], &[&str]); 4] = [
+        (
+            "a kind covered by another enabled kind is skipped",
+            &[("source.fixAll", true), ("source.fixAll.eslint", true)],
+            &["source.fixAll"],
+        ),
+        (
+            "a disabled kind does not cover other kinds",
+            &[
+                ("source.organizeImports", false),
+                ("source.organizeImports.biome", true),
+            ],
+            &["source.organizeImports.biome"],
+        ),
+        (
+            "a kind only covers others at a `.` boundary",
+            &[("source.sort", true), ("source.sortImports", true)],
+            &["source.sort", "source.sortImports"],
+        ),
+        (
+            "`source.fixAll` kinds run first, and the rest run in alphabetical order",
+            &[
+                ("source.removeUnused", true),
+                ("source.organizeImports", true),
+                ("source.addMissingImports", true),
+                ("source.fixAll.eslint", true),
+                ("source.fixAll.biome", true),
+            ],
+            &[
+                "source.fixAll.biome",
+                "source.fixAll.eslint",
+                "source.addMissingImports",
+                "source.organizeImports",
+                "source.removeUnused",
+            ],
+        ),
+    ];
+
+    for (case_name, code_actions_on_format, expected_kinds) in cases {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    let defaults = &mut settings.project.all_languages.defaults;
+                    defaults.formatter = Some(FormatterList::Single(Formatter::None));
+                    defaults.code_actions_on_format = Some(
+                        code_actions_on_format
+                            .iter()
+                            .map(|(kind, enabled)| (kind.to_string(), *enabled))
+                            .collect(),
+                    );
+                });
+            });
+        });
+        cx.executor().run_until_parked();
+
+        project
+            .update(cx, |project, cx| {
+                project.format(
+                    HashSet::from_iter([buffer.clone()]),
+                    project::lsp_store::LspFormatTarget::Buffers,
+                    false,
+                    project::lsp_store::FormatTrigger::Manual,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        let requested_kinds = mem::take(&mut *requested_kinds.lock());
+        let requested_kinds = requested_kinds
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(requested_kinds, expected_kinds, "{case_name}");
+    }
+}
+
+#[gpui::test]
 async fn test_code_actions_without_requested_kinds_do_not_send_only_filter(
     cx: &mut gpui::TestAppContext,
 ) {
