@@ -540,6 +540,7 @@ pub enum ContextServerSettingsContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oauth: Option<OAuthClientSettings>,
     },
+    Npm(NpmContextServerSettings),
     Extension {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
@@ -558,6 +559,18 @@ pub enum ContextServerSettingsContent {
         #[serde(default)]
         settings: serde_json::Value,
     },
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema, MergeFrom, Debug)]
+pub struct NpmContextServerSettings {
+    /// Whether to run this MCP server locally.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Exact npm package and version approved by the user, e.g. `@scope/server@1.2.3`.
+    /// Only user settings can install packages from the MCP registry.
+    pub npm: String,
+    /// Version of the registry listing, which may differ from the package version.
+    pub registry_version: String,
 }
 
 impl ProjectSettingsContent {
@@ -595,20 +608,10 @@ impl ProjectSettingsContent {
 impl ContextServerSettingsContent {
     pub fn set_enabled(&mut self, enabled: bool) {
         match self {
-            ContextServerSettingsContent::Stdio {
-                enabled: custom_enabled,
-                ..
-            } => {
-                *custom_enabled = enabled;
-            }
-            ContextServerSettingsContent::Extension {
-                enabled: ext_enabled,
-                ..
-            } => *ext_enabled = enabled,
-            ContextServerSettingsContent::Http {
-                enabled: remote_enabled,
-                ..
-            } => *remote_enabled = enabled,
+            Self::Stdio { enabled: value, .. }
+            | Self::Http { enabled: value, .. }
+            | Self::Extension { enabled: value, .. } => *value = enabled,
+            Self::Npm(server) => server.enabled = enabled,
         }
     }
 }

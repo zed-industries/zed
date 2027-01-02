@@ -505,7 +505,9 @@ impl ConfigureContextServerModal {
                     headers,
                     oauth,
                 }),
-
+                ContextServerSettings::Npm(_) => {
+                    anyhow::bail!("Managed npm servers do not have a custom command to configure")
+                }
                 ContextServerSettings::Extension { .. } => {
                     match workspace
                         .update(cx, |workspace, cx| {

@@ -865,15 +865,8 @@ async fn test_global_context_servers_start_without_worktrees(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-async fn test_server_ids_includes_disabled_servers(cx: &mut TestAppContext) {
-    const ENABLED_SERVER_ID: &str = "enabled-server";
-    const DISABLED_SERVER_ID: &str = "disabled-server";
-
-    let enabled_server_id = ContextServerId(ENABLED_SERVER_ID.into());
-    let disabled_server_id = ContextServerId(DISABLED_SERVER_ID.into());
-
+async fn test_server_ids_include_disabled_and_invalid_servers(cx: &mut TestAppContext) {
     let (_fs, project) = setup_context_server_test(cx, json!({"code.rs": ""}), vec![]).await;
-
     let executor = cx.executor();
     let store = project.read_with(cx, |project, _| project.context_server_store());
     store.update(cx, |store, _| {
@@ -885,68 +878,39 @@ async fn test_server_ids_includes_disabled_servers(cx: &mut TestAppContext) {
         }));
     });
 
-    // Configure one enabled and one disabled server
-    set_context_server_configuration(
-        vec![
-            (
-                enabled_server_id.0.clone(),
-                settings::ContextServerSettingsContent::Stdio {
-                    enabled: true,
-                    remote: false,
-                    command: ContextServerCommand {
-                        path: "somebinary".into(),
-                        args: vec![],
-                        env: None,
-                        timeout: None,
-                    },
-                },
-            ),
-            (
-                disabled_server_id.0.clone(),
-                settings::ContextServerSettingsContent::Stdio {
-                    enabled: false,
-                    remote: false,
-                    command: ContextServerCommand {
-                        path: "somebinary".into(),
-                        args: vec![],
-                        env: None,
-                        timeout: None,
-                    },
-                },
-            ),
-        ],
-        cx,
-    );
-
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_user_settings(
+                    r#"{"context_servers": {
+                        "enabled": {"command": "somebinary"},
+                        "disabled": {"command": "somebinary", "enabled": false},
+                        "org.example/tools": {"npm": "@scope/tools@latest", "registry_version": "2"}
+                    }}"#,
+                    cx,
+                )
+                .result()
+                .expect("context server settings");
+        });
+    });
     cx.run_until_parked();
 
-    // Verify that server_ids includes both enabled and disabled servers
-    cx.update(|cx| {
-        let server_ids = store.read(cx).server_ids().to_vec();
-        assert!(
-            server_ids.contains(&enabled_server_id),
-            "server_ids should include enabled server"
-        );
-        assert!(
-            server_ids.contains(&disabled_server_id),
-            "server_ids should include disabled server"
-        );
-    });
-
-    // Verify that the enabled server is running and the disabled server is not
-    cx.read(|cx| {
+    store.read_with(cx, |store, _| {
+        let enabled = ContextServerId("enabled".into());
+        let disabled = ContextServerId("disabled".into());
+        let invalid = ContextServerId("org.example/tools".into());
+        for id in [&enabled, &disabled, &invalid] {
+            assert!(store.server_ids().contains(id), "missing server {id}");
+        }
         assert_eq!(
-            store.read(cx).status_for_server(&enabled_server_id),
-            Some(ContextServerStatus::Running),
-            "enabled server should be running"
+            store.status_for_server(&enabled),
+            Some(ContextServerStatus::Running)
         );
-        // Disabled server should not be in the servers map (status returns None)
-        // but should still be in server_ids
-        assert_eq!(
-            store.read(cx).status_for_server(&disabled_server_id),
-            None,
-            "disabled server should not have a status (not in servers map)"
-        );
+        assert_eq!(store.status_for_server(&disabled), None);
+        assert!(matches!(
+            store.status_for_server(&invalid),
+            Some(ContextServerStatus::Error(message)) if message.contains("Invalid MCP npm package")
+        ));
     });
 }
 
@@ -1623,6 +1587,10 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
                         "server-from-project-a": {
                             "command": "server-a-binary",
                             "args": []
+                        },
+                        "org.example/tools": {
+                            "npm": "@scope/tools@1.2.3",
+                            "registry_version": "2"
                         }
                     }
                 })).unwrap()
@@ -1670,16 +1638,11 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
 
     cx.run_until_parked();
 
-    // Only server-a should be configured
-    cx.update(|cx| {
-        let configured = store.read(cx).configured_server_ids();
-        assert!(
-            configured.contains(&server_a_id),
-            "server-a should be configured from project_a"
-        );
-        assert!(
-            !configured.contains(&server_b_id),
-            "server-b should not be configured yet"
+    store.read_with(cx, |store, _| {
+        assert_eq!(
+            store.configured_server_ids(),
+            std::slice::from_ref(&server_a_id),
+            "a worktree cannot approve an npm install"
         );
     });
 
@@ -1693,17 +1656,10 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
 
     cx.run_until_parked();
 
-    // Both servers should now be configured
-    cx.update(|cx| {
-        let configured = store.read(cx).configured_server_ids();
-        assert!(
-            configured.contains(&server_a_id),
-            "server-a should still be configured from project_a"
-        );
-        assert!(
-            configured.contains(&server_b_id),
-            "server-b should now be configured from project_b"
-        );
+    store.read_with(cx, |store, _| {
+        let configured = store.configured_server_ids();
+        assert!(configured.contains(&server_a_id));
+        assert!(configured.contains(&server_b_id));
     });
 }
 

@@ -2,19 +2,25 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Result, ensure};
 use collections::{HashMap, HashSet};
+use context_server::{ContextServerCommand, ContextServerId};
 use feature_flags::{FeatureFlagAppExt as _, McpRegistryFeatureFlag};
-use gpui::{App, AppContext as _, BackgroundExecutor, Context, SharedString, Task};
+use gpui::{
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, SharedString, Task, WeakEntity,
+};
 use http_client::HttpClient;
+use managed_resources::{ExecutionBillRoot, ResourceExecutionBill};
 use regex::Regex;
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use settings::Settings as _;
+use sha2::{Digest, Sha256};
 use url::Url;
 use util::ResultExt as _;
 
-use crate::DisableAiSettings;
 use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, fetch_url_body};
+use crate::registry_npm::NpmPackageSpec;
+use crate::{DisableAiSettings, Project};
 
 const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 
@@ -322,11 +328,6 @@ struct Package {
 
 impl Package {
     fn into_npm(self) -> Option<McpServerInstallation> {
-        // npm also accepts paths, URLs, aliases and command-line flags as install arguments.
-        static PACKAGE_NAME: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
-                .expect("valid npm package name pattern")
-        });
         if self.registry_type != "npm"
             || !matches!(self.transport, Transport::Stdio)
             || !matches!(self.runtime_hint.as_deref(), None | Some("npx"))
@@ -338,15 +339,68 @@ impl Package {
             || !self.runtime_arguments.unwrap_or_default().is_empty()
             || !self.package_arguments.unwrap_or_default().is_empty()
             || !self.environment_variables.unwrap_or_default().is_empty()
-            || !PACKAGE_NAME.is_match(&self.identifier)
         {
             return None;
         }
         Some(McpServerInstallation::Npm {
+            version: npm_package_version(&self.identifier, &self.version?)?,
             package: self.identifier,
-            version: Version::parse(&self.version?).ok()?,
         })
     }
+}
+
+// Both the registry and settings can supply a package. Never pass paths, URLs,
+// aliases, command-line flags or floating versions to npm.
+fn npm_package_version(name: &str, version: &str) -> Option<Version> {
+    static PACKAGE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$")
+            .expect("valid npm package name pattern")
+    });
+    if !PACKAGE_NAME.is_match(name) {
+        return None;
+    }
+    Version::parse(version).ok()
+}
+
+pub(crate) async fn npm_server_command(
+    project: Option<&WeakEntity<Project>>,
+    id: &ContextServerId,
+    npm: &str,
+    cx: &mut AsyncApp,
+) -> Result<ContextServerCommand> {
+    let (name, version) = npm.rsplit_once('@').context("Expected package@version")?;
+    let version =
+        npm_package_version(name, version).context("Invalid MCP npm package or version")?;
+    let project = project.context("MCP installation requires a project")?;
+    let (fs, resources) = project.read_with(cx, |project, _| {
+        (project.fs().clone(), project.managed_resources().cloned())
+    })?;
+    let resources = resources.context("Managed Node.js is unavailable in this project")?;
+    let bill = ResourceExecutionBill {
+        root: ExecutionBillRoot::McpServer {
+            name: id.0.clone().into(),
+        },
+        reasoning: vec![format!("Run {npm} locally as an MCP server").into()],
+        source: Some(project.entity_id()),
+    };
+    // Keep distinct pins isolated, including scoped names and concurrent projects.
+    let install_dir = paths::data_dir()
+        .join("mcp_servers/npm")
+        .join(format!("{:x}", Sha256::digest(npm.as_bytes())));
+    let installed = NpmPackageSpec {
+        name,
+        install_argument: npm.to_owned(),
+        cache_requirement: Some(VersionReq::parse(&format!("={version}"))?),
+    }
+    .ensure_installed(install_dir, fs, &resources, bill, cx)
+    .await?;
+    let env = node_runtime::npm_command_env(&installed.node_binary);
+    Ok(ContextServerCommand {
+        env: Some(env.into_iter().collect()),
+        path: installed.node_binary,
+        args: vec![installed.executable.to_string_lossy().into_owned()],
+        timeout: None,
+    })
 }
 
 #[cfg(test)]
