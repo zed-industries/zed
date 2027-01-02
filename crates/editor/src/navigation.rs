@@ -1036,6 +1036,42 @@ impl Editor {
         self.go_to_document_highlight_before_or_after_position(Direction::Prev, window, cx);
     }
 
+    pub(crate) fn can_navigate_to_lsp_locations(&self, cx: &App) -> bool {
+        self.lsp_navigation_target(self.selections.newest_anchor().head(), cx)
+            .is_some()
+    }
+
+    fn lsp_navigation_target(
+        &self,
+        position: impl ToOffset,
+        cx: &App,
+    ) -> Option<(Entity<Buffer>, text::Anchor)> {
+        if !self.lsp_data_enabled() {
+            return None;
+        }
+        let multi_buffer = self.buffer.read(cx);
+        let snapshot = multi_buffer.read(cx);
+        let offset = position.to_offset(&snapshot);
+        let position = snapshot.anchor_before(offset);
+        // A left-biased anchor at the start of a live line can still belong to
+        // the preceding deleted hunk.
+        if position.diff_base_anchor().is_some()
+            && snapshot.anchor_after(offset).diff_base_anchor().is_some()
+        {
+            return None;
+        }
+        let anchor = position.raw_text_anchor()?;
+        let buffer = multi_buffer.buffer(anchor.buffer_id)?;
+        match buffer.read(cx).file() {
+            Some(file) if matches!(file.disk_state(), language::DiskState::Historic { .. }) => {
+                return None;
+            }
+            None if multi_buffer.diff_for(anchor.buffer_id).is_some() => return None,
+            _ => {}
+        }
+        Some((buffer, anchor))
+    }
+
     pub fn go_to_definition(
         &mut self,
         _: &GoToDefinition,
@@ -1321,7 +1357,7 @@ impl Editor {
     ) -> Option<Task<Result<Vec<Location>>>> {
         let provider = self.semantics_provider.clone()?;
         let head = self.definition_query_offset(cx);
-        let (buffer, head) = self.buffer.read(cx).text_anchor_for_position(head, cx)?;
+        let (buffer, head) = self.lsp_navigation_target(head, cx)?;
         let definitions = provider.definitions(&buffer, head, kind, cx)?;
         Some(cx.spawn(async move |editor, cx| {
             let definitions = definitions.await?.unwrap_or_default();
@@ -1346,14 +1382,8 @@ impl Editor {
         project: &Entity<Project>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Location>>>> {
-        let selection = self.selections.newest_anchor();
-        let multi_buffer = self.buffer.read(cx);
-        let multi_buffer_snapshot = multi_buffer.snapshot(cx);
-        let head = selection
-            .map(|anchor| anchor.to_offset(&multi_buffer_snapshot))
-            .head();
-
-        let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
+        let (buffer, head) =
+            self.lsp_navigation_target(self.selections.newest_anchor().head(), cx)?;
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
         // Keep every reference, including the one under the cursor, to match the
         // default `find_all_references` multibuffer (`always_open_multibuffer`).
@@ -1383,6 +1413,10 @@ impl Editor {
             },
         );
 
+        let (buffer, head) = self.lsp_navigation_target(head, cx)?;
+        let workspace = self.workspace()?;
+        let project = workspace.read(cx).project().clone();
+
         match self
             .find_all_references_task_sources
             .binary_search_by(|anchor| anchor.cmp(&head_anchor, &multi_buffer_snapshot))
@@ -1398,9 +1432,6 @@ impl Editor {
             }
         }
 
-        let (buffer, head) = multi_buffer.text_anchor_for_position(head, cx)?;
-        let workspace = self.workspace()?;
-        let project = workspace.read(cx).project().clone();
         let references = project.update(cx, |project, cx| project.references(&buffer, head, cx));
         Some(cx.spawn_in(window, async move |editor, cx| {
             let _cleanup = cx.on_drop(&editor, move |editor, cx| {
@@ -2409,8 +2440,7 @@ impl Editor {
             return Task::ready(Ok(Navigated::No));
         };
         let head = self.definition_query_offset(cx);
-        let buffer = self.buffer.read(cx);
-        let Some((buffer, head)) = buffer.text_anchor_for_position(head, cx) else {
+        let Some((buffer, head)) = self.lsp_navigation_target(head, cx) else {
             return Task::ready(Ok(Navigated::No));
         };
         let Some(definitions) = provider.definitions(&buffer, head, kind, cx) else {

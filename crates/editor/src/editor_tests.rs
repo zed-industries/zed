@@ -5809,6 +5809,33 @@ fn test_expand_excerpts_with_trailing_empty_excerpt(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_find_all_references_unavailable_for_index_and_disabled_editor(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state("worktreeˇ");
+    cx.set_head_text("original");
+    cx.set_index_text("staged");
+    let buffer = cx.multibuffer(|buffer, _| buffer.as_singleton().expect("worktree buffer"));
+    let project = cx.update_editor(|editor, _, _| editor.project().cloned().expect("project"));
+    let (_diff, index) = cx
+        .update(|_, cx| project.update(cx, |project, cx| project.open_staged_diff(buffer, cx)))
+        .await
+        .expect("staged diff");
+    cx.update_editor(|editor, window, cx| {
+        let staged = cx.new(|cx| Editor::for_buffer(index, Some(project.clone()), window, cx));
+        assert!(editor.can_navigate_to_lsp_locations(cx));
+        editor.disable_lsp_data();
+        assert!(!editor.can_navigate_to_lsp_locations(cx));
+        staged.update(cx, |editor, cx| {
+            assert!(!editor.can_navigate_to_lsp_locations(cx));
+            assert!(editor.find_all_references_locations(&project, cx).is_none());
+        });
+    });
+}
+
+#[gpui::test]
 async fn test_expand_excerpts_with_selection_on_deleted_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorTestContext::new(cx).await;
