@@ -22,7 +22,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::form_urlencoded;
 
 pub const PROVIDER_ID: LanguageModelProviderId = LanguageModelProviderId::new("x_ai_subscribed");
-pub const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new("SuperGrok");
+pub const PROVIDER_NAME: LanguageModelProviderName =
+    LanguageModelProviderName::new("X Subscription");
 
 pub use x_ai::XAI_API_URL;
 const XAI_AUTHORIZE_URL: &str = "https://auth.x.ai/oauth2/authorize";
@@ -39,7 +40,7 @@ const CALLBACK_PORT: u16 = 56121;
 const CALLBACK_PATH: &str = "/callback";
 
 const INFERENCE_FORBIDDEN_MESSAGE: &str = "Login succeeded, but this Grok account cannot use the API \
-    (HTTP 403). Some plans do not include this access. You can also use the separate xAI provider \
+    (HTTP 403). Some plans do not include this access. You can also use the separate Grok API provider \
     with an API key from console.x.ai.";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -623,9 +624,8 @@ async fn get_fresh_credentials(
                             .update(cx, |s, cx| {
                                 s.refresh_task = None;
                                 s.credentials = None;
-                                s.last_auth_error = Some(
-                                    "Your SuperGrok session has expired. Sign in again.".into(),
-                                );
+                                s.last_auth_error =
+                                    Some("Your Grok session has expired. Sign in again.".into());
                                 cx.notify();
                             })
                             .ok();

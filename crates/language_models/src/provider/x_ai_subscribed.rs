@@ -16,7 +16,7 @@ use ui::{ConfiguredApiCard, prelude::*};
 use x_ai_subscribed::{PROVIDER_ID, PROVIDER_NAME, State, SuperGrokModel, language_model};
 
 const SUBSCRIPTION_DESCRIPTION: &str =
-    "Sign in with your SuperGrok subscription to use Grok models in Zed's agent.";
+    "Sign in with an eligible subscription to use Grok models in Zed's agent.";
 
 pub struct XAiSubscribedProvider {
     state: Entity<State>,
@@ -66,7 +66,7 @@ impl LanguageModelProvider for XAiSubscribedProvider {
     }
 
     fn icon(&self) -> IconOrSvg {
-        IconOrSvg::Icon(IconName::AiXAi)
+        IconOrSvg::Icon(IconName::AiXSubscription)
     }
 
     fn default_model(&self, _cx: &App) -> Option<LanguageModel> {
@@ -119,11 +119,6 @@ impl LanguageModelProvider for XAiSubscribedProvider {
 
     fn settings_view(&self, cx: &mut App) -> Option<ProviderSettingsView> {
         let is_authenticated = self.state.read(cx).is_authenticated();
-        let title = if is_authenticated {
-            None
-        } else {
-            Some("Configure SuperGrok".into())
-        };
         let description = if is_authenticated {
             None
         } else {
@@ -132,7 +127,7 @@ impl LanguageModelProvider for XAiSubscribedProvider {
 
         Some(ProviderSettingsView::Inline(
             language_model::InlineProviderSettings {
-                title,
+                title: None,
                 description,
                 create_view: Arc::new({
                     let state = self.state.clone();
@@ -149,13 +144,13 @@ impl LanguageModelProvider for XAiSubscribedProvider {
     }
 
     fn authentication_error_message(&self) -> SharedString {
-        "Your SuperGrok session is invalid or has expired. \
+        "Your Grok session is invalid or has expired. \
         Sign in again via Settings > AI > LLM Providers to continue."
             .into()
     }
 
     fn missing_credentials_error_message(&self) -> SharedString {
-        "You are not signed in to SuperGrok. \
+        "You are not signed in to your Grok account. \
         Sign in via Settings > AI > LLM Providers to continue."
             .into()
     }
