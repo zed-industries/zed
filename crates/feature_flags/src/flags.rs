@@ -27,6 +27,18 @@ impl FeatureFlag for AcpBetaFeatureFlag {
 }
 register_feature_flag!(AcpBetaFeatureFlag);
 
+pub struct McpRegistryFeatureFlag;
+
+impl FeatureFlag for McpRegistryFeatureFlag {
+    const NAME: &'static str = "mcp-registry";
+    type Value = PresenceFlag;
+
+    fn enabled_for_staff() -> bool {
+        false
+    }
+}
+register_feature_flag!(McpRegistryFeatureFlag);
+
 pub struct DiffReviewFeatureFlag;
 
 impl FeatureFlag for DiffReviewFeatureFlag {
