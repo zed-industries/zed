@@ -22,11 +22,92 @@ use project::{
     },
 };
 use serde_json::json;
-use settings::{ScanSymlinksSetting, SettingsStore};
+use settings::{FormatOnSave, Formatter, FormatterList, ScanSymlinksSetting, SettingsStore};
 use unindent::Unindent;
 use util::{path, rel_path::rel_path};
 
 use crate::init_test;
+
+#[gpui::test]
+async fn test_external_formatter_falls_back_to_full_format_on_save(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.formatter =
+                    Some(FormatterList::Single(Formatter::External {
+                        command: "sort".into(),
+                        arguments: None,
+                    }));
+            });
+        });
+    });
+
+    let initial_text = "zebra\napple\nzulu\n";
+    let fs = FakeFs::new(cx.executor());
+    // The subprocess runs in the worktree, so the directory must exist on disk.
+    let worktree = tempfile::tempdir().unwrap();
+    fs.insert_tree(worktree.path(), json!({ "file.txt": initial_text }))
+        .await;
+    let project = Project::test(fs, [worktree.path()], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(worktree.path().join("file.txt"), cx)
+        })
+        .await
+        .unwrap();
+    let (buffer_id, last_line) = buffer.read_with(cx, |buffer, _| {
+        (
+            buffer.remote_id(),
+            buffer.anchor_before("zebra\napple\n".len())..buffer.anchor_after(buffer.len()),
+        )
+    });
+
+    cx.executor().allow_parking();
+    for (mode, trigger, expected_text) in [
+        (
+            FormatOnSave::Modifications,
+            FormatTrigger::Save,
+            initial_text,
+        ),
+        (
+            FormatOnSave::ModificationsIfAvailable,
+            FormatTrigger::Manual,
+            initial_text,
+        ),
+        (
+            FormatOnSave::ModificationsIfAvailable,
+            FormatTrigger::Save,
+            "apple\nzebra\nzulu\n",
+        ),
+    ] {
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.all_languages.defaults.format_on_save = Some(mode);
+                });
+            });
+        });
+
+        project
+            .update(cx, |project, cx| {
+                project.format(
+                    HashSet::from_iter([buffer.clone()]),
+                    LspFormatTarget::Ranges([(buffer_id, vec![last_line.clone()])].into()),
+                    false,
+                    trigger,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            expected_text
+        );
+    }
+}
 
 #[gpui::test]
 async fn test_diagnostic_batches_skip_paths_without_worktrees(cx: &mut TestAppContext) {
