@@ -22518,7 +22518,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn create_test_acp_subagent(
+    pub(crate) fn create_test_acp_subagent(
         parent_session_id: acp_v2::SessionId,
         session_id: &str,
         connection: Rc<dyn AgentConnection>,
@@ -22582,6 +22582,96 @@ pub(crate) mod tests {
                 .expect("ACP subagent")
         });
         assert_eq!(label(&acp_child, cx), "Parent title");
+    }
+
+    #[gpui::test]
+    async fn test_external_session_message_participant_labels(cx: &mut TestAppContext) {
+        use crate::thread_metadata_store::{ThreadMetadata, WorktreePaths};
+
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let view = active_thread(&conversation_view, cx);
+        let agent_id = view.read_with(cx, |view, _| view.agent_id.clone());
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let remote = Some(remote::RemoteConnectionOptions::Ssh(
+                    remote::SshConnectionOptions {
+                        host: "other-host".into(),
+                        ..Default::default()
+                    },
+                ));
+                for (session, agent, title, title_override, remote_connection) in [
+                    (
+                        "external-titled",
+                        agent_id.clone(),
+                        Some("Agent title"),
+                        Some("Renamed"),
+                        None,
+                    ),
+                    (
+                        "external-titled",
+                        Agent::NativeAgent.id(),
+                        Some("Wrong title"),
+                        None,
+                        None,
+                    ),
+                    (
+                        "external-titled",
+                        agent_id.clone(),
+                        Some("Remote title"),
+                        None,
+                        remote.clone(),
+                    ),
+                    ("external-untitled", agent_id.clone(), None, None, None),
+                    (
+                        "other-source",
+                        Agent::NativeAgent.id(),
+                        Some("Wrong agent"),
+                        None,
+                        None,
+                    ),
+                    (
+                        "remote-only",
+                        agent_id.clone(),
+                        Some("Remote only"),
+                        None,
+                        remote,
+                    ),
+                ] {
+                    store.save(
+                        ThreadMetadata {
+                            thread_id: ThreadId::new(),
+                            session_id: Some(acp_v2::SessionId::new(session)),
+                            agent_id: agent,
+                            title: title.map(Into::into),
+                            title_override: title_override.map(Into::into),
+                            updated_at: chrono::Utc::now(),
+                            created_at: None,
+                            interacted_at: None,
+                            worktree_paths: WorktreePaths::default(),
+                            remote_connection,
+                            archived: false,
+                        },
+                        cx,
+                    );
+                }
+            });
+        });
+        view.read_with(cx, |view, cx| {
+            for (session, expected) in [
+                ("external-titled", Some("Renamed")),
+                ("external-untitled", Some("external")),
+                ("other-source", None),
+                ("remote-only", None),
+                ("unknown", None),
+            ] {
+                assert_eq!(
+                    view.session_message_participant_label(&acp_v2::SessionId::new(session), cx),
+                    expected.map(SharedString::from)
+                );
+            }
+        });
     }
 
     #[gpui::test]

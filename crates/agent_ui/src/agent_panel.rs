@@ -11798,6 +11798,171 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_external_session_message_opens_retained_root_with_active_subagent(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        open_thread_with_custom_connection(&panel, connection.clone(), &mut cx);
+        let destination_id = active_session_id(&panel, &cx);
+        let destination_thread_id = active_thread_id(&panel, &cx);
+        let destination = panel.read_with(&cx, |panel, _| {
+            panel.active_conversation_view().unwrap().clone()
+        });
+        let destination_root =
+            panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        let child_id = acp_v2::SessionId::new("retained-child");
+        let child = destination.update(&mut cx, |_, cx| {
+            crate::conversation_view::tests::create_test_acp_subagent(
+                destination_id.clone(),
+                "retained-child",
+                Rc::new(connection.clone()),
+                destination_root.read(cx).project().clone(),
+                cx,
+            )
+        });
+        destination_root.update(&mut cx, |root, cx| root.register_subagent(child, cx));
+        cx.run_until_parked();
+        destination.update_in(&mut cx, |view, window, cx| {
+            view.navigate_to_thread(child_id.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            destination.read_with(&cx, |view, cx| view
+                .active_thread()
+                .unwrap()
+                .read(cx)
+                .session_id
+                .clone()),
+            child_id
+        );
+
+        open_thread_with_custom_connection(&panel, connection, &mut cx);
+        let source_root = panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        let source_id = source_root.read_with(&cx, |thread, _| thread.session_id().clone());
+        assert_ne!(source_id, destination_id);
+        assert!(panel.read_with(&cx, |panel, _| {
+            panel.is_retained_thread(&destination_thread_id)
+        }));
+        destination_root.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_session_message(
+                    acp_v2::SessionMessage::new("destination-message")
+                        .sender_session_id(destination_id.clone())
+                        .recipient_session_id(source_id.clone())
+                        .content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("outgoing message");
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id: destination_thread_id,
+                        session_id: Some(destination_id.clone()),
+                        agent_id: Agent::Stub.id(),
+                        title: Some("Other session".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        source_root.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_session_message(
+                    acp_v2::SessionMessage::new("source-message")
+                        .sender_session_id(destination_id.clone())
+                        .recipient_session_id(source_id)
+                        .sender_message_id(acp_v2::MessageId::new("destination-message"))
+                        .content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("incoming message");
+        });
+        cx.run_until_parked();
+        let link = cx
+            .debug_bounds("session-message-participant-0")
+            .expect("participant link");
+        cx.simulate_click(link.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), destination_thread_id);
+        assert_eq!(
+            destination.read_with(&cx, |view, cx| view
+                .active_thread()
+                .unwrap()
+                .read(cx)
+                .session_id
+                .clone()),
+            destination_id
+        );
+    }
+
+    #[gpui::test]
+    async fn test_external_session_message_participant_opens_thread(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let server = Rc::new(StubAgentServer::new(connection.clone()));
+        panel.update(&mut cx, |panel, cx| {
+            panel.connection_store.update(cx, |store, cx| {
+                store.restart_connection(Agent::Custom { id: "Test".into() }, server, cx);
+            });
+        });
+        cx.run_until_parked();
+        open_thread_with_connection(&panel, connection, &mut cx);
+        let thread_id = ThreadId::new();
+        let destination = acp_v2::SessionId::new("external-destination");
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id,
+                        session_id: Some(destination.clone()),
+                        agent_id: "Test".into(),
+                        title: Some("Other session".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::default(),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        let root = panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        let root_id = root.read_with(&cx, |thread, _| thread.session_id().clone());
+        root.update(&mut cx, |thread, cx| {
+            thread
+                .upsert_session_message(
+                    acp_v2::SessionMessage::new("message")
+                        .sender_session_id(destination.clone())
+                        .recipient_session_id(root_id)
+                        .content(vec!["Hello".into()]),
+                    cx,
+                )
+                .expect("session message");
+        });
+        cx.run_until_parked();
+        let link = cx
+            .debug_bounds("session-message-participant-0")
+            .expect("participant link");
+        cx.simulate_click(link.center(), Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(active_thread_id(&panel, &cx), thread_id);
+    }
+
+    #[gpui::test]
     async fn test_reopening_visible_thread_keeps_thread_usable(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.run_until_parked();

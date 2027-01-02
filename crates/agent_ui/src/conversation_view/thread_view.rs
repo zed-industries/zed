@@ -1059,6 +1059,9 @@ impl ThreadView {
 
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        }
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
                 event,
@@ -9556,7 +9559,7 @@ impl ThreadView {
             SessionMessageSide::Unknown => (IconName::Envelope, "Message between sessions", None),
         };
         let participant = participant.map(|session_id| {
-            match self.session_participant_label(session_id, cx) {
+            match self.session_message_participant_label(session_id, cx) {
                 Some(label) => div()
                     .debug_selector(move || format!("session-message-participant-{entry_ix}"))
                     .child(
@@ -9652,6 +9655,59 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.conversation.read(cx).thread(session_id).is_none() {
+            let Some(metadata) = self.external_session_metadata(session_id, cx) else {
+                return;
+            };
+            let Some(workspace) = self.workspace.upgrade() else {
+                return;
+            };
+            let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) else {
+                return;
+            };
+            let participant_conversation = panel
+                .read(cx)
+                .conversation_view_for_id(&metadata.thread_id, cx)
+                .cloned();
+            let participant_view = participant_conversation
+                .as_ref()
+                .and_then(|view| view.read(cx).root_thread_view());
+            let linked_entry_ix = participant_view.as_ref().and_then(|view| {
+                let thread = self.thread.read(cx);
+                let AgentThreadEntry::SessionMessage(message) = thread.entries().get(entry_ix)?
+                else {
+                    return None;
+                };
+                view.read(cx)
+                    .thread
+                    .read(cx)
+                    .linked_session_message(message, thread.session_id())
+            });
+            let session_id = session_id.clone();
+            window.defer(cx, move |window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.load_agent_thread(
+                        crate::Agent::from(metadata.agent_id.clone()),
+                        metadata.thread_id,
+                        Some(metadata.folder_paths().clone()),
+                        metadata.title(),
+                        true,
+                        crate::AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
+                });
+                if let Some(conversation) = participant_conversation {
+                    conversation.update(cx, |conversation, cx| {
+                        conversation.navigate_to_thread(session_id, window, cx);
+                    });
+                }
+                if let (Some(view), Some(entry_ix)) = (participant_view, linked_entry_ix) {
+                    view.update(cx, |view, cx| view.scroll_to_entry(entry_ix, cx));
+                }
+            });
+            return;
+        }
         let Some(server_view) = self.server_view.upgrade() else {
             return;
         };
@@ -9676,6 +9732,40 @@ impl ThreadView {
         {
             participant_view.update(cx, |view, cx| view.scroll_to_entry(linked_entry_ix, cx));
         }
+    }
+
+    fn external_session_metadata(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<crate::thread_metadata_store::ThreadMetadata> {
+        let project = self.project.upgrade()?;
+        let remote = project.read(cx).remote_connection_options(cx);
+        let store = ThreadMetadataStore::try_global(cx)?;
+        store
+            .read(cx)
+            .entries()
+            .find(|metadata| {
+                metadata.session_id.as_ref() == Some(session_id)
+                    && metadata.agent_id == self.agent_id
+                    && metadata.matches_remote_connection(remote)
+            })
+            .cloned()
+    }
+
+    pub(super) fn session_message_participant_label(
+        &self,
+        session_id: &acp_v2::SessionId,
+        cx: &App,
+    ) -> Option<SharedString> {
+        self.session_participant_label(session_id, cx).or_else(|| {
+            self.external_session_metadata(session_id, cx)
+                .map(|metadata| {
+                    metadata
+                        .title()
+                        .unwrap_or_else(|| session_id.0.chars().take(8).collect::<String>().into())
+                })
+        })
     }
 
     /// How this conversation names another of its sessions, or `None` when it has no thread
