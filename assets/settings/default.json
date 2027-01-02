@@ -1204,6 +1204,9 @@
     "max_idle_retained_threads": 5,
     // Settings for the sidebar holding the agent panel and the list of agent threads.
     "threads_sidebar": {
+      // Recent threads per project before Show more. Active, running and waiting
+      // threads stay visible. Set to a positive integer, or null to show all.
+      "max_visible_threads_per_project": null,
       // Where to position the Threads Sidebar. Can be 'left' or 'right'.
       "position": "left",
       // Default width of the Threads Sidebar.
