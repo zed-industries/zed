@@ -4,6 +4,7 @@ use fs::{Fs, PathEventKind};
 use futures::{StreamExt, channel::mpsc};
 use gpui::{App, BackgroundExecutor, ReadGlobal};
 use std::{path::PathBuf, sync::Arc, time::Duration};
+use util::paths::SanitizedPath;
 
 #[cfg(test)]
 mod tests {
@@ -93,6 +94,42 @@ mod tests {
         fs.insert_file(&target_settings_path, b"B".to_vec()).await;
         assert_eq!(rx.next().await.as_deref(), Some("B"));
     }
+
+    #[gpui::test]
+    async fn test_watch_config_file_survives_atomic_replace(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let config_dir = PathBuf::from("/root/config");
+        let settings_path = config_dir.join("settings.json");
+
+        fs.insert_tree(
+            Path::new("/root"),
+            json!({
+                "config": {
+                    "settings.json": "A"
+                }
+            }),
+        )
+        .await;
+
+        let (mut rx, _task) =
+            watch_config_file(&cx.background_executor, fs.clone(), settings_path.clone());
+        assert_eq!(rx.next().await.as_deref(), Some("A"));
+
+        // Settings are written with atomic rename, which replaces the file's inode.
+        // On Linux inotify that invalidates any watch on the file itself, so the
+        // watch must be registered on the stable parent directory instead.
+        assert!(
+            fs.watch_calls().contains(&config_dir),
+            "expected a watch on the parent directory {config_dir:?}, got {:?}",
+            fs.watch_calls()
+        );
+
+        fs.atomic_write(settings_path.clone(), "B".to_string())
+            .await
+            .unwrap();
+        assert_eq!(rx.next().await.as_deref(), Some("B"));
+    }
 }
 
 pub const EMPTY_THEME_NAME: &str = "empty-theme";
@@ -176,7 +213,13 @@ pub fn watch_config_file(
     let (tx, rx) = mpsc::unbounded();
     let task = executor.spawn(async move {
         let path = fs.canonicalize(&path).await.unwrap_or_else(|_| path);
-        let (events, _) = fs.watch(&path, Duration::from_millis(100)).await;
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        // Config files are written via atomic rename, which replaces the inode and
+        // permanently drops an inotify watch registered on the file itself. Watching
+        // the parent directory keeps working across replacements.
+        let (events, _watcher) = fs.watch(parent, Duration::from_millis(100)).await;
         futures::pin_mut!(events);
 
         let contents = fs.load(&path).await.unwrap_or_default();
@@ -184,12 +227,11 @@ pub fn watch_config_file(
             return;
         }
 
-        loop {
-            if events.next().await.is_none() {
-                break;
-            }
-
-            if let Ok(contents) = fs.load(&path).await
+        while let Some(event_batch) = events.next().await {
+            if event_batch.iter().any(|event| {
+                matches!(event.kind, Some(PathEventKind::Rescan))
+                    || SanitizedPath::new(&event.path) == SanitizedPath::new(&path)
+            }) && let Ok(contents) = fs.load(&path).await
                 && tx.unbounded_send(contents).is_err()
             {
                 break;
