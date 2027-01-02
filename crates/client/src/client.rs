@@ -1447,8 +1447,6 @@ impl Client {
                         IMPERSONATE_LOGIN.as_ref().zip(ADMIN_API_TOKEN.as_ref())
                     {
                         if !*USE_WEB_LOGIN {
-                            eprintln!("authenticate as admin {login}, {token}");
-
                             return this
                                 .authenticate_as_admin(http, login.clone(), token.clone())
                                 .await;
@@ -1482,61 +1480,29 @@ impl Client {
                         })?
                     ));
 
-                    open_url_tx.send(url).log_err();
+                    open_url_tx
+                        .send(url)
+                        .map_err(|_| anyhow!("failed to open browser for sign-in"))?;
 
-                    #[derive(Deserialize)]
-                    struct CallbackParams {
-                        pub user_id: String,
-                        pub access_token: String,
-                    }
-
-                    // Receive the HTTP request from the user's browser. Retrieve the user id and encrypted
-                    // access token from the query params.
-                    //
                     // TODO - Avoid ever starting more than one HTTP server. Maybe switch to using a
                     // custom URL scheme instead of this local HTTP server.
-                    let (user_id, access_token) = background
+                    let (user_id, encrypted_access_token) = background
                         .spawn(async move {
-                            for _ in 0..100 {
-                                if let Some(req) = server.recv_timeout(Duration::from_secs(1))? {
-                                    let path = req.url();
-                                    let url = Url::parse(&format!("http://example.com{}", path))
-                                        .context("failed to parse login notification url")?;
-                                    let callback_params: CallbackParams =
-                                        serde_urlencoded::from_str(url.query().unwrap_or_default())
-                                            .context(
-                                                "failed to parse sign-in callback query parameters",
-                                            )?;
-
-                                    let post_auth_url =
-                                        http.build_url("/native_app_signin_succeeded");
-                                    req.respond(
-                                        tiny_http::Response::empty(302).with_header(
-                                            tiny_http::Header::from_bytes(
-                                                &b"Location"[..],
-                                                post_auth_url.as_bytes(),
-                                            )
-                                            .unwrap(),
-                                        ),
-                                    )
-                                    .context("failed to respond to login http request")?;
-                                    return Ok((
-                                        callback_params.user_id,
-                                        callback_params.access_token,
-                                    ));
-                                }
-                            }
-
-                            anyhow::bail!("didn't receive login redirect");
+                            Self::wait_for_sign_in_callback(
+                                &server,
+                                &http.build_url("/native_app_signin_succeeded"),
+                                Duration::from_secs(100),
+                            )
                         })
                         .await?;
 
+                    // Keep token decryption outside the listener so each sign-in key is used
+                    // for only one callback and the HTTP response does not reveal the result.
                     let access_token = private_key
-                        .decrypt_string(&access_token)
-                        .context("failed to decrypt access token")?;
-
+                        .decrypt_string(&encrypted_access_token)
+                        .map_err(|_| anyhow!("failed to decrypt access token"))?;
                     Ok(Credentials {
-                        user_id: user_id.parse()?,
+                        user_id,
                         access_token,
                     })
                 })
@@ -1545,6 +1511,55 @@ impl Client {
             cx.update(|cx| cx.activate(true));
             Ok(credentials)
         })
+    }
+
+    fn wait_for_sign_in_callback(
+        server: &tiny_http::Server,
+        success_url: &str,
+        timeout: Duration,
+    ) -> Result<(u64, String)> {
+        #[derive(Deserialize)]
+        struct CallbackParams {
+            user_id: u64,
+            access_token: String,
+        }
+
+        let location = tiny_http::Header::from_bytes(&b"Location"[..], success_url.as_bytes())
+            .map_err(|()| anyhow!("invalid login success redirect header"))?;
+        let deadline = Instant::now() + timeout;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            let Some(request) = server
+                .recv_timeout(remaining)
+                .context("failed to receive login callback request")?
+            else {
+                break;
+            };
+
+            let callback_params = if request.method() == &tiny_http::Method::Get
+                && request.url().starts_with('/')
+            {
+                Url::parse(&format!("http://example.com{}", request.url()))
+                    .ok()
+                    .and_then(|url| serde_urlencoded::from_str::<CallbackParams>(url.query()?).ok())
+            } else {
+                None
+            };
+
+            if let Some(params) = callback_params
+                && !params.access_token.is_empty()
+            {
+                request
+                    .respond(tiny_http::Response::empty(302).with_header(location))
+                    .context("failed to respond to login http request")?;
+                return Ok((params.user_id, params.access_token));
+            }
+
+            if request.respond(tiny_http::Response::empty(400)).is_err() {
+                log::debug!("failed to reject an invalid login callback request");
+            }
+        }
+
+        anyhow::bail!("didn't receive login redirect")
     }
 
     async fn authenticate_as_admin(
@@ -1985,7 +2000,12 @@ mod tests {
     use parking_lot::Mutex;
     use proto::TypedEnvelope;
     use settings::SettingsStore;
-    use std::future;
+    use std::{
+        future,
+        io::{BufRead as _, BufReader, Write as _},
+        net::{SocketAddr, TcpStream},
+        thread,
+    };
 
     #[test]
     fn test_proxy_settings_trims_and_ignores_empty_proxy() {
@@ -1998,6 +2018,96 @@ mod tests {
             ProxySettings::from_settings(&content).proxy.as_deref(),
             Some("http://127.0.0.1:10809")
         );
+    }
+
+    fn send_sign_in_request(address: SocketAddr, target: &str) -> Result<String> {
+        let timeout = Duration::from_secs(5);
+        let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )?;
+
+        let mut response_headers = String::new();
+        for line in BufReader::new(stream).lines() {
+            let line = line?;
+            if line.is_empty() {
+                return Ok(response_headers);
+            }
+            response_headers.push_str(&line);
+            response_headers.push('\n');
+        }
+        anyhow::bail!("incomplete HTTP response headers")
+    }
+
+    #[test]
+    fn test_sign_in_callback_ignores_unrelated_and_malformed_requests() -> Result<()> {
+        let (public_key, private_key) = rpc::auth::keypair()?;
+        let encrypted_token =
+            public_key.encrypt_string("synthetic-token", rpc::auth::EncryptionFormat::V1)?;
+        let query = serde_urlencoded::to_string([
+            ("user_id", "42"),
+            ("access_token", encrypted_token.as_str()),
+        ])?;
+        let server = tiny_http::Server::http("127.0.0.1:0").map_err(|error| anyhow!(error))?;
+        let address = server
+            .server_addr()
+            .to_ip()
+            .context("missing TCP address")?;
+        let success_url = "https://example.com/native_app_signin_succeeded";
+
+        thread::scope(|scope| {
+            let browser = scope.spawn(|| -> Result<()> {
+                for target in [
+                    "/favicon.ico",
+                    "/?user_id=42",
+                    "/?user_id=not-a-number&access_token=synthetic",
+                    "/?user_id=42&access_token=",
+                ] {
+                    let response = send_sign_in_request(address, target)?;
+                    assert!(response.starts_with("HTTP/1.1 400 "));
+                }
+
+                let response = send_sign_in_request(address, &format!("/?{query}"))?;
+                assert!(response.starts_with("HTTP/1.1 302 "));
+                assert!(response.lines().any(|line| {
+                    line.split_once(": ").is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("location") && value == success_url
+                    })
+                }));
+                Ok(())
+            });
+
+            let callback =
+                Client::wait_for_sign_in_callback(&server, success_url, Duration::from_secs(5));
+            browser
+                .join()
+                .map_err(|_| anyhow!("callback test browser panicked"))??;
+            let (user_id, access_token) = callback?;
+            assert_eq!(user_id, 42);
+            assert_eq!(
+                private_key.decrypt_string(&access_token)?,
+                "synthetic-token"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_sign_in_callback_times_out() -> Result<()> {
+        let server = tiny_http::Server::http("127.0.0.1:0").map_err(|error| anyhow!(error))?;
+        let result = Client::wait_for_sign_in_callback(
+            &server,
+            "https://example.com/native_app_signin_succeeded",
+            Duration::from_millis(10),
+        );
+        let Err(error) = result else {
+            anyhow::bail!("sign-in unexpectedly succeeded without a callback");
+        };
+        assert_eq!(error.to_string(), "didn't receive login redirect");
+        Ok(())
     }
 
     #[gpui::test(iterations = 10)]
