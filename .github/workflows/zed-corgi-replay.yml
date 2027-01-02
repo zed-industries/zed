@@ -48,6 +48,9 @@ jobs:
           cp .cargo/ci-config.toml ../.cargo/config.toml
           ./script/linux
           ./script/download-wasi-sdk
+          # The extension installation test invokes rustup and Cargo at runtime.
+          rustup target add wasm32-wasip2
+          cargo fetch --locked --target wasm32-wasip2
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 https://github.com/zed-industries/corgi/releases/download/v0.1.148/corgi-x86_64-unknown-linux-gnu.tar.gz -o corgi.tar.gz
           echo '3b7a35208fd35dbef1411bb72b60f0fda7e8caf913c535b563184d9905af7713  corgi.tar.gz' | sha256sum -c -
@@ -63,7 +66,9 @@ jobs:
           "$RUNNER_TEMP/corgi" --version
           for revision in 9e085372bd00dcf5013b2961a13a011a132b4cd2 aff4c779aa42db393db9dbc174550c54ba522776 8ab7e0f63454980952a8ddc68d85137026598b60; do
             git checkout --detach "$revision"
-            git restore --source="$GITHUB_SHA" -- corgi.toml
+            git restore --source="$GITHUB_SHA" -- corgi.toml crates/icons/src/icons.rs \
+              crates/git/src/blame.rs crates/vim/src/test/neovim_connection.rs \
+              crates/collab/tests/integration/{db_tests,randomized_test_helpers}.rs
             (
               while true; do
                 df -Pk /cache "$RUNNER_TEMP" | awk 'NR>1 {print $NF, $3, $4}'

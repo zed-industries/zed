@@ -682,13 +682,10 @@ impl From<anyhow::Error> for TestError {
 
 fn path_env_var(name: &str) -> Option<PathBuf> {
     let value = env::var(name).ok()?;
-    let mut path = PathBuf::from(value);
-    if path.is_relative() {
-        let mut abs_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        abs_path.pop();
-        abs_path.pop();
-        abs_path.push(path);
-        path = abs_path
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return Some(path);
     }
-    Some(path)
+    let root = util::dev_repo_root().expect("relative test plans require a repository checkout");
+    Some(root.join(path))
 }
