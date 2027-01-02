@@ -8,9 +8,11 @@ env:
   R2_URL: https://9a5426ad4c05881db7cff829de5f13e4.r2.cloudflarestorage.com/zed-corgi-cache
 jobs:
   replay:
-    if: github.event.before == '17b3e806e072a8b20669064e16326610d78baade'
-    environment: corgi-cache-write
-    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=zed-r2-seed-${{ github.run_id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        policy: [retain, scratch]
+    runs-on: namespace-profile-16x32-ubuntu-2204;overrides.cache-tag=zed-r2-warm-${{ matrix.policy }}
     timeout-minutes: 75
     env:
       CC: clang
@@ -20,8 +22,7 @@ jobs:
       CORGI_STORE: /cache/corgi
       CORGI_STORE_SNAPSHOT_BUDGET: 350G
       CORGI_STORE_MIN_FREE_SPACE: 30G
-      POLICY: retain
-      MODE: seed
+      POLICY: ${{ matrix.policy }}
     services:
       postgres:
         image: postgres:15@sha256:1b92e7a80c021647bf70f5d3eb66066a998e4f5cf43c07bb9dc9f729782cf88e
@@ -67,17 +68,20 @@ jobs:
           git checkout --detach "$revision"
           CORGI_STORE="$RUNNER_TEMP/bootstrap" "$RUNNER_TEMP/corgi" build --locked --bin corgi --release
           cp target/release/corgi "$RUNNER_TEMP/corgi"
-      - name: Seed the parent revision
-        shell: bash
+      - name: Configure private R2 reads
         env:
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_WRITE_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_WRITE_SECRET_ACCESS_KEY }}
+          ACCESS_KEY: ${{ secrets.CORGI_R2_READ_ACCESS_KEY_ID }}
+          SECRET_KEY: ${{ secrets.CORGI_R2_READ_SECRET_ACCESS_KEY }}
+        run: |
+          umask 077
+          mkdir -p "$HOME/.config/corgi"
+          set -C
+          printf '["%s"]\naccess-key-id = "%s"\nsecret-access-key = "%s"\n' \
+            "$R2_URL" "${ACCESS_KEY:?}" "${SECRET_KEY:?}" > "$HOME/.config/corgi/credentials"
+      - name: Replay a Rust change and an asset change
+        shell: bash
         run: |
           args=(test --workspace --locked --no-incremental --force --timeout 300)
-          if [[ $MODE == seed ]]; then
-            export CORGI_R2_WRITE_URL="$R2_URL"
-            args+=(--upload --pending-uploads "$RUNNER_TEMP/seed.json")
-          fi
           # Corgi prepends its host-only rustc to the test PATH. The nested
           # Cargo invocation in the extension test needs the WASI toolchain.
           RUSTC=$(rustup which rustc)
@@ -114,19 +118,7 @@ jobs:
             report=${reports[-1]}
             jq -c '{actions, cache, reads: (.remote_downloads | group_by(.outcome) |
               map({key: .[0].outcome, value: length}) | from_entries)}' "$report"
-            # Only seed the parent, never the changes whose reuse we're measuring.
-            if [[ $MODE == seed ]]; then break; fi
             if [[ $revision == "$parent" ]]; then
-              jq -e --arg mode "$MODE" '
-                if $mode == "warm" then .actions.downloaded > 0
-                else .actions.downloaded == 0 and any(.remote_downloads[]; .outcome == "miss")
-                end' "$report"
+              jq -e '.actions.downloaded > 0' "$report"
             fi
           done
-      - name: Finish pending uploads for the passing parent revision
-        timeout-minutes: 5
-        env:
-          CORGI_R2_WRITE_URL: ${{ env.R2_URL }}
-          CORGI_R2_ACCESS_KEY_ID: ${{ secrets.CORGI_R2_WRITE_ACCESS_KEY_ID }}
-          CORGI_R2_SECRET_ACCESS_KEY: ${{ secrets.CORGI_R2_WRITE_SECRET_ACCESS_KEY }}
-        run: '"$RUNNER_TEMP/corgi" cache upload "$RUNNER_TEMP/seed.json"'
