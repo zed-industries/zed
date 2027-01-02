@@ -144,6 +144,38 @@ pub struct Watcher {
     pub presentation_hint: Option<VariablePresentationHint>,
 }
 
+#[derive(Default)]
+struct WatchRequests {
+    last_id: u64,
+    pending: HashMap<SharedString, u64>,
+}
+
+impl WatchRequests {
+    fn start(&mut self, expression: SharedString) -> Result<u64> {
+        // A watch can be removed and re-added before an earlier evaluation completes.
+        let id = self
+            .last_id
+            .checked_add(1)
+            .context("watch request ID exhausted")?;
+        self.last_id = id;
+        self.pending.insert(expression, id);
+        Ok(id)
+    }
+
+    fn accept(&mut self, expression: &str, id: u64) -> bool {
+        let latest_id = self.pending.get(expression).copied();
+        if latest_id != Some(id) {
+            return false;
+        }
+        self.pending.remove(expression);
+        true
+    }
+
+    fn cancel(&mut self, expression: &str) {
+        self.pending.remove(expression);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataBreakpointState {
     pub dap: dap::DataBreakpoint,
@@ -703,6 +735,7 @@ pub struct Session {
     output_token: OutputToken,
     output: VecDeque<dap::OutputEvent>,
     watchers: HashMap<SharedString, Watcher>,
+    watch_requests: WatchRequests,
     is_session_terminated: bool,
     requests: TypeIdHashMap<HashMap<RequestSlot, Shared<Task<Option<()>>>>>,
     pub(crate) breakpoint_store: Entity<BreakpointStore>,
@@ -880,6 +913,7 @@ impl Session {
                 parent_session,
                 capabilities: Capabilities::default(),
                 watchers: HashMap::default(),
+                watch_requests: WatchRequests::default(),
                 output_token: OutputToken(0),
                 output: VecDeque::with_capacity(MAX_TRACKED_OUTPUT_EVENTS),
                 requests: Default::default(),
@@ -2664,6 +2698,10 @@ impl Session {
         frame_id: u64,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        let request_id = match self.watch_requests.start(expression.clone()) {
+            Ok(id) => id,
+            Err(error) => return Task::ready(Err(error)),
+        };
         let request = self.state.request_dap(EvaluateCommand {
             expression: expression.to_string(),
             context: Some(EvaluateArgumentsContext::Watch),
@@ -2672,20 +2710,37 @@ impl Session {
         });
 
         cx.spawn(async move |this, cx| {
-            let response = request.await?;
+            let response = request.await;
 
             this.update(cx, |session, cx| {
-                session.watchers.insert(
-                    expression.clone(),
-                    Watcher {
-                        expression,
-                        value: response.result.into(),
-                        variables_reference: response.variables_reference,
-                        presentation_hint: response.presentation_hint,
+                if !session.watch_requests.accept(&expression, request_id) {
+                    return Ok(());
+                }
+
+                match response {
+                    Ok(response) => {
+                        session.watchers.insert(
+                            expression.clone(),
+                            Watcher {
+                                expression,
+                                value: response.result.into(),
+                                variables_reference: response.variables_reference,
+                                presentation_hint: response.presentation_hint,
+                            },
+                        );
+                    }
+                    Err(error) => match session.watchers.get_mut(&expression) {
+                        Some(watcher) => {
+                            watcher.value = "<not available>".into();
+                            watcher.variables_reference = 0;
+                            watcher.presentation_hint = None;
+                        }
+                        None => return Err(error),
                     },
-                );
+                }
                 cx.emit(SessionEvent::Watchers);
-            })
+                Ok(())
+            })?
         })
     }
 
@@ -2801,13 +2856,20 @@ impl Session {
     }
 
     pub fn refresh_watchers(&mut self, frame_id: u64, cx: &mut Context<Self>) {
-        let watches = self.watchers.clone();
-        for (_, watch) in watches.into_iter() {
-            self.add_watcher(watch.expression, frame_id, cx).detach();
+        // A newly requested watch may still be waiting for its first result on the old frame.
+        let expressions: HashSet<_> = self
+            .watchers
+            .keys()
+            .chain(self.watch_requests.pending.keys())
+            .cloned()
+            .collect();
+        for expression in expressions {
+            self.add_watcher(expression, frame_id, cx).detach();
         }
     }
 
     pub fn remove_watcher(&mut self, expression: SharedString) {
+        self.watch_requests.cancel(&expression);
         self.watchers.remove(&expression);
     }
 
@@ -3450,4 +3512,87 @@ async fn get_or_install_companion(
         .join(PACKAGE_NAME)
         .join("out")
         .join("cli.js"))
+}
+
+#[cfg(test)]
+mod watch_request_tests {
+    use super::{Result, SharedString, WatchRequests};
+
+    #[test]
+    fn test_reject_stale_request() -> Result<()> {
+        let mut requests = WatchRequests::default();
+
+        let a = requests.start("amount".into())?;
+        let b = requests.start("amount".into())?;
+
+        assert!(!requests.accept("amount", a));
+        assert!(requests.accept("amount", b));
+        assert!(!requests.accept("amount", b));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_remove_and_readd_watcher() -> Result<()> {
+        let mut requests = WatchRequests::default();
+        let expression: SharedString = "amount".into();
+
+        let a = requests.start(expression.clone())?;
+        requests.cancel(&expression);
+        let b = requests.start(expression.clone())?;
+
+        assert_ne!(a, b);
+        assert!(!requests.accept(&expression, a));
+        assert!(requests.accept(&expression, b));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cancel_rejects_pending_request() -> Result<()> {
+        let mut requests = WatchRequests::default();
+        let expression: SharedString = "amount".into();
+
+        let a = requests.start(expression.clone())?;
+        requests.cancel(&expression);
+
+        assert!(!requests.accept(&expression, a));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cancel_only_affects_target_expression() -> Result<()> {
+        let mut requests = WatchRequests::default();
+
+        let amount: SharedString = "amount".into();
+        let name: SharedString = "name".into();
+
+        let a = requests.start(amount.clone())?;
+        let b = requests.start(name.clone())?;
+        requests.cancel(&amount);
+
+        assert!(!requests.accept(&amount, a));
+        assert!(requests.accept(&name, b));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_completed_request_does_not_reuse_id() -> Result<()> {
+        let mut requests = WatchRequests::default();
+        let expression: SharedString = "amount".into();
+
+        let a = requests.start(expression.clone())?;
+        let b = requests.start(expression.clone())?;
+        assert!(requests.accept(&expression, b));
+
+        // Completing B removes the pending entry while A can still respond.
+        let c = requests.start(expression.clone())?;
+        assert_ne!(a, c);
+        assert!(!requests.accept(&expression, a));
+        assert!(requests.accept(&expression, c));
+
+        Ok(())
+    }
 }
