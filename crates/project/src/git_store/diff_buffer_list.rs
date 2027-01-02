@@ -371,6 +371,7 @@ impl DiffBufferList {
                 let task = Self::load_buffer(
                     self.diff_base.clone(),
                     branch_diff,
+                    item.repo_path.clone(),
                     project_path,
                     repo.clone(),
                     git_store.clone(),
@@ -399,6 +400,7 @@ impl DiffBufferList {
                 let task = Self::load_buffer(
                     self.diff_base.clone(),
                     Some(branch_diff.clone()),
+                    path.clone(),
                     project_path,
                     repo.clone(),
                     git_store.clone(),
@@ -420,6 +422,7 @@ impl DiffBufferList {
     fn load_buffer(
         diff_base: DiffBase,
         branch_diff: Option<git::status::TreeDiffStatus>,
+        repo_path: RepoPath,
         project_path: crate::ProjectPath,
         repo: Entity<Repository>,
         git_store: Entity<GitStore>,
@@ -428,6 +431,20 @@ impl DiffBufferList {
         let mut cx = cx.to_async();
         async move {
             let cx = &mut cx;
+            let symlink_diff = git_store.update(cx, |git_store, cx| {
+                git_store.open_symlink_diff(
+                    &project_path,
+                    repo.clone(),
+                    repo_path,
+                    &diff_base,
+                    branch_diff.clone(),
+                    cx,
+                )
+            });
+            if let Some(symlink_diff) = symlink_diff {
+                return symlink_diff.await;
+            }
+
             let buffer = git_store
                 .update(cx, |git_store, cx| {
                     git_store.buffer_store.update(cx, |buffer_store, cx| {

@@ -683,6 +683,11 @@ pub struct GitSettings {
     ///
     /// Default: true
     pub show_stage_restore_buttons: Option<bool>,
+    /// Whether diff views show the contents of the file a symlink points to,
+    /// instead of the change to the symlink's target path.
+    ///
+    /// Default: false
+    pub diff_follow_symlinks: Option<bool>,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory.
     ///
