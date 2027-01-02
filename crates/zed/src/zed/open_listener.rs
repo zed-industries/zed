@@ -536,6 +536,16 @@ pub async fn open_paths_with_positions(
             let (Some(old_parsed), Some(new_parsed)) = (parsed.first(), parsed.get(1)) else {
                 continue;
             };
+            let old_is_dir = app_state.fs.is_dir(&old_parsed.path).await;
+            let new_is_dir = app_state.fs.is_dir(&new_parsed.path).await;
+            if old_is_dir != new_is_dir {
+                items.push(Some(Err(anyhow!(
+                    "cannot diff a file against a directory: {:?} and {:?}",
+                    old_parsed.path,
+                    new_parsed.path
+                ))));
+                continue;
+            }
             let (old_path, new_path) =
                 match futures::join!(canonicalize(old_parsed), canonicalize(new_parsed)) {
                     (Ok(old), Ok(new)) => (old, new),
