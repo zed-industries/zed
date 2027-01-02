@@ -1041,10 +1041,68 @@ impl EventEmitter<RepositoryEvent> for Repository {}
 impl EventEmitter<JobsUpdated> for Repository {}
 impl EventEmitter<GitStoreEvent> for GitStore {}
 
+#[derive(Clone, Copy)]
+enum GitJobKind {
+    Commit,
+    LoadDiffBases,
+    Other(&'static str),
+}
+
 pub struct GitJob {
+    kind: GitJobKind,
     id: JobId,
     job: Box<dyn FnOnce(RepositoryState, &mut AsyncApp) -> Task<()>>,
     key: Option<GitJobKey>,
+}
+
+impl GitJob {
+    async fn run(
+        self,
+        state: &RepositoryState,
+        jobs: &mut VecDeque<GitJob>,
+        job_rx: &mut mpsc::UnboundedReceiver<GitJob>,
+        cx: &mut AsyncApp,
+    ) {
+        let task = (self.job)(state.clone(), cx);
+        if !matches!(self.kind, GitJobKind::Commit) {
+            return task.await;
+        }
+
+        // git cat-file reads the published index without taking index.lock. While a
+        // commit hook runs, let diff loads pass background refreshes, but never a
+        // queued index write or another command that might change the diff bases.
+        let mut commit = task.fuse();
+        let mut deferred = 0;
+        loop {
+            let Some(job) = jobs.get(deferred) else {
+                futures::select_biased! {
+                    _ = commit => return,
+                    job = job_rx.next() => match job {
+                        Some(job) => jobs.push_back(job),
+                        None => break,
+                    },
+                }
+                continue;
+            };
+            if matches!(job.kind, GitJobKind::LoadDiffBases) {
+                if let Some(load) = jobs.remove(deferred) {
+                    (load.job)(state.clone(), cx).await;
+                }
+            } else if matches!(
+                job.key,
+                Some(
+                    GitJobKey::ReloadGitState
+                        | GitJobKey::RefreshStatuses
+                        | GitJobKey::ReloadBufferDiffBases
+                )
+            ) {
+                deferred += 1;
+            } else {
+                break;
+            }
+        }
+        commit.await;
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -6879,7 +6937,7 @@ impl Repository {
         let this = cx.weak_entity();
         let git_store = self.git_store.clone();
         let _ = self.send_keyed_job(
-            "reload_buffer_diff_bases",
+            GitJobKind::Other("reload_buffer_diff_bases"),
             Some(GitJobKey::ReloadBufferDiffBases),
             None,
             |state, mut cx| async move {
@@ -7080,12 +7138,12 @@ impl Repository {
         Fut: Future<Output = R> + 'static,
         R: Send + 'static,
     {
-        self.send_keyed_job(description, None, status, job)
+        self.send_keyed_job(GitJobKind::Other(description), None, status, job)
     }
 
     fn send_keyed_job<F, Fut, R>(
         &mut self,
-        description: &'static str,
+        kind: GitJobKind,
         key: Option<GitJobKey>,
         status: Option<SharedString>,
         job: F,
@@ -7099,11 +7157,17 @@ impl Repository {
         let job_id = post_inc(&mut self.job_id);
         let this = self.this.clone();
 
+        let description = match kind {
+            GitJobKind::Commit => "commit",
+            GitJobKind::LoadDiffBases => "load_diff_bases",
+            GitJobKind::Other(description) => description,
+        };
         let key_label = key.as_ref().map(format_job_key);
         self.job_debug_queue.add(job_id, description, key_label);
 
         self.job_sender
             .unbounded_send(GitJob {
+                kind,
                 id: job_id,
                 key,
                 job: Box::new(move |state, cx: &mut AsyncApp| {
@@ -8258,7 +8322,7 @@ impl Repository {
                 this.update(cx, |this, cx| {
                     let weak_this = cx.weak_entity();
                     this.send_keyed_job(
-                        "stage_or_unstage_entries",
+                        GitJobKind::Other("stage_or_unstage_entries"),
                         Some(job_key),
                         Some(status.into()),
                         move |git_repo, mut cx| async move {
@@ -8816,8 +8880,9 @@ impl Repository {
         let askpass_delegates = self.askpass_delegates.clone();
         let askpass_id = util::post_inc(&mut self.latest_askpass_id);
 
-        self.send_job(
-            "commit",
+        self.send_keyed_job(
+            GitJobKind::Commit,
+            None,
             Some("git commit".into()),
             move |git_repo, _cx| async move {
                 match git_repo {
@@ -9253,7 +9318,7 @@ impl Repository {
         let git_store = self.git_store.clone();
         let abs_path = self.snapshot.repo_path_to_abs_path(&path);
         self.send_keyed_job(
-            "spawn_set_index_text_job",
+            GitJobKind::Other("spawn_set_index_text_job"),
             Some(GitJobKey::WriteIndex(vec![path.clone()])),
             None,
             move |git_repo, mut cx| async move {
@@ -10372,7 +10437,7 @@ impl Repository {
     ) {
         let this = cx.weak_entity();
         let _ = self.send_keyed_job(
-            "schedule_scan",
+            GitJobKind::Other("schedule_scan"),
             Some(GitJobKey::ReloadGitState),
             None,
             |state, mut cx| async move {
@@ -10440,7 +10505,7 @@ impl Repository {
                         .ok();
                         continue;
                     }
-                    (job.job)(state.clone(), cx).await;
+                    job.run(&state, &mut jobs, &mut job_rx, cx).await;
                 } else if let Some(job) = job_rx.next().await {
                     jobs.push_back(job);
                 } else {
@@ -10483,7 +10548,7 @@ impl Repository {
                             .ok();
                             continue;
                         }
-                        (job.job)(state.clone(), cx).await;
+                        job.run(&state, &mut jobs, &mut job_rx, cx).await;
                     } else if let Some(job) = job_rx.next().await {
                         jobs.push_back(job);
                     } else {
@@ -10542,12 +10607,17 @@ impl Repository {
         // and no load can join once it starts.
         let loads = Rc::new(RefCell::new(vec![load]));
         let pending_loads = Rc::downgrade(&loads);
-        let _ = self.send_job("load_diff_bases", None, move |state, cx| async move {
-            let loads = Rc::into_inner(loads)
-                .map(RefCell::into_inner)
-                .unwrap_or_default();
-            load_diff_bases(state, loads, cx).await;
-        });
+        let _ = self.send_keyed_job(
+            GitJobKind::LoadDiffBases,
+            None,
+            None,
+            move |state, cx| async move {
+                let loads = Rc::into_inner(loads)
+                    .map(RefCell::into_inner)
+                    .unwrap_or_default();
+                load_diff_bases(state, loads, cx).await;
+            },
+        );
         self.pending_diff_base_loads = (self.job_id, pending_loads);
     }
 
@@ -10672,7 +10742,7 @@ impl Repository {
 
         let this = cx.weak_entity();
         let _ = self.send_keyed_job(
-            "paths_changed",
+            GitJobKind::Other("paths_changed"),
             Some(GitJobKey::RefreshStatuses),
             None,
             |state, mut cx| async move {
@@ -12832,6 +12902,89 @@ mod tests {
         let repository =
             project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
         (fs, project, repository)
+    }
+
+    #[gpui::test]
+    async fn test_queued_diff_load_passes_refresh_during_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _project, repository) = setup_repository(cx, &[("a.txt", "old\n".into())]).await;
+        let (release, hook) = oneshot::channel();
+        let (commit, mut refresh, staged) = repository.update(cx, |repository, cx| {
+            let commit =
+                repository.send_keyed_job(GitJobKind::Commit, None, None, move |_, _| async move {
+                    hook.await.unwrap()
+                });
+            let refresh = repository.send_keyed_job(
+                GitJobKind::Other("paths_changed"),
+                Some(GitJobKey::RefreshStatuses),
+                None,
+                |_, _| async {},
+            );
+            let staged =
+                repository.load_staged_text(BufferId::new(1).unwrap(), repo_path("a.txt"), cx);
+            (commit, refresh, staged)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            staged
+                .now_or_never()
+                .expect("blocked by refresh")
+                .unwrap()
+                .as_deref(),
+            Some("old\n")
+        );
+        assert!(refresh.try_recv().unwrap().is_none());
+        release.send(()).unwrap();
+        commit.await.unwrap();
+        refresh.await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_loads_during_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _project, repository) = setup_repository(cx, &[("a.txt", "old\n".into())]).await;
+        let (release, hook) = oneshot::channel();
+        let commit = repository.update(cx, |repository, _| {
+            repository.send_keyed_job(GitJobKind::Commit, None, None, move |_, _| async move {
+                hook.await.unwrap()
+            })
+        });
+        cx.run_until_parked();
+
+        let (committed, staged, mut write, after_write) =
+            repository.update(cx, |repository, cx| {
+                let id = BufferId::new(1).unwrap();
+                let committed = repository.load_committed_text(id, repo_path("a.txt"), cx);
+                let staged = repository.load_staged_text(id, repo_path("a.txt"), cx);
+                let write = repository.spawn_set_index_text_job(
+                    repo_path("a.txt"),
+                    Some("new\n".into()),
+                    encoding_rs::UTF_8,
+                    false,
+                    None,
+                    cx,
+                );
+                let after_write = repository.load_staged_text(id, repo_path("a.txt"), cx);
+                (committed, staged, write, after_write)
+            });
+        cx.run_until_parked();
+        assert!(matches!(
+            committed.now_or_never().expect("blocked by commit").unwrap(),
+            DiffBasesChange::SetBoth(Some(text)) if text == "old\n"
+        ));
+        assert_eq!(
+            staged
+                .now_or_never()
+                .expect("blocked by commit")
+                .unwrap()
+                .as_deref(),
+            Some("old\n")
+        );
+        assert!(write.try_recv().unwrap().is_none());
+        release.send(()).unwrap();
+        commit.await.unwrap();
+        write.await.unwrap().unwrap();
+        assert_eq!(after_write.await.unwrap().as_deref(), Some("new\n"));
     }
 
     #[gpui::test]
