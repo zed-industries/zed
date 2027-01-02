@@ -2371,10 +2371,7 @@ impl Editor {
         position: Point,
         wrap_around: bool,
     ) -> Option<MultiBufferDiffHunk> {
-        let result = snapshot
-            .buffer_snapshot()
-            .diff_hunks_in_range(position..snapshot.buffer_snapshot().max_point())
-            .find(|hunk| hunk.row_range.start.0 > position.row);
+        let result = snapshot.buffer_snapshot().diff_hunk_after(position);
 
         if wrap_around {
             result.or_else(|| {

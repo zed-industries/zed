@@ -4,6 +4,7 @@ use collections::HashMap;
 use editor::{
     Addon, Editor, EditorEvent, EditorSettings, HiddenDiffHunkRenderer, MultiBuffer, RowExt,
     SelectionEffects, SplittableEditor,
+    actions::{GoToHunk, GoToPreviousHunk},
     display_map::{Block, DisplayRow, ToDisplayPoint},
     hover_markdown_style, multibuffer_context_lines,
     scroll::ScrollAnchor,
@@ -1589,6 +1590,32 @@ impl Render for CommitViewToolbar {
 
         let sha_for_graph = commit_sha.to_string();
 
+        let editor = commit_view_ref.editor.read(cx).focused_editor().clone();
+        let (has_previous, has_next) = editor.update(cx, |editor, cx| {
+            let display = editor.display_snapshot(cx);
+            let position = editor.selections.newest::<language::Point>(&display).head();
+            let snapshot = display.buffer_snapshot();
+            (
+                snapshot.diff_hunk_before(position).is_some(),
+                snapshot.diff_hunk_after(position).is_some(),
+            )
+        });
+        let hunk_button = |id: &'static str,
+                           icon,
+                           title: &'static str,
+                           action: &'static dyn gpui::Action,
+                           enabled: bool| {
+            let focus_handle = editor.focus_handle(cx);
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .disabled(!enabled)
+                .tooltip(Tooltip::for_action_title_in(title, action, &focus_handle))
+                .on_click(move |_, window, cx| {
+                    focus_handle.focus(window, cx);
+                    focus_handle.dispatch_action(action, window, cx);
+                })
+        };
+
         h_flex()
             .gap_1()
             .when(additions > 0 || deletions > 0, |this| {
@@ -1603,6 +1630,24 @@ impl Render for CommitViewToolbar {
                         .child(Divider::vertical()),
                 )
             })
+            .child(
+                h_group_sm()
+                    .child(hunk_button(
+                        "previous-hunk",
+                        IconName::ArrowUp,
+                        "Go to Previous Hunk",
+                        &GoToPreviousHunk,
+                        has_previous,
+                    ))
+                    .child(hunk_button(
+                        "next-hunk",
+                        IconName::ArrowDown,
+                        "Go to Next Hunk",
+                        &GoToHunk,
+                        has_next,
+                    )),
+            )
+            .child(Divider::vertical())
             .child(
                 IconButton::new("buffer-search", IconName::MagnifyingGlass)
                     .icon_size(IconSize::Small)
