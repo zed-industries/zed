@@ -59,12 +59,16 @@ pub enum Model {
     #[serde(rename = "codestral-latest", alias = "codestral-latest")]
     CodestralLatest,
 
+    #[serde(rename = "mistral-5-flash", alias = "mistral-5-flash")]
+    Mistral5Flash,
+    #[serde(rename = "mistral-5-nano", alias = "mistral-5-nano")]
+    Mistral5Nano,
     #[serde(rename = "mistral-large-latest", alias = "mistral-large-latest")]
+    #[default]
     MistralLargeLatest,
     #[serde(rename = "mistral-medium-latest", alias = "mistral-medium-latest")]
     MistralMediumLatest,
     #[serde(rename = "mistral-small-latest", alias = "mistral-small-latest")]
-    #[default]
     MistralSmallLatest,
 
     #[serde(rename = "ministral-3b-latest", alias = "ministral-3b-latest")]
@@ -76,6 +80,13 @@ pub enum Model {
 
     #[serde(rename = "zai-glm-latest", alias = "zai-glm-latest")]
     ZaiGlmLatest,
+    #[serde(rename = "zai-glm-5-3-flash", alias = "zai-glm-5-3-flash")]
+    ZaiGlm53Flash,
+    #[serde(
+        rename = "deepseek-v4-1-flash-1017",
+        alias = "deepseek-v4-1-flash-1017"
+    )]
+    DeepseekV41Flash1017,
 
     #[serde(rename = "custom")]
     Custom {
@@ -99,6 +110,8 @@ impl Model {
     pub fn from_id(id: &str) -> Result<Self> {
         match id {
             "codestral-latest" => Ok(Self::CodestralLatest),
+            "mistral-5-flash" => Ok(Self::Mistral5Flash),
+            "mistral-5-nano" => Ok(Self::Mistral5Nano),
             "mistral-large-latest" => Ok(Self::MistralLargeLatest),
             "mistral-medium-latest" => Ok(Self::MistralMediumLatest),
             "mistral-small-latest" => Ok(Self::MistralSmallLatest),
@@ -106,6 +119,8 @@ impl Model {
             "ministral-8b-latest" => Ok(Self::Ministral8bLatest),
             "ministral-14b-latest" => Ok(Self::Ministral14bLatest),
             "zai-glm-latest" => Ok(Self::ZaiGlmLatest),
+            "zai-glm-5-3-flash" => Ok(Self::ZaiGlm53Flash),
+            "deepseek-v4-1-flash-1017" => Ok(Self::DeepseekV41Flash1017),
             invalid_id => anyhow::bail!("invalid model id '{invalid_id}'"),
         }
     }
@@ -113,6 +128,8 @@ impl Model {
     pub fn id(&self) -> &str {
         match self {
             Self::CodestralLatest => "codestral-latest",
+            Self::Mistral5Flash => "mistral-5-flash",
+            Self::Mistral5Nano => "mistral-5-nano",
             Self::MistralLargeLatest => "mistral-large-latest",
             Self::MistralMediumLatest => "mistral-medium-latest",
             Self::MistralSmallLatest => "mistral-small-latest",
@@ -120,20 +137,26 @@ impl Model {
             Self::Ministral8bLatest => "ministral-8b-latest",
             Self::Ministral14bLatest => "ministral-14b-latest",
             Self::ZaiGlmLatest => "zai-glm-latest",
+            Self::ZaiGlm53Flash => "zai-glm-5-3-flash",
+            Self::DeepseekV41Flash1017 => "deepseek-v4-1-flash-1017",
             Self::Custom { name, .. } => name,
         }
     }
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::CodestralLatest => "codestral-latest",
-            Self::MistralLargeLatest => "mistral-large-latest",
-            Self::MistralMediumLatest => "mistral-medium-latest",
-            Self::MistralSmallLatest => "mistral-small-latest",
-            Self::Ministral3bLatest => "ministral-3b-latest",
-            Self::Ministral8bLatest => "ministral-8b-latest",
-            Self::Ministral14bLatest => "ministral-14b-latest",
-            Self::ZaiGlmLatest => "zai-glm-latest",
+            Self::CodestralLatest => "Codestral",
+            Self::Mistral5Flash => "Mistral 5 Flash",
+            Self::Mistral5Nano => "Mistral 5 Nano",
+            Self::MistralLargeLatest => "Mistral Large 4",
+            Self::MistralMediumLatest => "Mistral Medium 3.5",
+            Self::MistralSmallLatest => "Mistral Small 4",
+            Self::Ministral3bLatest => "Ministral 3 (3B)",
+            Self::Ministral8bLatest => "Ministral 3 (8B)",
+            Self::Ministral14bLatest => "Ministral 3 (14B)",
+            Self::ZaiGlmLatest => "GLM 5.3",
+            Self::ZaiGlm53Flash => "GLM 5.3 Flash",
+            Self::DeepseekV41Flash1017 => "DeepSeek V4.1 Flash 1017",
             Self::Custom {
                 name, display_name, ..
             } => display_name.as_ref().unwrap_or(name),
@@ -142,20 +165,26 @@ impl Model {
 
     pub fn max_token_count(&self) -> u64 {
         match self {
-            Self::CodestralLatest => 128000,
-            Self::MistralLargeLatest => 256000,
-            Self::MistralMediumLatest => 256000,
-            Self::MistralSmallLatest => 256000,
-            Self::Ministral3bLatest => 256000,
-            Self::Ministral8bLatest => 256000,
-            Self::Ministral14bLatest => 256000,
-            Self::ZaiGlmLatest => 1_048_576,
+            Self::CodestralLatest => 128_000,
+            Self::Mistral5Flash
+            | Self::Mistral5Nano
+            | Self::MistralLargeLatest
+            | Self::ZaiGlmLatest
+            | Self::ZaiGlm53Flash
+            | Self::DeepseekV41Flash1017 => 1_048_576,
+            Self::MistralMediumLatest
+            | Self::MistralSmallLatest
+            | Self::Ministral3bLatest
+            | Self::Ministral8bLatest
+            | Self::Ministral14bLatest => 262_144,
             Self::Custom { max_tokens, .. } => *max_tokens,
         }
     }
 
     pub fn max_output_tokens(&self) -> Option<u64> {
         match self {
+            Self::Mistral5Flash | Self::Mistral5Nano => Some(262_144),
+            Self::ZaiGlm53Flash | Self::DeepseekV41Flash1017 => Some(131_072),
             Self::Custom {
                 max_output_tokens, ..
             } => *max_output_tokens,
@@ -165,47 +194,64 @@ impl Model {
 
     pub fn supports_tools(&self) -> bool {
         match self {
-            Self::CodestralLatest
-            | Self::MistralLargeLatest
-            | Self::MistralMediumLatest
-            | Self::MistralSmallLatest
-            | Self::Ministral3bLatest
-            | Self::Ministral8bLatest
-            | Self::Ministral14bLatest
-            | Self::ZaiGlmLatest => true,
             Self::Custom { supports_tools, .. } => supports_tools.unwrap_or(false),
+            _ => true,
         }
     }
 
     pub fn supports_images(&self) -> bool {
         match self {
-            Self::MistralLargeLatest
-            | Self::MistralMediumLatest
-            | Self::MistralSmallLatest
-            | Self::Ministral3bLatest
-            | Self::Ministral8bLatest
-            | Self::Ministral14bLatest => true,
             Self::CodestralLatest | Self::ZaiGlmLatest => false,
             Self::Custom {
                 supports_images, ..
             } => supports_images.unwrap_or(false),
+            _ => true,
+        }
+    }
+
+    pub fn reasoning_efforts(&self) -> &'static [ReasoningEffort] {
+        match self {
+            Self::MistralLargeLatest => &[
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::High,
+            ],
+            Self::MistralMediumLatest | Self::MistralSmallLatest => &[ReasoningEffort::High],
+            Self::ZaiGlmLatest | Self::ZaiGlm53Flash | Self::Mistral5Flash | Self::Mistral5Nano => {
+                &[
+                    ReasoningEffort::Low,
+                    ReasoningEffort::High,
+                    ReasoningEffort::Max,
+                ]
+            }
+            Self::DeepseekV41Flash1017 => &[
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+                ReasoningEffort::XHigh,
+                ReasoningEffort::Max,
+            ],
+            Self::Custom { .. } => &[],
+            _ => &[],
         }
     }
 
     pub fn supports_thinking(&self) -> bool {
         match self {
-            Self::MistralMediumLatest | Self::MistralSmallLatest | Self::ZaiGlmLatest => true,
             Self::Custom {
                 supports_thinking, ..
             } => supports_thinking.unwrap_or(false),
-            _ => false,
+            _ => !self.reasoning_efforts().is_empty(),
         }
     }
 
-    /// Whether thinking can be turned off. Z.ai GLM models always think and
-    /// reject `reasoning_effort: "none"`.
     pub fn supports_disabling_thinking(&self) -> bool {
-        !matches!(self, Self::ZaiGlmLatest)
+        match self {
+            Self::MistralMediumLatest | Self::MistralSmallLatest | Self::DeepseekV41Flash1017 => {
+                true
+            }
+            Self::Custom { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -236,7 +282,35 @@ pub struct Request {
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     None,
+    Low,
+    Medium,
     High,
+    XHigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "Extra High",
+            Self::Max => "Max",
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
