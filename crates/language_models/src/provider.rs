@@ -9,6 +9,7 @@ pub mod bedrock;
 pub mod cloud;
 pub mod copilot_chat;
 pub mod deepseek;
+pub mod fluence;
 pub mod google;
 pub mod llama_cpp;
 pub mod lmstudio;
