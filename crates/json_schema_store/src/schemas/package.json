@@ -4,26 +4,30 @@
   "definitions": {
     "person": {
       "description": "A person who has been involved in creating or maintaining this package.",
-      "type": [
-        "object",
-        "string"
-      ],
-      "required": [
-        "name"
-      ],
-      "properties": {
-        "name": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string",
+              "format": "uri"
+            },
+            "email": {
+              "type": "string",
+              "format": "email"
+            }
+          }
+        },
+        {
           "type": "string"
-        },
-        "url": {
-          "type": "string",
-          "format": "uri"
-        },
-        "email": {
-          "type": "string",
-          "format": "email"
         }
-      }
+      ]
     },
     "dependency": {
       "description": "Dependencies are specified with a simple hash of package name to version range. The version range is a string which has one or more space-separated descriptors. Dependencies can also be identified with a tarball or git URL.",
@@ -141,12 +145,16 @@
       "x-intellij-language-injection": "Shell Script"
     },
     "packageExportsEntryPath": {
-      "type": [
-        "string",
-        "null"
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "string",
+          "pattern": "^\\./"
+        }
       ],
-      "description": "The module path that is resolved when this specifier is imported. Set to `null` to disallow importing this module.",
-      "pattern": "^\\./"
+      "description": "The module path that is resolved when this specifier is imported. Set to `null` to disallow importing this module."
     },
     "packageExportsEntryObject": {
       "type": "object",
@@ -179,7 +187,7 @@
         }
       },
       "patternProperties": {
-        "^[^.0-9]+$": {
+        "^(?![0-9]+$)(?!(?:require|import|module-sync|node|default|types|types@.+)$)[^.][\\s\\S]*$": {
           "$ref": "#/definitions/packageExportsEntryOrFallback",
           "description": "The module path that is resolved when this environment matches the property name."
         },
@@ -204,7 +212,7 @@
       "type": "array",
       "description": "Used to allow fallbacks in case this environment doesn't support the preceding entries.",
       "items": {
-        "$ref": "#/definitions/packageExportsEntry"
+        "$ref": "#/definitions/packageExportsEntryOrFallback"
       }
     },
     "packageExportsEntryOrFallback": {
@@ -218,9 +226,13 @@
       ]
     },
     "packageImportsEntryPath": {
-      "type": [
-        "string",
-        "null"
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
       ],
       "description": "The module path that is resolved when this specifier is imported. Set to `null` to disallow importing this module."
     },
@@ -250,7 +262,7 @@
         }
       },
       "patternProperties": {
-        "^[^.0-9]+$": {
+        "^(?![0-9]+$)(?!(?:require|import|node|default|types|types@.+)$)[^.][\\s\\S]*$": {
           "$ref": "#/definitions/packageImportsEntryOrFallback",
           "description": "The module path that is resolved when this environment matches the property name."
         },
@@ -275,7 +287,7 @@
       "type": "array",
       "description": "Used to allow fallbacks in case this environment doesn't support the preceding entries.",
       "items": {
-        "$ref": "#/definitions/packageImportsEntry"
+        "$ref": "#/definitions/packageImportsEntryOrFallback"
       }
     },
     "packageImportsEntryOrFallback": {
@@ -336,6 +348,33 @@
           "description": "What action to take if validation fails"
         }
       }
+    },
+    "runtimeEngineDependency": {
+      "description": "Specifies a supported JavaScript runtime.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "The runtime name"
+        },
+        "version": {
+          "type": "string",
+          "description": "The version range for the runtime"
+        },
+        "onFail": {
+          "type": "string",
+          "enum": [
+            "ignore",
+            "warn",
+            "error",
+            "download"
+          ],
+          "description": "What action to take if runtime validation fails"
+        }
+      }
     }
   },
   "type": "object",
@@ -350,12 +389,12 @@
       "description": "The name of the package.",
       "type": "string",
       "maxLength": 214,
-      "minLength": 1,
-      "pattern": "^(?:(?:@(?:[a-z0-9-*~][a-z0-9-*._~]*)?/[a-z0-9-._~])|[a-z0-9-~])[a-z0-9-._~]*$"
+      "minLength": 1
     },
     "version": {
       "description": "Version must be parsable by node-semver, which is bundled with npm as a dependency.",
-      "type": "string"
+      "type": "string",
+      "minLength": 1
     },
     "description": {
       "description": "This helps people discover your package, as it's listed in 'npm search'.",
@@ -374,22 +413,26 @@
     },
     "bugs": {
       "description": "The url to your project's issue tracker and / or the email address to which issues should be reported. These are helpful for people who encounter issues with your package.",
-      "type": [
-        "object",
-        "string"
-      ],
-      "properties": {
-        "url": {
-          "type": "string",
-          "description": "The url to your project's issue tracker.",
-          "format": "uri"
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string",
+              "description": "The url to your project's issue tracker.",
+              "format": "uri"
+            },
+            "email": {
+              "type": "string",
+              "description": "The email address to which issues should be reported.",
+              "format": "email"
+            }
+          }
         },
-        "email": {
-          "type": "string",
-          "description": "The email address to which issues should be reported.",
-          "format": "email"
+        {
+          "type": "string"
         }
-      }
+      ]
     },
     "license": {
       "$ref": "#/definitions/license",
@@ -448,6 +491,7 @@
         },
         {
           "type": "object",
+          "minProperties": 1,
           "properties": {
             ".": {
               "$ref": "#/definitions/packageExportsEntryOrFallback",
@@ -484,13 +528,17 @@
       "additionalProperties": false
     },
     "bin": {
-      "type": [
-        "string",
-        "object"
-      ],
-      "additionalProperties": {
-        "type": "string"
-      }
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "string"
+        }
+      ]
     },
     "type": {
       "description": "When set to \"module\", the type field allows a package to specify all .js files within are ES modules. If the \"type\" field is omitted or set to \"commonjs\", all .js files are treated as CommonJS.",
@@ -533,7 +581,7 @@
               "type": "string"
             }
           },
-          "^[^*]*\\*[^*]*$": {
+          "^(?!\\*$)[^*]*\\*[^*]*$": {
             "description": "Maps file paths matching the pattern specified in property key to file paths specified in the array.",
             "type": "array",
             "items": {
@@ -546,14 +594,18 @@
       }
     },
     "man": {
-      "type": [
-        "array",
-        "string"
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "string"
+        }
       ],
-      "description": "Specify either a single file or an array of filenames to put in place for the man program to find.",
-      "items": {
-        "type": "string"
-      }
+      "description": "Specify either a single file or an array of filenames to put in place for the man program to find."
     },
     "directories": {
       "type": "object",
@@ -585,21 +637,25 @@
     },
     "repository": {
       "description": "Specify the place where your code lives. This is helpful for people who want to contribute.",
-      "type": [
-        "object",
-        "string"
-      ],
-      "properties": {
-        "type": {
-          "type": "string"
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            },
+            "directory": {
+              "type": "string"
+            }
+          }
         },
-        "url": {
-          "type": "string"
-        },
-        "directory": {
+        {
           "type": "string"
         }
-      }
+      ]
     },
     "funding": {
       "oneOf": [
@@ -773,7 +829,7 @@
       ]
     },
     "bundledDependencies": {
-      "description": "DEPRECATED: This field is honored, but \"bundleDependencies\" is the correct field name.",
+      "description": "DEPRECATED: This field is honored, but \"bundleDependencies\" is the correct field name. Ignored if \"bundleDependencies\" is also present.",
       "oneOf": [
         {
           "type": "array",
@@ -794,12 +850,19 @@
       "description": "Overrides is used to support selective version overrides using npm, which lets you define custom package versions or ranges inside your dependencies. For yarn, use resolutions instead. See: https://docs.npmjs.com/cli/v9/configuring-npm/package-json#overrides",
       "type": "object"
     },
+    "patchedDependencies": {
+      "description": "Keeps track of packages patched with \"bun patch\", mapping each package (optionally with a version) to the path of its patch file. See: https://bun.com/docs/pm/cli/patch",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "packageManager": {
       "description": "Defines which package manager is expected to be used when working on the current project. This field is currently experimental and needs to be opted-in; see https://nodejs.org/api/corepack.html",
       "type": "string",
       "oneOf": [
         {
-          "pattern": "(npm|pnpm|yarn|bun)@\\d+\\.\\d+\\.\\d+(-.+)?"
+          "pattern": "(npm|pnpm|yarn|bun|aube|nub|utoo)@\\d+\\.\\d+\\.\\d+(-.+)?"
         },
         {
           "const": "bun"
@@ -811,6 +874,20 @@
       "properties": {
         "node": {
           "type": "string"
+        },
+        "runtime": {
+          "oneOf": [
+            {
+              "$ref": "#/definitions/runtimeEngineDependency"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/runtimeEngineDependency"
+              }
+            }
+          ],
+          "description": "Specifies which JavaScript runtimes (like Node.js, Deno, Bun) are supported. Values should use WinterCG Runtime Keys (see https://runtime-keys.proposal.wintercg.org/)."
         }
       },
       "additionalProperties": {
@@ -944,9 +1021,11 @@
       ]
     },
     "publishConfig": {
+      "description": "Values applied at publish time. npm: publish-time config values (tag, registry, access, provenance), see https://docs.npmjs.com/cli/v12/configuring-npm/package-json#publishconfig. pnpm: also overrides manifest fields (main, exports, types, etc.) before packing, plus pnpm-specific fields (directory, linkDirectory, executableFiles), see https://pnpm.io/package_json#publishconfig.",
       "type": "object",
       "properties": {
         "access": {
+          "description": "Access level for scoped packages at publish time (defaults to \"restricted\"). Supported by npm, honored by pnpm.",
           "type": "string",
           "enum": [
             "public",
@@ -954,14 +1033,32 @@
           ]
         },
         "tag": {
+          "description": "Distribution tag to publish under (defaults to \"latest\"). Supported by npm, honored by pnpm.",
           "type": "string"
         },
         "registry": {
+          "description": "Registry to publish the package to. Supported by npm, honored by pnpm.",
           "type": "string",
           "format": "uri"
         },
         "provenance": {
+          "description": "npm only: generate and publish a provenance attestation (requires a supported CI provider).",
           "type": "boolean"
+        },
+        "directory": {
+          "description": "pnpm only: subdirectory (relative to this package.json) to publish from; it must contain its own package.json.",
+          "type": "string"
+        },
+        "linkDirectory": {
+          "description": "pnpm only: symlink the project from publishConfig.directory during local development (default: true).",
+          "type": "boolean"
+        },
+        "executableFiles": {
+          "description": "pnpm only: additional files to mark executable (+x) in the package archive.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": true
@@ -986,21 +1083,25 @@
     },
     "esnext": {
       "description": "A module ID with untranspiled code that is the primary entry point to your program.",
-      "type": [
-        "string",
-        "object"
-      ],
-      "properties": {
-        "main": {
-          "type": "string"
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "main": {
+              "type": "string"
+            },
+            "browser": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
         },
-        "browser": {
+        {
           "type": "string"
         }
-      },
-      "additionalProperties": {
-        "type": "string"
-      }
+      ]
     },
     "workspaces": {
       "description": "Allows packages within a directory to depend on one another using direct linking of local files. Additionally, dependencies within a workspace are hoisted to the workspace root when possible to reduce duplication. Note: It's also a good idea to set \"private\" to true when using this feature.",
@@ -1054,8 +1155,14 @@
     "jscpd": {
       "$ref": "https://www.schemastore.org/jscpd.json"
     },
+    "madge": {
+      "$ref": "https://www.schemastore.org/madge.json"
+    },
     "nodemonConfig": {
       "$ref": "https://www.schemastore.org/nodemon.json"
+    },
+    "quikrun": {
+      "$ref": "https://www.schemastore.org/quikrun.json"
     },
     "pnpm": {
       "description": "Defines pnpm specific configuration.",
@@ -1256,9 +1363,13 @@
         },
         "startCommand": {
           "description": "A terminal command to be executed when opening the project, after installing npm dependencies.",
-          "type": [
-            "string",
-            "boolean"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "boolean"
+            }
           ]
         },
         "compileTrigger": {
@@ -1280,40 +1391,29 @@
         }
       },
       "additionalProperties": false
-    }
-  },
-  "anyOf": [
-    {
+    },
+    "allowScripts": {
+      "description": "Records which dependencies are permitted to run install scripts (preinstall, install, postinstall, and prepare for non-registry sources). Maintained via the \"npm approve-scripts\" command, which enforces a default-deny policy: install scripts for any dependency without a matching entry are silently skipped. Keys are package identifiers — either name-only (e.g. \"pkg\") or pinned with a version (e.g. \"pkg@1.2.3\"); by default entries are pinned so approval is version-specific. A value of true allows the dependency's install scripts to run, while false explicitly denies them (existing false entries are never silently overridden).",
       "type": "object",
-      "not": {
-        "required": [
-          "bundledDependencies",
-          "bundleDependencies"
-        ]
+      "additionalProperties": {
+        "type": "boolean"
       }
     },
-    {
-      "type": "object",
-      "not": {
-        "required": [
-          "bundleDependencies"
-        ]
-      },
-      "required": [
-        "bundledDependencies"
-      ]
-    },
-    {
-      "type": "object",
-      "not": {
-        "required": [
-          "bundledDependencies"
-        ]
-      },
-      "required": [
-        "bundleDependencies"
+    "sideEffects": {
+      "description": "Provides hints to the Webpack compiler, denoting which files in your project are \"pure\" and therefore safe to prune if unused.",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        }
       ]
     }
-  ],
+  },
   "$id": "https://www.schemastore.org/package.json"
 }
