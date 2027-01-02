@@ -27,6 +27,21 @@ pub(crate) struct InstalledArchive {
     pub lease: Option<InstallationLease>,
 }
 
+impl InstalledArchive {
+    pub fn clean_up_older_versions(&self, fs: Arc<dyn Fs>, executor: &BackgroundExecutor) {
+        let directory = self.directory.clone();
+        executor
+            .spawn(async move {
+                if let Some(base) = directory.parent() {
+                    remove_stale_versions(fs.as_ref(), base, &directory)
+                        .await
+                        .log_err();
+                }
+            })
+            .detach();
+    }
+}
+
 impl ArchiveSpec<'_> {
     pub async fn ensure_installed(
         self,
@@ -192,7 +207,7 @@ struct StaleArchiveCacheEntries {
 }
 
 /// Only retire older installations once the caller has validated the new server's entry point.
-pub(crate) async fn remove_stale_versions(
+async fn remove_stale_versions(
     fs: &dyn Fs,
     base_dir: &Path,
     current_version_dir: &Path,

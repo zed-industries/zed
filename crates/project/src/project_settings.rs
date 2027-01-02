@@ -217,6 +217,7 @@ pub enum ContextServerSettings {
         oauth: Option<OAuthClientSettings>,
     },
     Npm(settings::NpmContextServerSettings),
+    Mcpb(settings::McpbContextServerSettings),
     Extension {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
@@ -245,6 +246,7 @@ impl From<settings::ContextServerSettingsContent> for ContextServerSettings {
                 command,
             },
             settings::ContextServerSettingsContent::Npm(server) => Self::Npm(server),
+            settings::ContextServerSettingsContent::Mcpb(server) => Self::Mcpb(server),
             settings::ContextServerSettingsContent::Extension {
                 enabled,
                 remote,
@@ -287,6 +289,7 @@ impl Into<settings::ContextServerSettingsContent> for ContextServerSettings {
                 command,
             },
             Self::Npm(server) => settings::ContextServerSettingsContent::Npm(server),
+            Self::Mcpb(server) => settings::ContextServerSettingsContent::Mcpb(server),
             ContextServerSettings::Extension {
                 enabled,
                 remote,
@@ -333,6 +336,7 @@ impl ContextServerSettings {
     pub(crate) fn registry_version(&self) -> Option<&str> {
         match self {
             Self::Npm(server) => Some(&server.registry_version),
+            Self::Mcpb(server) => Some(&server.registry_version),
             Self::Http {
                 registry_version, ..
             } => registry_version.as_deref(),
@@ -346,6 +350,7 @@ impl ContextServerSettings {
             | Self::Http { enabled, .. }
             | Self::Extension { enabled, .. } => *enabled,
             Self::Npm(server) => server.enabled,
+            Self::Mcpb(server) => server.enabled,
         }
     }
 }

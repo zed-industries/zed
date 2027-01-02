@@ -110,19 +110,7 @@ pub(super) fn key_values(
                 }
             }
             RegistryInputKind::Environment => {
-                // The registry can configure the server, not the loader or Node runtime.
-                if key.is_empty()
-                    || !key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                    || matches!(
-                        key.as_str(),
-                        "path" | "bash_env" | "env" | "comspec" | "systemroot"
-                    )
-                    || ["node_", "npm_", "ld_", "dyld_"]
-                        .iter()
-                        .any(|prefix| key.starts_with(prefix))
-                {
+                if !valid_environment_key(&key) {
                     return None;
                 }
                 ["api_key", "token", "password", "secret"]
@@ -139,6 +127,18 @@ pub(super) fn key_values(
         inputs.push(input);
     }
     Some(inputs)
+}
+
+// Packages can configure the server, not the loader or Node runtime.
+pub(super) fn valid_environment_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !matches!(key, "path" | "bash_env" | "env" | "comspec" | "systemroot")
+        && !["node_", "npm_", "ld_", "dyld_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 #[derive(Default)]

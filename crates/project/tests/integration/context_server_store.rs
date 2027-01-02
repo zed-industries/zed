@@ -1598,6 +1598,10 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
                             "npm": "@scope/tools@1.2.3",
                             "registry_version": "2"
                         },
+                        "org.example/bundle": {
+                            "mcpb": {"url": "https://example.test/server.mcpb", "sha256": "a".repeat(64)},
+                            "registry_version": "1"
+                        },
                         "org.example/remote": {
                             "url": "https://example.test/mcp",
                             "registry_version": "2",
@@ -1653,7 +1657,7 @@ async fn test_multi_worktree_context_server_settings(cx: &mut TestAppContext) {
         assert_eq!(
             store.configured_server_ids(),
             std::slice::from_ref(&server_a_id),
-            "a worktree cannot approve an npm install or access to saved credentials"
+            "a worktree cannot approve a package install or access to saved credentials"
         );
     });
 

@@ -544,6 +544,7 @@ pub enum ContextServerSettingsContent {
         oauth: Option<OAuthClientSettings>,
     },
     Npm(NpmContextServerSettings),
+    Mcpb(McpbContextServerSettings),
     Extension {
         /// Whether the context server is enabled.
         #[serde(default = "default_true")]
@@ -582,6 +583,24 @@ pub struct NpmContextServerSettings {
     /// Identifies secret environment variables in the credential store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_credentials: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema, MergeFrom, Debug)]
+pub struct McpbContextServerSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Bundle approved for local execution. Only user settings can authorize a bundle.
+    pub mcpb: McpbPackage,
+    /// Version of the registry listing, not the bundle's manifest version.
+    pub registry_version: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema, MergeFrom, Debug)]
+pub struct McpbPackage {
+    /// HTTPS download URL of the bundle.
+    pub url: String,
+    /// SHA-256 digest of the archive, verified before extraction.
+    pub sha256: String,
 }
 
 impl ProjectSettingsContent {
@@ -626,6 +645,7 @@ impl ContextServerSettingsContent {
             | Self::Http { enabled: value, .. }
             | Self::Extension { enabled: value, .. } => *value = enabled,
             Self::Npm(server) => server.enabled = enabled,
+            Self::Mcpb(server) => server.enabled = enabled,
         }
     }
 }

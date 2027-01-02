@@ -9,10 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use collections::HashMap;
 use fs::Fs;
 use github_releases::{AssetKind, ServerAsset};
-use gpui::{
-    AppContext as _, AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task,
-    TaskExt,
-};
+use gpui::{AsyncApp, Context, Entity, EventEmitter, SharedString, Subscription, Task, TaskExt};
 use http_client::HttpClient;
 use itertools::Itertools as _;
 use managed_resources::ManagedResourceStore;
@@ -29,7 +26,7 @@ use util::{ResultExt as _, debug_panic};
 use crate::ProjectEnvironment;
 use crate::agent_registry_store::{AgentRegistryStore, RegistryAgent, RegistryTargetConfig};
 pub use crate::registry_archive::InstallationLease as AgentInstallationLease;
-use crate::registry_archive::{self, ArchiveSpec, sanitize_path_component};
+use crate::registry_archive::{ArchiveSpec, sanitize_path_component};
 use crate::registry_npm::NpmPackageSpec;
 use crate::worktree_store::WorktreeStore;
 
@@ -1145,16 +1142,7 @@ impl ExternalAgentServer for LocalRegistryArchiveAgent {
                 }
             };
 
-            cx.background_spawn(async move {
-                registry_archive::remove_stale_versions(
-                    fs.as_ref(),
-                    &installation_dir,
-                    &installed.directory,
-                )
-                .await
-                .log_err();
-            })
-            .detach();
+            installed.clean_up_older_versions(fs, cx.background_executor());
 
             let mut args = target_config.args.clone();
             args.extend(extra_args);
@@ -1523,7 +1511,7 @@ mod tests {
         AgentRegistryStore, RegistryAgent, RegistryAgentMetadata, RegistryNpxAgent,
     };
     use crate::worktree_store::{WorktreeIdCounter, WorktreeStore};
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
     #[cfg(feature = "test-support")]
     use http_client::{AsyncBody, FakeHttpClient, Response};
     use settings::Settings as _;

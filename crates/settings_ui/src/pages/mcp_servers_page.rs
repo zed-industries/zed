@@ -194,6 +194,9 @@ fn render_context_server(
 
     let package = match server_settings {
         Some(ContextServerSettings::Npm(server)) => Some(server.npm.clone()),
+        Some(ContextServerSettings::Mcpb(server)) => {
+            Some(format!("MCPB · {}", server.registry_version))
+        }
         _ => None,
     };
 
@@ -814,7 +817,9 @@ impl McpServerForm {
                     }
                     oauth_initial = oauth.as_ref().map(|oauth| oauth.client_id.clone());
                 }
-                ContextServerSettings::Extension { .. } | ContextServerSettings::Npm(_) => {}
+                ContextServerSettings::Extension { .. }
+                | ContextServerSettings::Npm(_)
+                | ContextServerSettings::Mcpb(_) => {}
             }
         }
 
