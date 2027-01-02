@@ -241,6 +241,7 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) {
         if let Some(position) = self.multibuffer.read(cx).location_for_path(&path_key, cx) {
+            self.pending_scroll = None;
             self.editor.update(cx, |editor, cx| {
                 editor.rhs_editor().update(cx, |editor, cx| {
                     editor.change_selections(

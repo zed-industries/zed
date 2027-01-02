@@ -957,7 +957,7 @@ mod tests {
     use db::indoc;
     use editor::test::editor_test_context::{EditorTestContext, assert_state_with_diff};
     use gpui::{TestAppContext, VisualTestContext};
-    use multi_buffer::PathKey;
+    use multi_buffer::{PathKey, ToPoint as _};
     use project::{FakeFs, git_store::MAX_CONCURRENT_OBJECT_READS};
     use serde_json::json;
     use settings::{DiffViewStyle, GitPanelGroupBy, GitPanelSortBy, SettingsStore};
@@ -1601,6 +1601,116 @@ mod tests {
             }),
             vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
         );
+    }
+
+    #[gpui::test]
+    async fn test_stage_and_next_keeps_cursor_on_target_hunk_while_loading(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+
+        let project_root = Path::new(path!("/project"));
+        let fs = FakeFs::new(cx.executor());
+        let context = (1..20)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        // Keep the initial load in flight after the target file is visible.
+        fs.insert_tree(
+            project_root,
+            json!({
+                ".git": {},
+                "a.txt": format!("new first\n{context}new second\n"),
+                "b.txt": "untracked\n",
+                "c.txt": "untracked\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            &project_root.join(".git"),
+            &[("a.txt", format!("old first\n{context}old second\n"))],
+        );
+
+        let project = Project::test(fs, [project_root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repo_path = git::repository::repo_path("a.txt");
+        let entry = project.read_with(cx, |project, cx| {
+            let repo = project.active_repository(cx).unwrap();
+            let status = repo.read(cx).status_for_path(&repo_path).unwrap();
+            GitStatusEntry {
+                repo_path,
+                status: status.status,
+                staging: status.status.staging(),
+                diff_stat: None,
+            }
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+
+        let item = workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, Some(entry), window, cx);
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let multibuffer = item.read_with(cx, |item, cx| item.multibuffer(cx));
+        cx.condition(&multibuffer, |multibuffer, _| !multibuffer.is_empty())
+            .await;
+        let paths = item.read_with(cx, |item, cx| item.excerpt_file_paths(cx));
+        assert_eq!(paths, ["a.txt"]);
+
+        let editor = item.read_with(cx, |item, cx| {
+            let editor = item.editor(cx);
+            let editor = editor.read(cx);
+            assert!(editor.lhs_editor().is_some());
+            editor.rhs_editor().clone()
+        });
+        let cursor_row = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let cursor = editor.selections.newest_anchor().head();
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let (buffer, point) = snapshot
+                    .point_to_buffer_point(cursor.to_point(&snapshot))
+                    .unwrap();
+                assert_eq!(buffer.file().unwrap().path().as_ref(), rel_path("a.txt"));
+                point.row
+            })
+        };
+        assert_eq!(cursor_row(cx), 0);
+        cx.focus(&editor);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_action(StageAndNext.boxed_clone(), cx);
+        });
+        assert_eq!(cursor_row(cx), 20);
+
+        cx.run_until_parked();
+        let hunk_statuses = editor.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .diff_hunks_in_ranges(&[editor::Anchor::Min..editor::Anchor::Max], &snapshot)
+                .take(2)
+                .map(|hunk| hunk.status.secondary)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            hunk_statuses,
+            [
+                DiffHunkSecondaryStatus::NoSecondaryHunk,
+                DiffHunkSecondaryStatus::HasSecondaryHunk,
+            ]
+        );
+        assert_eq!(cursor_row(cx), 20);
     }
 
     #[gpui::test(iterations = 10)]
