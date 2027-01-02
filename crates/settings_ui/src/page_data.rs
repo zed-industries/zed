@@ -11965,19 +11965,23 @@ mod tests {
             set_font_settings(
                 cx,
                 r#"{
-                    "ui_font_family": "Custom Font",
+                    "ui_font_family": "UI Font",
                     "ui_font_size": 18,
-                    "buffer_font_family": "Custom Font",
-                    "buffer_font_size": 18
+                    "buffer_font_family": "Buffer Font",
+                    "buffer_font_size": 24
                 }"#,
             );
             let store = cx.global::<SettingsStore>();
-            for item in [agent_family, agent_buffer_family, mermaid_family] {
+            for (item, expected) in [
+                (agent_family, "UI Font"),
+                (agent_buffer_family, "Buffer Font"),
+                (mermaid_family, "UI Font"),
+            ] {
                 assert!(reset_action(item, cx).is_none());
                 assert_eq!(item.field.file_set_in(user.clone(), cx).0, SettingsFile::Default);
                 let field = item.field.as_any().downcast_ref::<SettingField<FontFamilyName>>().expect("font family field");
                 let displayed = font_setting_value(field, store, &user, item.metadata.as_deref());
-                assert_eq!(displayed.map(|font| font.0.as_ref()), Some("Custom Font"));
+                assert_eq!(displayed.map(|font| font.0.as_ref()), Some(expected));
             }
             for (item, expected) in [(agent_size, 12.0), (agent_ui_size, 18.0)] {
                 let field = item.field.as_any().downcast_ref::<SettingField<FontSize>>().expect("font size field");
