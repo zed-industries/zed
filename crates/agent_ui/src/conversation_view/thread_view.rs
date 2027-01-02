@@ -9701,6 +9701,7 @@ impl ThreadView {
         group: SharedString,
         is_preview: bool,
         command: Entity<Markdown>,
+        disclosure: Option<Disclosure>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -9758,7 +9759,14 @@ impl ThreadView {
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
             .child(markdown_element)
-            .child(div().absolute().top_1().right_1().child(copy_button))
+            .child(
+                h_flex()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .child(copy_button)
+                    .children(disclosure),
+            )
     }
 
     fn render_terminal_tool_call(
@@ -9828,6 +9836,7 @@ impl ThreadView {
             header_group.clone(),
             false,
             tool_call.label.clone(),
+            None,
             window,
             cx,
         );
@@ -10212,6 +10221,25 @@ impl ThreadView {
             .is_tool_call_content_visible(tool_call)
             || generic_permissions.is_some();
 
+        let toggle_output = || {
+            let id = tool_call.id.clone();
+            cx.listener(move |this, _, window, cx| {
+                this.entry_view_state.update(cx, |state, _| {
+                    state.toggle_tool_call_expansion(&id);
+                });
+                this.materialize_tool_call_views(entry_ix, window, cx);
+                this.refresh_thread_search(window, cx);
+                cx.notify();
+            })
+        };
+        let output_disclosure = || {
+            Disclosure::new(("expand-output", entry_ix), is_open)
+                .opened_icon(IconName::ChevronUp)
+                .closed_icon(IconName::ChevronDown)
+                .visible_on_hover(&card_header_id)
+                .on_click(toggle_output())
+        };
+
         let input_output_header = |label: SharedString| {
             Label::new(label)
                 .size(LabelSize::XSmall)
@@ -10455,9 +10483,14 @@ impl ThreadView {
                             card_header_id.clone(),
                             true,
                             tool_call.label.clone(),
+                            is_collapsible.then(output_disclosure),
                             window,
                             cx,
                         )
+                        .id(("command-preview", entry_ix))
+                        .when(is_collapsible, |this| {
+                            this.cursor_pointer().on_click(toggle_output())
+                        })
                         .bg(self.tool_card_header_bg(cx)),
                     )
                 } else {
@@ -10497,37 +10530,7 @@ impl ThreadView {
                                             h_flex()
                                                 .pr_0p5()
                                                 .gap_1()
-                                                .when(is_collapsible, |this| {
-                                                    this.child(
-                                                        Disclosure::new(
-                                                            ("expand-output", entry_ix),
-                                                            is_open,
-                                                        )
-                                                        .opened_icon(IconName::ChevronUp)
-                                                        .closed_icon(IconName::ChevronDown)
-                                                        .visible_on_hover(&card_header_id)
-                                                        .on_click(cx.listener({
-                                                            let id = tool_call.id.clone();
-                                                            move |this: &mut Self,
-                                                                  _,
-                                                                  window,
-                                                                  cx: &mut Context<Self>| {
-                                                                this.entry_view_state.update(
-                                                                    cx,
-                                                                    |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
-                                                                    },
-                                                                );
-                                                                this.materialize_tool_call_views(entry_ix, window, cx);
-                                                                this.refresh_thread_search(window, cx);
-                                                                cx.notify();
-                                                            }
-                                                        })),
-                                                    )
-                                                })
+                                                .children(is_collapsible.then(output_disclosure))
                                                 .when(failed_or_canceled, |this| {
                                                     if is_cancelled_edit && !has_diff_changes {
                                                         this.child(

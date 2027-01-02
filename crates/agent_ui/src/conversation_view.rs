@@ -14224,6 +14224,61 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_execute_tool_call_with_text_output_can_be_expanded(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+
+        for update in [
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("shell", "echo 123").kind(acp_v1::ToolKind::Execute),
+            ),
+            acp_v1::SessionUpdate::ToolCallUpdate(acp_v1::ToolCallUpdate::new(
+                "shell",
+                acp_v1::ToolCallUpdateFields::new()
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .content(vec!["123".into()]),
+            )),
+        ] {
+            thread
+                .update(cx, |thread, cx| thread.handle_session_update(update, cx))
+                .expect("tool update should apply");
+            cx.run_until_parked();
+        }
+
+        let header = cx
+            .debug_bounds("tool-call-shell-standalone")
+            .expect("execute card should be visible")
+            .center();
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
+        cx.simulate_click(header, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("tool-call-output-0-0").is_some(),
+            "clicking the command should reveal its text output"
+        );
+
+        cx.simulate_mouse_move(header, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let copy = cx.debug_bounds("ICON-Copy").expect("copy command button");
+        cx.simulate_click(copy.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("echo 123".to_string())
+        );
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
+
+        let collapse = cx.debug_bounds("ICON-ChevronUp").expect("collapse button");
+        cx.simulate_click(collapse.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
+    }
+
+    #[gpui::test]
     async fn test_thread_search_includes_expanded_tool_call_content(cx: &mut TestAppContext) {
         init_test(cx);
 
