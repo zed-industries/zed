@@ -39,6 +39,7 @@ pub struct EditorSettings {
     pub scroll_sensitivity: f32,
     pub mouse_wheel_zoom: bool,
     pub fast_scroll_sensitivity: f32,
+    pub smooth_scrolling: SmoothScrollingSettings,
     pub sticky_scroll: StickyScroll,
     pub relative_line_numbers: RelativeLineNumbers,
     pub seed_search_query_from_cursor: SeedQuerySetting,
@@ -104,6 +105,17 @@ pub struct Jupyter {
     /// Whether the Jupyter feature is enabled.
     ///
     /// Default: true
+    pub enabled: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SmoothScrollingSettings {
+    /// Whether smooth scrolling is enabled in the editor.
+    /// Animates discrete mouse wheel (`ScrollDelta::Lines`) and keyboard/programmatic
+    /// scrolling while leaving precise pixel/trackpad scrolling untouched.
+    /// Respects `reduce_motion`.
+    ///
+    /// Default: false
     pub enabled: bool,
 }
 
@@ -238,6 +250,7 @@ impl Settings for EditorSettings {
         let toolbar = editor.toolbar.unwrap();
         let search = editor.search.unwrap();
         let drag_and_drop_selection = editor.drag_and_drop_selection.unwrap();
+        let smooth_scrolling = editor.smooth_scrolling.unwrap_or_default();
         let sticky_scroll = editor.sticky_scroll.unwrap();
         let commit_view = content.git.as_ref().unwrap().commit_view.unwrap();
         let file_diff = content.git.as_ref().unwrap().file_diff.unwrap();
@@ -306,6 +319,9 @@ impl Settings for EditorSettings {
             scroll_sensitivity: editor.scroll_sensitivity.unwrap(),
             mouse_wheel_zoom: editor.mouse_wheel_zoom.unwrap(),
             fast_scroll_sensitivity: editor.fast_scroll_sensitivity.unwrap(),
+            smooth_scrolling: SmoothScrollingSettings {
+                enabled: smooth_scrolling.enabled.unwrap_or(false),
+            },
             sticky_scroll: StickyScroll {
                 enabled: sticky_scroll.enabled.unwrap(),
             },

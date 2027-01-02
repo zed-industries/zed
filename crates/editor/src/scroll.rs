@@ -1,4 +1,5 @@
 mod actions;
+mod animation;
 pub(crate) mod autoscroll;
 pub(crate) mod scroll_amount;
 
@@ -10,6 +11,8 @@ use crate::{
     hover_popover::hide_hover,
     persistence::EditorDb,
 };
+use animation::{ScrollAnimation, ScrollViewportExtent};
+pub use animation::{ScrollAnimationKind, ScrollBehavior};
 pub use autoscroll::{Autoscroll, AutoscrollStrategy};
 use core::fmt::Debug;
 use gpui::{
@@ -20,12 +23,19 @@ use language::language_settings::{AllLanguageSettings, SoftWrap};
 use language::{Bias, Point};
 pub use scroll_amount::ScrollAmount;
 use settings::Settings;
-use std::{cmp::Ordering, time::Duration};
+use std::{
+    cmp::Ordering,
+    time::{Duration, Instant},
+};
 use ui::scrollbars::ScrollbarAutoHide;
 use util::ResultExt;
 use workspace::{ItemId, WorkspaceId};
 
 const SCROLLBAR_SHOW_INTERVAL: Duration = Duration::from_secs(1);
+
+pub(crate) fn should_smooth_scroll(cx: &App) -> bool {
+    EditorSettings::get_global(cx).smooth_scrolling.enabled && !cx.reduce_motion()
+}
 
 pub struct WasScrolled(pub(crate) bool);
 
@@ -70,6 +80,7 @@ impl ScrollAnchor {
 pub struct SharedScrollAnchor {
     pub scroll_anchor: ScrollAnchor,
     pub display_map_id: Option<EntityId>,
+    pub(crate) animation: ScrollAnimation,
 }
 
 impl SharedScrollAnchor {
@@ -136,7 +147,7 @@ impl ActiveScrollbarState {
     }
 }
 
-pub struct ScrollManager {
+pub(crate) struct ScrollManager {
     pub(crate) vertical_scroll_margin: ScrollOffset,
     anchor: Entity<SharedScrollAnchor>,
     /// Value to be used for clamping the x component of the SharedScrollAnchor's offset.
@@ -150,6 +161,7 @@ pub struct ScrollManager {
     /// (true) or remote (false). Local requests are initiated by user actions,
     /// while remote requests come from external sources.
     autoscroll_request: Option<(Autoscroll, bool)>,
+    pending_horizontal_autoscroll: Option<(Autoscroll, bool)>,
     last_autoscroll: Option<(
         gpui::Point<ScrollOffset>,
         ScrollOffset,
@@ -171,6 +183,7 @@ impl ScrollManager {
         let anchor = cx.new(|_| SharedScrollAnchor {
             scroll_anchor: ScrollAnchor::new(),
             display_map_id: None,
+            animation: ScrollAnimation::new(),
         });
         ScrollManager {
             vertical_scroll_margin: EditorSettings::get_global(cx).vertical_scroll_margin,
@@ -178,6 +191,7 @@ impl ScrollManager {
             scroll_max_x: None,
             ongoing: OngoingScroll::default(),
             autoscroll_request: None,
+            pending_horizontal_autoscroll: None,
             show_scrollbars: true,
             hide_scrollbar_task: None,
             active_scrollbar: None,
@@ -201,6 +215,7 @@ impl ScrollManager {
         self.anchor.update(cx, |this, _| {
             this.scroll_anchor = native_anchor;
             this.display_map_id = Some(my_snapshot.display_map_id);
+            this.animation.cancel();
         });
         self.ongoing = other.ongoing;
     }
@@ -279,6 +294,7 @@ impl ScrollManager {
         self.anchor = cx.new(|_| SharedScrollAnchor {
             scroll_anchor,
             display_map_id: Some(snapshot.display_map_id),
+            animation: ScrollAnimation::new(),
         });
     }
 
@@ -302,6 +318,98 @@ impl ScrollManager {
         pos
     }
 
+    fn viewport_extent(&self) -> ScrollViewportExtent {
+        ScrollViewportExtent::new(self.visible_column_count, self.visible_line_count)
+    }
+
+    fn clamp_visual_position(
+        &self,
+        mut position: gpui::Point<ScrollOffset>,
+    ) -> gpui::Point<ScrollOffset> {
+        position.x = position.x.max(0.0);
+        position.y = position.y.max(0.0);
+        if let Some(max_x) = self.scroll_max_x {
+            position.x = position.x.min(max_x);
+        }
+        position
+    }
+
+    pub(crate) fn has_active_animation(&self, cx: &App) -> bool {
+        self.anchor.read(cx).animation.is_active()
+    }
+
+    pub(crate) fn cancel_animation(&mut self, cx: &mut Context<Editor>) {
+        if self.anchor.read(cx).animation.is_active() {
+            self.anchor.update(cx, |shared, _| {
+                shared.animation.cancel();
+            });
+        }
+    }
+
+    pub(crate) fn take_visual_scroll_position_and_cancel(
+        &mut self,
+        snapshot: &DisplaySnapshot,
+        now: Instant,
+        cx: &mut Context<Editor>,
+    ) -> Option<gpui::Point<ScrollOffset>> {
+        let animation = self.anchor.read(cx).animation;
+        if !animation.is_active() {
+            return None;
+        }
+        if !animation.is_active_at(now) {
+            self.cancel_animation(cx);
+            return None;
+        }
+        let logical = self.scroll_position(snapshot, cx);
+        let offset = self
+            .anchor
+            .update(cx, |shared, _| shared.animation.take_offset_and_cancel(now));
+        cx.notify();
+        Some(self.clamp_visual_position(logical + offset))
+    }
+
+    pub(crate) fn visual_scroll_position(
+        &self,
+        logical_position: gpui::Point<ScrollOffset>,
+        cx: &App,
+    ) -> gpui::Point<ScrollOffset> {
+        if !should_smooth_scroll(cx) {
+            return logical_position;
+        }
+        let animation = self.anchor.read(cx).animation;
+        if !animation.is_active() {
+            return logical_position;
+        }
+        let offset = animation.current_offset(cx.background_executor().now());
+        point(
+            (logical_position.x + offset.x).max(0.0),
+            (logical_position.y + offset.y).max(0.0),
+        )
+    }
+
+    pub(crate) fn sample_visual_scroll_position(
+        &mut self,
+        logical_position: gpui::Point<ScrollOffset>,
+        cx: &mut Context<Editor>,
+    ) -> (gpui::Point<ScrollOffset>, bool) {
+        if !should_smooth_scroll(cx) {
+            self.cancel_animation(cx);
+            return (logical_position, false);
+        }
+        if !self.anchor.read(cx).animation.is_active() {
+            return (logical_position, false);
+        }
+        let now = cx.background_executor().now();
+        let sample = self
+            .anchor
+            .update(cx, |shared, _| shared.animation.sample(now));
+        let visual = point(
+            (logical_position.x + sample.offset.x).max(0.0),
+            (logical_position.y + sample.offset.y).max(0.0),
+        );
+        (visual, sample.is_active)
+    }
+
     fn set_scroll_position(
         &mut self,
         scroll_position: gpui::Point<ScrollOffset>,
@@ -309,6 +417,7 @@ impl ScrollManager {
         scroll_beyond_last_line: ScrollBeyondLastLine,
         local: bool,
         autoscroll: bool,
+        behavior: ScrollBehavior,
         workspace_id: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Editor>,
@@ -356,6 +465,7 @@ impl ScrollManager {
             scroll_top_buffer_point.row,
             local,
             autoscroll,
+            behavior,
             workspace_id,
             window,
             cx,
@@ -369,6 +479,7 @@ impl ScrollManager {
         top_row: u32,
         local: bool,
         autoscroll: bool,
+        behavior: ScrollBehavior,
         workspace_id: Option<WorkspaceId>,
         window: &mut Window,
         cx: &mut Context<Editor>,
@@ -383,17 +494,47 @@ impl ScrollManager {
             anchor
         };
 
-        self.scroll_max_x.take();
+        let old_scroll_max_x = self.scroll_max_x.take();
         self.autoscroll_request.take();
+        if !autoscroll {
+            self.pending_horizontal_autoscroll.take();
+        }
 
-        let current = self.anchor.read(cx);
+        let current = *self.anchor.read(cx);
+        let animation_kind = behavior
+            .animation_kind()
+            .filter(|_| should_smooth_scroll(cx));
+
         if current.scroll_anchor == adjusted_anchor {
+            if animation_kind.is_none() && current.animation.is_active() {
+                self.cancel_animation(cx);
+                cx.notify();
+            }
             return WasScrolled(false);
         }
+
+        let animation_update = animation_kind.map(|kind| {
+            let mut old_position = current.scroll_position(display_map);
+            if let Some(max_x) = old_scroll_max_x {
+                old_position.x = old_position.x.min(max_x);
+            }
+            let new_position = adjusted_anchor.scroll_position(display_map);
+            let target_delta = new_position - old_position;
+            let now = cx.background_executor().now();
+            let viewport = self.viewport_extent();
+            (target_delta, kind, viewport, now)
+        });
 
         self.anchor.update(cx, |shared, _| {
             shared.scroll_anchor = adjusted_anchor;
             shared.display_map_id = Some(display_map.display_map_id);
+            if let Some((target_delta, kind, viewport, now)) = animation_update {
+                shared
+                    .animation
+                    .animate_delta(target_delta, kind, viewport, now);
+            } else if shared.animation.is_active() {
+                shared.animation.cancel();
+            }
         });
         cx.emit(EditorEvent::ScrollPositionChanged { local, autoscroll });
         self.show_scrollbars(window, cx);
@@ -456,6 +597,17 @@ impl ScrollManager {
 
     pub fn take_autoscroll_request(&mut self) -> Option<(Autoscroll, bool)> {
         self.autoscroll_request.take()
+    }
+
+    pub(crate) fn take_pending_horizontal_autoscroll(&mut self) -> Option<(Autoscroll, bool)> {
+        self.pending_horizontal_autoscroll.take()
+    }
+
+    pub(crate) fn set_pending_horizontal_autoscroll(
+        &mut self,
+        request: Option<(Autoscroll, bool)>,
+    ) {
+        self.pending_horizontal_autoscroll = request;
     }
 
     pub fn active_scrollbar_state(&self) -> Option<&ActiveScrollbarState> {
@@ -549,10 +701,19 @@ impl ScrollManager {
         self.minimap_thumb_state
     }
 
-    pub fn clamp_scroll_left(&mut self, max: f64, cx: &App) -> bool {
+    pub fn clamp_scroll_left(&mut self, max: f64, cx: &mut Context<Editor>) -> bool {
         let current_x = self.anchor.read(cx).scroll_anchor.offset.x;
         self.scroll_max_x = Some(max);
-        current_x > max
+        if current_x > max {
+            if self.anchor.read(cx).animation.is_active() {
+                self.anchor.update(cx, |shared, _| {
+                    shared.animation.cancel_axis(Axis::Horizontal);
+                });
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_forbid_vertical_scroll(&mut self, forbid: bool) {
@@ -630,6 +791,23 @@ impl Editor {
         self.scroll_manager.visible_column_count = Some(columns);
     }
 
+    pub fn scroll_anchor(&self, cx: &App) -> ScrollAnchor {
+        self.scroll_manager.shared_scroll_anchor(cx).scroll_anchor
+    }
+
+    pub(crate) fn take_visual_scroll_position_and_cancel_animation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Point<ScrollOffset>> {
+        if !self.scroll_manager.has_active_animation(cx) {
+            return None;
+        }
+        let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
+        let now = cx.background_executor().now();
+        self.scroll_manager
+            .take_visual_scroll_position_and_cancel(&display_map, now, cx)
+    }
+
     pub fn apply_scroll_delta(
         &mut self,
         scroll_delta: gpui::Point<f32>,
@@ -642,7 +820,15 @@ impl Editor {
         }
         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
         let position = self.scroll_manager.scroll_position(&display_map, cx) + delta.map(f64::from);
-        self.set_scroll_position_taking_display_map(position, true, false, display_map, window, cx);
+        self.set_scroll_position_taking_display_map(
+            position,
+            true,
+            false,
+            ScrollBehavior::instant(),
+            display_map,
+            window,
+            cx,
+        );
     }
 
     pub fn set_scroll_position(
@@ -651,12 +837,27 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WasScrolled {
+        self.set_scroll_position_with_behavior(
+            scroll_position,
+            ScrollBehavior::instant(),
+            window,
+            cx,
+        )
+    }
+
+    pub fn set_scroll_position_with_behavior(
+        &mut self,
+        scroll_position: gpui::Point<ScrollOffset>,
+        behavior: ScrollBehavior,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WasScrolled {
         let mut position = scroll_position;
         if self.scroll_manager.forbid_vertical_scroll {
             let current_position = self.scroll_position(cx);
             position.y = current_position.y;
         }
-        self.set_scroll_position_internal(position, true, false, window, cx)
+        self.set_scroll_position_internal(position, true, false, behavior, window, cx)
     }
 
     /// Scrolls so that `row` is at the top of the editor view.
@@ -666,16 +867,27 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
+        self.set_scroll_top_row_with_behavior(row, ScrollBehavior::instant(), window, cx);
+    }
+
+    pub(crate) fn set_scroll_top_row_with_behavior(
+        &mut self,
+        row: DisplayRow,
+        behavior: ScrollBehavior,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) {
         let snapshot = self.snapshot(window, cx).display_snapshot;
         let new_screen_top = DisplayPoint::new(row, 0);
         let new_screen_top = new_screen_top.to_offset(&snapshot, Bias::Left);
         let new_anchor = snapshot.buffer_snapshot().anchor_before(new_screen_top);
 
-        self.set_scroll_anchor(
+        self.set_scroll_anchor_with_behavior(
             ScrollAnchor {
                 anchor: new_anchor,
                 offset: Default::default(),
             },
+            behavior,
             window,
             cx,
         );
@@ -686,20 +898,28 @@ impl Editor {
         scroll_position: gpui::Point<ScrollOffset>,
         local: bool,
         autoscroll: bool,
+        behavior: ScrollBehavior,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WasScrolled {
         let map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
-        let was_scrolled = self.set_scroll_position_taking_display_map(
+        self.set_scroll_position_taking_display_map(
             scroll_position,
             local,
             autoscroll,
+            behavior,
             map,
             window,
             cx,
-        );
+        )
+    }
 
-        was_scrolled
+    fn effective_scroll_behavior(&self, behavior: ScrollBehavior) -> ScrollBehavior {
+        if matches!(self.mode, EditorMode::Minimap { .. }) {
+            ScrollBehavior::instant()
+        } else {
+            behavior
+        }
     }
 
     fn set_scroll_position_taking_display_map(
@@ -707,6 +927,7 @@ impl Editor {
         scroll_position: gpui::Point<ScrollOffset>,
         local: bool,
         autoscroll: bool,
+        behavior: ScrollBehavior,
         display_map: DisplaySnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -724,12 +945,14 @@ impl Editor {
             scroll_position
         };
         let scroll_beyond_last_line = self.scroll_beyond_last_line(cx);
+        let behavior = self.effective_scroll_behavior(behavior);
         self.scroll_manager.set_scroll_position(
             adjusted_position,
             &display_map,
             scroll_beyond_last_line,
             local,
             autoscroll,
+            behavior,
             workspace_id,
             window,
             cx,
@@ -747,6 +970,16 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_scroll_anchor_with_behavior(scroll_anchor, ScrollBehavior::instant(), window, cx);
+    }
+
+    fn set_scroll_anchor_with_behavior(
+        &mut self,
+        scroll_anchor: ScrollAnchor,
+        behavior: ScrollBehavior,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         hide_hover(self, cx);
         let workspace_id = self.workspace.as_ref().and_then(|workspace| workspace.1);
         let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
@@ -754,12 +987,14 @@ impl Editor {
             .anchor
             .to_point(&self.buffer().read(cx).snapshot(cx))
             .row;
+        let behavior = self.effective_scroll_behavior(behavior);
         self.scroll_manager.set_anchor(
             scroll_anchor,
             &display_map,
             top_row,
             true,
             false,
+            behavior,
             workspace_id,
             window,
             cx,
@@ -787,6 +1022,7 @@ impl Editor {
             top_row,
             false,
             false,
+            ScrollBehavior::instant(),
             workspace_id,
             window,
             cx,
@@ -846,7 +1082,12 @@ impl Editor {
                 amount.columns(visible_column_count),
                 amount.lines(visible_line_count),
             );
-        self.set_scroll_position(new_position, window, cx);
+        self.set_scroll_position_with_behavior(
+            new_position,
+            ScrollBehavior::keyboard(),
+            window,
+            cx,
+        );
     }
 
     pub fn scroll_screen_with_cursor_margin(
@@ -977,5 +1218,735 @@ impl Editor {
             };
             self.set_scroll_anchor(scroll_anchor, window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_tests::{init_test, update_test_editor_settings};
+    use crate::test::editor_test_context::EditorTestContext;
+    use crate::{CursorShape, MovePageDown, ScrollCursorCenter};
+    use gpui::{
+        BorrowAppContext as _, ScrollDelta, ScrollEvent, TestAppContext, UpdateGlobal as _,
+        VisualContext as _, px, size,
+    };
+    use settings::SettingsStore;
+
+    async fn setup_smooth_scroll_editor(
+        cx: &mut TestAppContext,
+        smooth_enabled: bool,
+        line_count: usize,
+    ) -> (EditorTestContext, Pixels) {
+        init_test(cx, |_| {});
+        update_test_editor_settings(cx, &move |settings| {
+            settings.smooth_scrolling.get_or_insert_default().enabled = Some(smooth_enabled);
+        });
+        let mut editor_cx = EditorTestContext::new(cx).await;
+        let line_height = editor_cx.update_editor(|editor, window, cx| {
+            editor
+                .style(cx)
+                .text
+                .line_height_in_pixels(window.rem_size())
+        });
+        let window = editor_cx.window;
+        editor_cx.simulate_window_resize(window, size(px(800.0), 10.0 * line_height));
+
+        let content = (0..line_count)
+            .map(|row| format!("line {row:03} {}", "x".repeat(140)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        editor_cx.set_state(&format!("ˇ{content}"));
+        draw_frame(&mut editor_cx);
+        (editor_cx, line_height)
+    }
+
+    fn draw_frame(cx: &mut EditorTestContext) {
+        cx.update(|window, cx| {
+            window.refresh();
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn visual_scroll_position(cx: &mut EditorTestContext) -> gpui::Point<ScrollOffset> {
+        cx.update_editor(|editor, _, _| {
+            editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have painted at least once")
+                .scroll_position
+        })
+    }
+
+    fn logical_scroll_position(cx: &mut EditorTestContext) -> gpui::Point<ScrollOffset> {
+        cx.update_editor(|editor, _, cx| editor.scroll_position(cx))
+    }
+
+    fn has_active_scroll_animation(cx: &mut EditorTestContext) -> bool {
+        cx.update_editor(|editor, _, cx| editor.scroll_manager.has_active_animation(cx))
+    }
+
+    fn editor_center(cx: &mut EditorTestContext) -> gpui::Point<Pixels> {
+        cx.update_editor(|editor, _, _| {
+            editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have painted at least once")
+                .text_hitbox
+                .bounds
+                .center()
+        })
+    }
+
+    fn set_smooth_scrolling_enabled(cx: &mut EditorTestContext, enabled: bool) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .editor
+                        .smooth_scrolling
+                        .get_or_insert_default()
+                        .enabled = Some(enabled);
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_disabled_zero_interference(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, false, 80).await;
+        let center = editor_center(&mut cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(logical_scroll_position(&mut cx).y, 3.0);
+        assert_eq!(visual_scroll_position(&mut cx).y, 3.0);
+
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Page(1.0), window, cx);
+        });
+        draw_frame(&mut cx);
+
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(
+            visual_scroll_position(&mut cx).y,
+            logical_scroll_position(&mut cx).y
+        );
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_mouse_wheel_lines_and_keyboard_curves(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        // Mouse wheel ScrollDelta::Lines uses CSS ease with distance-scaled duration
+        // (~148ms for 4 lines), starting gently instead of jumping most of the scroll on frame 1.
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -4.0)),
+            ..Default::default()
+        });
+        assert!(has_active_scroll_animation(&mut cx));
+        assert_eq!(logical_scroll_position(&mut cx).y, 4.0);
+
+        draw_frame(&mut cx);
+        let at_start = visual_scroll_position(&mut cx).y;
+        assert!(at_start < 0.1, "expected start near 0, got {at_start}");
+
+        cx.executor().advance_clock(Duration::from_millis(16));
+        draw_frame(&mut cx);
+        let at_16ms = visual_scroll_position(&mut cx).y;
+        assert!(
+            at_16ms > at_start && at_16ms < 1.2,
+            "first 60fps frame should start gently (<30% of 4 lines), got {at_16ms}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(34));
+        draw_frame(&mut cx);
+        let at_50ms = visual_scroll_position(&mut cx).y;
+
+        assert!(at_50ms > at_16ms && at_50ms < 4.0);
+        // CSS ease at 50ms of 148ms (~u=0.338) covers ~58% (~2.33 lines), allowing pixel snapping.
+        assert!(
+            (at_50ms - 2.33).abs() < 0.25,
+            "expected ~2.33 at 50ms, got {at_50ms}"
+        );
+        assert!(has_active_scroll_animation(&mut cx));
+
+        cx.executor().advance_clock(Duration::from_millis(105));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 4.0);
+
+        // Keyboard MovePageDown / autoscroll animates over distance-scaled duration (155..220ms).
+        // Place cursor at row 8 so MovePageDown moves it past the visible viewport (rows 4..14).
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([Point::new(8, 0)..Point::new(8, 0)]);
+            });
+            editor.move_page_down(
+                &MovePageDown {
+                    center_cursor: false,
+                },
+                window,
+                cx,
+            );
+        });
+        draw_frame(&mut cx);
+        let target_after_page_down = logical_scroll_position(&mut cx).y;
+        assert!(target_after_page_down > 4.0);
+        assert!(has_active_scroll_animation(&mut cx));
+        let visual_after_page_down_start = visual_scroll_position(&mut cx).y;
+        assert!(visual_after_page_down_start < target_after_page_down);
+
+        // Still animating at 100ms because keyboard duration is >= 155ms.
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw_frame(&mut cx);
+        assert!(has_active_scroll_animation(&mut cx));
+        let visual_at_100ms = visual_scroll_position(&mut cx).y;
+        assert!(visual_at_100ms > visual_after_page_down_start);
+        assert!(visual_at_100ms < target_after_page_down);
+
+        cx.executor().advance_clock(Duration::from_millis(130));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert!(
+            (visual_scroll_position(&mut cx).y - target_after_page_down).abs() < 0.1,
+            "expected arrival at {target_after_page_down}, got {}",
+            visual_scroll_position(&mut cx).y
+        );
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_direction_change_mid_animation(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -12.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+
+        cx.executor().advance_clock(Duration::from_millis(80));
+        draw_frame(&mut cx);
+        let visual_before_reversal = visual_scroll_position(&mut cx).y;
+        assert!(visual_before_reversal > 2.0 && visual_before_reversal < 12.0);
+
+        // Reverse direction back toward row 2 while scrolling down.
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, 10.0)),
+            ..Default::default()
+        });
+        assert_eq!(logical_scroll_position(&mut cx).y, 2.0);
+        draw_frame(&mut cx);
+        let visual_at_reversal = visual_scroll_position(&mut cx).y;
+        assert!(
+            (visual_at_reversal - visual_before_reversal).abs() < 0.15,
+            "reversing direction should not jump: {visual_before_reversal} -> {visual_at_reversal}"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(80));
+        draw_frame(&mut cx);
+        let visual_mid_reversal = visual_scroll_position(&mut cx).y;
+        assert!(visual_mid_reversal < visual_at_reversal);
+
+        cx.executor().advance_clock(Duration::from_millis(200));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 2.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_instant_jump_and_pixel_handoff_zero_jump(cx: &mut TestAppContext) {
+        let (mut cx, line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        // Start a mouse-wheel animation to row 15.
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -15.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(40));
+        draw_frame(&mut cx);
+
+        let visual_before_pixels = visual_scroll_position(&mut cx).y;
+        assert!(visual_before_pixels > 1.0 && visual_before_pixels < 14.0);
+        assert!(has_active_scroll_animation(&mut cx));
+
+        // Interrupt mid-animation with trackpad ScrollDelta::Pixels (+1 line down).
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.0), -line_height)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+
+        assert!(!has_active_scroll_animation(&mut cx));
+        let expected_after_pixels = visual_before_pixels + 1.0;
+        let logical_after_pixels = logical_scroll_position(&mut cx).y;
+        let visual_after_pixels = visual_scroll_position(&mut cx).y;
+        assert!(
+            (logical_after_pixels - expected_after_pixels).abs() < 0.15,
+            "pixel handoff should anchor from visual {visual_before_pixels} + 1.0, got logical {logical_after_pixels}"
+        );
+        assert!(
+            (visual_after_pixels - expected_after_pixels).abs() < 0.15,
+            "pixel handoff should render without jump: expected {expected_after_pixels}, got {visual_after_pixels}"
+        );
+
+        // Now start a keyboard animation and interrupt with an instant scroll (e.g., scrollbar jump).
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Page(1.0), window, cx);
+        });
+        draw_frame(&mut cx);
+        assert!(has_active_scroll_animation(&mut cx));
+
+        cx.update_editor(|editor, window, cx| {
+            editor.set_scroll_position(point(0.0, 30.0), window, cx);
+        });
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(logical_scroll_position(&mut cx).y, 30.0);
+        assert_eq!(visual_scroll_position(&mut cx).y, 30.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_rapid_wheel_and_keyboard_accumulate_target(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        // Rapid wheel notches across frames must accumulate onto logical target, never losing clicks.
+        for _ in 0..4 {
+            cx.simulate_event(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                ..Default::default()
+            });
+            draw_frame(&mut cx);
+            cx.executor().advance_clock(Duration::from_millis(20));
+        }
+
+        assert_eq!(logical_scroll_position(&mut cx).y, 12.0);
+        let visual_mid = visual_scroll_position(&mut cx).y;
+        assert!(visual_mid > 0.0 && visual_mid < 12.0);
+        assert!(has_active_scroll_animation(&mut cx));
+
+        cx.executor().advance_clock(Duration::from_millis(270));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 12.0);
+
+        // Rapid keyboard scroll_screen calls accumulate and settle cleanly.
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Line(5.0), window, cx);
+        });
+        draw_frame(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(30));
+        draw_frame(&mut cx);
+        let visual_before_second = visual_scroll_position(&mut cx).y;
+
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Line(5.0), window, cx);
+        });
+        draw_frame(&mut cx);
+        assert_eq!(logical_scroll_position(&mut cx).y, 22.0);
+        assert!(
+            (visual_scroll_position(&mut cx).y - visual_before_second).abs() < 0.15,
+            "retargeting should preserve visual position"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(310));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 22.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_back_to_back_after_settling(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -5.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(230));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 5.0);
+
+        // Wait while idle, then trigger another animated scroll.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -5.0)),
+            ..Default::default()
+        });
+        assert_eq!(logical_scroll_position(&mut cx).y, 10.0);
+        draw_frame(&mut cx);
+        assert!(has_active_scroll_animation(&mut cx));
+        assert!(
+            (visual_scroll_position(&mut cx).y - 5.0).abs() < 0.1,
+            "second animation should start cleanly from settled position 5.0"
+        );
+
+        cx.executor().advance_clock(Duration::from_millis(230));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 10.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_settings_and_reduce_motion_terminate_mid_animation(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        let center = editor_center(&mut cx);
+
+        // Disable smooth_scrolling mid-animation.
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -10.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(25));
+        draw_frame(&mut cx);
+        assert!(has_active_scroll_animation(&mut cx));
+        assert!(visual_scroll_position(&mut cx).y < 10.0);
+
+        set_smooth_scrolling_enabled(&mut cx, false);
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 10.0);
+
+        // Re-enable smooth_scrolling, start another animation, then enable reduce_motion mid-flight.
+        set_smooth_scrolling_enabled(&mut cx, true);
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Lines(point(0.0, -10.0)),
+            ..Default::default()
+        });
+        draw_frame(&mut cx);
+        cx.executor().advance_clock(Duration::from_millis(25));
+        draw_frame(&mut cx);
+        assert!(has_active_scroll_animation(&mut cx));
+        assert!(visual_scroll_position(&mut cx).y < 20.0);
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert_eq!(visual_scroll_position(&mut cx).y, 20.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_horizontal(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Column(10.0), window, cx);
+        });
+        draw_frame(&mut cx);
+        let logical_x = logical_scroll_position(&mut cx).x;
+        assert!(logical_x >= 10.0);
+        assert!(has_active_scroll_animation(&mut cx));
+        let visual_x_start = visual_scroll_position(&mut cx).x;
+        assert!(visual_x_start < logical_x);
+
+        cx.executor().advance_clock(Duration::from_millis(50));
+        draw_frame(&mut cx);
+        let visual_x_mid = visual_scroll_position(&mut cx).x;
+        assert!(visual_x_mid > visual_x_start && visual_x_mid < logical_x);
+
+        cx.executor().advance_clock(Duration::from_millis(210));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert!((visual_scroll_position(&mut cx).x - logical_x).abs() < 0.15);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_split_diff_sync(cx: &mut TestAppContext) {
+        use crate::SplittableEditor;
+        use crate::editor_settings::DiffViewStyle;
+        use buffer_diff::BufferDiff;
+        use fs::FakeFs;
+        use language::{Buffer, Capability};
+        use multi_buffer::PathKey;
+        use project::Project;
+        use std::sync::Arc;
+        use workspace::MultiWorkspace;
+
+        cx.update(|cx| {
+            assets::Assets.load_test_fonts(cx);
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings
+                        .editor
+                        .smooth_scrolling
+                        .get_or_insert_default()
+                        .enabled = Some(true);
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            crate::init(cx);
+        });
+        let fake_fs = FakeFs::new(cx.executor());
+        let project = Project::test(fake_fs as Arc<dyn fs::Fs>, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let rhs_multibuffer = cx.new(|cx| {
+            let mut multibuffer = crate::MultiBuffer::new(Capability::ReadWrite);
+            multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer
+        });
+        let split_editor = cx.new_window_entity(|window, cx| {
+            SplittableEditor::new(
+                DiffViewStyle::Split,
+                rhs_multibuffer.clone(),
+                project.clone(),
+                workspace,
+                window,
+                cx,
+            )
+        });
+
+        let content = (0..120)
+            .map(|row| format!("split diff line {row:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let buffer = cx.new(|cx| Buffer::local(content.clone(), cx));
+        let diff = cx.new(|cx| {
+            BufferDiff::new_with_base_text(&content, &buffer.read(cx).text_snapshot(), cx)
+        });
+        split_editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let (rhs_editor, lhs_editor) = split_editor.read_with(cx, |editor, _| {
+            (
+                editor.rhs_editor().clone(),
+                editor
+                    .lhs_editor()
+                    .expect("split editor should have lhs editor")
+                    .clone(),
+            )
+        });
+
+        rhs_editor.update_in(cx, |editor, window, cx| {
+            editor.set_visible_line_count(20.0, window, cx);
+            editor.set_visible_column_count(80.0);
+            editor.scroll_screen(&ScrollAmount::Line(12.0), window, cx);
+        });
+
+        cx.executor().advance_clock(Duration::from_millis(45));
+
+        let (rhs_visual, rhs_active) = rhs_editor.update(cx, |editor, cx| {
+            let logical = editor.scroll_position(cx);
+            editor
+                .scroll_manager
+                .sample_visual_scroll_position(logical, cx)
+        });
+        let (lhs_visual, lhs_active) = lhs_editor.update(cx, |editor, cx| {
+            let logical = editor.scroll_position(cx);
+            editor
+                .scroll_manager
+                .sample_visual_scroll_position(logical, cx)
+        });
+        let header_visual = rhs_editor.update_in(cx, |editor, window, cx| {
+            let logical = editor.snapshot(window, cx).scroll_position();
+            editor.scroll_manager.visual_scroll_position(logical, cx)
+        });
+
+        assert!(rhs_active);
+        assert!(lhs_active);
+        assert!(rhs_visual.y > 0.0 && rhs_visual.y < 12.0);
+        assert_eq!(rhs_visual.y, lhs_visual.y);
+        assert_eq!(header_visual.y, rhs_visual.y);
+
+        cx.executor().advance_clock(Duration::from_millis(210));
+
+        let (rhs_settled, rhs_still_active) = rhs_editor.update(cx, |editor, cx| {
+            let logical = editor.scroll_position(cx);
+            editor
+                .scroll_manager
+                .sample_visual_scroll_position(logical, cx)
+        });
+        let (lhs_settled, lhs_still_active) = lhs_editor.update(cx, |editor, cx| {
+            let logical = editor.scroll_position(cx);
+            editor
+                .scroll_manager
+                .sample_visual_scroll_position(logical, cx)
+        });
+        let header_settled = rhs_editor.update_in(cx, |editor, window, cx| {
+            let logical = editor.snapshot(window, cx).scroll_position();
+            editor.scroll_manager.visual_scroll_position(logical, cx)
+        });
+
+        assert!(!rhs_still_active);
+        assert!(!lhs_still_active);
+        assert_eq!(rhs_settled.y, 12.0);
+        assert_eq!(lhs_settled.y, 12.0);
+        assert_eq!(header_settled.y, 12.0);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_sticky_headers_follow_visual_scroll_position(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::element::EditorElement;
+
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 60).await;
+
+        // Smooth scroll from row 0 down to row 15 (past row 5 where the outline starts).
+        cx.update_editor(|editor, window, cx| {
+            editor.scroll_screen(&ScrollAmount::Line(15.0), window, cx);
+        });
+        cx.run_until_parked();
+
+        // Populate a synthetic outline spanning rows 5..40 after the ScrollPositionChanged
+        // refresh completes on the plain-text test buffer.
+        cx.update_editor(|editor, _, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let item_range =
+                snapshot.anchor_before(Point::new(5, 0))..snapshot.anchor_after(Point::new(40, 0));
+            let header_range =
+                snapshot.anchor_before(Point::new(5, 0))..snapshot.anchor_after(Point::new(5, 10));
+            editor.sticky_headers = Some(vec![language::OutlineItem {
+                depth: 0,
+                range: item_range,
+                selection_range: header_range.clone(),
+                source_range_for_text: header_range,
+                text: "fn example()".into(),
+                highlight_ranges: Vec::new(),
+                name_ranges: Vec::new(),
+                body_range: None,
+                annotation_range: None,
+            }]);
+        });
+        draw_frame(&mut cx);
+
+        // At t=0ms visual scroll is still at row 0 (above row 5), while logical target is 15.
+        // Sticky headers at visual scroll must be empty, whereas at logical scroll they include row 5.
+        let (visual_headers_at_start, logical_headers) = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let visual_y = editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have painted")
+                .scroll_position
+                .y;
+            (
+                EditorElement::sticky_headers_at(editor, &snapshot, visual_y),
+                EditorElement::sticky_headers(editor, &snapshot),
+            )
+        });
+        assert!(visual_headers_at_start.is_empty());
+        assert_eq!(logical_headers.len(), 1);
+        assert_eq!(logical_headers[0].start_point.row, 5);
+
+        // Once animation settles at row 15, sticky headers at visual scroll show row 5.
+        cx.executor().advance_clock(Duration::from_millis(270));
+        draw_frame(&mut cx);
+        let visual_headers_settled = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let visual_y = editor
+                .last_position_map
+                .as_ref()
+                .expect("editor should have painted")
+                .scroll_position
+                .y;
+            EditorElement::sticky_headers_at(editor, &snapshot, visual_y)
+        });
+        assert_eq!(visual_headers_settled.len(), 1);
+        assert_eq!(visual_headers_settled[0].start_point.row, 5);
+    }
+
+    #[gpui::test]
+    async fn test_smooth_scroll_vim_style_commands_and_cursor_animation(cx: &mut TestAppContext) {
+        let (mut cx, _line_height) = setup_smooth_scroll_editor(cx, true, 120).await;
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .editor
+                        .cursor_animation
+                        .get_or_insert_default()
+                        .enabled = Some(true);
+                });
+            });
+        });
+        cx.update_editor(|editor, _, cx| {
+            editor.set_cursor_shape(CursorShape::Block, cx);
+        });
+        draw_frame(&mut cx);
+
+        // Simulate Vim Ctrl-D sequence: read old_top -> scroll_screen(half page) -> read top immediately.
+        let (old_top, new_top) = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            let old_top = editor.scroll_top_display_point(&snapshot, cx);
+            editor.scroll_screen(&ScrollAmount::Page(0.5), window, cx);
+            let snapshot = editor.display_snapshot(cx);
+            let new_top = editor.scroll_top_display_point(&snapshot, cx);
+            (old_top, new_top)
+        });
+        assert!(
+            new_top.row().0 >= old_top.row().0 + 4,
+            "logical scroll_top_display_point must advance immediately for Vim: {old_top:?} -> {new_top:?}"
+        );
+        assert!(has_active_scroll_animation(&mut cx));
+
+        draw_frame(&mut cx);
+        assert!(visual_scroll_position(&mut cx).y < new_top.row().as_f64());
+
+        cx.executor().advance_clock(Duration::from_millis(310));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert!((visual_scroll_position(&mut cx).y - new_top.row().as_f64()).abs() < 0.2);
+
+        // Move cursor to row 60 and invoke ScrollCursorCenter (`zz`), verifying smooth scroll + cursor animation coexist cleanly.
+        cx.update_editor(|editor, window, cx| {
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
+                selections.select_ranges([Point::new(60, 0)..Point::new(60, 0)]);
+            });
+            editor.scroll_cursor_center(&ScrollCursorCenter, window, cx);
+        });
+        let target_zz = logical_scroll_position(&mut cx).y;
+        assert!(target_zz >= 50.0);
+        assert!(has_active_scroll_animation(&mut cx));
+
+        draw_frame(&mut cx);
+        assert!(visual_scroll_position(&mut cx).y < target_zz);
+
+        cx.executor().advance_clock(Duration::from_millis(310));
+        draw_frame(&mut cx);
+        assert!(!has_active_scroll_animation(&mut cx));
+        assert!((visual_scroll_position(&mut cx).y - target_zz).abs() < 0.2);
     }
 }

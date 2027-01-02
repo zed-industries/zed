@@ -80,7 +80,7 @@ impl EditorPreview {
             // as one big <send to multibuffer> button.
             editor.set_read_only(true);
             editor.set_input_enabled(false);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor.set_forbid_vertical_scroll(true);
             editor.disable_scrollbars_and_minimap(window, cx);
             editor.disable_inline_diagnostics();
             editor.disable_diagnostics(cx);
@@ -367,9 +367,9 @@ impl EditorPreview {
                 min_x_for_end.min(start_column)
             });
 
-            editor.scroll_manager.set_forbid_vertical_scroll(false);
+            editor.set_forbid_vertical_scroll(false);
             editor.set_scroll_position(gpui::Point::new(centered_x, centered_y), window, cx);
-            editor.scroll_manager.set_forbid_vertical_scroll(true);
+            editor.set_forbid_vertical_scroll(true);
         })
     }
 

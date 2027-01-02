@@ -8424,12 +8424,7 @@ two/  <==== selected
         let buffer_a_id = buffer_a.read_with(cx, |buffer, _cx| buffer.remote_id());
         editor.update_in(cx, |editor, window, cx| {
             assert_eq!(
-                editor
-                    .scroll_manager
-                    .shared_scroll_anchor(cx)
-                    .scroll_anchor
-                    .anchor
-                    .buffer_id(),
+                editor.scroll_anchor(cx).anchor.buffer_id(),
                 Some(buffer_a_id),
                 "opening the deleted file's row should scroll the editor to its excerpt"
             );
@@ -10948,7 +10943,7 @@ outline: fn main"
                                     window,
                                     cx,
                                 );
-                                editor.scroll_manager.shared_scroll_anchor(cx).scroll_anchor
+                                editor.scroll_anchor(cx)
                             });
                             assert_eq!(scroll.anchor.buffer_id(), Some(middle_id));
                             if hidden && let PanelEntry::Fs(FsEntry::File(file)) = file {
@@ -10964,10 +10959,7 @@ outline: fn main"
                             }
                             wait_for_outline_tasks(&panel, cx).await;
                             editor.read_with(cx, |editor, cx| {
-                                assert_eq!(
-                                    editor.scroll_manager.shared_scroll_anchor(cx).scroll_anchor,
-                                    scroll
-                                );
+                                assert_eq!(editor.scroll_anchor(cx), scroll);
                             });
                             assert_eq!(click_test_selection(&editor, cx), expected_selection);
                         }
@@ -11003,10 +10995,7 @@ outline: fn main"
                                 });
                                 cx.update(|window, cx| {
                                     let editor = editor.read(cx);
-                                    let scroll = editor
-                                        .scroll_manager
-                                        .shared_scroll_anchor(cx)
-                                        .scroll_anchor;
+                                    let scroll = editor.scroll_anchor(cx);
                                     assert_eq!(
                                         (scroll.anchor.buffer_id(), scroll.offset),
                                         (
@@ -11052,11 +11041,7 @@ outline: fn main"
                         assert_eq!(panel.collapsed_entries, HashSet::default());
                     });
                     cx.update(|window, cx| {
-                        let scroll = editor
-                            .read(cx)
-                            .scroll_manager
-                            .shared_scroll_anchor(cx)
-                            .scroll_anchor;
+                        let scroll = editor.read(cx).scroll_anchor(cx);
                         assert_eq!(
                             (scroll.anchor.buffer_id(), scroll.offset),
                             (Some(first_id), point(0., -2.))
@@ -11096,11 +11081,7 @@ outline: fn main"
                             assert_eq!(panel.collapsed_entries, collapsed);
                         });
                         cx.update(|window, cx| {
-                            let scroll = editor
-                                .read(cx)
-                                .scroll_manager
-                                .shared_scroll_anchor(cx)
-                                .scroll_anchor;
+                            let scroll = editor.read(cx).scroll_anchor(cx);
                             assert_eq!(
                                 (scroll.anchor.buffer_id(), scroll.offset),
                                 (Some(first_id), point(0., 0.))

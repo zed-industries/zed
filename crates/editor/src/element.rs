@@ -34,7 +34,7 @@ use crate::{
     inlay_hint_settings,
     scroll::{
         ActiveScrollbarState, ScrollOffset, ScrollPixelOffset, ScrollbarThumbState,
-        scroll_amount::ScrollAmount,
+        scroll_amount::ScrollAmount, should_smooth_scroll,
     },
 };
 use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
@@ -6413,6 +6413,11 @@ impl EditorElement {
 
                             editor.set_scroll_position(position, window, cx);
                         } else {
+                            if let Some(visual_position) =
+                                editor.take_visual_scroll_position_and_cancel_animation(cx)
+                            {
+                                editor.set_scroll_position(visual_position, window, cx);
+                            }
                             editor.scroll_manager.show_scrollbars(window, cx);
                         }
 
@@ -6919,6 +6924,10 @@ impl EditorElement {
                                     .scroll_position(cx)
                                     .apply_along(minimap_axis, |_| scroll_offset);
                                 editor.set_scroll_position(scroll_position, window, cx);
+                            } else if let Some(visual_position) =
+                                editor.take_visual_scroll_position_and_cancel_animation(cx)
+                            {
+                                editor.set_scroll_position(visual_position, window, cx);
                             }
 
                             editor.scroll_manager.set_is_dragging_minimap(cx);
@@ -8903,6 +8912,19 @@ impl Element for EditorElement {
                     });
 
                     let mut scroll_position = snapshot.scroll_position();
+                    let mut is_smooth_scrolling = false;
+                    if self.editor.read(cx).scroll_manager.has_active_animation(cx) {
+                        let (visual_position, animating) = self.editor.update(cx, |editor, cx| {
+                            editor
+                                .scroll_manager
+                                .sample_visual_scroll_position(scroll_position, cx)
+                        });
+                        scroll_position = visual_position;
+                        is_smooth_scrolling = animating;
+                        if is_smooth_scrolling {
+                            scroll_position.y = scroll_position.y.clamp(0.0, max_scroll_top);
+                        }
+                    }
                     if !line_height.is_zero() {
                         scroll_position.y = window
                             .pixel_snap_f64(scroll_position.y * f64::from(line_height))
@@ -9542,23 +9564,53 @@ impl Element for EditorElement {
                     self.editor.update(cx, |editor, cx| {
                         if editor.scroll_manager.clamp_scroll_left(scroll_max.x, cx) {
                             scroll_position.x = scroll_max.x.min(scroll_position.x);
+                        } else if is_smooth_scrolling {
+                            scroll_position.x = scroll_position.x.clamp(0.0, scroll_max.x);
                         }
 
-                        if needs_horizontal_autoscroll.0
-                            && let Some(new_scroll_position) = editor.autoscroll_horizontally(
-                                start_row,
-                                editor_width,
-                                scroll_width,
-                                em_advance,
-                                &line_layouts,
-                                autoscroll_request,
-                                window,
-                                cx,
-                            )
-                        {
-                            scroll_position.x = new_scroll_position.x;
+                        let horizontal_autoscroll_request = if needs_horizontal_autoscroll.0 {
+                            autoscroll_request
+                        } else {
+                            editor.scroll_manager.take_pending_horizontal_autoscroll()
+                        };
+
+                        if let Some(request) = horizontal_autoscroll_request {
+                            let selection_row_visible = current_selection_head
+                                .is_none_or(|head_row| (start_row..end_row).contains(&head_row));
+                            if is_smooth_scrolling && !selection_row_visible {
+                                editor
+                                    .scroll_manager
+                                    .set_pending_horizontal_autoscroll(Some(request));
+                            } else if let Some(new_scroll_position) = editor
+                                .autoscroll_horizontally(
+                                    start_row,
+                                    editor_width,
+                                    scroll_width,
+                                    em_advance,
+                                    &line_layouts,
+                                    Some(request),
+                                    window,
+                                    cx,
+                                )
+                            {
+                                if should_smooth_scroll(cx)
+                                    && editor.scroll_manager.has_active_animation(cx)
+                                {
+                                    let (visual_position, animating) = editor
+                                        .scroll_manager
+                                        .sample_visual_scroll_position(new_scroll_position, cx);
+                                    scroll_position.x = visual_position.x.clamp(0.0, scroll_max.x);
+                                    is_smooth_scrolling |= animating;
+                                } else {
+                                    scroll_position.x = new_scroll_position.x;
+                                }
+                            }
                         }
                     });
+
+                    if is_smooth_scrolling {
+                        window.request_animation_frame();
+                    }
 
                     if !em_layout_width.is_zero() {
                         scroll_position.x = window
@@ -9580,6 +9632,7 @@ impl Element for EditorElement {
                             editor_width,
                             is_row_soft_wrapped,
                             line_height,
+                            scroll_position,
                             scroll_pixel_position,
                             content_origin,
                             &gutter_dimensions,

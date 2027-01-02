@@ -21,9 +21,12 @@ use crate::{
     CURSORS_VISIBLE_FOR, ColumnarMode, DisplayDiffHunk, DisplayPoint, DisplayRow, Editor,
     EditorSettings, EditorSnapshot, GutterHoverButton, HoveredCursor, JumpData,
     PhantomDiffReviewIndicator, SelectPhase, Selection, SelectionDragState,
-    display_map::ToDisplayPoint, editor_settings::DoubleClickInMultibuffer,
-    hover_popover::hover_at, inlays::inlay_hints::HintTarget, mouse_context_menu,
-    scroll::ScrollPixelOffset,
+    display_map::ToDisplayPoint,
+    editor_settings::DoubleClickInMultibuffer,
+    hover_popover::hover_at,
+    inlays::inlay_hints::HintTarget,
+    mouse_context_menu,
+    scroll::{ScrollBehavior, ScrollOffset, ScrollPixelOffset},
 };
 
 impl EditorElement {
@@ -491,6 +494,8 @@ impl EditorElement {
             let editor = self.editor.clone();
             let hitbox = layout.hitbox.clone();
             let mut delta = ScrollDelta::default();
+            let mut base_scroll_position: Option<gpui::Point<ScrollOffset>> = None;
+            let mut last_event_was_lines: Option<bool> = None;
 
             // Set a minimum scroll_sensitivity of 0.01 to make sure the user doesn't
             // accidentally turn off their scrolling.
@@ -504,8 +509,6 @@ impl EditorElement {
 
             move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    delta = delta.coalesce(event.delta);
-
                     if event.modifiers.secondary(cx)
                         && editor.read(cx).enable_mouse_wheel_zoom
                         && EditorSettings::get_global(cx).mouse_wheel_zoom
@@ -524,29 +527,53 @@ impl EditorElement {
                         editor.update(cx, |editor, cx| {
                             let line_height = position_map.line_height;
                             let glyph_width = position_map.em_layout_width;
-                            let delta = match delta {
+                            let is_lines_event = matches!(event.delta, gpui::ScrollDelta::Lines(_));
+                            let mut canceled_active_animation = false;
+
+                            if is_lines_event {
+                                if last_event_was_lines == Some(false) {
+                                    base_scroll_position = Some(editor.scroll_position(cx));
+                                    delta = event.delta;
+                                } else {
+                                    delta = delta.coalesce(event.delta);
+                                }
+                            } else if let Some(visual_position) =
+                                editor.take_visual_scroll_position_and_cancel_animation(cx)
+                            {
+                                base_scroll_position = Some(visual_position);
+                                delta = event.delta;
+                                canceled_active_animation = true;
+                            } else if last_event_was_lines == Some(true) {
+                                base_scroll_position = Some(editor.scroll_position(cx));
+                                delta = event.delta;
+                            } else {
+                                delta = delta.coalesce(event.delta);
+                            }
+                            last_event_was_lines = Some(is_lines_event);
+
+                            let (scroll_pixels, behavior) = match delta {
                                 gpui::ScrollDelta::Pixels(mut pixels) => {
-                                    //Trackpad
                                     editor
                                         .scroll_manager
                                         .filter_scroll_delta(&mut pixels, event.touch_phase);
-                                    pixels
+                                    (pixels, ScrollBehavior::instant())
                                 }
 
-                                gpui::ScrollDelta::Lines(lines) => {
-                                    //Not trackpad
-                                    point(lines.x * glyph_width, lines.y * line_height)
-                                }
+                                gpui::ScrollDelta::Lines(lines) => (
+                                    point(lines.x * glyph_width, lines.y * line_height),
+                                    ScrollBehavior::mouse_wheel(),
+                                ),
                             };
 
-                            let current_scroll_position = position_map.snapshot.scroll_position();
+                            let current_scroll_position = base_scroll_position
+                                .unwrap_or_else(|| position_map.snapshot.scroll_position());
                             let x = (current_scroll_position.x
                                 * ScrollPixelOffset::from(glyph_width)
-                                - ScrollPixelOffset::from(delta.x * scroll_sensitivity))
+                                - ScrollPixelOffset::from(scroll_pixels.x * scroll_sensitivity))
                                 / ScrollPixelOffset::from(glyph_width);
                             let y = (current_scroll_position.y
                                 * ScrollPixelOffset::from(line_height)
-                                - ScrollPixelOffset::from(delta.y * scroll_sensitivity))
+                                - ScrollPixelOffset::from(scroll_pixels.y * scroll_sensitivity))
                                 / ScrollPixelOffset::from(line_height);
                             let mut scroll_position =
                                 point(x, y).clamp(&point(0., 0.), &position_map.scroll_max);
@@ -556,8 +583,15 @@ impl EditorElement {
                                 scroll_position.y = current_scroll_position.y;
                             }
 
-                            if scroll_position != current_scroll_position {
-                                editor.scroll(scroll_position, window, cx);
+                            if scroll_position != current_scroll_position
+                                || canceled_active_animation
+                            {
+                                editor.set_scroll_position_with_behavior(
+                                    scroll_position,
+                                    behavior,
+                                    window,
+                                    cx,
+                                );
                                 cx.stop_propagation();
                             }
                         });

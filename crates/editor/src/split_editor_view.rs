@@ -367,7 +367,16 @@ impl SplitBufferHeadersElement {
         let snapshot = self
             .rhs_editor
             .update(cx, |editor, cx| editor.snapshot(window, cx));
-        let scroll_position = snapshot.scroll_position();
+        let logical_scroll_position = snapshot.scroll_position();
+        let mut scroll_position = self
+            .rhs_editor
+            .read(cx)
+            .scroll_manager
+            .visual_scroll_position(logical_scroll_position, cx);
+        if scroll_position != logical_scroll_position && line_height != Pixels::ZERO {
+            scroll_position.y = window.pixel_snap_f64(scroll_position.y * f64::from(line_height))
+                / f64::from(line_height);
+        }
 
         // Compute right margin to avoid overlapping the scrollbar
         let content_bounds = self.content_bounds(bounds, cx);
