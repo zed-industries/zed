@@ -218,8 +218,12 @@ fn render_context_server(
     };
     let update = server_settings
         .and_then(|server| McpRegistryUpdates::available_update(context_server_id, server, cx));
-    let details = if let Some((installed, latest)) = update {
-        let label = format!("Registry update available: {installed} → {latest}");
+    let details = if let Some((installed, latest, updating)) = update {
+        let label = format!(
+            "Registry update available: {installed} → {}",
+            latest.version
+        );
+        let id = context_server_id.0.clone();
         let update = h_flex()
             .id("registry-update")
             .role(gpui::Role::Status)
@@ -232,10 +236,27 @@ fn render_context_server(
                     .color(Color::Accent),
             )
             .child(
-                Label::new(label)
-                    .size(LabelSize::Small)
-                    .color(Color::Accent)
-                    .truncate(),
+                div().min_w_0().flex_1().child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .color(Color::Accent)
+                        .truncate(),
+                ),
+            )
+            .child(
+                Button::new("review-update", "Review Update")
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .tab_index(0isize)
+                    .disabled(updating)
+                    .loading(updating)
+                    .on_click(cx.listener(move |settings, _, _, cx| {
+                        open_in_workspace(
+                            settings.original_window,
+                            Box::new(zed_actions::ReviewMcpServerUpdate { id: id.clone() }),
+                            cx,
+                        );
+                    })),
             );
         Some(v_flex().child(update).children(details).into_any_element())
     } else {
@@ -533,23 +554,28 @@ fn render_status_details(
     }
 }
 
+fn open_in_workspace(
+    original_window: Option<gpui::WindowHandle<workspace::MultiWorkspace>>,
+    action: Box<dyn Action>,
+    cx: &mut App,
+) {
+    if let Some(original_window) = original_window {
+        cx.activate(true);
+        original_window
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                window.dispatch_action(action, cx);
+            })
+            .log_err();
+    }
+}
+
 pub(crate) fn render_add_server_popover(
     settings_window: &SettingsWindow,
     window: &mut Window,
     cx: &mut Context<SettingsWindow>,
 ) -> impl IntoElement {
     let original_window = settings_window.original_window;
-    let open_in_workspace = move |action: Box<dyn Action>, cx: &mut App| {
-        if let Some(original_window) = original_window {
-            cx.activate(true);
-            original_window
-                .update(cx, |_, window, cx| {
-                    window.activate_window();
-                    window.dispatch_action(action, cx);
-                })
-                .log_err();
-        }
-    };
     // Stable handle so the button keeps focus state across renders and can show a
     // focus ring even when the page is opened (and the button auto-focused) via a
     // mouse click, where `focus_visible` styling is suppressed.
@@ -599,12 +625,17 @@ pub(crate) fn render_add_server_popover(
                         original_window.is_some() && McpRegistryStore::is_enabled(cx),
                         |menu| {
                             menu.entry("Browse MCP Registry", None, move |_, cx| {
-                                open_in_workspace(Box::new(zed_actions::McpRegistry), cx);
+                                open_in_workspace(
+                                    original_window,
+                                    Box::new(zed_actions::McpRegistry),
+                                    cx,
+                                );
                             })
                         },
                     )
                     .entry("Install from Extensions", None, move |_, cx| {
                         open_in_workspace(
+                            original_window,
                             Box::new(zed_actions::Extensions {
                                 category_filter: Some(ExtensionCategoryFilter::ContextServers),
                                 id: None,

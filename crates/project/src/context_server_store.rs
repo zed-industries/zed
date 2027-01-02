@@ -23,7 +23,9 @@ use rand::Rng as _;
 use registry::ContextServerDescriptorRegistry;
 use remote::{RemoteClient, command::RemoteCommand};
 use rpc::{AnyProtoClient, TypedEnvelope, proto};
-use settings::{Settings as _, SettingsLocation, SettingsStore, WorktreeId};
+use settings::{
+    NpmContextServerSettings, Settings as _, SettingsLocation, SettingsStore, WorktreeId,
+};
 use util::{ResultExt as _, rel_path::RelPath};
 
 use crate::{
@@ -225,6 +227,21 @@ impl ContextServerConfiguration {
         }
     }
 
+    fn from_npm(
+        mut command: ContextServerCommand,
+        server: NpmContextServerSettings,
+        credential_key: Option<String>,
+    ) -> Self {
+        command.args.extend(server.args);
+        command.env.get_or_insert_default().extend(server.env);
+        Self::Custom {
+            command,
+            remote: false,
+            launcher: None,
+            credential_key,
+        }
+    }
+
     async fn from_settings(
         settings: ContextServerSettings,
         id: ContextServerId,
@@ -246,7 +263,7 @@ impl ContextServerConfiguration {
                 credential_key: None,
             }),
             ContextServerSettings::Npm(server) => {
-                let mut command = store
+                let command = store
                     .read_with(cx, |store, _| match store.npm_servers.get(&id.0) {
                         Some((package, NpmServer::Ready(command))) if package == &server.npm => {
                             Some(command.clone())
@@ -254,14 +271,7 @@ impl ContextServerConfiguration {
                         _ => None,
                     })
                     .ok()??;
-                command.args.extend(server.args);
-                command.env.get_or_insert_default().extend(server.env);
-                Some(Self::Custom {
-                    command,
-                    remote: false,
-                    launcher: None,
-                    credential_key,
-                })
+                Some(Self::from_npm(command, server, credential_key))
             }
             ContextServerSettings::Extension {
                 enabled: _,
@@ -346,10 +356,19 @@ enum NpmServer {
     Failed(Arc<str>),
 }
 
+struct PreparedUpdate {
+    settings: ContextServerSettings,
+    npm_command: Option<ContextServerCommand>,
+    server: Arc<ContextServer>,
+    configuration: Arc<ContextServerConfiguration>,
+    working_directory: Option<Arc<Path>>,
+}
+
 pub struct ContextServerStore {
     state: ContextServerStoreState,
     context_server_settings: HashMap<Arc<str>, ContextServerSettingsEntry>,
     npm_servers: HashMap<Arc<str>, (String, NpmServer)>,
+    prepared_updates: HashMap<ContextServerId, PreparedUpdate>,
     creation_errors: HashMap<ContextServerId, Arc<str>>,
     servers: HashMap<ContextServerId, ContextServerState>,
     server_ids: Vec<ContextServerId>,
@@ -516,6 +535,7 @@ impl ContextServerStore {
             // When AI is disabled, stop all running servers
             if ai_disabled {
                 this.npm_servers.clear();
+                this.prepared_updates.clear();
                 let server_ids: Vec<_> = this.servers.keys().cloned().collect();
                 for id in server_ids {
                     this.stop_server(&id, cx).log_err();
@@ -525,6 +545,7 @@ impl ContextServerStore {
 
             // Trigger updates if AI was re-enabled or settings changed
             if maintain_server_loop && (ai_was_disabled || settings_changed) {
+                this.adopt_registry_updates(cx);
                 this.available_context_servers_changed(cx);
             }
         })];
@@ -555,6 +576,7 @@ impl ContextServerStore {
             _subscriptions: subscriptions,
             context_server_settings: Self::resolve_all_context_server_settings(&worktree_store, cx),
             npm_servers: HashMap::default(),
+            prepared_updates: HashMap::default(),
             creation_errors: HashMap::default(),
             worktree_store,
             project: weak_project,
@@ -777,7 +799,12 @@ impl ContextServerStore {
             let configuration = configuration.clone();
 
             async move |this, cx| {
-                let new_state = match server.clone().start(cx).await {
+                let started = if server.client().is_some() {
+                    Ok(())
+                } else {
+                    server.start(cx).await
+                };
+                let new_state = match started {
                     Ok(_) => {
                         debug_assert!(server.client().is_some());
                         let _transport_watch =
@@ -1044,16 +1071,11 @@ impl ContextServerStore {
 
         // Only the transport needs these values. In particular, keep them out
         // of the configuration that can be inspected or forwarded to agents.
-        let secrets: HashMap<String, String> = if let Some(key) = configuration.credential_key() {
-            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
-            let (_, bytes) = provider
-                .read_credentials(key, cx)
-                .await?
-                .context("MCP credentials not found. Reinstall this server to enter them again.")?;
-            serde_json::from_slice(&bytes).context("Invalid stored MCP credentials")?
-        } else {
-            HashMap::default()
-        };
+        let secrets = crate::mcp_registry_store::read_registry_credentials(
+            configuration.credential_key(),
+            cx,
+        )
+        .await?;
         let cached_token_provider: Option<Arc<dyn oauth::OAuthTokenProvider>> =
             if let ContextServerConfiguration::Http { url, .. } = configuration.as_ref() {
                 if configuration.has_static_auth_header() {
@@ -1803,6 +1825,106 @@ impl ContextServerStore {
             status,
         });
         cx.notify();
+    }
+
+    // Keep the live command and connection intact until the replacement has
+    // completed the MCP handshake and its settings have been saved.
+    pub(crate) async fn prepare_registry_update(
+        this: &Entity<Self>,
+        id: &ContextServerId,
+        settings: &ContextServerSettings,
+        cx: &mut AsyncApp,
+        still_approved: impl FnOnce(&Self, &App) -> bool,
+    ) -> Result<()> {
+        let mut npm_command = None;
+        let configuration = if let ContextServerSettings::Npm(server) = settings {
+            let project = this.read_with(cx, |this, _| this.project.clone());
+            let command = crate::mcp_registry_store::npm_server_command(
+                project.as_ref(),
+                id,
+                &server.npm,
+                cx,
+            )
+            .await?;
+            npm_command = Some(command.clone());
+            ContextServerConfiguration::from_npm(
+                command,
+                server.clone(),
+                settings.registry_credentials_key(&id.0),
+            )
+        } else {
+            ContextServerConfiguration::from_settings(
+                settings.clone(),
+                id.clone(),
+                &this.downgrade(),
+                cx,
+            )
+            .await
+            .context("Invalid MCP server update")?
+        };
+        if !settings.enabled() || this.read_with(cx, |this, _| {
+            matches!(this.servers.get(id), Some(ContextServerState::Running { configuration: active, .. }) if **active == configuration)
+        }) {
+            return Ok(());
+        }
+        let working_directory = this.read_with(cx, |this, cx| {
+            working_directory_for(
+                &configuration,
+                this.resolve_root_path(cx),
+                this.is_remote_project(),
+            )
+        });
+        let (server, configuration) =
+            Self::create_context_server(this.downgrade(), id.clone(), Arc::new(configuration), cx)
+                .await?;
+        // The user can disable or remove the server during a Node permission prompt.
+        anyhow::ensure!(
+            this.read_with(cx, still_approved),
+            "This MCP server changed during setup. Review the update again."
+        );
+        server
+            .start(cx)
+            .await
+            .context("The updated MCP server failed to start")?;
+        this.update(cx, |this, _| {
+            this.prepared_updates.insert(
+                id.clone(),
+                PreparedUpdate {
+                    settings: settings.clone(),
+                    npm_command,
+                    server,
+                    configuration,
+                    working_directory,
+                },
+            );
+        });
+        Ok(())
+    }
+
+    fn adopt_registry_updates(&mut self, cx: &mut Context<Self>) {
+        let ready = self
+            .prepared_updates
+            .extract_if(|id, update| {
+                self.context_server_settings
+                    .get(&id.0)
+                    .is_some_and(|entry| entry.settings == update.settings)
+            })
+            .collect::<Vec<_>>();
+        for (id, update) in ready {
+            if let (ContextServerSettings::Npm(settings), Some(command)) =
+                (update.settings, update.npm_command)
+            {
+                self.npm_servers
+                    .insert(id.0.clone(), (settings.npm, NpmServer::Ready(command)));
+            }
+            self.server_working_directories
+                .insert(id, update.working_directory);
+            self.run_server(update.server, update.configuration, cx);
+        }
+    }
+
+    pub(crate) fn discard_registry_update(&mut self, id: &ContextServerId) {
+        self.prepared_updates.remove(id);
     }
 
     /// Resolve the approved pin before saving it. The settings observer will

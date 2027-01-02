@@ -35,7 +35,7 @@ pub use inputs::{RegistryInput, RegistryInputKind, RegistryInputValues};
 
 const REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io/v0.1/servers";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistryMcpServer {
     /// The registry's namespaced `name`, not its optional display title.
     pub id: SharedString,
@@ -63,74 +63,164 @@ impl RegistryMcpServer {
     pub async fn install(
         self,
         inputs: RegistryInputValues,
+        previous: Option<ContextServerSettings>,
         servers: Entity<ContextServerStore>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let id = ContextServerId(self.id.into());
-        let can_install = |store: &ContextServerStore, id: &ContextServerId, cx: &App| {
-            McpRegistryStore::is_enabled(cx) && !store.server_ids().contains(id)
-        };
-        if !servers.read_with(cx, |store, cx| can_install(store, &id, cx)) {
-            return Ok(());
-        }
+        let id = ContextServerId(self.id.clone().into());
+        let updating = previous.is_some();
+        let enabled = previous.as_ref().is_none_or(ContextServerSettings::enabled);
         let registry_credentials =
             (!inputs.secrets.is_empty()).then(|| format!("{:032x}", rand::random::<u128>()));
-        let server = match self.installation {
-            McpServerInstallation::StreamableHttp { url } => ContextServerSettings::Http {
-                enabled: true,
-                url: url.into(),
-                registry_version: Some(self.version.into()),
-                registry_credentials,
-                headers: inputs.values,
-                timeout: None,
-                oauth: None,
-            },
+        let server = match &self.installation {
+            McpServerInstallation::StreamableHttp { url } => {
+                let (timeout, oauth) = match &previous {
+                    Some(old @ ContextServerSettings::Http { timeout, oauth, .. }) => {
+                        let oauth = oauth
+                            .clone()
+                            .filter(|_| self.installation.preserves_inputs(old));
+                        (*timeout, oauth)
+                    }
+                    _ => (None, None),
+                };
+                ContextServerSettings::Http {
+                    enabled,
+                    url: url.to_string(),
+                    registry_version: Some(self.version.to_string()),
+                    registry_credentials,
+                    headers: inputs.values,
+                    timeout,
+                    oauth,
+                }
+            }
             McpServerInstallation::Npm { package, version } => {
-                let npm = format!("{package}@{version}");
-                servers
-                    .update(cx, |store, cx| {
-                        store.prepare_npm_server(id.clone(), npm.clone(), cx)
-                    })
-                    .await?;
                 ContextServerSettings::Npm(NpmContextServerSettings {
-                    enabled: true,
-                    npm,
-                    registry_version: self.version.into(),
+                    enabled,
+                    npm: format!("{package}@{version}"),
+                    registry_version: self.version.to_string(),
                     registry_credentials,
                     env: inputs.values,
                     args: inputs.args,
                 })
             }
         };
-        let key = server.registry_credentials_key(&id.0);
-        if let Some(key) = &key {
-            let provider = cx.update(|cx| zed_credentials_provider::global(cx));
-            let bytes = serde_json::to_vec(&inputs.secrets)?;
-            provider
-                .write_credentials(key, "mcp-registry", &bytes, cx)
-                .await?;
-        }
-        let install = move |settings: &mut settings::SettingsContent, cx: &App| {
-            // A server or extension may have been added during approval or installation.
-            if can_install(servers.read(cx), &id, cx) {
-                settings
-                    .project
-                    .context_servers
-                    .entry(id.0)
-                    .or_insert_with(|| server.into());
+        let expected = previous.clone().map(Into::into);
+        let can_install = {
+            let id = id.clone();
+            move |store: &ContextServerStore, cx: &App| {
+                if !McpRegistryStore::is_enabled(cx) {
+                    return false;
+                }
+                let Some(old) = &previous else {
+                    return !store.server_ids().contains(&id);
+                };
+                store.settings_for_server(&id) == Some(old)
+                    && McpRegistryUpdates::available_update(&id, old, cx)
+                        .is_some_and(|(_, latest, _)| latest == &self)
             }
         };
-        let result = cx
-            .update(|cx| update_settings_file_with_completion(<dyn Fs>::global(cx), cx, install))
-            .await;
+        if !servers.read_with(cx, &can_install) {
+            ensure!(
+                !updating,
+                "This MCP server changed. Review the update again."
+            );
+            return Ok(());
+        }
+        if updating {
+            cx.update_global::<McpRegistryUpdates, _>(|updates, _| {
+                let check = updates
+                    .checks
+                    .get_mut(&id.0)
+                    .context("Update no longer available")?;
+                ensure!(!check.updating, "An update is already in progress");
+                check.updating = true;
+                anyhow::Ok(())
+            })?;
+        } else if let ContextServerSettings::Npm(package) = &server {
+            servers
+                .update(cx, |store, cx| {
+                    store.prepare_npm_server(id.clone(), package.npm.clone(), cx)
+                })
+                .await?;
+        }
+
+        let key = server.registry_credentials_key(&id.0);
+        let result = async {
+            if let Some(key) = &key {
+                let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+                let bytes = serde_json::to_vec(&inputs.secrets)?;
+                provider
+                    .write_credentials(key, "mcp-registry", &bytes, cx)
+                    .await?;
+            }
+            if updating {
+                ContextServerStore::prepare_registry_update(
+                    &servers,
+                    &id,
+                    &server,
+                    cx,
+                    &can_install,
+                )
+                .await?;
+            }
+
+            let install = {
+                let servers = servers.clone();
+                let id = id.clone();
+                let server = server.clone();
+                move |settings: &mut settings::SettingsContent, cx: &App| {
+                    // The file may have changed while approval or setup was pending.
+                    let entries = &mut settings.project.context_servers;
+                    if entries.get(&id.0) == expected.as_ref() && can_install(servers.read(cx), cx)
+                    {
+                        entries.insert(id.0, server.into());
+                    }
+                }
+            };
+            cx.update(|cx| update_settings_file_with_completion(<dyn Fs>::global(cx), cx, install))
+                .await??;
+            ensure!(
+                !updating
+                    || cx.update(
+                        |cx| ProjectSettings::get_global(cx).context_servers.get(&id.0)
+                            == Some(&server)
+                    ),
+                "This MCP server changed during setup. Review the update again."
+            );
+            Ok(())
+        }
+        .await;
+        if updating {
+            servers.update(cx, |store, _| store.discard_registry_update(&id));
+            cx.update_global::<McpRegistryUpdates, _>(|updates, _| {
+                if let Some(check) = updates.checks.get_mut(&id.0) {
+                    check.updating = false;
+                }
+            });
+        }
         if let Some(key) = key
             && !cx.update(|cx| credential_keys(cx).contains(&key))
         {
             let provider = cx.update(|cx| zed_credentials_provider::global(cx));
             provider.delete_credentials(&key, cx).await?;
         }
-        result?
+        result
     }
+}
+
+pub(crate) async fn read_registry_credentials(
+    key: Option<&str>,
+    cx: &AsyncApp,
+) -> Result<HashMap<String, String>> {
+    let Some(key) = key else {
+        return Ok(HashMap::default());
+    };
+    let provider = cx.update(|cx| zed_credentials_provider::global(cx));
+    let (_, bytes) = provider
+        .read_credentials(key, cx)
+        .await?
+        .context("MCP credentials not found. Reinstall this server to enter them again.")?;
+    serde_json::from_slice(&bytes).context("Invalid stored MCP credentials")
 }
 
 impl ContextServerSettings {
@@ -200,7 +290,8 @@ pub struct McpRegistryUpdates {
 impl Global for McpRegistryUpdates {}
 
 struct UpdateCheck {
-    latest: Option<SharedString>,
+    latest: Option<RegistryMcpServer>,
+    updating: bool,
     _task: Task<()>,
 }
 
@@ -211,7 +302,7 @@ impl UpdateCheck {
                 let result = {
                     let _permit = limit.acquire().await;
                     let client = cx.update(|cx| cx.http_client());
-                    cx.background_spawn(latest_version(
+                    cx.background_spawn(latest_server(
                         id.clone(),
                         client,
                         cx.background_executor().clone(),
@@ -219,9 +310,12 @@ impl UpdateCheck {
                     .await
                 };
                 match result {
-                    Ok(latest) => cx.update_global::<McpRegistryUpdates, _>(|updates, _| {
+                    Ok(latest) => cx.update_global::<McpRegistryUpdates, _>(|updates, cx| {
                         if let Some(check) = updates.checks.get_mut(&id) {
-                            check.latest = latest;
+                            let installed =
+                                ProjectSettings::get_global(cx).context_servers.get(&id);
+                            check.latest = latest
+                                .and_then(|entry| RegistryMcpServer::from_entry(entry, installed));
                         }
                     }),
                     Err(error) => log::debug!("Checking for updates to {id}: {error:#}"),
@@ -233,6 +327,7 @@ impl UpdateCheck {
         });
         Self {
             latest: None,
+            updating: false,
             _task: task,
         }
     }
@@ -269,32 +364,28 @@ impl McpRegistryUpdates {
         id: &ContextServerId,
         server: &'a ContextServerSettings,
         cx: &'a App,
-    ) -> Option<(&'a str, &'a str)> {
-        let latest = cx
-            .try_global::<Self>()?
-            .checks
-            .get(&id.0)?
-            .latest
-            .as_deref()?;
+    ) -> Option<(&'a str, &'a RegistryMcpServer, bool)> {
+        let check = cx.try_global::<Self>()?.checks.get(&id.0)?;
+        let latest = check.latest.as_ref()?;
         if ProjectSettings::get_global(cx).context_servers.get(&id.0) != Some(server) {
             return None;
         }
         let installed = server.registry_version()?;
         // The MCP registry recommends SemVer but also accepts opaque release names.
         let parse = |version: &str| Version::parse(version.strip_prefix('v').unwrap_or(version));
-        let newer = match (parse(installed), parse(latest)) {
+        let newer = match (parse(installed), parse(&latest.version)) {
             (Ok(installed), Ok(latest)) => latest.cmp_precedence(&installed).is_gt(),
-            _ => installed != latest,
+            _ => installed != latest.version.as_ref(),
         };
-        newer.then_some((installed, latest))
+        newer.then_some((installed, latest, check.updating))
     }
 }
 
-async fn latest_version(
+async fn latest_server(
     id: Arc<str>,
     http_client: Arc<dyn HttpClient>,
     executor: BackgroundExecutor,
-) -> Result<Option<SharedString>> {
+) -> Result<Option<ServerEntry>> {
     let mut url = Url::parse(REGISTRY_URL)?;
     url.path_segments_mut()
         .expect("registry URL has a path")
@@ -310,7 +401,7 @@ async fn latest_version(
         entry.server.name.as_ref() == id.as_ref(),
         "MCP registry returned a different server"
     );
-    Ok(RegistryMcpServer::from_entry(entry).map(|server| server.version))
+    Ok(Some(entry))
 }
 
 /// Each registry page owns its search and cursor so windows don't affect each other.
@@ -438,7 +529,7 @@ async fn list_servers(
                 .context("skipping invalid MCP registry entry")
                 .warn_on_err()
         })
-        .filter_map(RegistryMcpServer::from_entry)
+        .filter_map(|entry| RegistryMcpServer::from_entry(entry, None))
         .collect();
     Ok((servers, page.metadata.next_cursor))
 }
@@ -507,7 +598,10 @@ impl RegistryMcpServer {
         self.title.as_ref().unwrap_or(&self.id)
     }
 
-    fn from_entry(ServerEntry { server, metadata }: ServerEntry) -> Option<Self> {
+    fn from_entry(
+        ServerEntry { server, metadata }: ServerEntry,
+        installed: Option<&ContextServerSettings>,
+    ) -> Option<Self> {
         // `version=latest` can still return deprecated servers.
         if let Some(official) = metadata.official
             && official.status != ServerStatus::Active
@@ -515,16 +609,19 @@ impl RegistryMcpServer {
             return None;
         }
 
-        // Prefer a compatible remote over installing and running local code.
+        // Keep the approved destination when possible. For new installs prefer
+        // a compatible remote over installing and running local code.
         let remotes = server.remotes.unwrap_or_default().into_iter();
         let packages = server.packages.unwrap_or_default().into_iter();
         let (installation, inputs) = remotes
             .filter_map(Transport::into_remote)
-            .min_by_key(|(_, inputs)| !inputs.is_empty())
-            .or_else(|| {
-                packages
-                    .filter_map(Package::into_npm)
-                    .min_by_key(|(_, inputs)| !inputs.is_empty())
+            .chain(packages.filter_map(Package::into_npm))
+            .min_by_key(|(installation, inputs)| {
+                (
+                    !installed.is_some_and(|old| installation.preserves_inputs(old)),
+                    matches!(installation, McpServerInstallation::Npm { .. }),
+                    !inputs.is_empty(),
+                )
             })?;
 
         Some(Self {
@@ -775,7 +872,7 @@ mod tests {
                     .get(&id.0)
                     .expect("installed");
                 McpRegistryUpdates::available_update(&id, server, cx)
-                    .map(|(_, latest)| latest.to_owned())
+                    .map(|(_, latest, _)| latest.version.clone())
             })
         };
         cx.update(|cx| cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]));
@@ -895,8 +992,8 @@ mod tests {
             {"type": "positional", "valueHint": "folder", "format": "filepath"}
         ]);
         let package: Package = serde_json::from_value(package).expect("package");
-        let (_, fields) = package.into_npm().expect("supported package");
-        let [token, region, port, optional, folder] = fields.as_slice() else {
+        let (_, mut fields) = package.into_npm().expect("supported package");
+        let [token, region, port, optional, folder] = fields.as_mut_slice() else {
             panic!("missing inputs");
         };
         let mut inputs = RegistryInputValues::default();
@@ -916,32 +1013,63 @@ mod tests {
             inputs.secrets,
             HashMap::from_iter([("AUTH".into(), "example".into())])
         );
+
+        // A listing can't turn a saved secret into a plaintext default.
+        token.secret = false;
+        inputs.prefill(&mut fields);
+        assert!(fields.first().is_some_and(|auth| auth.secret));
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| field.default.as_deref())
+                .collect::<Vec<_>>(),
+            [None, Some("eu"), Some("1234"), None, Some("my folder")]
+        );
     }
 
     #[gpui::test]
-    async fn secret_headers_only_reach_the_approved_transport(cx: &mut TestAppContext) {
+    async fn keeps_the_approved_server_and_credentials_until_an_update_starts(
+        cx: &mut TestAppContext,
+    ) {
         use credentials_provider::test_support::FakeCredentialsProvider;
         use zed_credentials_provider::ZedCredentialsProvider;
 
         let fs = crate::FakeFs::new(cx.executor());
         let credentials = Arc::new(FakeCredentialsProvider::default());
-        let client = FakeHttpClient::create(|request| async move {
-            if request.uri().path().ends_with("/versions/latest") {
-                return std::future::pending().await;
-            }
-            assert_eq!(request.uri(), "https://example.test/mcp");
-            let auth = request.headers().get("authorization").expect("auth");
-            assert_eq!(auth, "Bearer example");
-            assert_eq!(request.headers().get("x-region").expect("region"), "eu");
-            let body = json!({
-                "jsonrpc": "2.0", "id": 0, "result": {
-                    "protocolVersion": "2024-11-05", "capabilities": {},
-                    "serverInfo": {"name": "tools", "version": "2"}
+        let entry = |version: &str| {
+            json!({"server": {
+                "name": "org.example/tools", "description": "Tools", "version": version,
+                "remotes": [{"type": "streamable-http", "url": "https://example.test/mcp",
+                    "headers": [{"name": "Authorization"}, {"name": "X-Region"}]
+                }]
+            }})
+        };
+        let executor = cx.executor();
+        let client = FakeHttpClient::create(move |request| {
+            let executor = executor.clone();
+            async move {
+                if request.uri().path().ends_with("/versions/latest") {
+                    executor.timer(std::time::Duration::from_secs(1)).await;
+                    return Ok(Response::new(Json(entry("3")).into()));
                 }
-            });
-            Ok(Response::builder()
-                .header("Content-Type", "application/json")
-                .body(Json(body).into())?)
+                assert_eq!(request.uri(), "https://example.test/mcp");
+                assert_eq!(
+                    request.headers().get("authorization").expect("auth"),
+                    "Bearer example"
+                );
+                assert_eq!(request.headers().get("x-region").expect("region"), "eu");
+                let body = if request.headers().contains_key("X-Reject") {
+                    json!({"jsonrpc": "2.0", "id": 0, "error": {"code": -32603, "message": "update rejected"}})
+                } else {
+                    json!({"jsonrpc": "2.0", "id": 0, "result": {
+                        "protocolVersion": "2024-11-05", "capabilities": {},
+                        "serverInfo": {"name": "tools", "version": "2"}
+                    }})
+                };
+                Ok(Response::builder()
+                    .header("Content-Type", "application/json")
+                    .body(Json(body).into())?)
+            }
         });
         init_store(client, cx);
         cx.update(|cx| {
@@ -951,15 +1079,10 @@ mod tests {
         });
         let project = Project::test(fs.clone(), [], cx).await;
         let servers = project.read_with(cx, |project, _| project.context_server_store());
-        let id = ContextServerId("org.example/tools".into());
-        let entry = serde_json::from_value(json!({"server": {
-            "name": id.0, "description": "Tools", "version": "2",
-            "remotes": [{"type": "streamable-http", "url": "https://example.test/mcp",
-                "headers": [{"name": "Authorization"}, {"name": "X-Region"}]
-            }]
-        }}))
-        .expect("entry");
-        let server = RegistryMcpServer::from_entry(entry).expect("supported");
+        let server =
+            RegistryMcpServer::from_entry(serde_json::from_value(entry("2")).expect("entry"), None)
+                .expect("supported");
+        let id = ContextServerId(server.id.clone().into());
         let [auth, region] = &*server.inputs else {
             panic!("missing headers")
         };
@@ -967,19 +1090,69 @@ mod tests {
         assert!(values.add(auth, "a\r\nb".into()).is_err());
         values.add(auth, "Bearer example".into()).expect("token");
         values.add(region, "eu".into()).expect("region");
+        let mut app = cx.to_async();
         server
-            .install(values, servers.clone(), &mut cx.to_async())
+            .install(values, None, servers.clone(), &mut app)
             .await
             .expect("install");
         cx.run_until_parked();
         let saved = fs.load(paths::settings_file()).await.expect("settings");
         assert!(!saved.contains("Bearer example"));
-        servers.read_with(cx, |store, _| {
-            assert!(store.get_running_server(&id).is_some());
+        let (old, running) = servers.read_with(cx, |store, _| {
             let config = store.configuration_for_server(&id).expect("configuration");
             assert!(!format!("{config:?}").contains("Bearer example"));
+            (
+                store.settings_for_server(&id).expect("installed").clone(),
+                store.get_running_server(&id).expect("running"),
+            )
         });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let update = cx.update(|cx| {
+            let (_, latest, _) =
+                McpRegistryUpdates::available_update(&id, &old, cx).expect("update");
+            latest.clone()
+        });
+        let mut invalid = update.saved_inputs(&old, &app).await.expect("saved inputs");
+        invalid.values.insert("X-Reject".into(), "yes".into());
+        let result = update
+            .clone()
+            .install(invalid, Some(old.clone()), servers.clone(), &mut app)
+            .await;
+        assert!(result.is_err());
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("unchanged"),
+            saved
+        );
         assert_eq!(credentials.state.lock().keys.len(), 1);
+        let current = servers.read_with(cx, |store, _| {
+            store.get_running_server(&id).expect("still running")
+        });
+        assert!(Arc::ptr_eq(&running, &current));
+
+        let values = update
+            .saved_inputs(&old, &app)
+            .await
+            .expect("original credentials");
+        update
+            .install(values, Some(old), servers.clone(), &mut app)
+            .await
+            .expect("update");
+        cx.run_until_parked();
+        let saved = fs.load(paths::settings_file()).await.expect("updated");
+        assert!(!saved.contains("Bearer example"));
+        assert_eq!(credentials.state.lock().keys.len(), 1);
+        servers.read_with(cx, |store, cx| {
+            let installed = store.settings_for_server(&id).expect("updated");
+            assert_eq!(installed.registry_version(), Some("3"));
+            assert!(McpRegistryUpdates::available_update(&id, installed, cx).is_none());
+            assert!(!Arc::ptr_eq(
+                &running,
+                &store.get_running_server(&id).expect("replacement")
+            ));
+        });
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store

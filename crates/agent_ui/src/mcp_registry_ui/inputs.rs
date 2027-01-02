@@ -1,5 +1,5 @@
 use futures::channel::oneshot;
-use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle, Task};
+use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle};
 use project::mcp_registry_store::{RegistryInput, RegistryInputKind, RegistryInputValues};
 use ui::{Modal, ModalFooter, ModalHeader, Section, prelude::*};
 use ui_input::InputField;
@@ -8,18 +8,19 @@ use workspace::{ModalView, Workspace};
 pub(super) fn prompt(
     title: String,
     warning: String,
-    inputs: &[RegistryInput],
+    action: &'static str,
+    inputs: Vec<RegistryInput>,
     window: &mut Window,
     cx: &mut App,
-) -> Task<Option<RegistryInputValues>> {
-    let Some(workspace) = Workspace::for_window(window, cx) else {
-        return Task::ready(None);
-    };
+) -> oneshot::Receiver<RegistryInputValues> {
     let (sender, receiver) = oneshot::channel();
+    let Some(workspace) = Workspace::for_window(window, cx) else {
+        return receiver;
+    };
     workspace.update(cx, |workspace, cx| {
         workspace.toggle_modal(window, cx, |window, cx| {
             let fields = inputs
-                .iter()
+                .into_iter()
                 .map(|input| {
                     let kind = match input.kind {
                         RegistryInputKind::Header => "HTTP header",
@@ -52,24 +53,26 @@ pub(super) fn prompt(
                         field.editor().set_read_only(fixed, cx);
                         field
                     });
-                    (input.clone(), field)
+                    (input, field)
                 })
                 .collect();
             RegistryInputModal {
                 title: title.into(),
                 warning: warning.into(),
+                action,
                 fields,
                 sender: Some(sender),
                 scroll: ScrollHandle::new(),
             }
         });
     });
-    cx.spawn(async move |_| receiver.await.ok())
+    receiver
 }
 
 struct RegistryInputModal {
     title: SharedString,
     warning: SharedString,
+    action: &'static str,
     fields: Vec<(RegistryInput, Entity<InputField>)>,
     sender: Option<oneshot::Sender<RegistryInputValues>>,
     scroll: ScrollHandle,
@@ -152,7 +155,7 @@ impl Render for RegistryInputModal {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
             )
             .child(
-                Button::new("install", "Install")
+                Button::new("install", self.action)
                     .tab_index(0isize)
                     .style(ButtonStyle::Filled)
                     .aria_description(self.warning.clone())

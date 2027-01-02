@@ -1,7 +1,10 @@
 use anyhow::{Context as _, Result, ensure};
 use collections::{HashMap, HashSet};
+use gpui::AsyncApp;
 use http_client::http::{HeaderName, HeaderValue};
 use serde::{Deserialize, de::IgnoredAny};
+
+use super::{ContextServerSettings, McpServerInstallation, RegistryMcpServer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegistryInputKind {
@@ -11,7 +14,7 @@ pub enum RegistryInputKind {
     PositionalArgument,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegistryInput {
     pub kind: RegistryInputKind,
     pub name: String,
@@ -145,7 +148,91 @@ pub struct RegistryInputValues {
     pub(super) args: Vec<String>,
 }
 
+impl McpServerInstallation {
+    pub fn preserves_inputs(&self, installed: &ContextServerSettings) -> bool {
+        match (self, installed) {
+            (Self::StreamableHttp { url }, ContextServerSettings::Http { url: old, .. }) => {
+                url.as_ref() == old
+            }
+            (Self::Npm { package, .. }, ContextServerSettings::Npm(old)) => old
+                .npm
+                .rsplit_once('@')
+                .is_some_and(|(name, _)| name == package.as_ref()),
+            _ => false,
+        }
+    }
+}
+
+impl RegistryMcpServer {
+    pub async fn saved_inputs(
+        &self,
+        installed: &ContextServerSettings,
+        cx: &AsyncApp,
+    ) -> Result<RegistryInputValues> {
+        if !self.installation.preserves_inputs(installed) {
+            return Ok(RegistryInputValues::default());
+        }
+        let (values, args) = match installed {
+            ContextServerSettings::Http { headers, .. } => (headers.clone(), Vec::new()),
+            ContextServerSettings::Npm(server) => (server.env.clone(), server.args.clone()),
+            _ => unreachable!(),
+        };
+        let key = installed.registry_credentials_key(&self.id);
+        let secrets = super::read_registry_credentials(key.as_deref(), cx).await?;
+        Ok(RegistryInputValues {
+            values,
+            secrets,
+            args,
+        })
+    }
+}
+
 impl RegistryInputValues {
+    /// Leave custom settings that the form doesn't edit in place. Never put a
+    /// stored secret in a field, even if a newer listing no longer marks it secret.
+    pub fn prefill(&mut self, inputs: &mut [RegistryInput]) {
+        let mut args = std::mem::take(&mut self.args).into_iter().peekable();
+        for input in inputs {
+            let saved = match input.kind {
+                RegistryInputKind::Header | RegistryInputKind::Environment => {
+                    let matches = |key: &&String| match input.kind {
+                        RegistryInputKind::Header => key.eq_ignore_ascii_case(&input.name),
+                        _ => **key == input.name,
+                    };
+                    let value = self
+                        .values
+                        .keys()
+                        .find(matches)
+                        .cloned()
+                        .and_then(|key| self.values.remove(&key));
+                    if let Some(key) = self.secrets.keys().find(matches).cloned() {
+                        input.secret = true;
+                        input.name = key;
+                        input.default = None;
+                        input.placeholder = Some("Leave blank to keep saved secret".into());
+                        input.required = false;
+                        continue;
+                    }
+                    value
+                }
+                RegistryInputKind::NamedArgument => args
+                    .next_if(|arg| *arg == input.name)
+                    .and_then(|_| args.next()),
+                RegistryInputKind::PositionalArgument => args.next(),
+            };
+            if saved.is_some() && input.value.is_none() {
+                input.default = saved;
+            }
+        }
+        self.args.extend(args);
+    }
+
+    pub fn merge(&mut self, submitted: Self) {
+        self.values.extend(submitted.values);
+        self.secrets.extend(submitted.secrets);
+        self.args.splice(..0, submitted.args);
+    }
+
     pub fn add(&mut self, input: &RegistryInput, value: String) -> Result<()> {
         if value.trim().is_empty() {
             ensure!(!input.required, "Required");

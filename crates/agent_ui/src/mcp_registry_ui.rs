@@ -8,9 +8,10 @@ use gpui::{Entity, EventEmitter, Focusable, PromptLevel, Task};
 use project::{
     context_server_store::{ContextServerStatus, ContextServerStore},
     mcp_registry_store::{
-        McpRegistryStore, McpServerInstallation, RegistryInputValues, RegistryMcpServer,
+        McpRegistryStore, McpRegistryUpdates, McpServerInstallation, RegistryInputValues,
+        RegistryMcpServer,
     },
-    project_settings::ProjectSettings,
+    project_settings::{ContextServerSettings, ProjectSettings},
 };
 use settings::{
     ContextServerSettingsContent, Settings as _, SettingsContent,
@@ -47,6 +48,7 @@ impl McpRegistryPage {
         workspace.register_action_renderer(|div, _, _, cx| {
             div.when(McpRegistryStore::is_enabled(cx), |div| {
                 div.on_action(cx.listener(Self::open))
+                    .on_action(cx.listener(Self::review_update))
             })
         });
     }
@@ -165,12 +167,30 @@ impl McpRegistryPage {
         let server = server.clone();
         let context_servers = self.context_servers.clone();
         button.on_click(move |_, window, cx| {
-            Self::install_server(&server, context_servers.clone(), window, cx);
+            Self::install_server(server.clone(), None, context_servers.clone(), window, cx);
         })
     }
 
+    fn review_update(
+        workspace: &mut Workspace,
+        action: &zed_actions::ReviewMcpServerUpdate,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let id = ContextServerId(action.id.clone());
+        let store = workspace.project().read(cx).context_server_store();
+        let Some(installed) = store.read(cx).settings_for_server(&id) else {
+            return;
+        };
+        let Some((_, latest, _)) = McpRegistryUpdates::available_update(&id, installed, cx) else {
+            return;
+        };
+        Self::install_server(latest.clone(), Some(installed.clone()), store, window, cx);
+    }
+
     fn install_server(
-        server: &RegistryMcpServer,
+        server: RegistryMcpServer,
+        previous: Option<ContextServerSettings>,
         context_servers: Entity<ContextServerStore>,
         window: &mut Window,
         cx: &mut App,
@@ -183,31 +203,71 @@ impl McpRegistryPage {
                 )
             }
         };
-        let title = format!("Install MCP server “{}”?", server.id);
-        let warning = format!(
-            "{detail} and make this server’s tools available to agents across projects. Only install servers you trust."
-        );
-        let answer = if server.inputs.is_empty() {
-            let answer = window.prompt(
-                PromptLevel::Warning,
-                &title,
-                Some(&warning),
-                &["Install", "Cancel"],
-                cx,
+        let (action, error_title, warning) = if let Some(old) = &previous {
+            let (version, source) = match old {
+                ContextServerSettings::Http {
+                    registry_version: Some(version),
+                    url,
+                    ..
+                } => (version, url),
+                ContextServerSettings::Npm(server) => (&server.registry_version, &server.npm),
+                _ => return,
+            };
+            let inputs = if server.installation.preserves_inputs(old) {
+                "Existing configuration and saved credentials will be reused unless changed."
+            } else {
+                "The destination has changed. Existing inputs and credentials will not be transferred."
+            };
+            let activation = if old.enabled() {
+                "Zed will check the replacement before switching."
+            } else {
+                "This server will remain disabled."
+            };
+            let warning = format!(
+                "Registry version: {version} → {}\nCurrently installed: {source}\n\n{detail}. {activation}\n\n{inputs}",
+                server.version
             );
-            cx.spawn(async move |_| (answer.await == Ok(0)).then(RegistryInputValues::default))
+            ("Update", "Failed to update MCP server", warning)
         } else {
-            inputs::prompt(title, warning, &server.inputs, window, cx)
+            let warning = format!(
+                "{detail} and make this server’s tools available to agents across projects. Only install servers you trust."
+            );
+            ("Install", "Failed to install MCP server", warning)
         };
-        let server = server.clone();
+        let title = format!("{action} MCP server “{}”?", server.id);
         window
             .spawn(cx, async move |cx| {
-                let Some(values) = answer.await else {
-                    return Ok(());
+                let mut values = match &previous {
+                    Some(old) => server.saved_inputs(old, cx).await?,
+                    None => RegistryInputValues::default(),
                 };
-                server.install(values, context_servers, cx).await
+                if server.inputs.is_empty() {
+                    let answer = cx.update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            &title,
+                            Some(&warning),
+                            &[action, "Cancel"],
+                            cx,
+                        )
+                    })?;
+                    if answer.await != Ok(0) {
+                        return Ok(());
+                    }
+                } else {
+                    let mut fields = server.inputs.to_vec();
+                    values.prefill(&mut fields);
+                    let answer = cx.update(|window, cx| {
+                        inputs::prompt(title, warning, action, fields, window, cx)
+                    })?;
+                    let Ok(submitted) = answer.await else {
+                        return Ok(());
+                    };
+                    values.merge(submitted);
+                }
+                server.install(values, previous, context_servers, cx).await
             })
-            .detach_and_prompt_err("Failed to install MCP server", window, cx, |_, _, _| None);
+            .detach_and_prompt_err(error_title, window, cx, |_, _, _| None);
     }
 
     fn remove_server(
@@ -296,10 +356,68 @@ mod tests {
     use feature_flags::FeatureFlagAppExt as _;
     use gpui::TestAppContext;
     use http_client::{FakeHttpClient, Json, Response};
-    use project::project_settings::ContextServerSettings;
     use serde_json::json;
     use workspace::MultiWorkspace;
     use zed_actions::McpRegistry;
+
+    #[gpui::test]
+    async fn review_update_requires_approval_before_changing_endpoints(cx: &mut TestAppContext) {
+        crate::test_support::init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]);
+            cx.set_http_client(FakeHttpClient::create(|request| async move {
+                assert!(request.uri().path().ends_with("/versions/latest"));
+                let entry = json!({"server": {
+                    "name": "org.example/tools", "description": "Tools", "version": "2",
+                    "remotes": [{"type": "streamable-http", "url": "https://new.test/mcp"}]
+                }});
+                Ok(Response::new(Json(entry).into()))
+            }));
+            project::context_server_store::init(cx);
+            cx.observe_new(McpRegistryPage::register).detach();
+            settings::update_settings_file(fs.clone(), cx, |settings, _| {
+                settings.project.context_servers =
+                    serde_json::from_value(json!({"org.example/tools": {
+                        "url": "https://old.test/mcp", "registry_version": "1", "enabled": false,
+                        "timeout": 90, "headers": {"X-Private": "only for the old server"}
+                    }}))
+                    .expect("installed server");
+            });
+        });
+        let project = project::Project::test(fs.clone(), [], cx).await;
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.run_until_parked();
+        let review = zed_actions::ReviewMcpServerUpdate {
+            id: "org.example/tools".into(),
+        };
+        let settings = fs.load(paths::settings_file()).await.expect("installed");
+        cx.dispatch_action(review.clone());
+        cx.run_until_parked();
+        let (_, detail) = cx.pending_prompt().expect("update prompt");
+        assert!(detail.contains("https://old.test/mcp"));
+        assert!(detail.contains("https://new.test/mcp"));
+        assert!(!detail.contains("only for the old server"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(paths::settings_file()).await.expect("untouched"),
+            settings
+        );
+
+        cx.dispatch_action(review);
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Update");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(matches!(ProjectSettings::get_global(cx).context_servers.get("org.example/tools"),
+                Some(ContextServerSettings::Http {
+                    url, enabled: false, timeout: Some(90), registry_version: Some(version), headers, ..
+                }) if url == "https://new.test/mcp" && version == "2" && headers.is_empty()));
+        });
+    }
 
     #[gpui::test]
     async fn registry_install_checks_approval_inputs_and_ownership(cx: &mut TestAppContext) {
@@ -357,9 +475,9 @@ mod tests {
         let [npm, http] = entries.as_slice() else {
             panic!("expected both registry entries");
         };
-        let install = |cx: &mut gpui::VisualTestContext, server| {
+        let install = |cx: &mut gpui::VisualTestContext, server: &RegistryMcpServer| {
             cx.update(|window, cx| {
-                McpRegistryPage::install_server(server, servers.clone(), window, cx);
+                McpRegistryPage::install_server(server.clone(), None, servers.clone(), window, cx);
             });
             cx.run_until_parked();
         };
