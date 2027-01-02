@@ -1,15 +1,16 @@
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Result, ensure};
+use async_lock::Semaphore;
 use collections::{HashMap, HashSet};
 use context_server::{ContextServerCommand, ContextServerId};
 use feature_flags::{FeatureFlagAppExt as _, McpRegistryFeatureFlag};
 use fs::Fs;
 use gpui::{
-    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task,
-    TaskExt, WeakEntity,
+    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, Global, SharedString,
+    Subscription, Task, TaskExt, UpdateGlobal as _, WeakEntity,
 };
-use http_client::HttpClient;
+use http_client::{HttpClient, StatusCode};
 use managed_resources::{ExecutionBillRoot, ResourceExecutionBill};
 use regex::Regex;
 use semver::{Version, VersionReq};
@@ -23,8 +24,8 @@ use url::Url;
 use util::ResultExt as _;
 
 use crate::context_server_store::ContextServerStore;
-use crate::project_settings::ContextServerSettings;
-use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, fetch_url_body};
+use crate::project_settings::{ContextServerSettings, ProjectSettings};
+use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, REGISTRY_REFRESH_INTERVAL, fetch_url_body};
 use crate::registry_npm::NpmPackageSpec;
 use crate::{DisableAiSettings, Project};
 
@@ -162,11 +163,15 @@ fn credential_keys(cx: &App) -> HashSet<String> {
         .collect()
 }
 
-pub(crate) fn observe_credentials(cx: &mut App) {
+pub(crate) fn init(cx: &mut App) {
+    let flag_subscription =
+        cx.observe_flag::<McpRegistryFeatureFlag, _>(|_, cx| McpRegistryUpdates::sync(cx));
+
     // Track the user file, not merged settings: switching profiles, disabling a
     // server or closing a workspace must not delete its credentials.
     let mut previous = credential_keys(cx);
-    cx.observe_global::<SettingsStore>(move |cx| {
+    let settings_subscription = cx.observe_global::<SettingsStore>(move |cx| {
+        McpRegistryUpdates::sync(cx);
         let current = credential_keys(cx);
         for key in previous.difference(&current) {
             let key = key.clone();
@@ -175,8 +180,137 @@ pub(crate) fn observe_credentials(cx: &mut App) {
                 .detach_and_log_err(cx);
         }
         previous = current;
-    })
-    .detach();
+    });
+
+    cx.set_global(McpRegistryUpdates {
+        checks: HashMap::default(),
+        request_limit: Arc::new(Semaphore::new(4)),
+        _subscriptions: [flag_subscription, settings_subscription],
+    });
+    McpRegistryUpdates::sync(cx);
+}
+
+/// Update checks belong to user installations, not to individual projects or registry tabs.
+pub struct McpRegistryUpdates {
+    checks: HashMap<Arc<str>, UpdateCheck>,
+    request_limit: Arc<Semaphore>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl Global for McpRegistryUpdates {}
+
+struct UpdateCheck {
+    latest: Option<SharedString>,
+    _task: Task<()>,
+}
+
+impl UpdateCheck {
+    fn new(id: Arc<str>, limit: Arc<Semaphore>, cx: &App) -> Self {
+        let task = cx.spawn(async move |cx| {
+            loop {
+                let result = {
+                    let _permit = limit.acquire().await;
+                    let client = cx.update(|cx| cx.http_client());
+                    cx.background_spawn(latest_version(
+                        id.clone(),
+                        client,
+                        cx.background_executor().clone(),
+                    ))
+                    .await
+                };
+                match result {
+                    Ok(latest) => cx.update_global::<McpRegistryUpdates, _>(|updates, _| {
+                        if let Some(check) = updates.checks.get_mut(&id) {
+                            check.latest = latest;
+                        }
+                    }),
+                    Err(error) => log::debug!("Checking for updates to {id}: {error:#}"),
+                }
+                cx.background_executor()
+                    .timer(REGISTRY_REFRESH_INTERVAL)
+                    .await;
+            }
+        });
+        Self {
+            latest: None,
+            _task: task,
+        }
+    }
+}
+
+impl McpRegistryUpdates {
+    fn sync(cx: &mut App) {
+        if !McpRegistryStore::is_enabled(cx) {
+            if !cx.global::<Self>().checks.is_empty() {
+                cx.global_mut::<Self>().checks.clear();
+            }
+            return;
+        }
+
+        Self::update_global(cx, |updates, cx| {
+            let installed = &ProjectSettings::get_global(cx).context_servers;
+            // Removing a check cancels both its request and its timer.
+            updates.checks.retain(|id, _| {
+                installed
+                    .get(id)
+                    .is_some_and(ContextServerSettings::is_from_registry)
+            });
+            for (id, server) in installed {
+                if server.is_from_registry() {
+                    updates.checks.entry(id.clone()).or_insert_with(|| {
+                        UpdateCheck::new(id.clone(), updates.request_limit.clone(), cx)
+                    });
+                }
+            }
+        });
+    }
+
+    pub fn available_update<'a>(
+        id: &ContextServerId,
+        server: &'a ContextServerSettings,
+        cx: &'a App,
+    ) -> Option<(&'a str, &'a str)> {
+        let latest = cx
+            .try_global::<Self>()?
+            .checks
+            .get(&id.0)?
+            .latest
+            .as_deref()?;
+        if ProjectSettings::get_global(cx).context_servers.get(&id.0) != Some(server) {
+            return None;
+        }
+        let installed = server.registry_version()?;
+        // The MCP registry recommends SemVer but also accepts opaque release names.
+        let parse = |version: &str| Version::parse(version.strip_prefix('v').unwrap_or(version));
+        let newer = match (parse(installed), parse(latest)) {
+            (Ok(installed), Ok(latest)) => latest.cmp_precedence(&installed).is_gt(),
+            _ => installed != latest,
+        };
+        newer.then_some((installed, latest))
+    }
+}
+
+async fn latest_version(
+    id: Arc<str>,
+    http_client: Arc<dyn HttpClient>,
+    executor: BackgroundExecutor,
+) -> Result<Option<SharedString>> {
+    let mut url = Url::parse(REGISTRY_URL)?;
+    url.path_segments_mut()
+        .expect("registry URL has a path")
+        .extend([id.as_ref(), "versions", "latest"]);
+    let (status, body) =
+        fetch_url_body(http_client, url.as_str(), REGISTRY_FETCH_TIMEOUT, &executor).await?;
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    ensure!(status.is_success(), "MCP registry returned {status}");
+    let entry: ServerEntry = serde_json::from_slice(&body)?;
+    ensure!(
+        entry.server.name.as_ref() == id.as_ref(),
+        "MCP registry returned a different server"
+    );
+    Ok(RegistryMcpServer::from_entry(entry).map(|server| server.version))
 }
 
 /// Each registry page owns its search and cursor so windows don't affect each other.
@@ -298,6 +432,12 @@ async fn list_servers(
     let servers = page
         .servers
         .into_iter()
+        // A malformed listing shouldn't hide the rest of the page.
+        .filter_map(|entry| {
+            serde_json::from_str(entry.get())
+                .context("skipping invalid MCP registry entry")
+                .warn_on_err()
+        })
         .filter_map(RegistryMcpServer::from_entry)
         .collect();
     Ok((servers, page.metadata.next_cursor))
@@ -367,11 +507,7 @@ impl RegistryMcpServer {
         self.title.as_ref().unwrap_or(&self.id)
     }
 
-    fn from_entry(entry: &RawValue) -> Option<Self> {
-        // A malformed listing shouldn't hide the rest of the page.
-        let ServerEntry { server, metadata } = serde_json::from_str(entry.get())
-            .context("skipping invalid MCP registry entry")
-            .warn_on_err()?;
+    fn from_entry(ServerEntry { server, metadata }: ServerEntry) -> Option<Self> {
         // `version=latest` can still return deprecated servers.
         if let Some(official) = metadata.official
             && official.status != ServerStatus::Active
@@ -580,6 +716,88 @@ mod tests {
     }
 
     #[gpui::test]
+    fn checks_installed_registry_versions_without_opening_the_catalog(cx: &mut TestAppContext) {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let client = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                let index = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        request.uri().to_string(),
+                        format!("{REGISTRY_URL}/org.example%2Ftools/versions/latest")
+                    );
+                    let version = match index {
+                        0 => "v2.0.0",
+                        1 => return Ok(Response::builder().status(503).body(Default::default())?),
+                        2 => "1.0.0",
+                        _ => panic!("unexpected registry request"),
+                    };
+                    let entry = json!({"server": {
+                        "name": "org.example/tools", "description": "Tools", "version": version,
+                        "packages": [npm_package()]
+                    }});
+                    Ok(Response::new(Json(entry).into()))
+                }
+            }
+        });
+        cx.update(|cx| {
+            cx.set_http_client(client);
+            let mut store = SettingsStore::test(cx);
+            let user = json!({"context_servers": {
+                "org.example/tools": {"npm": "@example/tools@9.0.0", "registry_version": "1.5.0", "enabled": false},
+                "custom": {"url": "https://example.test/mcp"}
+            }});
+            store.set_user_settings(&user.to_string(), cx).result().expect("user settings");
+            let local = json!({"context_servers": {
+                "private": {"url": "https://private.test", "registry_version": "1"}
+            }});
+            store
+                .set_local_settings(
+                    crate::WorktreeId::from_usize(1),
+                    settings::LocalSettingsPath::InWorktree(util::rel_path::RelPath::empty().into()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(&local.to_string()),
+                    cx,
+                )
+                .expect("worktree settings");
+            cx.set_global(store);
+            init(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        let available = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let id = ContextServerId("org.example/tools".into());
+                let server = ProjectSettings::get_global(cx)
+                    .context_servers
+                    .get(&id.0)
+                    .expect("installed");
+                McpRegistryUpdates::available_update(&id, server, cx)
+                    .map(|(_, latest)| latest.to_owned())
+            })
+        };
+        cx.update(|cx| cx.update_flags(false, vec![McpRegistryFeatureFlag::NAME.into()]));
+        cx.run_until_parked();
+        assert_eq!(available(cx).as_deref(), Some("v2.0.0"));
+
+        cx.executor().advance_clock(REGISTRY_REFRESH_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(available(cx).as_deref(), Some("v2.0.0"), "offline");
+        cx.executor().advance_clock(REGISTRY_REFRESH_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(available(cx), None, "do not offer a downgrade");
+
+        cx.update(|cx| {
+            DisableAiSettings::override_global(DisableAiSettings { disable_ai: true }, cx)
+        });
+        cx.executor().advance_clock(REGISTRY_REFRESH_INTERVAL);
+        cx.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+    }
+
+    #[gpui::test]
     async fn lists_active_servers_and_prefers_remote_over_npm(executor: BackgroundExecutor) {
         let client = FakeHttpClient::create(|request| async move {
             assert_eq!(request.uri().query(), Some("version=latest"));
@@ -703,12 +921,14 @@ mod tests {
     #[gpui::test]
     async fn secret_headers_only_reach_the_approved_transport(cx: &mut TestAppContext) {
         use credentials_provider::test_support::FakeCredentialsProvider;
-        use gpui::UpdateGlobal as _;
         use zed_credentials_provider::ZedCredentialsProvider;
 
         let fs = crate::FakeFs::new(cx.executor());
         let credentials = Arc::new(FakeCredentialsProvider::default());
         let client = FakeHttpClient::create(|request| async move {
+            if request.uri().path().ends_with("/versions/latest") {
+                return std::future::pending().await;
+            }
             assert_eq!(request.uri(), "https://example.test/mcp");
             let auth = request.headers().get("authorization").expect("auth");
             assert_eq!(auth, "Bearer example");
@@ -727,19 +947,19 @@ mod tests {
         cx.update(|cx| {
             <dyn Fs>::set_global(fs.clone(), cx);
             cx.set_global(ZedCredentialsProvider(credentials.clone()));
-            observe_credentials(cx);
+            init(cx);
         });
         let project = Project::test(fs.clone(), [], cx).await;
         let servers = project.read_with(cx, |project, _| project.context_server_store());
         let id = ContextServerId("org.example/tools".into());
-        let entry = serde_json::value::to_raw_value(&json!({"server": {
+        let entry = serde_json::from_value(json!({"server": {
             "name": id.0, "description": "Tools", "version": "2",
             "remotes": [{"type": "streamable-http", "url": "https://example.test/mcp",
                 "headers": [{"name": "Authorization"}, {"name": "X-Region"}]
             }]
         }}))
         .expect("entry");
-        let server = RegistryMcpServer::from_entry(&entry).expect("supported");
+        let server = RegistryMcpServer::from_entry(entry).expect("supported");
         let [auth, region] = &*server.inputs else {
             panic!("missing headers")
         };

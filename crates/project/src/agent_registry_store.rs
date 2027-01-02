@@ -14,11 +14,10 @@ use serde::Deserialize;
 use settings::Settings as _;
 use util::ResultExt;
 
-use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, fetch_url_body};
+use crate::registry_http::{REGISTRY_FETCH_TIMEOUT, REGISTRY_REFRESH_INTERVAL, fetch_url_body};
 use crate::{AgentId, DisableAiSettings};
 
 const REGISTRY_URL: &str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
-const REFRESH_THROTTLE_DURATION: Duration = Duration::from_secs(60 * 60);
 const REGISTRY_ICON_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -266,7 +265,7 @@ impl AgentRegistryStore {
     pub fn refresh_if_stale(&mut self, cx: &mut Context<Self>) {
         let should_refresh = self
             .last_refresh
-            .map(|last| last.elapsed() >= REFRESH_THROTTLE_DURATION)
+            .map(|last| last.elapsed() >= REGISTRY_REFRESH_INTERVAL)
             .unwrap_or(true);
 
         if should_refresh {

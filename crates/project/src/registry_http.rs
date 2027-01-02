@@ -6,6 +6,7 @@ use gpui::{BackgroundExecutor, FutureExt as _};
 use http_client::{AsyncBody, HttpClient, StatusCode};
 
 pub(crate) const REGISTRY_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REGISTRY_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 // Bound the full request lifecycle, including response body reads; the shared
 // HTTP client only has a connect timeout.
