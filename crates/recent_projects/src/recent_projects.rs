@@ -17,7 +17,10 @@ mod wsl_picker;
 
 use remote::RemoteConnectionOptions;
 pub use remote_connection::{RemoteConnectionModal, connect, connect_with_modal};
-pub use remote_connections::{navigate_to_positions, open_remote_project};
+pub use remote_connections::{
+    OpenedRemoteProject, RemoteProjectOpenOutcome, navigate_to_positions, open_remote_project,
+    open_remote_project_with_items,
+};
 
 use disconnected_overlay::DisconnectedOverlay;
 use fuzzy_nucleo::{

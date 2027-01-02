@@ -15,10 +15,13 @@ use futures::future;
 use futures::{FutureExt, StreamExt};
 use git_ui::multi_diff_view::MultiDiffView;
 use git_ui_core::file_diff_view::FileDiffView;
-use gpui::{App, AsyncApp, Global, TaskExt, WindowHandle};
+use gpui::{App, AsyncApp, Global, Subscription, TaskExt, WindowHandle};
 use onboarding::FIRST_OPEN;
 use onboarding::show_onboarding_view;
-use recent_projects::{RemoteSettings, navigate_to_positions, open_remote_project};
+use recent_projects::{
+    OpenedRemoteProject, RemoteProjectOpenOutcome, RemoteSettings, navigate_to_positions,
+    open_remote_project, open_remote_project_with_items,
+};
 use remote::{RemoteConnectionOptions, WslConnectionOptions};
 use settings::Settings;
 use std::path::{Path, PathBuf};
@@ -581,7 +584,7 @@ pub async fn open_paths_with_positions(
         .iter()
         .map(|item| item.as_ref().and_then(|r| r.as_ref().ok()).cloned())
         .collect::<Vec<_>>();
-    navigate_to_positions(&multi_workspace, items_for_navigation, path_positions, cx);
+    navigate_to_positions(&multi_workspace, &items_for_navigation, path_positions, cx);
 
     Ok((multi_workspace, items))
 }
@@ -621,8 +624,8 @@ pub async fn handle_cli_request(
             cwd,
         } => {
             if !urls.is_empty() {
-                cx.update(|cx| {
-                    match OpenRequest::parse(
+                let open_request = cx.update(|cx| {
+                    let open_request = OpenRequest::parse(
                         RawOpenRequest {
                             urls,
                             diff_paths,
@@ -632,22 +635,54 @@ pub async fn handle_cli_request(
                             open_behavior: Some(open_behavior),
                         },
                         cx,
-                    ) {
-                        Ok(open_request) => {
-                            cx.activate(true);
-                            handle_open_request(open_request, app_state.clone(), cx);
-                            responses.send(CliResponse::Exit { status: 0 }).log_err();
-                        }
-                        Err(e) => {
-                            responses
-                                .send(CliResponse::Stderr {
-                                    message: format!("{e}"),
-                                })
-                                .log_err();
-                            responses.send(CliResponse::Exit { status: 1 }).log_err();
-                        }
-                    };
+                    )?;
+                    cx.activate(true);
+                    anyhow::Ok(open_request)
                 });
+                let status = match open_request {
+                    Ok(OpenRequest {
+                        kind: None,
+                        remote_connection: Some(connection_options),
+                        open_paths,
+                        open_behavior,
+                        ..
+                    }) if wait => {
+                        let result = open_remote_paths_and_wait(
+                            connection_options,
+                            open_paths,
+                            open_behavior,
+                            responses.as_ref(),
+                            app_state,
+                            cx,
+                        )
+                        .await;
+                        match result {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                log::error!("failed to open remote paths: {error:#}");
+                                responses
+                                    .send(CliResponse::Stderr {
+                                        message: format!("{error:#}"),
+                                    })
+                                    .log_err();
+                                1
+                            }
+                        }
+                    }
+                    Ok(open_request) => {
+                        cx.update(|cx| handle_open_request(open_request, app_state, cx));
+                        0
+                    }
+                    Err(error) => {
+                        responses
+                            .send(CliResponse::Stderr {
+                                message: format!("{error}"),
+                            })
+                            .log_err();
+                        1
+                    }
+                };
+                responses.send(CliResponse::Exit { status }).log_err();
                 return;
             }
 
@@ -1048,8 +1083,7 @@ async fn open_local_workspace(
     };
 
     let mut errored = false;
-    let mut item_release_futures = Vec::new();
-    let mut subscriptions = Vec::new();
+    let mut releases = PendingReleases::default();
     // If --wait flag is used with no paths, or a directory, then wait until
     // the entire workspace is closed.
     if open_options.wait {
@@ -1064,13 +1098,7 @@ async fn open_local_workspace(
         }
 
         if wait_for_window_close {
-            let (release_tx, release_rx) = oneshot::channel();
-            item_release_futures.push(release_rx);
-            subscriptions.push(workspace.update(cx, |_, _, cx| {
-                cx.on_release(move |_, _| {
-                    let _ = release_tx.send(());
-                })
-            }));
+            releases.track_window(workspace, cx);
         }
     }
 
@@ -1078,16 +1106,7 @@ async fn open_local_workspace(
         match item {
             Some(Ok(item)) => {
                 if open_options.wait {
-                    let (release_tx, release_rx) = oneshot::channel();
-                    item_release_futures.push(release_rx);
-                    subscriptions.push(Ok(cx.update(|cx| {
-                        item.on_release(
-                            cx,
-                            Box::new(move |_| {
-                                release_tx.send(()).ok();
-                            }),
-                        )
-                    })));
+                    releases.track_item(item.as_ref(), cx);
                 }
             }
             Some(Err(err)) => {
@@ -1104,12 +1123,116 @@ async fn open_local_workspace(
     }
 
     if open_options.wait {
-        let wait = async move {
-            let _subscriptions = subscriptions;
-            let _ = future::try_join_all(item_release_futures).await;
+        releases.wait(responses, cx).await;
+    }
+
+    errored
+}
+
+/// Opens paths on a remote host for `--wait`, returning once the opened files are closed, or once
+/// the window is closed if any of the paths is a directory.
+async fn open_remote_paths_and_wait(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<String>,
+    open_behavior: Option<cli::OpenBehavior>,
+    responses: &dyn CliResponseSink,
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    let location = SerializedWorkspaceLocation::Remote(connection_options.clone());
+    let open_options = OpenOptions {
+        wait: true,
+        ..cx.update(|cx| open_options_for_request(open_behavior, &location, cx))
+    };
+    let paths = paths.into_iter().map(PathBuf::from).collect();
+    let outcome =
+        open_remote_project_with_items(connection_options, paths, app_state, open_options, cx)
+            .await?;
+    let RemoteProjectOpenOutcome::Opened(OpenedRemoteProject {
+        window,
+        workspace,
+        paths,
+        items,
+    }) = outcome
+    else {
+        anyhow::bail!("the remote project was not opened");
+    };
+
+    let resolved_paths = cx.update(|cx| {
+        let project = workspace.read(cx).project().read(cx);
+        future::join_all(
+            paths
+                .iter()
+                .map(|path| project.resolve_abs_path(&path.to_string_lossy(), cx)),
+        )
+    });
+    // Holding the workspace would keep its items from being released.
+    drop(workspace);
+    let directory_count = resolved_paths
+        .await
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_dir())
+        .count();
+    let failed_count = paths.len().saturating_sub(directory_count + items.len());
+
+    let mut releases = PendingReleases::default();
+    if directory_count > 0 {
+        releases.track_window(window, cx);
+    }
+    for item in items {
+        releases.track_item(item.as_ref(), cx);
+    }
+    releases.wait(responses, cx).await;
+
+    anyhow::ensure!(
+        failed_count == 0,
+        "failed to open {failed_count} of {} remote paths",
+        paths.len()
+    );
+    Ok(())
+}
+
+/// The items and windows that a `--wait` invocation is waiting on.
+#[derive(Default)]
+struct PendingReleases {
+    released: Vec<oneshot::Receiver<()>>,
+    subscriptions: Vec<Subscription>,
+}
+
+impl PendingReleases {
+    fn track_item(&mut self, item: &dyn ItemHandle, cx: &mut AsyncApp) {
+        let (release_tx, release_rx) = oneshot::channel();
+        self.released.push(release_rx);
+        self.subscriptions.push(cx.update(|cx| {
+            item.on_release(
+                cx,
+                Box::new(move |_| {
+                    release_tx.send(()).ok();
+                }),
+            )
+        }));
+    }
+
+    fn track_window(&mut self, window: WindowHandle<MultiWorkspace>, cx: &mut AsyncApp) {
+        let (release_tx, release_rx) = oneshot::channel();
+        // Updating only fails when the window is already closed, leaving nothing to wait for.
+        if let Ok(subscription) = window.update(cx, |_, _, cx| {
+            cx.on_release(move |_, _| {
+                release_tx.send(()).ok();
+            })
+        }) {
+            self.released.push(release_rx);
+            self.subscriptions.push(subscription);
         }
-        .fuse();
-        futures::pin_mut!(wait);
+    }
+
+    async fn wait(self, responses: &dyn CliResponseSink, cx: &AsyncApp) {
+        let Self {
+            released,
+            subscriptions: _subscriptions,
+        } = self;
+        let mut released = future::join_all(released).fuse();
 
         let background = cx.background_executor().clone();
         loop {
@@ -1117,7 +1240,7 @@ async fn open_local_workspace(
             // waiting for files or workspaces to close.
             let mut timer = background.timer(Duration::from_secs(1)).fuse();
             futures::select_biased! {
-                _ = wait => break,
+                _ = released => break,
                 _ = timer => {
                     if responses.send(CliResponse::Ping).is_err() {
                         break;
@@ -1126,8 +1249,6 @@ async fn open_local_workspace(
             }
         }
     }
-
-    errored
 }
 
 pub async fn derive_paths_with_position(
@@ -1176,7 +1297,8 @@ mod tests {
     use futures::poll;
     use gpui::{AppContext as _, TestAppContext, UpdateGlobal as _};
     use language::LineEnding;
-    use remote::SshConnectionOptions;
+    use remote::{RemoteClient, SshConnectionOptions};
+    use remote_server::{HeadlessAppState, HeadlessProject};
     use rope::Rope;
     use serde_json::json;
     use session::Session;
@@ -2070,6 +2192,151 @@ mod tests {
 
         let errored = done_rx.await.unwrap();
         assert!(!errored);
+    }
+
+    #[gpui::test]
+    async fn test_wait_with_wsl_path_waits_for_item_or_window_close(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+
+        let (connection_options, server_session, connect_guard) =
+            RemoteClient::fake_server(cx, server_cx);
+        let remote_fs = fs::FakeFs::new(server_cx.executor());
+        remote_fs
+            .insert_tree(
+                path!("/project"),
+                json!({ ".git": { "COMMIT_EDITMSG": "" }, "src": { "main.rs": "" } }),
+            )
+            .await;
+        server_cx.update(HeadlessProject::init);
+        let languages = Arc::new(language::LanguageRegistry::new(server_cx.executor()));
+        let _headless = server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session: server_session.clone(),
+                    fs: remote_fs,
+                    http_client: Arc::new(http_client::BlockedHttpClient),
+                    managed_resources: HeadlessProject::create_managed_resources(
+                        server_session,
+                        cx,
+                    ),
+                    languages,
+                    extension_host_proxy: Arc::new(extension::ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        });
+        drop(connect_guard);
+
+        // Lets the CLI's `--wsl` argument match the project opened over the mock connection.
+        cx.update(|cx| {
+            remote::MockConnection::report_connection_options(
+                &connection_options,
+                RemoteConnectionOptions::Wsl(WslConnectionOptions {
+                    distro_name: "Ubuntu".to_string(),
+                    user: Some("user".to_string()),
+                }),
+                cx,
+            )
+        });
+        let window = open_remote_project(
+            connection_options.clone(),
+            vec![PathBuf::from(path!("/project"))],
+            app_state.clone(),
+            OpenOptions::default(),
+            &mut cx.to_async(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+
+        let send_wait_request = |path: &str, cx: &mut TestAppContext| {
+            let mut request = make_cli_url_open_request(
+                vec![format!("file://{path}")],
+                cli::OpenBehavior::Default,
+            );
+            if let CliRequest::Open { wait, wsl, .. } = &mut request {
+                *wait = true;
+                *wsl = Some("user@Ubuntu".to_string());
+            }
+            let (request_tx, request_rx) = mpsc::unbounded();
+            request_tx.unbounded_send(request).unwrap();
+            let (response_tx, response_rx) = std::sync::mpsc::channel();
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                let responses: Box<dyn CliResponseSink> = Box::new(SyncResponseSender(response_tx));
+                handle_cli_connection((request_rx, responses), app_state, &mut cx).await;
+            })
+            .detach();
+            cx.run_until_parked();
+            response_rx
+        };
+        let exit_status = |responses: &std::sync::mpsc::Receiver<CliResponse>| {
+            responses.try_iter().find_map(|response| match response {
+                CliResponse::Exit { status } => Some(status),
+                _ => None,
+            })
+        };
+
+        let file_responses = send_wait_request(path!("/project/.git/COMMIT_EDITMSG"), cx);
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(exit_status(&file_responses), None);
+        let close_item = window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let item = workspace.active_item(cx).unwrap();
+                    assert_eq!(
+                        item.project_path(cx).unwrap().path.as_unix_str(),
+                        ".git/COMMIT_EDITMSG"
+                    );
+                    workspace.active_pane().update(cx, |pane, cx| {
+                        pane.close_item_by_id(
+                            item.item_id(),
+                            workspace::SaveIntent::Close,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            })
+            .unwrap();
+        close_item.await.unwrap();
+        // Debounced editor work briefly keeps the closed item alive.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(exit_status(&file_responses), Some(0));
+
+        let directory_responses = send_wait_request(path!("/project"), cx);
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(exit_status(&directory_responses), None);
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(exit_status(&directory_responses), Some(0));
+
+        let failed_open = cx.spawn({
+            let app_state = app_state.clone();
+            |mut cx| async move {
+                open_remote_paths_and_wait(
+                    connection_options,
+                    vec![path!("/removed/rebase-merge/git-rebase-todo").to_string()],
+                    None,
+                    &DiscardResponseSink,
+                    app_state,
+                    &mut cx,
+                )
+                .await
+            }
+        });
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Cancel");
+        assert!(failed_open.await.is_err());
     }
 
     #[gpui::test]

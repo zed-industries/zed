@@ -17,7 +17,9 @@ use remote::{
 pub use settings::SshConnection;
 use settings::{DevContainerConnection, ExtendingVec, RegisterSetting, Settings, WslConnection};
 use util::paths::{PathStyle, PathWithPosition, url_path_to_path};
-use workspace::{AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace};
+use workspace::{
+    AppState, MultiWorkspace, OpenOptions, Workspace, find_existing_workspace, item::ItemHandle,
+};
 
 pub use remote_connection::{
     RemoteClientDelegate, RemoteConnectionModal, RemoteConnectionPrompt, SshConnectionHeader,
@@ -120,6 +122,22 @@ impl Settings for RemoteSettings {
     }
 }
 
+pub enum RemoteProjectOpenOutcome {
+    Opened(OpenedRemoteProject),
+    /// The user cancelled connecting, or dismissed the error after a failure to connect or open.
+    /// The window may have been closed already.
+    Abandoned(WindowHandle<MultiWorkspace>),
+}
+
+pub struct OpenedRemoteProject {
+    pub window: WindowHandle<MultiWorkspace>,
+    pub workspace: Entity<Workspace>,
+    /// The requested paths in the remote's path style, without row and column suffixes.
+    pub paths: Vec<PathBuf>,
+    /// The items opened for `paths`. Directories and paths that failed to open have no item.
+    pub items: Vec<Box<dyn ItemHandle>>,
+}
+
 pub async fn open_remote_project(
     connection_options: RemoteConnectionOptions,
     paths: Vec<PathBuf>,
@@ -127,6 +145,22 @@ pub async fn open_remote_project(
     open_options: workspace::OpenOptions,
     cx: &mut AsyncApp,
 ) -> Result<WindowHandle<MultiWorkspace>> {
+    let outcome =
+        open_remote_project_with_items(connection_options, paths, app_state, open_options, cx)
+            .await?;
+    Ok(match outcome {
+        RemoteProjectOpenOutcome::Opened(opened) => opened.window,
+        RemoteProjectOpenOutcome::Abandoned(window) => window,
+    })
+}
+
+pub async fn open_remote_project_with_items(
+    connection_options: RemoteConnectionOptions,
+    paths: Vec<PathBuf>,
+    app_state: Arc<AppState>,
+    open_options: workspace::OpenOptions,
+    cx: &mut AsyncApp,
+) -> Result<RemoteProjectOpenOutcome> {
     let created_new_window = open_options.requesting_window.is_none();
 
     let existing = find_existing_workspace(
@@ -177,7 +211,7 @@ pub async fn open_remote_project(
                     multi_workspace.activate(existing_workspace.clone(), None, window, cx);
                     existing_workspace.update(cx, |workspace, cx| {
                         workspace.open_paths(
-                            resolved_paths,
+                            resolved_paths.clone(),
                             OpenOptions {
                                 visible: Some(existing.visible),
                                 ..Default::default()
@@ -205,9 +239,14 @@ pub async fn open_remote_project(
                 .into_iter()
                 .map(|r| r.and_then(|r| r.ok()))
                 .collect::<Vec<_>>();
-            navigate_to_positions(&existing_window, items, &paths_with_positions, cx);
+            navigate_to_positions(&existing_window, &items, &paths_with_positions, cx);
 
-            return Ok(existing_window);
+            return Ok(RemoteProjectOpenOutcome::Opened(OpenedRemoteProject {
+                window: existing_window,
+                workspace: existing_workspace,
+                paths: resolved_paths,
+                items: items.into_iter().flatten().collect(),
+            }));
         }
         // If the remote connection is dead (e.g. server not running after failed reconnect),
         // fall through to establish a fresh connection instead of showing an error.
@@ -360,7 +399,7 @@ pub async fn open_remote_project(
                         .update(cx, |_, window, _| window.remove_window())
                         .ok();
                 }
-                return Ok(window);
+                return Ok(RemoteProjectOpenOutcome::Abandoned(window));
             }
         };
 
@@ -431,20 +470,28 @@ pub async fn open_remote_project(
                 });
             }
 
-            Ok((_, items)) => {
-                navigate_to_positions(&window, items, &paths_with_positions, cx);
+            Ok((Some(workspace), items)) => {
+                navigate_to_positions(&window, &items, &paths_with_positions, cx);
+                return Ok(RemoteProjectOpenOutcome::Opened(OpenedRemoteProject {
+                    window,
+                    workspace,
+                    paths,
+                    items: items.into_iter().flatten().collect(),
+                }));
             }
+
+            Ok((None, _)) => {}
         }
 
         break;
     }
 
-    Ok(window)
+    Ok(RemoteProjectOpenOutcome::Abandoned(window))
 }
 
-pub fn navigate_to_positions(
+pub fn navigate_to_positions<'a>(
     window: &WindowHandle<MultiWorkspace>,
-    items: impl IntoIterator<Item = Option<Box<dyn workspace::item::ItemHandle>>>,
+    items: impl IntoIterator<Item = &'a Option<Box<dyn ItemHandle>>>,
     positions: &[PathWithPosition],
     cx: &mut AsyncApp,
 ) {
