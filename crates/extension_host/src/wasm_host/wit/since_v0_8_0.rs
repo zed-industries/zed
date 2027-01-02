@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use extension::{
     ExtensionLanguageServerProxy, KeyValueStoreDelegate, ProjectDelegate, WorktreeDelegate,
 };
+use fs::{Fs, RenameOptions};
 use futures::{AsyncReadExt, io::BufReader, lock::Mutex};
 use gpui::{BackgroundExecutor, SharedString};
 use language::{BinaryStatus, LanguageName, language_settings::AllLanguageSettings};
@@ -1375,61 +1376,17 @@ impl ExtensionImports for WasmState {
                 "download failed with status {}",
                 response.status()
             );
-            let mut body = BufReader::new(response.body_mut());
-
-            match file_type {
-                DownloadedFileType::Uncompressed => {
-                    futures::pin_mut!(body);
-                    self.host
-                        .fs
-                        .create_file_with(&destination_path, body)
-                        .await?;
-                }
-                DownloadedFileType::Gzip => {
-                    let body = GzipDecoder::new(body);
-                    futures::pin_mut!(body);
-                    self.host
-                        .fs
-                        .create_file_with(&destination_path, body)
-                        .await?;
-                }
-                DownloadedFileType::GzipTar => {
-                    let mut tar_gz_bytes = Vec::new();
-                    body.read_to_end(&mut tar_gz_bytes).await?;
-                    let decompressed_bytes =
-                        GzipDecoder::new(BufReader::new(tar_gz_bytes.as_slice()));
-                    futures::pin_mut!(decompressed_bytes);
-                    self.host
-                        .fs
-                        .extract_tar_file(&destination_path, Archive::new(decompressed_bytes))
-                        .await?;
-                }
-                DownloadedFileType::Zip => {
-                    futures::pin_mut!(body);
-                    extract_zip(&destination_path, body)
-                        .await
-                        .with_context(|| format!("unzipping {path:?} archive"))?;
-                }
-                DownloadedFileType::Bzip2 => {
-                    let body = BzDecoder::new(body);
-                    futures::pin_mut!(body);
-                    self.host
-                        .fs
-                        .create_file_with(&destination_path, body)
-                        .await?;
-                }
-                DownloadedFileType::Bzip2Tar => {
-                    let mut tar_bz2_bytes = Vec::new();
-                    body.read_to_end(&mut tar_bz2_bytes).await?;
-                    let decompressed_bytes =
-                        BzDecoder::new(BufReader::new(tar_bz2_bytes.as_slice()));
-                    futures::pin_mut!(decompressed_bytes);
-                    self.host
-                        .fs
-                        .extract_tar_file(&destination_path, Archive::new(decompressed_bytes))
-                        .await?;
-                }
-            }
+            let canonical_extension_work_dir =
+                self.host.fs.canonicalize(&extension_work_dir).await?;
+            write_download(
+                self.host.fs.as_ref(),
+                &canonical_extension_work_dir,
+                &destination_path,
+                &path,
+                file_type,
+                response.body_mut(),
+            )
+            .await?;
 
             Ok(())
         })
@@ -1448,5 +1405,153 @@ impl ExtensionImports for WasmState {
             .await
             .with_context(|| format!("setting permissions for path {path:?}"))
             .to_wasmtime_result()
+    }
+}
+
+/// Downloads to a staging directory first, because extensions treat an existing
+/// destination as a finished download.
+async fn write_download(
+    fs: &dyn Fs,
+    extension_work_dir: &Path,
+    destination: &Path,
+    path: &Path,
+    file_type: DownloadedFileType,
+    body: impl futures::AsyncRead + Send + Unpin,
+) -> Result<()> {
+    // Archives merge into a populated directory, and the work directory is held open by the
+    // extension, so neither can be replaced by a staged copy.
+    let write_in_place = destination == extension_work_dir
+        || destination
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some());
+    if write_in_place {
+        return extract_download(fs, destination, path, file_type, body).await;
+    }
+
+    let destination_parent = destination
+        .parent()
+        .with_context(|| format!("destination path has no parent: {destination:?}"))?;
+    fs.create_dir(destination_parent).await?;
+    let staging_directory = tempfile::Builder::new()
+        .prefix(".tmp-extension-download-")
+        .tempdir_in(destination_parent)
+        .with_context(|| format!("creating staging directory in {destination_parent:?}"))?;
+    let staged_path = staging_directory.path().join("download");
+    extract_download(fs, &staged_path, path, file_type, body).await?;
+
+    // Renaming over an existing directory fails on Windows.
+    if destination.is_dir() {
+        fs.remove_dir(destination, Default::default()).await?;
+    }
+    fs.rename(
+        &staged_path,
+        destination,
+        RenameOptions {
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .with_context(|| format!("renaming {staged_path:?} to {destination:?}"))
+}
+
+async fn extract_download(
+    fs: &dyn Fs,
+    destination: &Path,
+    path: &Path,
+    file_type: DownloadedFileType,
+    body: impl futures::AsyncRead + Send + Unpin,
+) -> Result<()> {
+    let mut body = BufReader::new(body);
+    match file_type {
+        DownloadedFileType::Uncompressed => {
+            futures::pin_mut!(body);
+            fs.create_file_with(destination, body).await?;
+        }
+        DownloadedFileType::Gzip => {
+            let body = GzipDecoder::new(body);
+            futures::pin_mut!(body);
+            fs.create_file_with(destination, body).await?;
+        }
+        DownloadedFileType::GzipTar => {
+            let mut tar_gz_bytes = Vec::new();
+            body.read_to_end(&mut tar_gz_bytes).await?;
+            let decompressed_bytes = GzipDecoder::new(BufReader::new(tar_gz_bytes.as_slice()));
+            futures::pin_mut!(decompressed_bytes);
+            fs.extract_tar_file(destination, Archive::new(decompressed_bytes))
+                .await?;
+        }
+        DownloadedFileType::Zip => {
+            futures::pin_mut!(body);
+            extract_zip(destination, body)
+                .await
+                .with_context(|| format!("unzipping {path:?} archive"))?;
+        }
+        DownloadedFileType::Bzip2 => {
+            let body = BzDecoder::new(body);
+            futures::pin_mut!(body);
+            fs.create_file_with(destination, body).await?;
+        }
+        DownloadedFileType::Bzip2Tar => {
+            let mut tar_bz2_bytes = Vec::new();
+            body.read_to_end(&mut tar_bz2_bytes).await?;
+            let decompressed_bytes = BzDecoder::new(BufReader::new(tar_bz2_bytes.as_slice()));
+            futures::pin_mut!(decompressed_bytes);
+            fs.extract_tar_file(destination, Archive::new(decompressed_bytes))
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::RealFs;
+    use gpui::TestAppContext;
+
+    // A stored zip entry holding "hello", followed by the signature that starts the next record.
+    fn zip_bytes(next_signature: &[u8]) -> Vec<u8> {
+        let mut bytes = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\x86\xa6\x10\x36\x05\0\0\0\x05\0\0\0\x05\0\0\0a.txthello".to_vec();
+        bytes.extend_from_slice(next_signature);
+        bytes
+    }
+
+    #[gpui::test]
+    async fn test_interrupted_download_is_not_kept(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let fs = RealFs::new(None, cx.executor());
+        let work_dir = tempfile::tempdir().unwrap();
+        let destination = work_dir.path().join("adapter/v1");
+        std::fs::create_dir(work_dir.path().join("adapter")).unwrap();
+        let download = async |bytes: Vec<u8>| {
+            write_download(
+                fs.as_ref(),
+                work_dir.path(),
+                &destination,
+                Path::new("adapter/v1"),
+                DownloadedFileType::Zip,
+                bytes.as_slice(),
+            )
+            .await
+        };
+
+        download(zip_bytes(b"PK\x03\x04")).await.unwrap_err();
+        assert!(!destination.exists());
+
+        download(zip_bytes(b"PK\x01\x02")).await.unwrap();
+        assert_eq!(std::fs::read(destination.join("a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(work_dir.path()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(work_dir.path().join("adapter"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        std::fs::write(destination.join("kept.txt"), "kept").unwrap();
+        download(zip_bytes(b"PK\x01\x02")).await.unwrap();
+        assert!(destination.join("kept.txt").exists());
     }
 }
