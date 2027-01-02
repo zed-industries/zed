@@ -12,8 +12,12 @@ use dap::{
 };
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
+use futures::StreamExt as _;
 use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
-use project::{FakeFs, Project};
+use project::{
+    FakeFs, Project,
+    debugger::session::{ThreadId, ThreadStatus},
+};
 use serde_json::json;
 use std::sync::Arc;
 use unindent::Unindent as _;
@@ -1270,4 +1274,149 @@ async fn test_stack_frame_filter_persistence(
             "Filter should be restored from KVP store in new session"
         );
     });
+}
+
+fn stopped_event() -> dap::messages::Events {
+    dap::messages::Events::Stopped(dap::StoppedEvent {
+        reason: dap::StoppedEventReason::Breakpoint,
+        description: None,
+        thread_id: Some(1),
+        preserve_focus_hint: None,
+        text: None,
+        all_threads_stopped: Some(true),
+        hit_breakpoint_ids: None,
+    })
+}
+
+#[gpui::test(iterations = 20)]
+async fn test_late_scopes_response_after_next_stop(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    client.on_request::<Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![dap::Thread {
+                id: 1,
+                name: "Thread 1".into(),
+            }],
+        })
+    });
+    client.on_request::<StackTrace, _>(move |_, _| {
+        Ok(dap::StackTraceResponse {
+            stack_frames: [1, 2].map(test_stack_frame).to_vec(),
+            total_frames: None,
+        })
+    });
+    let (scopes_requested_tx, mut scopes_requested_rx) = futures::channel::mpsc::unbounded();
+    client.on_request::<Scopes, _>(move |_, args| {
+        if args.frame_id == 2 {
+            scopes_requested_tx.unbounded_send(()).unwrap();
+        }
+        Ok(dap::ScopesResponse { scopes: vec![] })
+    });
+
+    client.fake_event(stopped_event()).await;
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.threads(cx));
+    cx.run_until_parked();
+    session.update(cx, |session, cx| {
+        session.stack_frames(ThreadId(1), cx).unwrap();
+    });
+    cx.run_until_parked();
+
+    session.update(cx, |session, cx| {
+        session.scopes(2, cx);
+    });
+    scopes_requested_rx.next().await.unwrap();
+    client.fake_event(stopped_event()).await;
+    cx.run_until_parked();
+
+    session.update(cx, |session, _| {
+        assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Stopped);
+    });
+}
+
+#[gpui::test(iterations = 20)]
+async fn test_late_stack_trace_response_after_next_stop(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(executor.clone());
+    fs.insert_tree(path!("/project"), json!({ "main.rs": "" }))
+        .await;
+
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let client = session.update(cx, |session, _| session.adapter_client().unwrap());
+
+    client.on_request::<Threads, _>(move |_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: [1, 2]
+                .map(|id| dap::Thread {
+                    id,
+                    name: format!("Thread {id}"),
+                })
+                .to_vec(),
+        })
+    });
+    client.on_request::<Scopes, _>(move |_, _| Ok(dap::ScopesResponse { scopes: vec![] }));
+    let (stack_trace_requested_tx, mut stack_trace_requested_rx) =
+        futures::channel::mpsc::unbounded();
+    client.on_request::<StackTrace, _>(move |_, args| {
+        if args.thread_id == 2 {
+            stack_trace_requested_tx.unbounded_send(()).unwrap();
+        }
+        Ok(dap::StackTraceResponse {
+            stack_frames: vec![test_stack_frame(1)],
+            total_frames: None,
+        })
+    });
+
+    client.fake_event(stopped_event()).await;
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.threads(cx));
+    cx.run_until_parked();
+
+    session.update(cx, |session, cx| {
+        session.stack_frames(ThreadId(2), cx).unwrap();
+    });
+    stack_trace_requested_rx.next().await.unwrap();
+    client.fake_event(stopped_event()).await;
+    cx.run_until_parked();
+
+    session.update(cx, |session, _| {
+        assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
+    });
+}
+
+fn test_stack_frame(id: u64) -> StackFrame {
+    StackFrame {
+        id,
+        name: format!("Stack Frame {id}"),
+        source: None,
+        line: 1,
+        column: 1,
+        end_line: None,
+        end_column: None,
+        can_restart: None,
+        instruction_pointer_reference: None,
+        module_id: None,
+        presentation_hint: None,
+    }
 }
