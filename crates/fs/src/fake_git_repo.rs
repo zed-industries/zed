@@ -81,6 +81,8 @@ pub struct FakeGitRepositoryState {
     pub simulated_unreadable_revisions: HashSet<String>,
     /// The revisions passed to each `load_revisions` call.
     pub load_revisions_calls: Vec<Vec<String>>,
+    pub load_commit_calls: Vec<(String, Option<RepoPath>)>,
+    pub commit_files: HashMap<String, Vec<git::repository::CommitFile>>,
     pub branches_requiring_force_delete: HashSet<String>,
     pub worktrees_requiring_force_delete: HashSet<PathBuf>,
     pub refs: HashMap<String, String>,
@@ -111,6 +113,8 @@ impl FakeGitRepositoryState {
             access: GitAccess::Yes,
             simulated_unreadable_revisions: HashSet::default(),
             load_revisions_calls: Vec::new(),
+            load_commit_calls: Vec::new(),
+            commit_files: HashMap::default(),
             branches_requiring_force_delete: Default::default(),
             worktrees_requiring_force_delete: Default::default(),
             refs: HashMap::from_iter([("HEAD".into(), "abc".into())]),
@@ -298,17 +302,22 @@ impl GitRepository for FakeGitRepository {
 
     fn load_commit(
         &self,
-        _commit: String,
+        commit: String,
         _ignore_shallow_boundary: bool,
+        file_path: Option<RepoPath>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
-        async {
+        self.with_state_async(false, move |state| {
+            let mut files = state.commit_files.get(&commit).cloned().unwrap_or_default();
+            if let Some(path) = &file_path {
+                files.retain(|file| &file.path == path);
+            }
+            state.load_commit_calls.push((commit, file_path));
             Ok(git::repository::CommitDiff {
-                files: Vec::new(),
+                files,
                 is_shallow_boundary: false,
             })
-        }
-        .boxed()
+        })
     }
 
     fn set_index_text(

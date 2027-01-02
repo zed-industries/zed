@@ -171,6 +171,7 @@ pub(crate) struct CommitDiffObject<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffEntry<'a> {
     pub path: &'a str,
+    pub old_path: Option<&'a str>,
     pub status: StatusCode,
     pub old_object: Option<CommitDiffObject<'a>>,
     pub new_object: Option<CommitDiffObject<'a>>,
@@ -191,7 +192,17 @@ pub(crate) fn parse_git_diff_raw(
             Some(path) => path,
             None => return Some(Err(anyhow::anyhow!("raw diff is missing the path"))),
         };
-        Some(parse_git_diff_raw_entry(metadata, path))
+        Some(
+            parse_git_diff_raw_entry(metadata, path).and_then(|mut entry| {
+                if matches!(entry.status, StatusCode::Renamed | StatusCode::Copied) {
+                    entry.old_path = Some(path);
+                    entry.path = parts
+                        .next()
+                        .context("raw diff is missing the destination path")?;
+                }
+                Ok(entry)
+            }),
+        )
     })
 }
 
@@ -213,12 +224,15 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         Some("T") => StatusCode::TypeChanged,
         Some("A") => StatusCode::Added,
         Some("D") => StatusCode::Deleted,
+        Some(status) if status.starts_with('R') => StatusCode::Renamed,
+        Some(status) if status.starts_with('C') => StatusCode::Copied,
         Some(status) => anyhow::bail!("unsupported raw diff status {status}"),
         None => anyhow::bail!("raw diff is missing the status"),
     };
 
     Ok(CommitDiffEntry {
         path,
+        old_path: None,
         status,
         old_object: (!old_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: old_oid,

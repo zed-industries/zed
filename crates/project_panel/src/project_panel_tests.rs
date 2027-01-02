@@ -259,6 +259,7 @@ async fn test_file_history_action_uses_focused_project_panel_selection(
     .await;
 
     let commits = vec![Arc::new(InitialGraphCommitData {
+        file_path: None,
         sha: Oid::from_bytes(&[1; 20]).unwrap(),
         parents: smallvec![],
         ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
@@ -383,6 +384,7 @@ async fn test_file_history_action_does_not_fall_back_to_editor_when_focused_proj
     fs.set_graph_commits(
         Path::new("/git-project/.git"),
         vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: Oid::from_bytes(&[1; 20]).unwrap(),
             parents: smallvec![],
             ref_names: vec!["HEAD".into(), "refs/heads/main".into()],

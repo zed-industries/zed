@@ -396,6 +396,7 @@ pub struct CommitDiff {
 #[derive(Debug)]
 pub struct CommitFile {
     pub path: RepoPath,
+    pub old_path: Option<RepoPath>,
     pub old_text: Option<String>,
     pub new_text: Option<String>,
     pub is_binary: bool,
@@ -418,6 +419,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
         .map(|file| {
             let git::repository::CommitFile {
                 path,
+                old_path,
                 old_content,
                 new_content,
                 mut is_binary,
@@ -426,6 +428,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
             if is_binary {
                 return CommitFile {
                     path,
+                    old_path,
                     old_text: old_content.map(|_| String::new()),
                     new_text: new_content.map(|_| String::new()),
                     is_binary,
@@ -454,6 +457,7 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
 
             CommitFile {
                 path,
+                old_path,
                 old_text,
                 new_text,
                 is_binary,
@@ -1011,6 +1015,7 @@ pub enum GitGraphEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryEvent {
     StatusesChanged,
+    HistoryUnshallowed,
     HeadChanged,
     BranchListChanged,
     TagsChanged,
@@ -4644,11 +4649,18 @@ impl GitStore {
         let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
 
+        let file_path = envelope
+            .payload
+            .file_path
+            .as_deref()
+            .map(RepoPath::from_proto)
+            .transpose()?;
         let commit_diff = repository_handle
             .update(&mut cx, |repository_handle, cx| {
-                repository_handle.load_commit_diff(
+                repository_handle.load_commit_diff_with_filter(
                     envelope.payload.commit,
                     envelope.payload.ignore_shallow_boundary,
+                    file_path,
                     cx,
                 )
             })
@@ -4659,6 +4671,7 @@ impl GitStore {
                 .into_iter()
                 .map(|file| proto::CommitFile {
                     path: file.path.as_unix_str().to_owned(),
+                    old_path: file.old_path.map(|path| path.as_unix_str().to_owned()),
                     old_text: file.old_text,
                     new_text: file.new_text,
                     is_binary: file.is_binary,
@@ -7444,6 +7457,16 @@ impl Repository {
         ignore_shallow_boundary: bool,
         cx: &App,
     ) -> Task<Result<CommitDiff>> {
+        self.load_commit_diff_with_filter(commit, ignore_shallow_boundary, None, cx)
+    }
+
+    pub fn load_commit_diff_with_filter(
+        &self,
+        commit: String,
+        ignore_shallow_boundary: bool,
+        file_path: Option<RepoPath>,
+        cx: &App,
+    ) -> Task<Result<CommitDiff>> {
         let id = self.id;
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
@@ -7451,7 +7474,7 @@ impl Repository {
             let _permit = object_read_limiter.acquire_arc().await;
             match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
                 RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
-                    .load_commit(commit, ignore_shallow_boundary, cx.clone())
+                    .load_commit(commit, ignore_shallow_boundary, file_path, cx.clone())
                     .await
                     .map(decode_commit_diff),
                 RepositoryState::Remote(RemoteRepositoryState {
@@ -7463,15 +7486,27 @@ impl Repository {
                             repository_id: id.to_proto(),
                             commit,
                             ignore_shallow_boundary,
+                            file_path: file_path.as_ref().map(|path| path.as_unix_str().to_owned()),
                         })
                         .await?;
                     Ok(CommitDiff {
                         files: response
                             .files
                             .into_iter()
+                            // Older hosts ignore the path and return the entire commit.
+                            .filter(|file| {
+                                file_path
+                                    .as_ref()
+                                    .is_none_or(|path| file.path == path.as_unix_str())
+                            })
                             .map(|file| {
                                 Ok(CommitFile {
                                     path: RepoPath::from_proto(&file.path)?,
+                                    old_path: file
+                                        .old_path
+                                        .as_deref()
+                                        .map(RepoPath::from_proto)
+                                        .transpose()?,
                                     old_text: file.old_text,
                                     new_text: file.new_text,
                                     is_binary: file.is_binary,
@@ -9005,6 +9040,9 @@ impl Repository {
             let succeeded = matches!(&result, Ok(Ok(_)));
             this.update(cx, |this, cx| {
                 this.unshallow_state = if succeeded {
+                    // Fetching the missing parents need not move any refs.
+                    this.initial_graph_data.clear();
+                    cx.emit(RepositoryEvent::HistoryUnshallowed);
                     UnshallowState::Unshallowed
                 } else {
                     UnshallowState::Idle
@@ -11667,6 +11705,10 @@ fn log_order_from_proto(log_order: proto::get_initial_graph_data::LogOrder) -> L
 
 fn initial_graph_commit_to_proto(commit: &InitialGraphCommitData) -> proto::InitialGraphCommit {
     proto::InitialGraphCommit {
+        file_path: commit
+            .file_path
+            .as_ref()
+            .map(|path| path.as_unix_str().to_owned()),
         sha: commit.sha.to_string(),
         parents: commit
             .parents
@@ -11690,6 +11732,11 @@ fn initial_graph_commit_from_proto(
         parents.push(Oid::from_str(parent)?);
     }
     Ok(Arc::new(InitialGraphCommitData {
+        file_path: commit
+            .file_path
+            .as_deref()
+            .map(RepoPath::from_proto)
+            .transpose()?,
         sha,
         parents,
         ref_names: commit
@@ -13487,6 +13534,19 @@ mod tests {
 
         gate.open();
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn test_graph_commit_round_trip_preserves_historical_path() -> Result<()> {
+        let commit = InitialGraphCommitData {
+            sha: Oid::from_bytes(&[1; 20])?,
+            parents: SmallVec::new(),
+            ref_names: Vec::new(),
+            file_path: Some(RepoPath::new("src/old name.rs")?),
+        };
+        let decoded = initial_graph_commit_from_proto(initial_graph_commit_to_proto(&commit))?;
+        assert_eq!(decoded.file_path, commit.file_path);
+        Ok(())
     }
 
     #[gpui::test]

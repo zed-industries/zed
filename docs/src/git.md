@@ -110,7 +110,7 @@ You can switch between modes at any time. Your preference applies to [Project Di
 
 ## File History
 
-File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.
+File History shows the commit history for an individual file, including earlier revisions when Git detects a rename. Each entry displays the commit's author, timestamp, and message. Double-clicking a commit opens a diff showing only the changes made to that file in that commit.
 
 To view File History:
 

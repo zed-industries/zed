@@ -328,31 +328,39 @@ impl SoloDiffView {
             return;
         }
 
-        let display_buffer = self.loaded_diff_buffer.display_buffer.clone();
-        let diff = self.loaded_diff_buffer.diff.clone();
-        let (ranges, context_line_count) =
-            Self::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
-
-        self.editor.update(cx, |editor, cx| {
-            let path = PathKey::for_buffer(&display_buffer, cx);
-            editor.remove_excerpts_for_path(path.clone(), cx);
-            editor.update_excerpts_for_path(
-                path,
-                display_buffer,
-                ranges,
-                context_line_count,
-                diff,
-                cx,
-            );
-            editor.rhs_editor().update(cx, |editor, cx| {
-                editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
-            });
-        });
-
+        set_file_diff_excerpts(
+            &self.editor,
+            self.loaded_diff_buffer.display_buffer.clone(),
+            self.loaded_diff_buffer.diff.clone(),
+            showing_full_file,
+            cx,
+        );
         self.showing_full_file = showing_full_file;
         cx.notify();
     }
+}
 
+pub(crate) fn set_file_diff_excerpts(
+    editor: &Entity<SplittableEditor>,
+    display_buffer: Entity<Buffer>,
+    diff: Entity<buffer_diff::BufferDiff>,
+    showing_full_file: bool,
+    cx: &mut App,
+) {
+    let (ranges, context_line_count) =
+        SoloDiffView::excerpt_ranges(&display_buffer, &diff, showing_full_file, cx);
+
+    editor.update(cx, |editor, cx| {
+        let path = PathKey::for_buffer(&display_buffer, cx);
+        editor.remove_excerpts_for_path(path.clone(), cx);
+        editor.update_excerpts_for_path(path, display_buffer, ranges, context_line_count, diff, cx);
+        editor.rhs_editor().update(cx, |editor, cx| {
+            editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
+        });
+    });
+}
+
+impl SoloDiffView {
     fn matches(
         &self,
         repository: &Entity<Repository>,
@@ -933,31 +941,43 @@ impl Render for SoloDiffStyleToolbar {
         let show_status_icon =
             GitPanelSettings::get_global(cx).status_style != StatusStyle::LabelColor;
 
-        let (expand_icon, expand_tooltip) = if showing_full_file {
-            (IconName::ChevronDownUp, "Show Changes Only")
-        } else {
-            (IconName::ChevronUpDown, "Show Full File")
-        };
-
-        h_flex()
-            .pl_0p5()
-            .gap_1()
-            .child(
-                IconButton::new("solo-diff-toggle-excerpts", expand_icon)
-                    .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text(expand_tooltip))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_showing_full_file(cx);
-                    })),
-            )
-            .child(DiffStyleControls::new(editor_entity))
-            .child(Divider::vertical().mr_1())
-            .when_some(
-                show_status_icon.then_some(status).flatten(),
-                |this, status| this.child(git_status_icon(status)),
-            )
-            .into_any_element()
+        file_diff_style_controls(
+            editor_entity,
+            showing_full_file,
+            true,
+            cx.listener(|this, _, _, cx| this.toggle_showing_full_file(cx)),
+        )
+        .when_some(
+            show_status_icon.then_some(status).flatten(),
+            |this, status| this.child(git_status_icon(status)),
+        )
+        .into_any_element()
     }
+}
+
+pub(crate) fn file_diff_style_controls(
+    editor: Entity<SplittableEditor>,
+    showing_full_file: bool,
+    can_toggle: bool,
+    on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let (icon, tooltip) = if showing_full_file {
+        (IconName::ChevronDownUp, "Show Changes Only")
+    } else {
+        (IconName::ChevronUpDown, "Show Full File")
+    };
+    h_flex()
+        .pl_0p5()
+        .gap_1()
+        .child(
+            IconButton::new("solo-diff-toggle-excerpts", icon)
+                .icon_size(IconSize::Small)
+                .disabled(!can_toggle)
+                .tooltip(Tooltip::text(tooltip))
+                .on_click(on_toggle),
+        )
+        .child(DiffStyleControls::new(editor))
+        .child(Divider::vertical().mr_1())
 }
 
 impl SoloDiffGitToolbar {

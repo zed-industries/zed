@@ -4,6 +4,7 @@ use crate::{
         CUSTOM_GIT_COMMANDS_DOCS_SLUG, CommitContextMenuData, CommitContextMenuSource,
         commit_context_menu, git_context_menu_tasks, git_task_context,
     },
+    commit_file_diff_view::CommitFileDiffView,
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, CommitViewOptions},
     git_status_icon,
@@ -299,7 +300,7 @@ impl ChangedFileEntry {
         }
     }
 
-    fn open_in_commit_view(
+    fn open_file_diff(
         &self,
         commit_sha: &SharedString,
         repository: &WeakEntity<Repository>,
@@ -307,14 +308,11 @@ impl ChangedFileEntry {
         window: &mut Window,
         cx: &mut App,
     ) {
-        CommitView::open(
-            commit_sha.to_string(),
+        CommitFileDiffView::open_or_focus(
+            commit_sha.clone(),
+            self.repo_path.clone(),
             repository.clone(),
             workspace.clone(),
-            CommitViewOptions {
-                file_filter: Some(self.repo_path.clone()),
-                ..Default::default()
-            },
             window,
             cx,
         );
@@ -362,7 +360,7 @@ impl ChangedFileEntry {
             .on_click({
                 let entry = self.clone();
                 move |_, window, cx| {
-                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
+                    entry.open_file_diff(&commit_sha, &repository, &workspace, window, cx);
                 }
             })
             .into_any_element()
@@ -1907,6 +1905,14 @@ impl GitGraph {
                     }
                 }
             }
+            RepositoryEvent::HistoryUnshallowed => {
+                // Keep the selection, but the same SHA can now have a real parent diff.
+                self.invalidate_state(cx);
+                self.selected_commit_sha = None;
+                self.selected_commit_diff = None;
+                self.selected_commit_diff_stats = None;
+                self._commit_diff_task = None;
+            }
             RepositoryEvent::TagsChanged => {
                 self.invalidate_state(cx);
             }
@@ -2754,6 +2760,13 @@ impl GitGraph {
         self.open_commit_view(selected_entry_index, window, cx);
     }
 
+    fn file_history_path<'a>(&self, commit: &'a InitialGraphCommitData) -> Option<&'a RepoPath> {
+        match &self.log_source {
+            LogSource::Path(_) => commit.file_path.as_ref(),
+            _ => None,
+        }
+    }
+
     fn open_commit_view(
         &mut self,
         entry_index: usize,
@@ -2764,20 +2777,38 @@ impl GitGraph {
             return;
         };
 
+        if let Some(path) = self.file_history_path(&commit_entry.data) {
+            let Some(repository) = self.get_repository(cx) else {
+                return;
+            };
+            CommitFileDiffView::open_or_focus(
+                commit_entry.data.sha.to_string().into(),
+                path.clone(),
+                repository.downgrade(),
+                self.workspace.clone(),
+                window,
+                cx,
+            );
+        } else {
+            self.open_full_commit(&commit_entry.data, window, cx);
+        }
+    }
+
+    fn open_full_commit(&self, commit: &InitialGraphCommitData, window: &mut Window, cx: &mut App) {
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
 
         let commit_view_options = CommitViewOptions {
             reveal_file: match &self.log_source {
-                LogSource::Path(path) => Some(path.clone()),
+                LogSource::Path(path) => Some(commit.file_path.as_ref().unwrap_or(path).clone()),
                 _ => None,
             },
             ..Default::default()
         };
 
         CommitView::open(
-            commit_entry.data.sha.to_string(),
+            commit.sha.to_string(),
             repository.downgrade(),
             self.workspace.clone(),
             commit_view_options,
@@ -2964,7 +2995,10 @@ impl GitGraph {
                     .map(|tag_name| SharedString::from(tag_name.to_string()))
                     .collect(),
             },
-            CommitContextMenuSource::GitGraph,
+            match self.file_history_path(&commit.data) {
+                Some(path) => CommitContextMenuSource::FileHistory(path.clone()),
+                None => CommitContextMenuSource::GitGraph,
+            },
             ref_name,
             self.focus_handle.clone(),
             None,
@@ -3741,8 +3775,19 @@ impl GitGraph {
             )
             .child(Divider::horizontal())
             .child(
-                h_flex().p_1p5().w_full().child(
-                    Button::new("view-commit", "View Commit")
+                h_flex()
+                    .p_1p5()
+                    .w_full()
+                    .debug_selector(|| "git-graph-view-full-commit".into())
+                    .child(
+                        Button::new(
+                            "view-commit",
+                            if self.file_history_path(&commit_entry.data).is_some() {
+                                "View Full Commit"
+                            } else {
+                                "View Commit"
+                            },
+                        )
                         .full_width()
                         .start_icon(
                             Icon::new(IconName::GitCommit)
@@ -3750,10 +3795,11 @@ impl GitGraph {
                                 .color(Color::Muted),
                         )
                         .style(ButtonStyle::OutlinedGhost)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_selected_commit_view(window, cx);
+                        .on_click(cx.listener({
+                            let commit = commit_entry.data.clone();
+                            move |this, _, window, cx| this.open_full_commit(&commit, window, cx)
                         })),
-                ),
+                    ),
             )
             .into_any_element()
     }
@@ -5496,6 +5542,7 @@ pub fn generate_random_commit_dag(
         };
 
         commits.push(Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha,
             parents,
             ref_names,
@@ -5698,6 +5745,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: Oid::random(&mut rng),
                 parents: smallvec![],
                 ref_names: refs.to_vec(),
@@ -6319,21 +6367,25 @@ mod tests {
 
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid1,
                 parents: smallvec![oid2, oid3],
                 ref_names: vec!["HEAD".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid2,
                 parents: smallvec![oid4],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid3,
                 parents: smallvec![oid4],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid4,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -6358,16 +6410,19 @@ mod tests {
 
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid1,
                 parents: smallvec![oid2],
                 ref_names: vec!["HEAD".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid2,
                 parents: smallvec![oid3],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: oid3,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -6622,6 +6677,7 @@ mod tests {
                 .enumerate()
                 .map(|(index, sha)| {
                     Arc::new(InitialGraphCommitData {
+                        file_path: None,
                         sha: *sha,
                         parents: parents_of(index),
                         ref_names: if index == 0 {
@@ -7072,6 +7128,332 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_commit_file_diff_keeps_files_without_text_hunks(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .file_diff
+                        .get_or_insert_default()
+                        .show_full_file = Some(false);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        let sha = test_oid(1);
+        let (_project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+        let workspace = graph.read_with(&*cx, |graph, _| {
+            graph.workspace.upgrade().expect("workspace")
+        });
+        let original = b"unchanged\n".to_vec();
+        for (name, binary, expected) in [
+            ("renamed.txt", false, "unchanged\n"),
+            ("binary.dat", true, "(binary file not shown)"),
+        ] {
+            let path = RepoPath::new(name).expect("file path");
+            fs.with_git_state(Path::new("/project/.git"), false, |state| {
+                state.commit_files.insert(
+                    sha.to_string(),
+                    vec![git::repository::CommitFile {
+                        path: path.clone(),
+                        old_path: Some(RepoPath::new("old.txt").expect("old path")),
+                        old_content: Some(original.clone()),
+                        new_content: Some(original.clone()),
+                        is_binary: binary,
+                    }],
+                );
+            })
+            .expect("repository exists");
+            graph.update_in(cx, |graph, window, cx| {
+                let repository = graph.get_repository(cx).expect("repository");
+                CommitFileDiffView::open_or_focus(
+                    sha.to_string().into(),
+                    path,
+                    repository.downgrade(),
+                    graph.workspace.clone(),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            workspace.read_with(&*cx, |workspace, cx| {
+                let editor = workspace.active_item_as::<Editor>(cx).expect("diff editor");
+                assert_eq!(editor.read(cx).text(cx), expected);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_file_history_reloads_boundary_summary_after_fetch(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let sha = test_oid(1);
+        let (project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+        graph.update(cx, |graph, cx| {
+            graph.select_entry(0, ScrollStrategy::Nearest, cx)
+        });
+        cx.run_until_parked();
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            state.load_commit_calls.clear();
+        })
+        .expect("repository exists");
+        graph
+            .update_in(cx, |graph, window, cx| {
+                let repository = graph.get_repository(cx).expect("repository");
+                crate::commit_tooltip::fetch_unshallow(
+                    repository,
+                    graph.workspace.clone(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("fetch history");
+        reload_git_graph(&project, &graph, cx).await;
+        graph.read_with(&*cx, |graph, _| {
+            assert_eq!(selected_row_sha(graph), Some(sha))
+        });
+        fs.with_git_state(Path::new("/project/.git"), false, |state| {
+            assert_eq!(state.load_commit_calls, vec![(sha.to_string(), None)]);
+        })
+        .expect("repository exists");
+    }
+
+    #[gpui::test]
+    async fn test_file_history_opens_historical_file_and_full_commit_separately(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let sha = test_oid(1);
+        let (_project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+        let dot_git = Path::new("/project/.git");
+        let path = RepoPath::new("before.txt").expect("historical path");
+        fs.with_git_state(dot_git, false, |state| {
+            state.commit_files.insert(
+                sha.to_string(),
+                vec![
+                    git::repository::CommitFile {
+                        path: RepoPath::new("a.txt").expect("other file"),
+                        old_path: None,
+                        old_content: None,
+                        new_content: Some(b"unrelated\n".repeat(80)),
+                        is_binary: false,
+                    },
+                    git::repository::CommitFile {
+                        path: path.clone(),
+                        old_path: Some(RepoPath::new("original.txt").expect("original path")),
+                        old_content: Some(b"old content\n".to_vec()),
+                        new_content: Some(b"new content\n".to_vec()),
+                        is_binary: false,
+                    },
+                ],
+            );
+            state.load_commit_calls.clear();
+        })
+        .expect("repository exists");
+        fs.set_graph_commits(
+            dot_git,
+            vec![Arc::new(InitialGraphCommitData {
+                sha,
+                parents: smallvec![],
+                ref_names: Vec::new(),
+                file_path: Some(path.clone()),
+            })],
+        );
+        let history = cx.new_window_entity(|window, cx| {
+            let graph = graph.read(cx);
+            GitGraph::new(
+                graph.repo_id,
+                graph.git_store.clone(),
+                graph.workspace.clone(),
+                Some(LogSource::Path(
+                    RepoPath::new("file.txt").expect("current path"),
+                )),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        history.update(cx, |history, cx| {
+            history.select_entry(0, ScrollStrategy::Nearest, cx);
+        });
+        cx.run_until_parked();
+        history.read_with(&*cx, |history, _| {
+            assert!(history.selected_commit_diff.is_some())
+        });
+        fs.with_git_state(dot_git, false, |state| {
+            let calls = std::mem::take(&mut state.load_commit_calls);
+            assert!(matches!(calls.as_slice(), [(commit, None)] if commit == &sha.to_string()));
+        })
+        .expect("selection should still load the entire commit");
+
+        let workspace = history.read_with(&*cx, |history, _| {
+            history.workspace.upgrade().expect("workspace exists")
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            toolbar.update(cx, |toolbar, cx| {
+                let style = cx.new(crate::commit_file_diff_view::CommitFileDiffStyleToolbar::new);
+                toolbar.add_item(style, window, cx);
+                let actions = cx.new(crate::commit_file_diff_view::CommitFileDiffToolbar::new);
+                toolbar.add_item(actions, window, cx);
+            });
+            workspace.add_item_to_active_pane(Box::new(history.clone()), None, true, window, cx);
+        });
+        history.update_in(cx, |history, window, cx| {
+            history.confirm(&menu::Confirm, window, cx)
+        });
+        cx.run_until_parked();
+        let view = workspace.read_with(&*cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<CommitView>(cx).is_none());
+            workspace
+                .active_item_as::<CommitFileDiffView>(cx)
+                .expect("historical file diff")
+        });
+        view.read_with(&*cx, |view, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "0101010 - before.txt");
+            assert!(!view.can_save(cx));
+            assert!(view.active_project_path(cx).is_none());
+            let (crumbs, _) = view.breadcrumbs(cx).expect("rename breadcrumbs");
+            assert_eq!(
+                crumbs.first().expect("file path").text,
+                "original.txt → before.txt"
+            );
+        });
+        workspace.read_with(&*cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).expect("diff editor");
+            assert!(editor.read(cx).read_only(cx));
+            assert_eq!(editor.read(cx).buffer().read(cx).all_buffers().len(), 1);
+            // The search toolbar must not add its own multi-file controls.
+            assert!(
+                workspace
+                    .active_item_as::<editor::SplittableEditor>(cx)
+                    .is_none()
+            );
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.activate_item(&history, true, true, window, cx));
+        });
+        cx.run_until_parked();
+        let open_menu = |cx: &mut gpui::VisualTestContext| {
+            history.update_in(cx, |history, window, cx| {
+                history.deploy_entry_context_menu(point(px(20.), px(20.)), 0, None, window, cx);
+                history
+                    .context_menu
+                    .as_ref()
+                    .expect("context menu")
+                    .menu
+                    .clone()
+            })
+        };
+        open_menu(cx).update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&*cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<CommitFileDiffView>(cx),
+                Some(view.clone())
+            );
+            assert_eq!(workspace.items_of_type::<CommitFileDiffView>(cx).count(), 1);
+        });
+        fs.with_git_state(dot_git, false, |state| {
+            let calls = std::mem::take(&mut state.load_commit_calls);
+            let [(commit, Some(requested))] = calls.as_slice() else {
+                panic!("expected a single file history request");
+            };
+            assert_eq!(commit, &sha.to_string());
+            assert_eq!(requested, &path);
+        })
+        .expect("repository exists");
+
+        let assert_full_commit_loaded = |cx: &gpui::VisualTestContext| {
+            fs.with_git_state(dot_git, false, |state| {
+                let calls = std::mem::take(&mut state.load_commit_calls);
+                assert!(matches!(calls.as_slice(), [(commit, None)] if commit == &sha.to_string()));
+            })
+            .expect("repository exists");
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.active_item_as::<CommitView>(cx).is_some());
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("commit editor");
+                let editor = editor.read(cx);
+                assert_eq!(editor.buffer().read(cx).all_buffers().len(), 2);
+                let buffer = editor.active_buffer(cx).expect("revealed buffer");
+                let file = buffer.read(cx).file().expect("historical file");
+                assert_eq!(file.path().as_unix_str(), path.as_unix_str());
+            });
+        };
+        #[cfg(debug_assertions)]
+        {
+            let unified = cx.debug_bounds("ICON-DiffUnified").expect("unified diff");
+            let search = cx
+                .debug_bounds("ICON-MagnifyingGlass")
+                .expect("buffer search");
+            let graph_button = cx.debug_bounds("ICON-GitGraph").expect("show in Git Graph");
+            let button = cx
+                .debug_bounds("ICON-GitBranch")
+                .expect("filtered diff should offer the full commit");
+            let midpoint = cx.update(|window, _| window.viewport_size().width / 2.);
+            assert!(unified.right() < midpoint);
+            assert!(search.left() > midpoint);
+            assert!(search.right() <= graph_button.left());
+            assert!(graph_button.right() <= button.left());
+            assert!(cx.debug_bounds("ICON-Github").is_none());
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_full_commit_loaded(cx);
+            assert!(cx.debug_bounds("ICON-DiffUnified").is_none());
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.activate_item(&history, true, true, window, cx));
+            });
+            cx.run_until_parked();
+            let button = cx
+                .debug_bounds("git-graph-view-full-commit")
+                .expect("commit details should offer the full commit");
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_full_commit_loaded(cx);
+        }
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&history, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        open_menu(cx).update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        assert_full_commit_loaded(cx);
+
+        #[cfg(debug_assertions)]
+        {
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(workspace.activate_item(&view, true, true, window, cx));
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds("ICON-GitGraph").expect("show in Git Graph");
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            workspace.read_with(&*cx, |workspace, cx| {
+                let graph = workspace.active_item_as::<GitGraph>(cx).expect("Git Graph");
+                let graph = graph.read(cx);
+                assert_eq!(graph.log_source, LogSource::All);
+                assert_eq!(selected_row_sha(graph), Some(sha));
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_file_history_action_uses_git_panel_and_editor_sources(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -7094,6 +7476,7 @@ mod tests {
         );
 
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: Oid::from_bytes(&[1; 20]).unwrap(),
             parents: smallvec![],
             ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
@@ -7651,16 +8034,19 @@ mod tests {
         let third_sha = Oid::from_bytes(&[3; 20]).unwrap();
         let commits = vec![
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: first_sha,
                 parents: smallvec![target_sha],
                 ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: target_sha,
                 parents: smallvec![third_sha],
                 ref_names: vec![],
             }),
             Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: third_sha,
                 parents: smallvec![],
                 ref_names: vec![],
@@ -7781,11 +8167,13 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: initial_head,
                     parents: smallvec![initial_stash],
                     ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: initial_stash,
                     parents: smallvec![],
                     ref_names: vec!["refs/stash".into()],
@@ -7846,11 +8234,13 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: updated_head,
                     parents: smallvec![updated_stash],
                     ref_names: vec!["HEAD".into(), "refs/heads/main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: updated_stash,
                     parents: smallvec![],
                     ref_names: vec!["refs/stash".into()],
@@ -7912,6 +8302,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: head,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into()],
@@ -7962,6 +8353,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: head,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into(), "tag: v1.0.0".into()],
@@ -8388,6 +8780,7 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec![
@@ -8455,6 +8848,7 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec![
@@ -8545,11 +8939,13 @@ mod tests {
             Path::new("/project/.git"),
             vec![
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: second_sha,
                     parents: smallvec![first_sha],
                     ref_names: vec!["HEAD -> main".into()],
                 }),
                 Arc::new(InitialGraphCommitData {
+                    file_path: None,
                     sha: first_sha,
                     parents: smallvec![],
                     ref_names: Vec::new(),
@@ -8643,6 +9039,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: first_sha,
                 parents: smallvec![],
                 ref_names: vec!["HEAD -> main".into()],
@@ -8943,6 +9340,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: commit_sha,
                 parents: SmallVec::new(),
                 ref_names: Vec::new(),
@@ -9097,6 +9495,7 @@ mod tests {
         fs.set_graph_commits(
             Path::new("/project/.git"),
             vec![Arc::new(InitialGraphCommitData {
+                file_path: None,
                 sha: commit_sha,
                 parents: SmallVec::new(),
                 ref_names: vec!["HEAD -> feature-x".into()],
@@ -9238,6 +9637,7 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],
@@ -9318,6 +9718,7 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).expect("commit SHA should be valid");
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],
@@ -9381,6 +9782,7 @@ mod tests {
         git_graph.update(cx, |graph, cx| {
             graph.selected_commit_diff = Some(CommitDiff {
                 files: vec![CommitFile {
+                    old_path: None,
                     path: RepoPath::new("file.txt").expect("repository path should be valid"),
                     old_text: Some("content".into()),
                     new_text: Some("updated content".into()),
@@ -9449,6 +9851,7 @@ mod tests {
 
         let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
         let commits = vec![Arc::new(InitialGraphCommitData {
+            file_path: None,
             sha: commit_sha,
             parents: smallvec![],
             ref_names: vec!["HEAD -> main".into()],

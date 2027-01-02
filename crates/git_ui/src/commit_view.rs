@@ -29,7 +29,7 @@ use markdown::{Markdown, MarkdownElement, MarkdownStyle};
 use multi_buffer::PathKey;
 use project::{
     Project, ProjectPath, WorktreeId,
-    git_store::{CommitDiff, CommitFile, Repository, UnshallowState},
+    git_store::{CommitDiff, CommitFile, Repository},
 };
 use settings::{DiffViewStyle, Settings};
 use std::{
@@ -49,6 +49,7 @@ use workspace::{
 
 use crate::commit_tooltip::CommitAvatar;
 use crate::git_panel::GitPanel;
+use crate::shallow_boundary_notice::ShallowBoundaryNotice;
 
 actions!(
     git,
@@ -468,17 +469,14 @@ impl CommitView {
         }
     }
 
-    async fn append_commit_file(
-        commit_view: &WeakEntity<Self>,
+    pub(crate) async fn build_commit_file(
         file: CommitFile,
         repository: &Entity<Repository>,
         project: &Entity<Project>,
         commit_sha: &str,
         language_registry: &Arc<LanguageRegistry>,
-        fold: bool,
         cx: &mut AsyncWindowContext,
-    ) -> Result<(BufferId, FileStatus)> {
-        let is_created = file.old_text.is_none();
+    ) -> Result<(Entity<Buffer>, Entity<BufferDiff>)> {
         let is_deleted = file.new_text.is_none();
         let is_binary = file.is_binary;
         let raw_old_text = file.old_text;
@@ -514,18 +512,6 @@ impl CommitView {
         }) as Arc<dyn language::File>;
 
         let buffer = build_buffer(new_text, file, language_registry, cx).await?;
-        let buffer_id = cx.update(|_window, cx| buffer.read(cx).remote_id())?;
-
-        let status_code = match (is_created, is_deleted) {
-            (true, _) => StatusCode::Added,
-            (_, true) => StatusCode::Deleted,
-            (_, _) => StatusCode::Modified,
-        };
-        let file_status = FileStatus::Tracked(TrackedStatus {
-            index_status: status_code,
-            worktree_status: StatusCode::Unmodified,
-        });
-
         let buffer_diff = if is_binary {
             cx.update(|_window, cx| {
                 let snapshot = buffer.read(cx).snapshot();
@@ -542,6 +528,36 @@ impl CommitView {
         } else {
             build_buffer_diff(old_text, &buffer, language_registry, cx).await?
         };
+        Ok((buffer, buffer_diff))
+    }
+
+    async fn append_commit_file(
+        commit_view: &WeakEntity<Self>,
+        file: CommitFile,
+        repository: &Entity<Repository>,
+        project: &Entity<Project>,
+        commit_sha: &str,
+        language_registry: &Arc<LanguageRegistry>,
+        fold: bool,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<(BufferId, FileStatus)> {
+        let is_created = file.old_text.is_none();
+        let is_deleted = file.new_text.is_none();
+        let is_binary = file.is_binary;
+        let (buffer, buffer_diff) =
+            Self::build_commit_file(file, repository, project, commit_sha, language_registry, cx)
+                .await?;
+        let buffer_id = cx.update(|_window, cx| buffer.read(cx).remote_id())?;
+
+        let status_code = match (is_created, is_deleted) {
+            (true, _) => StatusCode::Added,
+            (_, true) => StatusCode::Deleted,
+            (_, _) => StatusCode::Modified,
+        };
+        let file_status = FileStatus::Tracked(TrackedStatus {
+            index_status: status_code,
+            worktree_status: StatusCode::Unmodified,
+        });
 
         let (excerpt_ranges, path) = cx.update(|_window, cx| {
             let snapshot = buffer.read(cx).snapshot();
@@ -667,122 +683,31 @@ impl CommitView {
         });
     }
 
-    fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
+    fn render_shallow_boundary_notice(&self) -> ShallowBoundaryNotice {
         let commit_sha = self.commit.sha.to_string();
-        let repository = self.repository.clone();
+        let repository = self.repository.downgrade();
         let workspace = self.workspace.clone();
-        let stash = self.stash;
-        let file_filter = self.file_filter.clone();
-        let reveal_file = self.reveal_file.clone();
-        let unshallow_state = self.repository.read(cx).unshallow_state();
-        let can_fetch = !self.project.read(cx).is_via_collab()
-            && unshallow_state != UnshallowState::Unshallowed;
-        let fetch_in_flight = unshallow_state == UnshallowState::InProgress;
-        v_flex()
-            .flex_grow(1.)
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(
-                Label::new("This commit is at the boundary of a shallow clone.")
-                    .color(Color::Muted),
-            )
-            .child(
-                Label::new(
-                    "Its parent history was not fetched, so the changes it introduced cannot be shown.",
-                )
-                .color(Color::Muted),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .when(can_fetch, |this| {
-                        let commit_sha = commit_sha.clone();
-                        let repository = repository.clone();
-                        let workspace = workspace.clone();
-                        let file_filter = file_filter.clone();
-                        let reveal_file = reveal_file.clone();
-                        this.child(
-                            Button::new(
-                                "fetch-unshallow",
-                                if fetch_in_flight {
-                                    "Fetching…"
-                                } else {
-                                    "Fetch Missing History"
-                                },
-                            )
-                                .style(ButtonStyle::Filled)
-                                .disabled(fetch_in_flight)
-                                .tooltip(Tooltip::text(
-                                    "Run `git fetch --unshallow` to download the full history, then show this commit's changes.",
-                                ))
-                                .on_click(move |_, window, cx| {
-                                    let fetch = crate::commit_tooltip::fetch_unshallow(
-                                        repository.clone(),
-                                        workspace.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    let commit_sha = commit_sha.clone();
-                                    let repository = repository.downgrade();
-                                    let workspace = workspace.clone();
-                                    let file_filter = file_filter.clone();
-                                    let reveal_file = reveal_file.clone();
-                                    window
-                                        .spawn(cx, async move |cx| {
-                                            fetch.await?;
-                                            cx.update(|window, cx| {
-                                                Self::open_with_options(
-                                                    commit_sha,
-                                                    repository,
-                                                    workspace,
-                                                    CommitViewOptions {
-                                                        stash,
-                                                        file_filter,
-                                                        reveal_file,
-                                                    },
-                                                    false,
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                        })
-                                        .detach_and_log_err(cx);
-                                }),
-                        )
-                    })
-                    .child(
-                        Button::new(
-                            "load-shallow-snapshot",
-                            if file_filter.is_some() {
-                                "Load File Snapshot"
-                            } else {
-                                "Load Full Snapshot"
-                            },
-                        )
-                            .style(ButtonStyle::Outlined)
-                            .tooltip(Tooltip::text(if file_filter.is_some() {
-                                "Show this file's full contents at this commit as added."
-                            } else {
-                                "Show every file at this commit as added. This can be slow in large repositories."
-                            }))
-                            .on_click(move |_, window, cx| {
-                                Self::open_with_options(
-                                    commit_sha.clone(),
-                                    repository.downgrade(),
-                                    workspace.clone(),
-                                    CommitViewOptions {
-                                        stash,
-                                        file_filter: file_filter.clone(),
-                                        reveal_file: reveal_file.clone(),
-                                    },
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    ),
-            )
+        let options = CommitViewOptions {
+            stash: self.stash,
+            file_filter: self.file_filter.clone(),
+            reveal_file: self.reveal_file.clone(),
+        };
+        ShallowBoundaryNotice {
+            repository: self.repository.clone(),
+            workspace: self.workspace.clone(),
+            single_file: options.file_filter.is_some(),
+            on_load: std::rc::Rc::new(move |snapshot, window, cx| {
+                Self::open_with_options(
+                    commit_sha.clone(),
+                    repository.clone(),
+                    workspace.clone(),
+                    options.clone(),
+                    snapshot,
+                    window,
+                    cx,
+                );
+            }),
+        }
     }
 
     fn render_commit_avatar(
@@ -1543,7 +1468,7 @@ impl Render for CommitView {
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
             )
             .when(self.is_shallow_boundary, |this| {
-                this.child(self.render_shallow_boundary_notice(cx))
+                this.child(self.render_shallow_boundary_notice())
             })
     }
 }
@@ -1733,6 +1658,7 @@ mod tests {
         let commit_diff = CommitDiff {
             files: ["a.txt", "b.txt"]
                 .map(|path| CommitFile {
+                    old_path: None,
                     path: RepoPath::new(path).expect("valid repository path"),
                     old_text: Some(format!("{path} old\n")),
                     new_text: Some(format!("{path} new\n")),
@@ -2011,6 +1937,7 @@ mod tests {
                 .collect::<String>();
 
             CommitFile {
+                old_path: None,
                 path: RepoPath::new(name).expect("should be valid repository path"),
                 old_text: Some(old_text),
                 new_text: Some(new_text),
@@ -2159,6 +2086,7 @@ mod tests {
                 .collect::<String>();
 
             CommitFile {
+                old_path: None,
                 path: RepoPath::new(name).expect("should be valid repository path"),
                 old_text: Some(old_text),
                 new_text: Some(new_text),
@@ -2167,6 +2095,7 @@ mod tests {
         };
 
         let binary_file = CommitFile {
+            old_path: None,
             path: RepoPath::new("b.bin").expect("should be valid repository path"),
             old_text: Some(String::new()),
             new_text: Some(String::new()),

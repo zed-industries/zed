@@ -1,5 +1,9 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
-use git::Oid;
+use crate::{
+    commit_file_diff_view::CommitFileDiffView,
+    commit_view::{CommitView, CommitViewOptions},
+    create_tag_at_commit,
+};
+use git::{Oid, repository::RepoPath};
 use gpui::{
     Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
     actions,
@@ -31,9 +35,10 @@ pub(crate) struct CommitContextMenuData {
     pub(crate) tag_names: Vec<SharedString>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) enum CommitContextMenuSource {
     GitGraph,
+    FileHistory(RepoPath),
     GitPanel,
 }
 
@@ -50,6 +55,10 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let file_path = match &source {
+        CommitContextMenuSource::FileHistory(path) => Some(path.clone()),
+        _ => None,
+    };
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -67,23 +76,54 @@ pub(crate) fn commit_context_menu(
             })
             .context(focus_handle)
             .header(header)
-            .entry("View Diff", Some(OpenCommitView.boxed_clone()), {
+            .when_some(file_path.clone(), |menu, path| {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
-                move |window, cx| {
-                    let Some(repository) = repository.clone() else {
-                        return;
-                    };
-                    CommitView::open(
-                        sha.to_string(),
-                        repository,
-                        workspace.clone(),
-                        Default::default(),
-                        window,
-                        cx,
-                    );
-                }
+                menu.entry(
+                    "View Diff",
+                    Some(OpenCommitView.boxed_clone()),
+                    move |window, cx| {
+                        if let Some(repository) = &repository {
+                            CommitFileDiffView::open_or_focus(
+                                sha.to_string().into(),
+                                path.clone(),
+                                repository.clone(),
+                                workspace.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                )
             })
+            .entry(
+                if file_path.is_some() {
+                    "View Full Commit"
+                } else {
+                    "View Diff"
+                },
+                file_path.is_none().then(|| OpenCommitView.boxed_clone()),
+                {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        let Some(repository) = repository.clone() else {
+                            return;
+                        };
+                        CommitView::open(
+                            sha.to_string(),
+                            repository,
+                            workspace.clone(),
+                            CommitViewOptions {
+                                reveal_file: file_path.clone(),
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
