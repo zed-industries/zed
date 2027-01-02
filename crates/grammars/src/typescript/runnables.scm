@@ -8,8 +8,12 @@
       object: [
         (identifier) @_name
         (member_expression
-          object: (identifier) @_name)
-      ])
+          object: (identifier) @_name
+          property: (property_identifier) @_nested_method
+          (#not-any-of? @_nested_method "step"))
+      ]
+      property: (property_identifier) @_method
+      (#not-any-of? @_method "step"))
   ]
   (#any-of? @_name "it" "test" "describe" "context" "suite")
   arguments: (arguments

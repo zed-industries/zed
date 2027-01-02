@@ -5,9 +5,10 @@ use collections::HashMap;
 use futures::future::join_all;
 use gpui::{App, AppContext, AsyncApp, Entity, Task};
 use itertools::Itertools as _;
+use language::language_settings::LanguageSettings;
 use language::{
-    Buffer, ContextLocation, ContextProvider, File, LanguageName, LanguageToolchainStore,
-    LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
+    Anchor, Buffer, BufferSnapshot, ContextLocation, ContextProvider, File, LanguageName,
+    LanguageToolchainStore, LspAdapter, LspAdapterDelegate, LspInstaller, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
 use managed_resources::ManagedResourceStore;
@@ -20,6 +21,7 @@ use std::{
     borrow::Cow,
     ffi::OsString,
     future::Future,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
@@ -52,6 +54,15 @@ const TYPESCRIPT_MOCHA_PACKAGE_PATH_VARIABLE: VariableName =
 const TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE: VariableName =
     VariableName::Custom(Cow::Borrowed("TYPESCRIPT_VITEST_PACKAGE_PATH"));
 
+const TYPESCRIPT_PLAYWRIGHT_PACKAGE_PATH_VARIABLE: VariableName =
+    VariableName::Custom(Cow::Borrowed("TYPESCRIPT_PLAYWRIGHT_PACKAGE_PATH"));
+
+const TYPESCRIPT_PLAYWRIGHT_TEST_FILTER_VARIABLE: VariableName =
+    VariableName::Custom(Cow::Borrowed("TYPESCRIPT_PLAYWRIGHT_TEST_FILTER"));
+
+const TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE: VariableName =
+    VariableName::Custom(Cow::Borrowed("TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND"));
+
 const TYPESCRIPT_JASMINE_PACKAGE_PATH_VARIABLE: VariableName =
     VariableName::Custom(Cow::Borrowed("TYPESCRIPT_JASMINE_PACKAGE_PATH"));
 
@@ -68,7 +79,39 @@ const TYPESCRIPT_NODE_PACKAGE_PATH_VARIABLE: VariableName =
 struct PackageJsonContents(Arc<RwLock<HashMap<PathBuf, PackageJson>>>);
 
 impl PackageJsonData {
-    fn fill_task_templates(&self, task_templates: &mut TaskTemplates) {
+    fn fill_task_templates(&self, task_templates: &mut TaskTemplates, prefer_playwright: bool) {
+        let has_playwright = self.playwright_package_path.is_some();
+        if !prefer_playwright || !has_playwright {
+            self.fill_other_test_task_templates(task_templates);
+        }
+        if has_playwright {
+            let playwright = TaskTemplate {
+                label: format!(
+                    "playwright {} {}",
+                    TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE.template_value(),
+                    VariableName::Symbol.template_value(),
+                ),
+                command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
+                args: vec![
+                    "exec".to_owned(),
+                    "--".to_owned(),
+                    "playwright".to_owned(),
+                    "test".to_owned(),
+                    TYPESCRIPT_PLAYWRIGHT_TEST_FILTER_VARIABLE.template_value_with_whitespace(),
+                ],
+                tags: vec!["ts-test".into(), "js-test".into(), "tsx-test".into()],
+                cwd: Some(TYPESCRIPT_PLAYWRIGHT_PACKAGE_PATH_VARIABLE.template_value()),
+                ..TaskTemplate::default()
+            };
+            let mut with_browser = playwright.clone();
+            with_browser.label.push_str(" (with browser)");
+            with_browser.args.push("--headed".to_owned());
+            task_templates.0.extend([playwright, with_browser]);
+        }
+        self.fill_script_task_templates(task_templates);
+    }
+
+    fn fill_other_test_task_templates(&self, task_templates: &mut TaskTemplates) {
         if self.jest_package_path.is_some() {
             task_templates.0.push(TaskTemplate {
                 label: "jest file test".to_owned(),
@@ -286,7 +329,9 @@ impl PackageJsonData {
                 ..TaskTemplate::default()
             });
         }
+    }
 
+    fn fill_script_task_templates(&self, task_templates: &mut TaskTemplates) {
         let script_name_counts: HashMap<_, usize> =
             self.scripts
                 .iter()
@@ -424,12 +469,49 @@ async fn detect_package_manager(
     "npm"
 }
 
+fn playwright_runnable_context(
+    buffer: &BufferSnapshot,
+    range: Range<Anchor>,
+    file: &str,
+) -> Option<(&'static str, String)> {
+    let call = std::iter::successors(buffer.syntax_ancestor(range), |node| node.parent())
+        .find(|node| node.kind() == "call_expression")?;
+    let line = call.start_position().row + 1;
+    let is_suite = std::iter::successors(call.child_by_field_name("function"), |function| {
+        function.child_by_field_name("object")
+    })
+    .any(|function| {
+        let name = function.child_by_field_name("property").unwrap_or(function);
+        buffer.chars_for_range(name.byte_range()).eq("describe".chars())
+    });
+    let kind = if is_suite { "suite" } else { "test" };
+
+    // Playwright expects a file regex. Encode punctuation that could also be interpreted by the shell.
+    let mut pattern = String::new();
+    for unit in file.encode_utf16() {
+        match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() || b" /:_-".contains(&byte) => {
+                pattern.push(char::from(byte));
+            }
+            _ => pattern.push_str(&format!(r"\u{unit:04x}")),
+        }
+    }
+    Some((kind, format!("/^{pattern}$/:{line}")))
+}
+
 impl ContextProvider for TypeScriptContextProvider {
     fn associated_tasks(
         &self,
         buffer: Option<Entity<Buffer>>,
         cx: &App,
     ) -> Task<Option<TaskTemplates>> {
+        let prefer_playwright = buffer.as_ref().is_some_and(|buffer| {
+            LanguageSettings::for_buffer(buffer.read(cx), cx)
+                .tasks
+                .variables
+                .get("TEST_RUNNER")
+                .is_some_and(|runner| runner == "playwright")
+        });
         let file = buffer.and_then(|buffer| buffer.read(cx).file());
         let Some(file) = project::File::from_dyn(file).cloned() else {
             return Task::ready(None);
@@ -462,7 +544,7 @@ impl ContextProvider for TypeScriptContextProvider {
 
             match package_json_data.await {
                 Ok(package_json) => {
-                    package_json.fill_task_templates(&mut task_templates);
+                    package_json.fill_task_templates(&mut task_templates, prefer_playwright);
                 }
                 Err(e) => {
                     log::error!(
@@ -499,12 +581,19 @@ impl ContextProvider for TypeScriptContextProvider {
                 replace_test_name_parameters(symbol),
             );
         }
-        let file_path = location
-            .file_location
-            .buffer
-            .read(cx)
-            .file()
-            .map(|file| file.path());
+        let buffer = location.file_location.buffer.read(cx);
+        let file_path = buffer.file().map(|file| file.path());
+        if current_vars.get(&VariableName::Symbol).is_some()
+            && let Some(file) = current_vars.get(&VariableName::File)
+            && let Some((kind, filter)) = playwright_runnable_context(
+                &buffer.snapshot(),
+                location.file_location.range.clone(),
+                file,
+            )
+        {
+            vars.insert(TYPESCRIPT_PLAYWRIGHT_RUNNABLE_KIND_VARIABLE, kind.to_owned());
+            vars.insert(TYPESCRIPT_PLAYWRIGHT_TEST_FILTER_VARIABLE, filter);
+        }
 
         let args = location.worktree_root.zip(location.fs).zip(file_path).map(
             |((worktree_root, fs), file_path)| {
@@ -553,6 +642,16 @@ impl ContextProvider for TypeScriptContextProvider {
                                 .unwrap_or(Path::new(""))
                                 .to_string_lossy()
                                 .to_string(),
+                        );
+                    }
+
+                    if let Some(path) = package_json_data.playwright_package_path {
+                        vars.insert(
+                            TYPESCRIPT_PLAYWRIGHT_PACKAGE_PATH_VARIABLE,
+                            path.parent()
+                                .unwrap_or(Path::new(""))
+                                .to_string_lossy()
+                                .into_owned(),
                         );
                     }
 
@@ -922,16 +1021,21 @@ async fn get_cached_ts_server_binary(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     use gpui::{AppContext as _, BackgroundExecutor, Hsla, TestAppContext};
-    use project::FakeFs;
+    use language::{ContextProvider, Location};
+    use project::{FakeFs, Project};
     use rope::Rope;
     use serde_json::json;
-    use task::TaskTemplates;
+    use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+    use task::{TaskTemplates, TaskVariables};
     use theme::SyntaxTheme;
     use unindent::Unindent;
-    use util::{path, rel_path::rel_path};
+    use util::{
+        path,
+        rel_path::{RelPath, rel_path},
+    };
 
     use crate::typescript::{
         PackageJsonData, TypeScriptContextProvider, replace_test_name_parameters,
@@ -1818,6 +1922,7 @@ mod tests {
                 jest_package_path: None,
                 mocha_package_path: Some(Path::new(path!("/root/package.json")).into()),
                 vitest_package_path: Some(Path::new(path!("/root/sub/package.json")).into()),
+                playwright_package_path: None,
                 jasmine_package_path: None,
                 bun_package_path: None,
                 node_package_path: None,
@@ -1838,7 +1943,7 @@ mod tests {
         );
 
         let mut task_templates = TaskTemplates::default();
-        package_json_data.fill_task_templates(&mut task_templates);
+        package_json_data.fill_task_templates(&mut task_templates, false);
         let task_templates = task_templates
             .0
             .into_iter()
@@ -1909,6 +2014,159 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_playwright_runnable_menu_and_project_preference(cx: &mut TestAppContext) {
+        cx.update(settings::init);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/root"));
+        let source = r#"import { test } from './fixtures';
+test.describe('Checkout', () => {
+  test(
+    'adds an item to the cart',
+    async () => {
+      await test.step('step', async () => {});
+      await test.step.skip('skipped step', async () => {});
+    },
+  );
+});
+"#;
+        fs.insert_tree(
+            root,
+            json!({
+                "package.json": json!({
+                    "devDependencies": { "@playwright/test": "1.58.0", "vitest": "4.0.0" },
+                    "scripts": { "test": "vitest run" },
+                }).to_string(),
+                "tests": { "smoke [pw].spec.ts": source },
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(root.join(path!("tests/smoke [pw].spec.ts")), cx)
+            })
+            .await
+            .expect("open Playwright test file");
+        let provider = Arc::new(TypeScriptContextProvider::new(fs));
+        let language = crate::language(
+            "typescript",
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        );
+        let language = Arc::new(
+            Arc::try_unwrap(language)
+                .expect("unshared test language")
+                .with_context_provider(Some(provider.clone())),
+        );
+        buffer.update(cx, |buffer, cx| buffer.set_language(Some(language), cx));
+        let (worktree_id, runnable_anchors) = buffer.read_with(cx, |buffer, cx| {
+            let snapshot = buffer.snapshot();
+            let anchors = snapshot
+                .runnable_ranges(0..source.len())
+                .map(|runnable| snapshot.anchor_after(runnable.run_range.start))
+                .collect::<Vec<_>>();
+            let worktree_id = buffer.file().expect("project file").worktree_id(cx);
+            (worktree_id, anchors)
+        });
+        let [suite_anchor, test_anchor] = runnable_anchors.as_slice() else {
+            panic!("only the suite and the test should be runnable");
+        };
+        let templates = cx
+            .update(|cx| provider.associated_tasks(Some(buffer.clone()), cx))
+            .await
+            .expect("task templates");
+        for (anchor, kind, title, line) in [
+            (*suite_anchor, "suite", "Checkout", 2),
+            (*test_anchor, "test", "adds an item to the cart", 3),
+        ] {
+            let location = Location {
+                buffer: buffer.clone(),
+                range: anchor..anchor,
+            };
+            let context = project
+                .update(cx, |project, cx| {
+                    project.task_store().update(cx, |store, cx| {
+                        store.task_context_for_location(TaskVariables::default(), location, cx)
+                    })
+                })
+                .await
+                .expect("build task context")
+                .expect("local project task context");
+            let menu = templates
+                .0
+                .iter()
+                .filter(|template| template.tags.iter().any(|tag| tag == "js-test"))
+                .filter_map(|template| template.resolve_task("typescript", &context))
+                .collect::<Vec<_>>();
+            let [vitest, playwright, with_browser] = menu.as_slice() else {
+                panic!("expected Vitest and both Playwright run modes");
+            };
+            assert_eq!(
+                playwright.resolved_label,
+                format!("playwright {kind} {title}")
+            );
+            assert_eq!(playwright.resolved.command.as_deref(), Some("npm"));
+            assert_eq!(playwright.resolved.cwd.as_deref(), Some(root));
+            let (filter, args) = playwright
+                .resolved
+                .args
+                .split_last()
+                .expect("Playwright args");
+            assert_eq!(args, ["exec", "--", "playwright", "test"]);
+            let expected = format!(r#"smoke \u005bpw\u005d\u002espec\u002ets$/:{line}""#);
+            assert!(filter.ends_with(expected.as_str()), "{filter}");
+            assert_eq!(
+                with_browser.resolved_label,
+                format!("playwright {kind} {title} (with browser)")
+            );
+            assert_eq!(with_browser.resolved.command, playwright.resolved.command);
+            assert_eq!(with_browser.resolved.cwd, playwright.resolved.cwd);
+            let (headed_flag, headed_args) = with_browser
+                .resolved
+                .args
+                .split_last()
+                .expect("Playwright headed args");
+            assert_eq!(headed_flag, "--headed");
+            assert_eq!(headed_args, playwright.resolved.args.as_slice());
+            assert_eq!(vitest.resolved_label, format!("vitest test {title}"));
+            assert!(vitest.resolved.args.iter().any(|arg| arg == "vitest"));
+        }
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_local_settings(
+                    worktree_id,
+                    LocalSettingsPath::InWorktree(RelPath::empty_arc()),
+                    LocalSettingsKind::Settings,
+                    Some(r#"{ "tasks": { "variables": { "TEST_RUNNER": "playwright" } } }"#),
+                    cx,
+                )
+                .expect("set the workspace test runner");
+        });
+        let templates = cx
+            .update(|cx| provider.associated_tasks(Some(buffer), cx))
+            .await
+            .expect("task templates after setting the test runner");
+        let runnable_labels = templates
+            .0
+            .iter()
+            .filter(|template| template.tags.iter().any(|tag| tag == "js-test"))
+            .map(|template| template.label.as_str())
+            .collect::<Vec<_>>();
+        let [default_label, with_browser_label] = runnable_labels.as_slice() else {
+            panic!("expected only the two Playwright run modes");
+        };
+        assert!(default_label.starts_with("playwright "));
+        assert_eq!(*with_browser_label, format!("{default_label} (with browser)"));
+        assert!(
+            templates
+                .0
+                .iter()
+                .any(|template| template.label == "package.json > test")
+        );
+    }
+
     // The order of test runner tasks is based on inferred user preference:
     // 1. Dedicated test runners (e.g., Jest, Vitest, Mocha, Jasmine) are prioritized.
     // 2. Bun's built-in test runner (`bun test`) comes next.
@@ -1973,7 +2231,7 @@ mod tests {
         assert!(package_json_data.node_package_path.is_some());
 
         let mut task_templates = TaskTemplates::default();
-        package_json_data.fill_task_templates(&mut task_templates);
+        package_json_data.fill_task_templates(&mut task_templates, false);
 
         let test_tasks: Vec<_> = task_templates
             .0
