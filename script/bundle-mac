@@ -67,17 +67,22 @@ export MACOSX_DEPLOYMENT_TARGET=12.0
 echo "Using macOS SDK $sdk_version at $SDKROOT (deployment target 12.0)"
 
 # Get release channel
-pushd crates/zed
+pushd ./crates/zed
 channel=$(<RELEASE_CHANNEL)
+bundle_table="^[[:blank:]]*\[[[:blank:]]*package\.metadata\.bundle-${channel}[[:blank:]]*\]"
+if [[ "$channel" == *[!a-zA-Z0-9_-]* ]] || ! grep -q "$bundle_table" Cargo.toml; then
+    echo "Missing [package.metadata.bundle-${channel}] in crates/zed/Cargo.toml" >&2
+    exit 1
+fi
 export ZED_RELEASE_CHANNEL="${channel}"
 popd
 
 export ZED_BUNDLE=true
 export CARGO_BUNDLE_SKIP_BUILD=true
 
-cargo_bundle_version=$(cargo -q bundle --help 2>&1 | head -n 1 || echo "")
-if [ "$cargo_bundle_version" != "cargo-bundle v0.6.1-zed" ]; then
-    cargo install cargo-bundle --git https://github.com/zed-industries/cargo-bundle.git --branch zed-deploy
+cargo_bundle_version=$(cargo bundle --version 2>/dev/null || true)
+if [ "$cargo_bundle_version" != "cargo-bundle v0.9.0" ]; then
+    cargo install --locked --version 0.9.0 cargo-bundle
 fi
 
 # Deal with versions of macOS that don't include libstdc++ headers
@@ -117,17 +122,13 @@ fi
 cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
 
 echo "Creating application bundle"
-pushd crates/zed
-cp Cargo.toml Cargo.toml.backup
-sed \
-    -i.backup \
-    "s/package.metadata.bundle-${channel}/package.metadata.bundle/" \
-    Cargo.toml
-
-app_path=$(cargo bundle ${build_flag} --target $target_triple --select-workspace-root | xargs)
-
-mv Cargo.toml.backup Cargo.toml
-popd
+app_path=$(
+    set -e
+    cd ./crates/zed
+    trap 'if [[ -f Cargo.toml.backup ]]; then mv Cargo.toml.backup Cargo.toml; fi' EXIT
+    sed -i.backup "s/$bundle_table/[package.metadata.bundle]/" Cargo.toml
+    cargo bundle ${build_flag} --target "$target_triple" --package zed --format osx | xargs
+)
 echo "Bundled ${app_path}"
 
 # DocumentTypes.plist references CFBundleTypeIconFile "Document", so the bundle must contain Document.icns.

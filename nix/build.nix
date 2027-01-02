@@ -9,7 +9,6 @@
   darwinMinVersionHook,
 
   cargo-about,
-  cargo-bundle,
   crane,
   rustPlatform,
   rustToolchain,
@@ -144,29 +143,20 @@ let
       ++ lib.optionals stdenv'.hostPlatform.isDarwin [
         # Provides `ld64.lld` for clang's `-fuse-ld=lld`.
         lld
-        (cargo-bundle.overrideAttrs (
-          new: old: {
-            version = "0.6.1-zed";
-            src = fetchFromGitHub {
-              owner = "zed-industries";
-              repo = "cargo-bundle";
-              rev = "2be2669972dff3ddd4daf89a2cb29d2d06cad7c7";
-              hash = "sha256-cSvW0ND148AGdIGWg/ku0yIacVgW+9f1Nsi+kAQxVrI=";
-            };
-            cargoHash = "sha256-urn+A3yuw2uAO4HGmvQnKvWtHqvG9KHxNCCWTiytE4k=";
-
-            # NOTE: can drop once upstream uses `finalAttrs` here:
-            # https://github.com/NixOS/nixpkgs/blob/10214747f5e6e7cb5b9bdf9e018a3c7b3032f5af/pkgs/build-support/rust/build-rust-package/default.nix#L104
-            #
-            # See (for context): https://github.com/NixOS/nixpkgs/pull/382550
-            cargoDeps = rustPlatform.fetchCargoVendor {
-              inherit (new) src;
-              hash = new.cargoHash;
-              patches = new.cargoPatches or [ ];
-              name = new.cargoDepsName or new.finalPackage.name;
-            };
-          }
-        ))
+        # Keep the plist metadata format in sync with script/bundle-mac when this
+        # overlay is applied to nixpkgs with a different cargo-bundle release.
+        (rustPlatform.buildRustPackage rec {
+          pname = "cargo-bundle";
+          version = "0.9.0";
+          src = fetchFromGitHub {
+            owner = "burtonageo";
+            repo = pname;
+            tag = "v${version}";
+            hash = "sha256-8Ulah5NtjQh5dIB/nhTrDstnaub4LS9iH33E1iv1JpY=";
+          };
+          cargoHash = "sha256-qE0ZDq0UJHfsivvI1W44u/pVjKMDGrghSl7sfau/pIY=";
+          nativeBuildInputs = [ pkg-config ];
+        })
       ];
 
       buildInputs = [
@@ -344,10 +334,15 @@ craneLib.buildPackage (
         ''
           runHook preInstall
 
-          pushd crates/zed
-          sed -i "s/package.metadata.bundle-nightly/package.metadata.bundle/" Cargo.toml
+          pushd ./crates/zed
+          bundle_table='^[[:blank:]]*\[[[:blank:]]*package\.metadata\.bundle-nightly[[:blank:]]*\]'
+          if ! grep -q "$bundle_table" Cargo.toml; then
+            echo "Missing [package.metadata.bundle-nightly] in crates/zed/Cargo.toml" >&2
+            exit 1
+          fi
+          sed -i "s/$bundle_table/[package.metadata.bundle]/" Cargo.toml
           export CARGO_BUNDLE_SKIP_BUILD=true
-          app_path="$(cargo bundle --profile $CARGO_PROFILE | xargs)"
+          app_path="$(cargo bundle --package zed --format osx --profile $CARGO_PROFILE | xargs)"
           popd
 
           mkdir -p $out/Applications $out/bin
