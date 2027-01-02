@@ -1,5 +1,5 @@
 use crate::merge_from::MergeFrom;
-use collections::HashMap;
+use collections::{BTreeMap, HashMap};
 use language_model_core::ReasoningEffort;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -461,6 +461,8 @@ pub struct OpenAiCompatibleAvailableModel {
     pub max_output_tokens: Option<u64>,
     pub max_completion_tokens: Option<u64>,
     pub reasoning_effort: Option<OpenAiReasoningEffort>,
+    pub extra_body: Option<BTreeMap<String, serde_json::Value>>,
+    pub temperature: Option<f32>,
     #[serde(default)]
     pub capabilities: OpenAiCompatibleModelCapabilities,
 }

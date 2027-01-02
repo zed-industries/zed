@@ -1282,6 +1282,8 @@ fn parse_open_ai_model(
         )?),
         max_tokens: parse_u64_field(&model.max_tokens, "Max Tokens")?,
         reasoning_effort: model.supports_thinking.then_some(model.reasoning_effort),
+        extra_body: None,
+        temperature: None,
         capabilities: OpenAiCompatibleModelCapabilities {
             tools: model.supports_tools,
             images: model.supports_images,
