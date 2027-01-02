@@ -1849,7 +1849,15 @@ impl Terminal {
             }
             InternalEvent::ViMotion(motion) => {
                 trace!("Performing vi motion: motion={motion:?}");
-                vi_motion(term, *motion);
+                if let Some(selection_head) = vi_motion(term, *motion) {
+                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    if let Some(selection_text) = selection_text(term) {
+                        cx.write_to_primary(ClipboardItem::new_string(selection_text));
+                    }
+
+                    self.selection_head = Some(selection_head);
+                    cx.emit(Event::SelectionsChanged)
+                }
             }
             InternalEvent::FindHyperlink(position, open) => {
                 trace!("Finding hyperlink at position: position={position:?}, open={open:?}");
@@ -2391,13 +2399,6 @@ impl Terminal {
         };
 
         if let Some(motion) = motion {
-            let cursor = self.last_content.cursor.point;
-            let cursor_pos = GpuiPoint {
-                x: cursor.column as f32 * self.last_content.terminal_bounds.cell_width,
-                y: cursor.line as f32 * self.last_content.terminal_bounds.line_height,
-            };
-            self.events
-                .push_back(InternalEvent::UpdateSelection(cursor_pos));
             self.events.push_back(InternalEvent::ViMotion(motion));
             return;
         }
@@ -4081,6 +4082,18 @@ mod tests {
         (terminal, window)
     }
 
+    fn press_vi_keys(
+        terminal: &mut Terminal,
+        keys: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Terminal>,
+    ) {
+        for key in keys.split_whitespace() {
+            terminal.vi_motion(&Keystroke::parse(key).unwrap());
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+        }
+    }
+
     fn left_mouse_down_at(
         terminal: &mut Terminal,
         position: GpuiPoint<Pixels>,
@@ -5134,6 +5147,40 @@ mod tests {
             );
         });
         assert_eq!(terminal.entity_id(), entity_id);
+    }
+
+    #[gpui::test]
+    async fn test_vi_motions_always_extend_selection(cx: &mut TestAppContext) {
+        let text = "abcdefghijklmnopqrstuvwxyz";
+        let (terminal, cx) = init_terminal_test_with_window(cx, text.as_bytes());
+        terminal.update_in(cx, |terminal, window, cx| {
+            // At fractional cell widths, converting a column to pixels and back is inexact.
+            terminal.set_size(TerminalBounds::new(
+                px(20.),
+                px(8.4),
+                bounds(point(px(0.), px(0.)), size(px(8.4 * 40.), px(100.))),
+            ));
+            terminal.toggle_vi_mode();
+            terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+
+            press_vi_keys(terminal, "0", window, cx);
+            for column in 0..text.len() - 1 {
+                press_vi_keys(terminal, "v l", window, cx);
+                assert_eq!(
+                    terminal.selection_text(),
+                    Some(&text[column..column + 2]),
+                    "selecting from column {column}"
+                );
+                press_vi_keys(terminal, "escape", window, cx);
+            }
+
+            press_vi_keys(terminal, "0 v l h l", window, cx);
+            assert_eq!(
+                terminal.selection_text(),
+                Some("ab"),
+                "extending again after returning to the first cell"
+            );
+        });
     }
 
     #[gpui::test]
