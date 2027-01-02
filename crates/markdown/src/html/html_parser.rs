@@ -250,6 +250,20 @@ fn parse_html_node(
             }));
         }
         NodeData::Comment { .. } => {}
+        NodeData::Element { name, .. }
+            if name.local == local_name!("svg")
+                && name.ns.as_ref() == "http://www.w3.org/2000/svg" =>
+        {
+            elements.push(ParsedHtmlElement::Paragraph(ParsedHtmlParagraph {
+                text_align: None,
+                contents: vec![HtmlParagraphChunk::Text(ParsedHtmlText {
+                    source_range,
+                    highlights: Vec::default(),
+                    links: Vec::default(),
+                    contents: "[SVG omitted]".into(),
+                })],
+            }));
+        }
         NodeData::Element { name, attrs, .. } => {
             let styles_map = extract_styles_from_attributes(attrs);
             let text_align = text_align_from_attributes(attrs, &styles_map);
@@ -803,6 +817,24 @@ fn extract_html_table(node: &Node, source_range: Range<usize>) -> Option<ParsedH
 mod tests {
     use super::*;
     use gpui::TextAlign;
+
+    #[test]
+    fn displays_placeholder_for_svg_html_block() -> anyhow::Result<()> {
+        let html = r#"<svg width="120" height="40"><rect width="120" height="40"/></svg>"#;
+        let source_range = 8..8 + html.len();
+        let parsed = parse_html_block(html, source_range.clone())
+            .ok_or_else(|| anyhow::anyhow!("expected HTML block"))?;
+        let [ParsedHtmlElement::Paragraph(paragraph)] = parsed.children.as_slice() else {
+            anyhow::bail!("expected a single placeholder paragraph");
+        };
+        let [HtmlParagraphChunk::Text(text)] = paragraph.contents.as_slice() else {
+            anyhow::bail!("expected a single placeholder text chunk");
+        };
+
+        assert_eq!(text.contents.as_ref(), "[SVG omitted]");
+        assert_eq!(text.source_range, source_range);
+        Ok(())
+    }
 
     #[test]
     fn parses_html_styled_text() {
