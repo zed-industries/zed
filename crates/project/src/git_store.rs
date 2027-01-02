@@ -72,7 +72,7 @@ use settings::{GitDiffBaseSetting, Settings, SettingsLocation, SettingsStore, Wo
 use smallvec::SmallVec;
 use smol::future::yield_now;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Ordering,
     collections::{BTreeSet, HashSet, VecDeque, hash_map::Entry},
     ffi::{OsStr, OsString},
@@ -851,8 +851,9 @@ pub struct Repository {
     job_debug_queue: job_debug_queue::GitJobDebugQueue,
     pending_ops: SumTree<PendingOps>,
     job_id: JobId,
-    // The most recent diff base load job's loads, and `job_id` just after that job was queued.
-    pending_diff_base_loads: (JobId, Weak<RefCell<Vec<DiffBaseLoad>>>),
+    // Loads during a commit use None so they cannot join a batch queued behind an index write.
+    pending_diff_base_loads: (Option<JobId>, Weak<RefCell<Vec<DiffBaseLoad>>>),
+    commit_running: Rc<Cell<bool>>,
     askpass_delegates: RemoteAskPassDelegates,
     latest_askpass_id: u64,
     repository_state: Shared<Task<Result<RepositoryState, String>>>,
@@ -6785,6 +6786,7 @@ impl Repository {
             job_sender: mpsc::unbounded().0,
             job_id: 0,
             pending_diff_base_loads: Default::default(),
+            commit_running: Rc::new(Cell::new(false)),
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             initial_graph_data: Default::default(),
@@ -6841,6 +6843,7 @@ impl Repository {
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
             job_id: 0,
             pending_diff_base_loads: Default::default(),
+            commit_running: Rc::new(Cell::new(false)),
             initial_graph_data: Default::default(),
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
@@ -8815,11 +8818,14 @@ impl Repository {
         let id = self.id;
         let askpass_delegates = self.askpass_delegates.clone();
         let askpass_id = util::post_inc(&mut self.latest_askpass_id);
+        let commit_running = self.commit_running.clone();
 
         self.send_job(
             "commit",
             Some("git commit".into()),
             move |git_repo, _cx| async move {
+                commit_running.set(true);
+                let _reset = util::defer(move || commit_running.set(false));
                 match git_repo {
                     RepositoryState::Local(LocalRepositoryState {
                         backend,
@@ -10506,11 +10512,14 @@ impl Repository {
         cx: &App,
     ) -> Task<Result<Option<String>>> {
         let (result_tx, result_rx) = oneshot::channel();
-        self.queue_diff_base_load(DiffBaseLoad {
-            buffer_id,
-            repo_path,
-            kind: DiffBaseLoadKind::Staged(result_tx),
-        });
+        self.queue_diff_base_load(
+            DiffBaseLoad {
+                buffer_id,
+                repo_path,
+                kind: DiffBaseLoadKind::Staged(result_tx),
+            },
+            cx,
+        );
         cx.spawn(|_: &mut AsyncApp| async move { result_rx.await? })
     }
 
@@ -10521,18 +10530,22 @@ impl Repository {
         cx: &App,
     ) -> Task<Result<DiffBasesChange>> {
         let (result_tx, result_rx) = oneshot::channel();
-        self.queue_diff_base_load(DiffBaseLoad {
-            buffer_id,
-            repo_path,
-            kind: DiffBaseLoadKind::Committed(result_tx),
-        });
+        self.queue_diff_base_load(
+            DiffBaseLoad {
+                buffer_id,
+                repo_path,
+                kind: DiffBaseLoadKind::Committed(result_tx),
+            },
+            cx,
+        );
         cx.spawn(|_: &mut AsyncApp| async move { result_rx.await? })
     }
 
-    fn queue_diff_base_load(&mut self, load: DiffBaseLoad) {
+    fn queue_diff_base_load(&mut self, load: DiffBaseLoad, cx: &App) {
+        let committing = self.commit_running.get();
         // Joining only the most recently queued job keeps loads ordered with other git jobs.
         let (next_job_id, loads) = &self.pending_diff_base_loads;
-        if *next_job_id == self.job_id
+        if *next_job_id == (!committing).then_some(self.job_id)
             && let Some(loads) = loads.upgrade()
         {
             loads.borrow_mut().push(load);
@@ -10542,13 +10555,24 @@ impl Repository {
         // and no load can join once it starts.
         let loads = Rc::new(RefCell::new(vec![load]));
         let pending_loads = Rc::downgrade(&loads);
-        let _ = self.send_job("load_diff_bases", None, move |state, cx| async move {
+        let run = move |state, cx| async move {
             let loads = Rc::into_inner(loads)
                 .map(RefCell::into_inner)
                 .unwrap_or_default();
             load_diff_bases(state, loads, cx).await;
-        });
-        self.pending_diff_base_loads = (self.job_id, pending_loads);
+        };
+        if committing {
+            let repository_state = self.repository_state.clone();
+            cx.spawn(async move |cx| {
+                if let Some(state) = repository_state.await.log_err() {
+                    run(state, cx.clone()).await;
+                }
+            })
+            .detach();
+        } else {
+            let _ = self.send_job("load_diff_bases", None, run);
+        }
+        self.pending_diff_base_loads = ((!committing).then_some(self.job_id), pending_loads);
     }
 
     pub fn load_commit_template_text(
@@ -12859,6 +12883,91 @@ mod tests {
         for (committed, staged) in [queued_loads, unsent_loads] {
             assert!(committed.now_or_never().expect("load hung").is_err());
             assert!(staged.now_or_never().expect("load hung").is_err());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_diff_base_loads_do_not_wait_for_commit_hooks(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _project, repository) = setup_repository(cx, &[("a.txt", "a\n".into())]).await;
+
+        let (release_sender, release_receiver) = oneshot::channel::<()>();
+        let held = repository.update(cx, |repository, _| {
+            let commit_running = repository.commit_running.clone();
+            repository.send_job("hold", None, move |_, _| async move {
+                commit_running.set(true);
+                let _reset = util::defer(move || commit_running.set(false));
+                release_receiver.await.expect("release blocked commit");
+            })
+        });
+        cx.run_until_parked();
+
+        for contents in ["a\n", "updated by hook\n"] {
+            fs.with_git_state(Path::new(util::path!("/project/.git")), true, |state| {
+                state
+                    .index_contents
+                    .insert(repo_path("a.txt"), contents.as_bytes().to_vec());
+            })
+            .expect("update hook index contents");
+            let (committed, staged) = repository.update(cx, |repository, cx| {
+                let buffer_id = BufferId::new(1).expect("valid buffer id");
+                (
+                    repository.load_committed_text(buffer_id, repo_path("a.txt"), cx),
+                    repository.load_staged_text(buffer_id, repo_path("a.txt"), cx),
+                )
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                staged
+                    .now_or_never()
+                    .expect("staged diff waited for a running commit")
+                    .expect("load staged text")
+                    .as_deref(),
+                Some(contents)
+            );
+            let committed = committed
+                .now_or_never()
+                .expect("committed diff waited for a running commit")
+                .expect("load committed text");
+            if contents == "a\n" {
+                assert!(matches!(committed, DiffBasesChange::SetBoth(Some(text)) if text == "a\n"));
+            } else {
+                assert!(
+                    matches!(committed, DiffBasesChange::SetEach { head: Some(head), index: Some(index) }
+                    if head == "a\n" && index == contents)
+                );
+            }
+            assert!(repository.read_with(cx, |repository, _| repository.commit_running.get()));
+        }
+
+        release_sender.send(()).expect("commit is still waiting");
+        held.await.expect("receive commit result");
+        assert!(!repository.read_with(cx, |repository, _| repository.commit_running.get()));
+    }
+
+    #[gpui::test]
+    async fn test_commit_running_resets_after_success_and_failure(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_fs, _project, repository) = setup_repository(cx, &[("a.txt", "a\n".into())]).await;
+
+        for allow_empty in [true, false] {
+            let askpass = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+            let commit = repository.update(cx, |repository, cx| {
+                assert!(!repository.commit_running.get());
+                repository.commit(
+                    "Test commit".into(),
+                    None,
+                    CommitOptions {
+                        allow_empty,
+                        ..CommitOptions::default()
+                    },
+                    askpass,
+                    cx,
+                )
+            });
+            let result = commit.await.expect("receive commit result");
+            assert_eq!(result.is_ok(), allow_empty);
+            assert!(!repository.read_with(cx, |repository, _| repository.commit_running.get()));
         }
     }
 
