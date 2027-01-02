@@ -36,10 +36,10 @@ use vte::ansi::{Handler, Processor, Rgb, StdSyncHandler};
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
 
 use crate::{
-    Cell, Color, Content, Cursor, CursorShape, GridLinesChange, HoveredWord, Hyperlink,
-    HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll, Search,
-    Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
-    ViMotion,
+    Cell, Color, ColorOverrides, Content, Cursor, CursorShape, GridLinesChange, HoveredWord,
+    Hyperlink, HyperlinkData, IndexedCell, Modes, Point, PtyEvent, Range, RenderableCells, Scroll,
+    Search, Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent,
+    TerminalBounds, ViMotion,
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
@@ -976,7 +976,22 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) -> 
         scrolled_to_top: content.display_offset == term.history_size(),
         scrolled_to_bottom: content.display_offset == 0,
         bottom_row_occupied,
+        color_overrides: color_overrides(term, &last_content.color_overrides),
     }
+}
+
+/// Reuses the previous snapshot when the program hasn't changed its palette, so syncing a frame
+/// doesn't allocate.
+pub(super) fn color_overrides(term: &Term<ZedListener>, last: &ColorOverrides) -> ColorOverrides {
+    let colors = term.colors();
+    let unchanged =
+        (0..=u8::MAX).all(|index| colors[index as usize] == last.palette_entry(index as usize));
+    if unchanged {
+        return last.clone();
+    }
+    (0..=u8::MAX)
+        .filter_map(|index| Some((index, colors[index as usize]?)))
+        .collect()
 }
 
 pub(super) fn content_text(term: &Term<ZedListener>) -> String {
